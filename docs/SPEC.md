@@ -1,6 +1,6 @@
 # Canary v1 spec
 
-One TypeScript codebase, two targets. Items marked **(default)** were filled in during triage and hold until the owner changes them.
+One TypeScript codebase, two targets. Items marked **(default)** are provisional choices that may still change. Any change that adds database writes per check must restate the write budget below.
 
 ## Targets
 
