@@ -1,0 +1,51 @@
+name: Task
+description: One unit of work for one agent. All five fields are required.
+title: "[task] "
+labels: ["status:inbox"]
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: Task
+      description: What needs to happen, in one or two sentences.
+      placeholder: "Retry a failed probe once before changing a monitor's state."
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: What exists when the work is finished.
+      placeholder: "One pull request against main, with a test."
+    validations:
+      required: true
+  - type: textarea
+    id: tools
+    attributes:
+      label: Tools
+      description: Repos, services and commands the agent may use.
+      placeholder: "This repo, `make test`. No deploys."
+    validations:
+      required: true
+  - type: textarea
+    id: boundary
+    attributes:
+      label: Boundary
+      description: What the agent must not touch or do.
+      placeholder: "No deploys. No new dependencies."
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: Checks a reviewer can verify.
+      placeholder: "`make lint typecheck test` pass; a single failed probe does not change the state."
+    validations:
+      required: true
+  - type: input
+    id: requested_by
+    attributes:
+      label: Requested by
+      description: Optional. Who asked. The front-door agent fills this in.
+      placeholder: "Owner"
