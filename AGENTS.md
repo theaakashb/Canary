@@ -1,6 +1,8 @@
 # Canary: facts for agents
 
-Canary is a lightweight uptime monitoring system with three monitor states. The stack is not chosen yet, and the README does not name the states: do not guess either one.
+Canary is a lightweight uptime monitoring system with three monitor states: `up`, `degraded` and `down`. One TypeScript codebase runs on Cloudflare Free and in Docker. `docs/SPEC.md` is the source of truth for behaviour, limits and scope: read it before building, and change it in the same pull request when a decision changes.
+
+Use `cf` and `cloudflare.config.ts`. Do not add Wrangler or a Wrangler configuration file. Any change that adds database writes per check must restate the write budget in the spec.
 
 Shared working rules are installed on the agent host, not in this repo. `.kit-version` records the version this repo was set up from.
 
