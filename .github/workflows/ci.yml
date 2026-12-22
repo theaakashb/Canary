@@ -42,16 +42,24 @@ jobs:
           curl -fsS http://127.0.0.1:3100/ | grep -q "<title>Canary</title>"
       - name: smoke test cf dev
         run: |
-          npx cf dev -- --port 5174 --strictPort > cf-dev.log 2>&1 &
+          npx cf dev -- --port 5174 --strictPort --host 127.0.0.1 > cf-dev.log 2>&1 &
           dev_pid=$!
-          cleanup() {
+          kill_tree() {
             local pid=$1
             for child in $(pgrep -P "$pid" 2>/dev/null); do
-              cleanup "$child"
+              kill_tree "$child"
             done
             kill "$pid" 2>/dev/null || true
           }
-          trap 'cleanup "$dev_pid"' EXIT
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              cat cf-dev.log || true
+            fi
+            kill_tree "$dev_pid"
+            exit "$status"
+          }
+          trap cleanup EXIT
           for _ in $(seq 1 40); do
             curl -fsS http://127.0.0.1:5174/api/health >/dev/null 2>&1 && break
             sleep 0.5
