@@ -1,0 +1,9 @@
+node_modules
+dist
+dist-node
+.cloudflare
+.wrangler
+.git
+.github
+*.log
+.DS_Store
