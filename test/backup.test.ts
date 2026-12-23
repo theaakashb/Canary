@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, truncateSync, writeFileSync, writeSync, closeSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, truncateSync, utimesSync, writeFileSync, writeSync, closeSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -255,6 +255,101 @@ for (const [kind, damage] of DAMAGE) {
     if (kind !== "random WAL") assert.equal(readFileSync(join(result.replaced, "canary.db")).length, damagedBytes.length);
   });
 }
+
+/** Folders and files a restore leaves next to the live database. */
+function leftovers(): string[] {
+  return readdirSync(join(paths.database, "..")).filter((name) => name.startsWith("before-restore-") || name.endsWith(".restoring"));
+}
+
+for (const mode of [0o000, 0o444]) {
+  test(`a restore refuses, and changes nothing, when it cannot tell whether Canary is running (mode ${mode.toString(8)})`, () => {
+    const path = backup(paths, at(0));
+    setMarker(paths.database, "live");
+    chmodSync(paths.database, mode);
+    try {
+      assert.throws(
+        () => restore(paths, path, { now: at(10) }),
+        (error: unknown) =>
+          error instanceof BackupError &&
+          /Could not check whether Canary is running/.test(error.message) &&
+          /Nothing was changed/.test(error.message) &&
+          /move canary\.db and canary\.db-wal out of .* by hand/.test(error.message),
+      );
+    } finally {
+      chmodSync(paths.database, 0o600);
+    }
+    assert.equal(marker(paths.database), "live");
+    assert.deepEqual(leftovers(), []);
+  });
+}
+
+test("a restore that cannot check again before it moves the live database removes its copy", () => {
+  const path = backup(paths, at(0));
+  setMarker(paths.database, "live");
+  try {
+    assert.throws(
+      () => restore(paths, path, { now: at(10), beforeSetAside: () => chmodSync(paths.database, 0o000) }),
+      /Could not check whether Canary is running/,
+    );
+  } finally {
+    chmodSync(paths.database, 0o600);
+  }
+  assert.equal(marker(paths.database), "live");
+  assert.deepEqual(leftovers(), []);
+});
+
+test("a restore refuses while a starting Canary holds a database that is still empty", () => {
+  const path = backup(paths, at(0));
+  truncateSync(paths.database, 0);
+  const starting = new DatabaseSync(paths.database);
+  starting.exec("BEGIN EXCLUSIVE");
+  try {
+    assert.equal(inUse(paths.database), true);
+    assert.throws(() => restore(paths, path), /Canary is still running/);
+  } finally {
+    starting.exec("ROLLBACK");
+    starting.close();
+  }
+  assert.equal(statSync(paths.database).size, 0);
+  assert.deepEqual(leftovers(), []);
+  assert.equal(inUse(paths.database), false);
+  assert.equal(statSync(paths.database).size, 0, "the check leaves an empty file empty");
+});
+
+test("a restore also moves a leftover rollback journal aside", () => {
+  const path = backup(paths, at(0));
+  // A first byte of 0 is not a hot journal, so SQLite leaves the file alone.
+  writeFileSync(`${paths.database}-journal`, Buffer.alloc(512));
+  const result = restore(paths, path, { now: at(10) });
+  assert.equal(existsSync(`${paths.database}-journal`), false);
+  assert.ok(result.replaced !== null && existsSync(join(result.replaced, "canary.db-journal")));
+  assert.equal(marker(paths.database), "first");
+});
+
+test("a restore over an empty database with a journal left by a killed first start puts the backup in place", () => {
+  const path = backup(paths, at(0));
+  truncateSync(paths.database, 0);
+  writeFileSync(`${paths.database}-journal`, Buffer.alloc(4096, 0x41));
+  restore(paths, path, { now: at(10) });
+  assert.equal(existsSync(`${paths.database}-journal`), false);
+  assert.equal(marker(paths.database), "first");
+  assert.equal(problemWith(paths.database), null);
+});
+
+test("a backup removes only this tool's own unfinished copies, once they are an hour old", () => {
+  mkdirSync(paths.backups, { mode: 0o700 });
+  const old = new Date(at(0).getTime() - 2 * 3_600_000);
+  const oldNames = ["canary-20260101-100000.db.partial", "canary-20260101-100000.db.partial-journal", "holiday.partial", "notes.db.partial"];
+  for (const name of oldNames) {
+    writeFileSync(join(paths.backups, name), "x");
+    utimesSync(join(paths.backups, name), old, old);
+  }
+  const recent = "canary-20260101-115959.db.partial";
+  writeFileSync(join(paths.backups, recent), "x");
+  utimesSync(join(paths.backups, recent), at(-1), at(-1));
+  backup(paths, at(0));
+  assert.deepEqual(readdirSync(paths.backups).sort(), [recent, "canary-20260101-120000.db", "holiday.partial", "notes.db.partial"]);
+});
 
 test("a restore sets the live database aside and puts the backup in place; twice works too", () => {
   const name = "canary-20260101-120000.db";

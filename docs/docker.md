@@ -220,6 +220,24 @@ aside like any other. Nothing is deleted. If
 a restore is interrupted, run the same command again. Delete a
 `before-restore-...` folder only once your monitors are there again.
 
+If the tool says `Could not check whether Canary is running`, it could not
+read the live database, for example because of its permissions or because the
+SD card or disk gives read errors. It changes nothing then. Make sure Canary is
+stopped, move the live database out of the way by hand and run the restore
+again:
+
+```sh
+docker compose stop canary
+sudo mkdir canary-data/moved-by-hand
+sudo mv canary-data/canary.db canary-data/canary.db-wal canary-data/moved-by-hand/
+docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db
+docker compose up -d
+```
+
+`mv` names a `-wal` file that is not there, and says so; that is fine. Read
+errors usually mean the card or disk is failing: copy `canary-data/backups/`
+elsewhere at once, and move Canary to a new one soon.
+
 ## Update
 
 Back up first, and keep the current image under a second name so you can go
@@ -234,16 +252,37 @@ docker compose exec canary node dist-node/backup.js backup \
 ```
 
 Run it once per update: a second run would give the new image the name
-`canary:before-update`. If the first command says `Cannot find module`, your
-image is older than the backup tool: stop Canary, run
-`sudo cp -a canary-data canary-data-before-update`, and run the block again
-without its first line. Database migrations run by themselves when the new
+`canary:before-update`. Database migrations run by themselves when the new
 container starts, and an older image may not work with a migrated database. To
 go back, restore the backup made before the update, then start the old image:
 
 ```sh
 docker compose stop canary
 docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db
+docker tag canary:before-update canary
+docker compose up -d --force-recreate
+```
+
+If the first command of the update says `Cannot find module`, your image is
+older than the backup tool, and nothing else ran. Copy the data folder while
+Canary is stopped instead, then run the rest of the update:
+
+```sh
+docker compose stop canary
+sudo cp -a canary-data canary-data-before-update
+docker tag canary canary:before-update \
+  && git pull \
+  && docker compose build \
+  && docker compose up -d
+```
+
+To go back from that copy, put it in place of the data folder, then start the
+old image:
+
+```sh
+docker compose stop canary
+sudo mv canary-data canary-data-after-update
+sudo mv canary-data-before-update canary-data
 docker tag canary:before-update canary
 docker compose up -d --force-recreate
 ```
