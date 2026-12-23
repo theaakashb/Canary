@@ -7,3 +7,10 @@ dist-node
 .github
 *.log
 .DS_Store
+.env*
+compose.yaml
+canary-data*
+canary-image.tar.gz
+*.db
+*.db-wal
+*.db-shm

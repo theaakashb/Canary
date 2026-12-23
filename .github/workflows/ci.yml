@@ -161,6 +161,55 @@ jobs:
           done
           echo "Docker health status: $health"
           test "$health" = "healthy"
+      - name: Back up and restore in a read-only container as its own user
+        run: |
+          docker volume create canary-backup-data
+          token=$(openssl rand -hex 32)
+          docker run -d --name canary-backup --read-only -v canary-backup-data:/data -e ADMIN_TOKEN="$token" -p 8081:3000 canary:ci
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs canary-backup || true
+            fi
+            docker rm -f canary-backup || true
+            docker volume rm canary-backup-data || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+          wait_health() {
+            for _ in $(seq 1 30); do
+              curl -fsS http://127.0.0.1:8081/api/health >/dev/null 2>&1 && return 0
+              sleep 1
+            done
+            return 1
+          }
+          create() {
+            curl -fsS -o /dev/null -X POST http://127.0.0.1:8081/api/v1/monitors \
+              -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+              -d "{\"name\":\"$1\",\"type\":\"push\",\"interval_seconds\":60}"
+          }
+          names() {
+            curl -fsS http://127.0.0.1:8081/api/v1/monitors -H "Authorization: Bearer $token" | grep -o '"name":"[^"]*"' | sort | tr '\n' ' '
+          }
+          wait_health
+          create "Before - Backup"
+          docker exec canary-backup node dist-node/backup.js backup
+          name=$(docker exec canary-backup ls /data/backups)
+          echo "backup: $name"
+          echo "$name" | grep -Eq '^canary-[0-9]{8}-[0-9]{6}\.db$'
+          test "$(docker exec canary-backup id -un)" = node
+          create "After - Backup"
+          # Refused while Canary runs.
+          if docker run --rm --read-only -v canary-backup-data:/data canary:ci node dist-node/backup.js restore "$name"; then
+            echo "restore ran while Canary was running"; exit 1
+          fi
+          docker stop canary-backup
+          docker run --rm --read-only -v canary-backup-data:/data canary:ci node dist-node/backup.js restore "$name"
+          docker start canary-backup
+          wait_health
+          echo "monitors after restore: $(names)"
+          test "$(names)" = '"name":"Before - Backup" '
+          docker exec canary-backup sh -c 'ls /data/before-restore-*/canary.db'
       - name: Container stops on SIGTERM
         run: |
           docker run -d --name canary-stop -e PORT=8080 -p 8080:8080 canary:ci

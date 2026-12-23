@@ -5,10 +5,11 @@ HTTP endpoints and accept push heartbeats, record each monitor as `up`,
 `degraded` or `down`, and keep uptime as three separate shares instead of one
 score.
 
-**Status: early. Canary is not usable yet.** The admin API can create and
-manage monitors, pause them, and set public visibility, and a read-only public
+**Status: early.** The admin API can create and manage monitors, pause them,
+set public visibility, and send Telegram and webhook alerts; a read-only public
 status endpoint exists. The scheduler runs HTTP checks and push deadlines.
-Alerts and the user interface are not built yet.
+There is no dashboard and no Uptime Kuma import page yet, and the public status
+page is not built.
 
 ## Two targets (planned)
 
@@ -22,9 +23,10 @@ The v1 design is for Canary to run on either of two targets, from one codebase:
   a private network, pull checks as often as every 10 seconds, and is limited
   only by the host.
 
-Both targets run the scheduler and HTTP checks, but there is no API or UI to
-create monitors yet. The full comparison, limits and design are
-in [docs/SPEC.md](docs/SPEC.md).
+Both targets run the scheduler, HTTP checks, the push endpoint, alerts and the
+admin API. There is no dashboard yet: use the API (see
+[docs/first-steps.md](docs/first-steps.md)). The full comparison, limits and
+design are in [docs/SPEC.md](docs/SPEC.md).
 
 ## Run it locally
 
@@ -65,13 +67,20 @@ It listens on port 3000 by default and serves the same page and API:
 curl http://localhost:3000/api/health
 ```
 
+The admin API answers 503 `admin_disabled` until `ADMIN_TOKEN` is set to at
+least 32 characters; see [docs/first-steps.md](docs/first-steps.md).
+
 Set `PORT` to change the port, for example `PORT=8080 npm start`.
 
-Docker commands are in [CONTRIBUTING.md](CONTRIBUTING.md#running-locally).
+Docker commands are in [CONTRIBUTING.md](CONTRIBUTING.md#running-locally) and
+the full Docker guide is in [docs/docker.md](docs/docker.md).
 
 ## Guides
 
 - [Documentation index](docs/README.md) — guides, and which ones are planned
+- [Running with Docker](docs/docker.md) — build, run, back up and update the container
+- [Running on Cloudflare](docs/cloudflare.md) — from an empty account to a working site
+- [First steps with the API](docs/first-steps.md) — create monitors and an alert destination
 - [Configuration](docs/configuration.md) — every setting that exists today
 - [Access](docs/access.md) — who can reach Canary, by network
 - [API and public status](docs/api.md) — admin token, endpoints, limits and public visibility

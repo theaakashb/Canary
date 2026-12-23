@@ -6,5 +6,5 @@
     "rootDir": "src",
     "types": ["node"]
   },
-  "include": ["src/app.ts", "src/node.ts"]
+  "include": ["src/app.ts", "src/node.ts", "src/backup.ts"]
 }

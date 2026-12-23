@@ -1,8 +1,8 @@
 # HTTP checks
 
-How Canary checks HTTP(S) endpoints ("pull" monitors) and when. Creating
-monitors through the API is not available yet; this guide describes how a
-monitor's settings are used once it exists.
+How Canary checks HTTP(S) endpoints ("pull" monitors) and when. Create
+monitors through the API, as shown in [First steps with the API](first-steps.md);
+this guide describes how a monitor's settings are used.
 
 ## What a check does
 
@@ -39,9 +39,10 @@ Each check sends one request to the monitor's URL and records a result:
   names which one, as `certificate error (CERT_HAS_EXPIRED)`,
   `certificate error (DEPTH_ZERO_SELF_SIGNED_CERT)` or
   `certificate error (ERR_TLS_CERT_ALTNAME_INVALID)` (a wrong name); a key or
-  signature that is too weak reads `certificate error (UNSPECIFIED)`. A `407`
-  answer stores "HTTP 407" and is always a failure, even when 407 is the
-  expected status. On **Cloudflare** the runtime's own error text is stored, cut to 200 characters.
+  signature that is too weak reads `certificate error (UNSPECIFIED)`. On
+  **Docker / Node**, a `407` answer stores "HTTP 407" and is always a failure,
+  even when 407 is the expected status. On **Cloudflare** the runtime's own
+  error text is stored, cut to 200 characters.
 - Certificates are verified. A self-signed, expired or wrongly named
   certificate is a failure, unless the monitor sets `ignore_tls` (Docker /
   Node only, see below).

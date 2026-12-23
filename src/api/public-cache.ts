@@ -16,7 +16,8 @@
 //
 // Staleness: a snapshot is served while it is under 60 s old, with
 // `max-age` = what is left of 60 s, so neither states nor the visibility are
-// ever more than 60 s old in server and browser caches together. A
+// more than 60 s old in server and browser caches together, plus up to the
+// 5 s clock tolerance below (`PUBLIC_CLOCK_TOLERANCE_MS`): 65 s at most. A
 // visibility change through the API is written into the snapshot at once.
 // Each isolate keeps the row in memory for `PUBLIC_MEMORY_MS`; an admin change
 // through the API forgets that copy and marks the stored snapshot dirty.
