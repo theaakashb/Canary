@@ -541,8 +541,8 @@ both("monitor validation rejects malformed and type-mismatched fields", async (b
 test("the Cloudflare push limit keeps one runaway monitor and the scheduler inside the D1 write quota", () => {
   // From docs/SPEC.md: 192 x limit + 63,000 rows a day for one monitor at a
   // 60 s interval, plus the scheduler's 2,880 rows a day, retention's 1,680
-  // and at most 5,760 for the public status snapshot.
-  const rowsPerDay = (limit: number): number => 192 * limit + 63_000 + 2_880 + 1_680 + 5_760;
+  // and at most 5,765 for the public status snapshot.
+  const rowsPerDay = (limit: number): number => 192 * limit + 63_000 + 2_880 + 1_680 + 5_765;
   assert.equal(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR, 138);
   assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR) <= 100_000);
   assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR + 1) > 100_000);

@@ -152,7 +152,9 @@ async function claim(db: DbAdapter, stored: StoredSnapshot | null, now: number):
   }
   // An admin change (dirty) may claim at once; otherwise a claim holds for
   // PUBLIC_CLAIM_MS. The claim clears `dirty`, so later requests wait again.
-  if (!stored.dirty && now - stored.claimed_at < PUBLIC_CLAIM_MS) return null;
+  // A claim dated in the future (the clock was set back) does not hold.
+  const claimAge = now - stored.claimed_at;
+  if (!stored.dirty && claimAge >= 0 && claimAge < PUBLIC_CLAIM_MS) return null;
   const result = await db
     .prepare(
       `UPDATE settings SET value = json_set(value, '$.claimed_at', ?, '$.dirty', 0)
@@ -180,9 +182,25 @@ async function rebuild(
     // midnight for yesterday still counts; older days are kept for hours.
     const fromDay = dayStart(now) - DAY_MS;
     const historyFresh =
-      base.history_built_at > 0 && base.history_day === fromDay && now - base.history_built_at < PUBLIC_HISTORY_MS;
-    const history = historyFresh ? base.history : await loadDailyHistory(db, fromDay);
-    const recentFresh = historyFresh && base.recent_built_at > 0 && now - base.recent_built_at < PUBLIC_RECENT_MS;
+      base.history_built_at > 0 &&
+      base.history_day === fromDay &&
+      now >= base.history_built_at &&
+      now - base.history_built_at < PUBLIC_HISTORY_MS;
+    let history = base.history;
+    if (!historyFresh) {
+      history = await loadDailyHistory(db, fromDay);
+      // Stored at once in its own guarded write, so a rebuild that stops
+      // later does not make the next claim scan every rollup again.
+      await db
+        .prepare(
+          `UPDATE settings SET value = json_set(value, '$.history', json(?), '$.history_day', ?, '$.history_built_at', ?)
+           WHERE key = ? AND json_extract(value, '$.claimed_at') = ?`,
+        )
+        .bind(JSON.stringify(history), fromDay, now, SNAPSHOT_KEY, claimedAt)
+        .run();
+    }
+    const recentFresh =
+      historyFresh && base.recent_built_at > 0 && now >= base.recent_built_at && now - base.recent_built_at < PUBLIC_RECENT_MS;
     const recent = recentFresh ? base.recent : await loadRecentDaily(db, fromDay);
     next = {
       built_at: now,
@@ -228,7 +246,10 @@ export class PublicStatusCache {
    * The answer for one request. `sharePending` shares one in-flight read
    * between concurrent requests; use it on Node only.
    */
-  async get(db: DbAdapter, options: { sharePending: boolean }): Promise<PublicAnswer> {
+  async get(
+    db: DbAdapter,
+    options: { sharePending: boolean; waitUntil?: (promise: Promise<unknown>) => void },
+  ): Promise<PublicAnswer> {
     const now = this.#now();
     if (now < this.#failedUntil) {
       throw new PublicUnavailable("recent failure", Math.max(1, Math.ceil((this.#failedUntil - now) / 1000)));
@@ -242,6 +263,10 @@ export class PublicStatusCache {
       return this.#pending.promise;
     }
     const promise = this.#load(db, now);
+    // On Workers the read, claim and rebuild run under this request's
+    // waitUntil(), so a visitor who disconnects cannot stop a rebuild halfway
+    // and leave the claim taken. The promise is still this request's own.
+    options.waitUntil?.(promise.catch(() => undefined));
     if (options.sharePending) {
       const pending = { generation: this.#generation, promise };
       this.#pending = pending;
@@ -256,7 +281,9 @@ export class PublicStatusCache {
   /** The answer from a snapshot that needs no rebuild, else null. */
   #fresh(stored: StoredSnapshot | null, now: number): PublicAnswer | null {
     if (stored === null || stored.built_at <= 0 || stored.dirty) return null;
-    if (now - stored.built_at >= PUBLIC_REBUILD_AFTER_MS) return null;
+    // A snapshot dated in the future (the clock was set back) is stale.
+    const age = now - stored.built_at;
+    if (age < 0 || age >= PUBLIC_REBUILD_AFTER_MS) return null;
     return this.#answer(stored);
   }
 
@@ -281,7 +308,7 @@ export class PublicStatusCache {
         // Another request is rebuilding: serve the old snapshot while it is
         // still within the staleness limit.
         const old = read.stored;
-        if (old !== null && old.built_at > 0 && now - old.built_at < PUBLIC_MAX_STALENESS_MS) {
+        if (old !== null && old.built_at > 0 && now >= old.built_at && now - old.built_at < PUBLIC_MAX_STALENESS_MS) {
           return this.#answer(old);
         }
         throw new PublicUnavailable("snapshot is being rebuilt", 2);

@@ -30,11 +30,11 @@ export const CLOUDFLARE_TOTAL_PER_MINUTE = 50;
  *   per hour:    8 x limit + 2,625; per day: 192 x limit + 63,000
  *   scheduler:   2,880 rows a day (two rows per one-minute tick)
  *   retention:   1,680 rows a day at most (docs/SPEC.md)
- *   public:      5,760 rows a day at most for the public status snapshot (a
+ *   public:      5,765 rows a day at most for the public status snapshot (a
  *                claim at most every 15 s, each followed by at most one
  *                snapshot write, successful writes at most every 30 s)
  *
- * 138 gives 89,496 + 2,880 + 1,680 + 5,760 = 99,816 rows a day; 139 gives 100,008.
+ * 138 gives 89,496 + 2,880 + 1,680 + 5,765 = 99,821 rows a day; 139 gives 100,013.
  */
 export const CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR = 138;
 /** On Docker there is no D1 quota; cap at one written push per second. */

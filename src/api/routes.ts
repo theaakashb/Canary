@@ -409,13 +409,28 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
 
 // ------------------------------------------------------------------- public
 
+/** The Workers execution context's waitUntil(), or undefined on Node. */
+function workersWaitUntil(c: Context<ApiEnv>): ((promise: Promise<unknown>) => void) | undefined {
+  let ctx: { waitUntil(promise: Promise<unknown>): void } | undefined;
+  try {
+    ctx = c.executionCtx;
+  } catch {
+    return undefined; // Hono throws when there is no execution context (Node).
+  }
+  if (typeof ctx?.waitUntil !== "function") return undefined;
+  return (promise) => ctx!.waitUntil(promise);
+}
+
 async function publicStatus(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
   try {
     // One stored snapshot for the whole deployment, read through a short
     // per-isolate copy; the query string is ignored. See public-cache.ts.
-    const answer = await publicStatusCache.get(c.env.DB!, { sharePending: c.env.TARGET === "node" });
+    const answer = await publicStatusCache.get(c.env.DB!, {
+      sharePending: c.env.TARGET === "node",
+      waitUntil: workersWaitUntil(c),
+    });
     const cacheControl = publicStatusCache.cacheControl(answer);
     if (answer.kind === "off") {
       return c.json({ error: "not_found" }, 404, { "Cache-Control": cacheControl });

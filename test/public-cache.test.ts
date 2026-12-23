@@ -277,8 +277,9 @@ both("steady traffic over many isolates stays inside 1 million rows read a day",
     const historyRows = 20_000 + 2_000;
     const perDay = (rows - historyScans * historyRows) * 24 + 5 * historyRows;
     assert.ok(perDay <= 1_000_000, `about ${perDay} rows a day (${rows} in the hour)`);
-    const writtenPerDay = meter.rowsWritten() * 24;
-    assert.ok(writtenPerDay <= 5_760 + 48, `about ${writtenPerDay} rows written a day`);
+    // The history's own write happens with each history scan, at most 5 a day.
+    const writtenPerDay = (meter.rowsWritten() - historyScans) * 24 + 5;
+    assert.ok(writtenPerDay <= 5_765 + 48, `about ${writtenPerDay} rows written a day`);
   }
 });
 
@@ -498,4 +499,143 @@ test("a hung database is refused within the time limit", async () => {
   const started = Date.now();
   await assert.rejects(cache.get(hung, { sharePending: false }), PublicUnavailable);
   assert.ok(Date.now() - started < 1000);
+});
+
+// ------------------------------------------------- rebuilds that stop partway
+
+/** An adapter whose first query matching `match` never settles, like a request cancelled mid-rebuild. */
+function stoppingAdapter(adapter: DbAdapter, match: RegExp): DbAdapter {
+  let stopped = false;
+  return {
+    prepare(query: string): DbStatement {
+      if (!stopped && match.test(query)) {
+        stopped = true;
+        const statement: DbStatement = {
+          bind: () => statement,
+          first: () => new Promise(() => {}),
+          all: () => new Promise(() => {}),
+          run: () => new Promise(() => {}),
+        };
+        return statement;
+      }
+      return adapter.prepare(query);
+    },
+    batch: (statements) => adapter.batch(statements),
+  };
+}
+
+both("a rebuild that stops after the history scan keeps the history, so the next claim does not scan again", async (backend) => {
+  await seedLarge(backend, 3, 30);
+  await setVisibility(backend.adapter, "status");
+  const now = MIDNIGHT + 12 * 3_600_000;
+  const stops = stoppingAdapter(backend.adapter, CURRENT_QUERY);
+  await assert.rejects(
+    new PublicStatusCache({ now: () => now, rebuildTimeoutMs: 50 }).get(stops, { sharePending: false }),
+    PublicUnavailable,
+  );
+  const partial = await stored(backend.adapter);
+  assert.equal(partial?.built_at, 0, "no snapshot was written");
+  assert.ok((partial?.history_built_at ?? 0) > 0, "the history was stored on its own");
+
+  // Within the claim, others are refused; after it, one rebuild without a history scan.
+  await assert.rejects(
+    new PublicStatusCache({ now: () => now + 1000 }).get(backend.adapter, { sharePending: false }),
+    PublicUnavailable,
+  );
+  const meter = meteredAdapter(backend.adapter);
+  const answer = await new PublicStatusCache({ now: () => now + PUBLIC_CLAIM_MS }).get(meter.adapter, {
+    sharePending: false,
+  });
+  assert.equal(answer.kind, "ok");
+  assert.equal(meter.queries(HISTORY_QUERY), 0);
+  assert.equal(meter.queries(CURRENT_QUERY), 1);
+});
+
+both("a rebuild that stops right after its claim is taken over once the claim runs out", async (backend) => {
+  await seedLarge(backend, 2, 2);
+  await setVisibility(backend.adapter, "status");
+  const now = MIDNIGHT + 3_600_000;
+  const stops = stoppingAdapter(backend.adapter, /WHERE key = 'visibility'/);
+  await assert.rejects(
+    new PublicStatusCache({ now: () => now, rebuildTimeoutMs: 50 }).get(stops, { sharePending: false }),
+    PublicUnavailable,
+  );
+  await assert.rejects(
+    new PublicStatusCache({ now: () => now + PUBLIC_CLAIM_MS - 1 }).get(backend.adapter, { sharePending: false }),
+    PublicUnavailable,
+  );
+  const answer = await new PublicStatusCache({ now: () => now + PUBLIC_CLAIM_MS }).get(backend.adapter, {
+    sharePending: false,
+  });
+  assert.deepEqual(names(answer), ["Public 0 - Example", "Public 1 - Example"]);
+});
+
+both("the endpoint runs its read, claim and rebuild under the request's waitUntil", async (backend) => {
+  await seedLarge(backend, 2, 2);
+  await setVisibility(backend.adapter, "status");
+  const kept: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (promise: Promise<unknown>) => kept.push(promise), passThroughOnException() {} };
+  const env: ApiBindings = { DB: backend.adapter, ADMIN_TOKEN, TARGET: "cloudflare" };
+  // The visitor goes away: its response is never read.
+  void app.fetch(new Request("https://canary.example/api/status"), env, ctx as unknown as ExecutionContext);
+  assert.equal(kept.length, 1, "the work is handed to waitUntil()");
+  await Promise.all(kept);
+  assert.equal((await stored(backend.adapter))?.monitors.length, 2, "the snapshot is stored");
+  // Node has no execution context and needs none.
+  resetPublicStatusCache();
+  assert.equal((await getStatus({ ...env, TARGET: "node" })).status, 200);
+});
+
+both("a rebuild that races a change to off cannot store the old level", async (backend) => {
+  await seedLarge(backend, 2, 2);
+  const env = envFor(backend);
+  await admin(env, "PATCH", "/api/v1/settings", { visibility: "details" });
+  // A rebuild that read `details` is held before its write while an admin
+  // turns visibility off; its write must then be refused.
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let reachedWrite: () => void = () => {};
+  const atWrite = new Promise<void>((resolve) => (reachedWrite = resolve));
+  const racing: DbAdapter = {
+    prepare(query: string): DbStatement {
+      const statement = backend.adapter.prepare(query);
+      if (!/^UPDATE settings SET value = \?/.test(query)) return statement;
+      const wrap = (inner: DbStatement): DbStatement => ({
+        bind: (...values: unknown[]) => wrap(inner.bind(...values)),
+        first: inner.first.bind(inner) as DbStatement["first"],
+        all: inner.all.bind(inner) as DbStatement["all"],
+        run: (async () => {
+          reachedWrite();
+          await held;
+          return inner.run();
+        }) as DbStatement["run"],
+      });
+      return wrap(statement);
+    },
+    batch: (statements) => backend.adapter.batch(statements),
+  };
+  const building = new PublicStatusCache().get(racing, { sharePending: false });
+  await atWrite;
+  await admin(env, "PATCH", "/api/v1/settings", { visibility: "off" });
+  release();
+  await building;
+  const row = await stored(backend.adapter);
+  assert.equal(row?.visibility, "off", "the racing write did not restore details");
+  assert.equal(row?.dirty, 1);
+  resetPublicStatusCache();
+  assert.equal((await getStatus(env)).status, 404);
+});
+
+both("a snapshot or claim dated in the future, after the clock was set back, is not served or honoured", async (backend) => {
+  await seedLarge(backend, 1, 1);
+  await setVisibility(backend.adapter, "status");
+  const ahead = MIDNIGHT + 3_600_000;
+  await new PublicStatusCache({ now: () => ahead }).get(backend.adapter, { sharePending: false });
+  await backend.adapter.prepare("UPDATE monitors SET state = 'down'").run();
+  // The clock is corrected one hour back.
+  const meter = meteredAdapter(backend.adapter);
+  const answer = await new PublicStatusCache({ now: () => MIDNIGHT }).get(meter.adapter, { sharePending: false });
+  assert.equal(meter.queries(CURRENT_QUERY), 1, "rebuilt at once");
+  assert.equal(answer.kind === "ok" && (answer.payload.monitors[0] as { state: string }).state, "down");
+  assert.equal(answer.builtAt, MIDNIGHT);
 });
