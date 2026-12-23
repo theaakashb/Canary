@@ -31,6 +31,7 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
   const [loadProblem, setLoadProblem] = useState<string>();
   const [problem, setProblem] = useState<string>();
   const [busy, setBusy] = useState<string>();
+  const [focusEdit, setFocusEdit] = useState<string>();
   const tick = data.signInTick;
   const updatedAt = data.updatedAt;
 
@@ -58,13 +59,22 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
 
   // The clock is read at render time, not from the 15-second tick, so a window that just ended reads "Ended".
   const now = Math.max(data.now, Date.now());
+  // After End now the button becomes an Edit link in the same row: put keyboard focus there.
+  useEffect(() => {
+    if (!focusEdit) return;
+    document.querySelector<HTMLElement>(`[data-edit-window="${CSS.escape(focusEdit)}"]`)?.focus();
+    setFocusEdit(undefined);
+  }, [focusEdit, windows]);
   async function end(w: ApiMaintenanceWindow) {
     setBusy(w.id);
     setProblem(undefined);
     try {
       const ended = await api.endWindow(w.id);
       setWindows((list) => list?.map((x) => (x.id === ended.id ? ended : x)));
+      setFocusEdit(ended.id);
       actions.say(`Ended ${ended.name}.`);
+      // The monitors it covered are resumed at once: read them again so their pages agree.
+      void actions.refresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else if (error instanceof ApiError) setProblem(windowProblem(error.code, error.message).text);
@@ -126,7 +136,7 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
                     ) : (
                       <>
                         <span class={`cn-tag${status.kind === "ended" ? " cn-is-quiet" : ""}`}>{status.text}</span>
-                        <a class="cn-btn cn-btn-outline" href={edit}>
+                        <a class="cn-btn cn-btn-outline" href={edit} data-edit-window={w.id}>
                           Edit<span class="cn-sr"> {w.name}</span>
                         </a>
                       </>
@@ -151,7 +161,8 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
   loadProblem?: string;
 }) {
   const device = useRef(deviceTimeZone()).current;
-  const existing = kind === "edit" ? windows?.find((w) => w.id === id) : undefined;
+  const isEdit = kind === "edit";
+  const existing = isEdit ? windows?.find((w) => w.id === id) : undefined;
   const [initial, setInitial] = useState<WindowForm | null>(kind === "new" ? emptyWindowForm(Date.now(), device) : null);
   const [v, setV] = useState<WindowForm | null>(initial);
   const [problems, setProblems] = useState<WindowProblems>({});
@@ -163,14 +174,21 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
   const monitors = data.monitors ?? [];
 
   useEffect(() => {
-    if (kind === "edit" && existing && !initial) {
+    if (isEdit && existing && !initial) {
       const form = windowFormFrom(existing, device);
       setInitial(form);
       setV(form);
     }
-  }, [kind, existing, initial, device]);
+  }, [isEdit, existing, initial, device]);
 
-  const set = <K extends keyof WindowForm>(key: K, value: WindowForm[K]) => setV((old) => (old ? { ...old, [key]: value } : old));
+  // A problem goes away as soon as its field is corrected.
+  const clearProblem = (field: WindowField) => setProblems((old) => (old[field] ? { ...old, [field]: undefined } : old));
+  const set = <K extends keyof WindowForm>(key: K, value: WindowForm[K]) => {
+    setV((old) => (old ? { ...old, [key]: value } : old));
+    const field: Partial<Record<keyof WindowForm, WindowField>> = { name: "name", repeat: "repeat", starts: "starts", ends: "ends", weekdays: "weekdays", at: "at", length: "length", timezone: "timezone", scope: "monitors", monitorIds: "monitors" };
+    const f = field[key];
+    if (f) clearProblem(f);
+  };
   const focusField = (field: WindowField) => {
     const ids: Partial<Record<WindowField, string>> = {
       name: "w-name",
@@ -187,7 +205,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
     el?.focus();
   };
 
-  if (kind === "edit" && !v) {
+  if (isEdit && !v) {
     return (
       <>
         <div class="cn-pagehead">
@@ -213,7 +231,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
 
   async function save(e: Event) {
     e.preventDefault();
-    const built = buildWindowBody(v!);
+    const built = buildWindowBody(v!, { initial: isEdit ? initial ?? undefined : undefined, knownMonitorIds: monitors.map((m) => m.id) });
     if ("problems" in built) {
       setProblems(built.problems);
       setFormProblem(undefined);
@@ -223,12 +241,20 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
     }
     setProblems({});
     setFormProblem(undefined);
+    // Opening and saving a window without changes sends nothing.
+    if (isEdit && Object.keys(built.body).length === 0) {
+      actions.navigate("/maintenance");
+      actions.say("Saved.");
+      return;
+    }
     setBusy(true);
     try {
-      if (existing) await api.updateWindow(existing.id, built.body);
+      if (isEdit) await api.updateWindow(id!, built.body);
       else await api.createWindow(built.body);
+      // A window that started, changed or ended affects the monitors it covers: read them again.
+      void actions.refresh();
       actions.navigate("/maintenance");
-      actions.say(existing ? "Saved." : `Added ${String(built.body.name)}.`);
+      actions.say(isEdit ? "Saved." : `Added ${String(built.body.name)}.`);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         actions.sessionExpired();
@@ -252,14 +278,16 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
   }
 
   async function remove() {
-    if (!existing) return;
+    if (!isEdit) return;
     setBusy(true);
     try {
-      await api.removeWindow(existing.id);
+      await api.removeWindow(id!);
+      void actions.refresh();
       actions.navigate("/maintenance");
-      actions.say(`Deleted ${existing.name}.`);
+      actions.say(`Deleted ${existing?.name ?? "the window"}.`);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else if (error instanceof ApiError && error.status !== 0) setDeleteProblem(windowProblem(error.code, error.message).text);
       else setDeleteProblem(problemText(error));
       setBusy(false);
     }
@@ -273,7 +301,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
         <div class="cn-pagehead">
           <div>
             <h1 class="cn-title" id="main-title" tabIndex={-1}>
-              {existing ? "Edit window" : "New window"}
+              {isEdit ? "Edit window" : "New window"}
             </h1>
           </div>
         </div>
@@ -295,10 +323,13 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
             onChange={(x) => set("repeat", x)}
           />
           {v.repeat === "once" ? (
-            <div class="cn-field-row">
-              <TextField id="w-starts" label="Starts" type="datetime-local" value={v.starts} onInput={(x) => set("starts", x)} problem={p.starts} />
-              <TextField id="w-ends" label="Ends" type="datetime-local" value={v.ends} onInput={(x) => set("ends", x)} problem={p.ends} />
-            </div>
+            <>
+              <div class="cn-field-row">
+                <TextField id="w-starts" label="Starts" type="datetime-local" value={v.starts} onInput={(x) => set("starts", x)} problem={p.starts} />
+                <TextField id="w-ends" label="Ends" type="datetime-local" value={v.ends} onInput={(x) => set("ends", x)} problem={p.ends} />
+              </div>
+              <p class="cn-hint">Starts and Ends are in this device's time zone ({device}).</p>
+            </>
           ) : null}
           {v.repeat === "weekly" ? (
             <fieldset class="cn-field">
@@ -310,6 +341,8 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
                       id={`w-day-${day}`}
                       type="checkbox"
                       checked={v.weekdays.includes(day)}
+                      aria-describedby={p.weekdays ? "w-weekdays-e" : undefined}
+                      aria-invalid={p.weekdays ? true : undefined}
                       onChange={(e) => {
                         const next = e.currentTarget.checked ? [...v.weekdays, day] : v.weekdays.filter((d) => d !== day);
                         set("weekdays", next);
@@ -339,7 +372,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
                 aria-describedby={p.timezone ? "w-timezone-e w-timezone-h" : "w-timezone-h"}
                 onChange={(e) => set("timezone", e.currentTarget.value)}
               >
-                {timeZoneChoices(device).map((z) => (
+                {timeZoneChoices(device, v.timezone).map((z) => (
                   <option key={z.value} value={z.value}>
                     {z.label}
                   </option>
@@ -361,11 +394,13 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
             options={[["all", "All monitors"], ["some", "Chosen monitors"]]}
             onChange={(x) => set("scope", x)}
             hint={v.scope === "all" ? "Monitors you add later are included." : undefined}
+            describedBy={p.monitors ? "w-monitors-e" : undefined}
+            invalid={!!p.monitors}
           />
           {p.monitors ? <p class="cn-error" id="w-monitors-e">{p.monitors}</p> : null}
           {v.scope === "some" ? (
             monitors.length ? (
-              <div class="cn-checks" role="group" aria-label="Monitors in this window">
+              <div class="cn-checks" role="group" aria-label="Monitors in this window" aria-describedby={p.monitors ? "w-monitors-e" : undefined}>
                 {monitors.map((m) => (
                   <label class="cn-choice" key={m.id}>
                     <input
@@ -398,7 +433,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
               Cancel
             </a>
           </div>
-          {existing ? (
+          {isEdit ? (
             <button type="button" class="cn-btn cn-btn-danger" onClick={() => setDeleting(true)}>
               Delete window
             </button>

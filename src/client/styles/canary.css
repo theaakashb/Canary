@@ -269,9 +269,10 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-choice { display: flex; align-items: flex-start; gap: 14px; padding: 12px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
 .cn-choice:last-child { border-bottom: 0; }
 .cn-choice input { flex: none; width: 22px; height: 22px; margin: 1px 0 0; accent-color: var(--text); }
-.cn-choice span { display: flex; flex-direction: column; }
+.cn-choice span { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
 .cn-choice small { font-size: 15px; color: var(--soft); }
 .cn-checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 20px; }
+.cn-checks > * { min-width: 0; }
 .cn-checks .cn-choice { border-bottom: 0; padding: 8px 0; }
 
 /* Switch: a checkbox drawn as a switch. On shows a tick, so it does not depend on colour. */
@@ -405,8 +406,8 @@ dialog.cn-side::backdrop { background: var(--veil); }
 
 /* Maintenance windows: the list row and the form's weekday choice. */
 .cn-window-row { justify-content: space-between; }
-.cn-window-who { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.cn-window-who .cn-h2 { overflow-wrap: anywhere; }
+.cn-window-who { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 240px; }
+.cn-window-who .cn-h2, .cn-window-who .cn-data { overflow-wrap: anywhere; }
 .cn-seg-days { padding-top: 6px; }
 
 /* Revealed command with the push token: shown only when copying was not allowed. */

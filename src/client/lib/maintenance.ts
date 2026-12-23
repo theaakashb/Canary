@@ -104,8 +104,12 @@ export function deviceTimeZone(): string {
   }
 }
 
-/** Time zones to offer: the device's own, UTC, and every zone the browser lists. */
-export function timeZoneChoices(device: string): { value: string; label: string }[] {
+/**
+ * Time zones to offer: the device's own, UTC, every zone the browser lists,
+ * and a stored zone the browser's list leaves out (such as Asia/Kolkata where
+ * the list has Asia/Calcutta), so an opened window always shows its zone.
+ */
+export function timeZoneChoices(device: string, stored?: string | null): { value: string; label: string }[] {
   let supported: string[] = [];
   try {
     const list = (Intl as unknown as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf;
@@ -114,6 +118,7 @@ export function timeZoneChoices(device: string): { value: string; label: string 
     supported = [];
   }
   const set = new Set<string>([device, "UTC", ...supported]);
+  if (stored && validTimeZone(stored)) set.add(stored);
   return [...set].map((value) => ({ value, label: value === device ? `${value} (this device)` : value }));
 }
 
@@ -127,15 +132,17 @@ export interface Occurrence {
 /** The occurrence of a window that is running or starts next, or null for a once window already over. */
 export function nextOccurrence(w: ApiMaintenanceWindow, now: number): Occurrence | null {
   if (w.mode === "once") {
-    if (w.starts_at === null || w.ends_at === null || w.ends_at <= now) return null;
+    // A once window already started (and not active now) has ended, also when it was ended early.
+    if (w.starts_at === null || w.ends_at === null || w.starts_at <= now) return null;
     return { start: w.starts_at, end: w.ends_at };
   }
   if (w.weekdays === null || w.local_start === null || w.duration_seconds === null || w.timezone === null) return null;
   const [hour, minute] = w.local_start.split(":").map(Number);
   const days = new Set(w.weekdays);
   const p = zoneParts(w.timezone, now);
-  // Walk local calendar days from yesterday (an occurrence that began before midnight may still run).
-  for (let offset = -1; offset <= 7; offset++) {
+  // The first occurrence that starts after now: when nothing is active (current is null),
+  // an occurrence whose planned end is still ahead may have been ended early, so it is not next.
+  for (let offset = 0; offset <= 8; offset++) {
     const d = new Date(Date.UTC(p.year, p.month - 1, p.day + offset));
     const y = d.getUTCFullYear();
     const mo = d.getUTCMonth() + 1;
@@ -144,7 +151,7 @@ export function nextOccurrence(w: ApiMaintenanceWindow, now: number): Occurrence
     if (!days.has(weekday)) continue;
     const start = resolveLocal(w.timezone, y, mo, day, hour, minute);
     const end = start + w.duration_seconds * 1000;
-    if (end > now) return { start, end };
+    if (start > now) return { start, end };
   }
   return null;
 }
@@ -181,11 +188,13 @@ export function startPhrase(t: number, now: number): string {
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
   const clock = localClock(t);
-  if (sameLocalDay(d, n)) return `today ${clock}`;
+  const h = d.getHours();
+  // "Tonight" is this evening (today from 18:00) or the coming night (before 06:00 tomorrow,
+  // when the reader is already in the evening or night now). Tomorrow evening is "tomorrow".
+  if (sameLocalDay(d, n)) return h >= 18 || h < 6 ? `tonight ${clock}` : `today ${clock}`;
   if (sameLocalDay(d, tomorrow)) {
-    const h = d.getHours();
-    if (h >= 18 || h < 6) return `tonight ${clock}`;
-    return `tomorrow ${clock}`;
+    const evening = n.getHours() >= 18;
+    return h < 6 && evening ? `tonight ${clock}` : `tomorrow ${clock}`;
   }
   return `${DAY_NAMES[d.getDay()].slice(0, 3)} ${dateLocal(t, now)} ${clock}`;
 }
@@ -226,18 +235,24 @@ export function monitorsPhrase(w: ApiMaintenanceWindow, monitors: readonly ApiMo
   return names.length ? names.join(", ") : "No monitors left";
 }
 
-/** The plan line: "Every day · 03:00 to 03:15 · API, Sign-in service". */
-export function describePlan(w: ApiMaintenanceWindow, monitors: readonly ApiMonitor[], now: number): string {
-  const occ: Occurrence | null = w.current ? { start: w.current.starts_at, end: w.current.ends_at } : nextOccurrence(w, now);
-  let when: string;
-  if (w.mode === "once") {
-    when = w.starts_at !== null && w.ends_at !== null ? rangePhrase(w.starts_at, w.ends_at, now) : "";
-  } else if (occ) {
-    when = `${localClock(occ.start)} to ${sameLocalDay(new Date(occ.start), new Date(occ.end)) ? localClock(occ.end) : `${dateLocal(occ.end, now)} ${localClock(occ.end)}`}`;
-  } else {
-    when = "";
-  }
-  return [repeatPhrase(w), when, monitorsPhrase(w, monitors)].filter(Boolean).join(" · ");
+/** The wall clock of an instant in a time zone: "23:00". */
+function zoneClock(tz: string, t: number): string {
+  const p = zoneParts(tz, t);
+  return `${two(p.hour)}:${two(p.minute)}`;
+}
+
+/** Whether two zones agree on the clock now and half a year from now (names like Asia/Calcutta and Asia/Kolkata are one zone). */
+export function sameZone(a: string, b: string, now: number): boolean {
+  if (a === b) return true;
+  if (!validTimeZone(a) || !validTimeZone(b)) return false;
+  const other = now + 182 * 86_400_000;
+  return zoneOffset(a, now) === zoneOffset(b, now) && zoneOffset(a, other) === zoneOffset(b, other);
+}
+
+/** "New York time" for America/New_York, "UTC time" for UTC. */
+export function zoneName(tz: string): string {
+  const city = (tz.split("/").pop() ?? tz).replace(/_/g, " ");
+  return `${city} time`;
 }
 
 export interface WindowStatus {
@@ -247,10 +262,33 @@ export interface WindowStatus {
 
 /** The status word beside a window: "Running · ends in 22 min", "Next · tonight 03:00", or "Ended". */
 export function describeStatus(w: ApiMaintenanceWindow, now: number): WindowStatus {
-  if (w.current) return { kind: "running", text: `Running · ends in ${duration(w.current.ends_at - now)}` };
+  if (w.current && w.current.ends_at > now) return { kind: "running", text: `Running · ends in ${duration(w.current.ends_at - now)}` };
   const occ = nextOccurrence(w, now);
   if (occ) return { kind: "next", text: `Next · ${startPhrase(occ.start, now)}` };
   return { kind: "ended", text: "Ended" };
+}
+
+/**
+ * The plan line: "Every day · 03:00 to 03:15 · API, Sign-in service". For a
+ * repeating window the weekdays and the clock belong to the window's own time
+ * zone, so they always match each other; when that zone is not the reader's,
+ * the line names it ("Every Monday · 23:00 to 01:00 · New York time · API").
+ * A once window is shown in the reader's own time.
+ */
+export function describePlan(w: ApiMaintenanceWindow, monitors: readonly ApiMonitor[], now: number, readerZone: string = deviceTimeZone()): string {
+  let when = "";
+  let zone = "";
+  if (w.mode === "once") {
+    when = w.starts_at !== null && w.ends_at !== null ? rangePhrase(w.starts_at, w.ends_at, now) : "";
+  } else if (w.timezone) {
+    const tz = w.timezone;
+    const current: Occurrence | null = w.current && w.current.ends_at > now ? { start: w.current.starts_at, end: w.current.ends_at } : null;
+    const occ = current ?? nextOccurrence(w, now);
+    if (occ) when = `${zoneClock(tz, occ.start)} to ${zoneClock(tz, occ.end)}`;
+    else if (w.local_start) when = w.local_start;
+    if (!sameZone(tz, readerZone, now)) zone = zoneName(tz);
+  }
+  return [repeatPhrase(w), when, zone, monitorsPhrase(w, monitors)].filter(Boolean).join(" · ");
 }
 
 // ------------------------------------------------------------ the form
@@ -322,43 +360,115 @@ function inputTime(text: string): number | null {
   return Number.isFinite(t) ? t : null;
 }
 
-/** Check the form and build the request body for a new or changed window. */
-export function buildWindowBody(v: WindowForm): { problems: WindowProblems } | { body: Record<string, unknown> } {
+export interface WindowBuildContext {
+  /** The values the form opened with. Present for an edit: only fields that differ are sent and checked. */
+  initial?: WindowForm;
+  /** The monitors that still exist: ids of deleted ones are dropped when the monitor choice is saved. */
+  knownMonitorIds?: readonly string[];
+}
+
+const sortedKey = (list: readonly number[] | readonly string[]): string => [...new Set<string | number>(list)].map(String).sort().join(",");
+
+function sameAmount(a: Amount, b: Amount): boolean {
+  const sa = amountSeconds(a);
+  const sb = amountSeconds(b);
+  return sa === null && sb === null ? a.n.trim() === b.n.trim() && a.unit === b.unit : sa === sb;
+}
+
+/**
+ * Check the form and build the request body for a new or changed window.
+ * A new window sends every field. An edit sends only the fields that differ
+ * from `ctx.initial`, and checks only those: opening and saving a window
+ * without changes sends nothing, and a stored start or end that the form can
+ * only show to the minute is never rewritten. Ids of deleted monitors are
+ * dropped from the monitor choice; if none is left, the person is asked to choose.
+ */
+export function buildWindowBody(v: WindowForm, ctx: WindowBuildContext = {}): { problems: WindowProblems } | { body: Record<string, unknown> } {
   const p: WindowProblems = {};
-  const name = v.name.trim();
-  if (!name) p.name = "Give the window a name.";
-  else if (name.length > 200) p.name = "Use 200 characters or fewer.";
-  const body: Record<string, unknown> = { name };
-  if (v.scope === "all") body.monitor_ids = null;
-  else if (v.monitorIds.length === 0) p.monitors = "Choose at least one monitor, or pick All monitors.";
-  else body.monitor_ids = [...v.monitorIds];
+  const initial = ctx.initial;
+  const edit = initial !== undefined;
+  const t = {
+    name: !edit || v.name.trim() !== initial.name.trim(),
+    repeat: !edit || v.repeat !== initial.repeat,
+    starts: !edit || v.starts !== initial.starts,
+    ends: !edit || v.ends !== initial.ends,
+    weekdays: !edit || sortedKey(v.weekdays) !== sortedKey(initial.weekdays),
+    at: !edit || v.at !== initial.at,
+    length: !edit || !sameAmount(v.length, initial.length),
+    timezone: !edit || v.timezone !== initial.timezone,
+    scope: !edit || v.scope !== initial.scope,
+    monitorIds: !edit || sortedKey(v.monitorIds) !== sortedKey(initial.monitorIds),
+  };
+  const body: Record<string, unknown> = {};
+
+  if (t.name) {
+    const name = v.name.trim();
+    if (!name) p.name = "Give the window a name.";
+    else if (name.length > 200) p.name = "Use 200 characters or fewer.";
+    else body.name = name;
+  }
+  const sendMonitors = t.scope || t.monitorIds;
+  if (sendMonitors) {
+    if (v.scope === "all") body.monitor_ids = null;
+    else {
+      const kept = ctx.knownMonitorIds ? v.monitorIds.filter((id) => ctx.knownMonitorIds!.includes(id)) : [...v.monitorIds];
+      if (kept.length === 0) {
+        p.monitors = v.monitorIds.length > 0
+          ? "The monitors this window chose were deleted. Choose at least one monitor, or pick All monitors."
+          : "Choose at least one monitor, or pick All monitors.";
+      } else body.monitor_ids = kept;
+    }
+  }
+
+  const mode: "once" | "repeating" = v.repeat === "once" ? "once" : "repeating";
+  const modeChanged = !edit || mode !== (initial.repeat === "once" ? "once" : "repeating");
+  if (modeChanged) body.mode = mode;
 
   if (v.repeat === "once") {
+    const checkStarts = !edit || modeChanged || t.starts;
+    const checkEnds = !edit || modeChanged || t.ends;
     const starts = inputTime(v.starts);
     const ends = inputTime(v.ends);
-    if (starts === null) p.starts = "Choose when the window starts.";
-    if (ends === null) p.ends = "Choose when it ends.";
-    if (starts !== null && ends !== null) {
-      if (ends <= starts) p.ends = "Ends must be after it starts.";
-      else if (ends - starts > 31_536_000_000) p.ends = "A once window can last at most 1 year.";
+    if (checkStarts) {
+      if (starts === null) p.starts = "Choose when the window starts.";
+      else body.starts_at = starts;
     }
-    body.mode = "once";
-    if (starts !== null) body.starts_at = starts;
-    if (ends !== null) body.ends_at = ends;
+    if (checkEnds) {
+      if (ends === null) p.ends = "Choose when it ends.";
+      else body.ends_at = ends;
+    }
+    // Compare against the other time only when both are part of this save or already stored.
+    const startsAt = checkStarts ? starts : inputTime(v.starts);
+    const endsAt = checkEnds ? ends : inputTime(v.ends);
+    if (startsAt !== null && endsAt !== null) {
+      if (endsAt <= startsAt) p.ends = "Ends must be after it starts.";
+      else if (endsAt - startsAt > 31_536_000_000) p.ends = "A once window can last at most 1 year.";
+    }
   } else {
-    const weekdays = v.repeat === "daily" ? [0, 1, 2, 3, 4, 5, 6] : [...new Set(v.weekdays)].sort((a, b) => a - b);
-    if (v.repeat === "weekly" && weekdays.length === 0) p.weekdays = "Choose at least one day.";
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v.at)) p.at = "Starts at needs a time like 03:00.";
-    const seconds = amountSeconds(v.length);
-    if (seconds === null || seconds <= 0) p.length = "Lasts needs a whole number above 0.";
-    else if (seconds < 60) p.length = "Lasts 1 minute or more.";
-    else if (seconds > 604_800) p.length = "Lasts 7 days or less.";
-    if (!v.timezone || !validTimeZone(v.timezone)) p.timezone = "Choose a time zone from the list.";
-    body.mode = "repeating";
-    body.weekdays = weekdays;
-    body.local_start = v.at;
-    if (seconds !== null) body.duration_seconds = seconds;
-    body.timezone = v.timezone;
+    const checkDays = !edit || modeChanged || t.weekdays;
+    const checkAt = !edit || modeChanged || t.at;
+    const checkLength = !edit || modeChanged || t.length;
+    const checkZone = !edit || modeChanged || t.timezone;
+    if (checkDays) {
+      const weekdays = v.repeat === "daily" ? [0, 1, 2, 3, 4, 5, 6] : [...new Set(v.weekdays)].sort((a, b) => a - b);
+      if (v.repeat === "weekly" && weekdays.length === 0) p.weekdays = "Choose at least one day.";
+      else body.weekdays = weekdays;
+    }
+    if (checkAt) {
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v.at)) p.at = "Starts at needs a time like 03:00.";
+      else body.local_start = v.at;
+    }
+    if (checkLength) {
+      const seconds = amountSeconds(v.length);
+      if (seconds === null || seconds <= 0) p.length = "Lasts needs a whole number above 0.";
+      else if (seconds < 60) p.length = "Lasts 1 minute or more.";
+      else if (seconds > 604_800) p.length = "Lasts 7 days or less.";
+      else body.duration_seconds = seconds;
+    }
+    if (checkZone) {
+      if (!v.timezone || !validTimeZone(v.timezone)) p.timezone = "Choose a time zone from the list.";
+      else body.timezone = v.timezone;
+    }
   }
   if (Object.keys(p).length) return { problems: p };
   return { body };
@@ -384,6 +494,8 @@ const WINDOW_FIELDS: Record<string, WindowField> = {
 /** Where a refused save or action belongs, in the page's words. */
 export function windowProblem(code: string, message: string): WindowApiProblem {
   if (code === "not_active") return { text: "This window is not running now. It may have just ended." };
+  if (code === "not_found") return { text: "This window no longer exists. It may have been deleted by someone else." };
+  if (/unknown monitor/.test(message)) return { field: "monitors", text: "One of the chosen monitors no longer exists. Choose again." };
   if (/at most \d+ .*maintenance windows/.test(message)) {
     return { text: "You can plan at most 20 windows that have not ended yet. Delete or shorten another window first." };
   }

@@ -65,3 +65,40 @@ export function nextEpoch(epoch: number): number {
 export function isStaleAnswer(startedAt: number, epoch: number): boolean {
   return startedAt !== epoch;
 }
+
+/** The session state together with the epoch its requests belong to. */
+export interface SessionModel {
+  state: SessionState;
+  epoch: number;
+}
+
+export const INITIAL_MODEL: SessionModel = { state: INITIAL_SESSION, epoch: 0 };
+
+/**
+ * Apply a new session state. Signing out (or the token being disabled) moves
+ * the epoch on and clears the page's data, so answers to requests that started
+ * before it are dropped.
+ */
+export function applySessionState(model: SessionModel, next: SessionState): { model: SessionModel; cleared: boolean } {
+  const cleared = next.auth !== model.state.auth && (next.auth === "out" || next.auth === "unset");
+  return { model: { state: next, epoch: cleared ? nextEpoch(model.epoch) : model.epoch }, cleared };
+}
+
+/** Whether an answer to a request started in `startedAt` may still be shown. */
+export function answerAccepted(model: SessionModel, startedAt: number): boolean {
+  return !isStaleAnswer(startedAt, model.epoch);
+}
+
+/**
+ * Sign out, reporting a failure instead of pretending it worked. Returns why
+ * it failed, or undefined when signed out. A failure with no description still
+ * gets a reason, so the page never shows an empty message.
+ */
+export async function signOutWith(request: () => Promise<void>, describe: (error: unknown) => string): Promise<string | undefined> {
+  try {
+    await request();
+    return undefined;
+  } catch (error) {
+    return describe(error) || "Signing out failed. Check the connection and try again.";
+  }
+}

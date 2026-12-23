@@ -8,16 +8,19 @@ import type { Mood } from "../lib/bird.ts";
 import { hero } from "../lib/monitor.ts";
 import { href, parseRoute, section, type Route } from "../lib/route.ts";
 import {
+  INITIAL_MODEL,
   INITIAL_SESSION,
   actionExpired,
   adminDisabled,
+  answerAccepted,
+  applySessionState,
   dialogCancelled,
   dialogSignedIn,
-  isStaleAnswer,
-  nextEpoch,
   refreshSucceeded,
   refreshUnauthorized,
+  signOutWith,
   signedOut,
+  type SessionModel,
   type SessionState,
 } from "../lib/session.ts";
 import type { ApiInstallation, ApiMonitor } from "../lib/types.ts";
@@ -75,56 +78,64 @@ export function App() {
   const [signInTick, setSignInTick] = useState(0);
   const [flash, setFlash] = useState<{ text: string; path: string }>();
   const busy = useRef(false);
+  const queued = useRef(false);
   const now = useNow();
   const routeRef = useRef(route);
   routeRef.current = route;
-  const sessionRef = useRef(session);
-  sessionRef.current = session;
-  // Answers to requests started before this epoch (a sign-out) are thrown away.
-  const epoch = useRef(0);
+  // Session state and the epoch its requests belong to: answers from before a
+  // sign-out are dropped, so private data never comes back on screen.
+  const modelRef = useRef<SessionModel>(INITIAL_MODEL);
 
   const applySession = useCallback((next: SessionState) => {
-    const prev = sessionRef.current;
-    if (next.auth !== prev.auth && (next.auth === "out" || next.auth === "unset")) {
-      epoch.current = nextEpoch(epoch.current);
-      setData({});
-    }
-    sessionRef.current = next;
+    const { model, cleared } = applySessionState(modelRef.current, next);
+    modelRef.current = model;
+    if (cleared) setData({});
     setSession(next);
   }, []);
 
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
   const refresh = useCallback(async () => {
-    if (busy.current) return;
+    // A refresh asked for while one is running (for example right after signing in again,
+    // while a slow answer from before is still on its way) runs as soon as it finishes.
+    if (busy.current) {
+      queued.current = true;
+      return;
+    }
     busy.current = true;
-    const startedAt = epoch.current;
+    const startedAt = modelRef.current.epoch;
     try {
       const monitors = await api.monitors();
       // A slow answer that arrives after signing out must never bring the list back.
-      if (isStaleAnswer(startedAt, epoch.current)) return;
+      if (!answerAccepted(modelRef.current, startedAt)) return;
       applySession(refreshSucceeded());
       setData((d) => ({ ...d, monitors, updatedAt: Date.now(), error: undefined }));
     } catch (error) {
-      if (isStaleAnswer(startedAt, epoch.current)) return;
+      if (!answerAccepted(modelRef.current, startedAt)) return;
       if (error instanceof ApiError && error.status === 401) {
         // A refresh never replaces an open form: sign in again in a dialog over
         // it. On any address opened or reloaded while signed out, show the sign-in page.
-        applySession(refreshUnauthorized(sessionRef.current, routeRef.current));
+        applySession(refreshUnauthorized(modelRef.current.state, routeRef.current));
       } else if (error instanceof ApiError && error.code === "admin_disabled") applySession(adminDisabled());
       else setData((d) => ({ ...d, error: error instanceof ApiError ? error : new ApiError(0, "offline", String(error)) }));
     } finally {
       busy.current = false;
+      if (queued.current) {
+        queued.current = false;
+        void refreshRef.current();
+      }
     }
   }, [applySession]);
+  refreshRef.current = refresh;
 
   const loadInstallation = useCallback(() => {
-    const startedAt = epoch.current;
+    const startedAt = modelRef.current.epoch;
     api.installation().then(
       (installation) => {
-        if (!isStaleAnswer(startedAt, epoch.current)) setData((d) => ({ ...d, installation }));
+        if (answerAccepted(modelRef.current, startedAt)) setData((d) => ({ ...d, installation }));
       },
       (error: unknown) => {
         // An older Canary has no such route: leave its parts out.
-        if (error instanceof ApiError && error.status === 404 && !isStaleAnswer(startedAt, epoch.current)) setData((d) => ({ ...d, installation: null }));
+        if (error instanceof ApiError && error.status === 404 && answerAccepted(modelRef.current, startedAt)) setData((d) => ({ ...d, installation: null }));
       },
     );
   }, []);
@@ -203,18 +214,15 @@ export function App() {
     // Shown on the screen that is open now, and forgotten when it changes.
     say: (text) => setFlash({ text, path: location.pathname }),
     signOut: async () => {
-      try {
-        await api.signOut();
-      } catch (error) {
-        // Stay signed in and on the page: signing out did not happen.
-        return problemText(error);
-      }
+      // A failed sign-out stays signed in and on the page, with the reason.
+      const failed = await signOutWith(() => api.signOut(), problemText);
+      if (failed) return failed;
       applySession(signedOut());
       navigate("/", true);
       return undefined;
     },
     loadInstallation,
-    sessionExpired: () => applySession(actionExpired(sessionRef.current)),
+    sessionExpired: () => applySession(actionExpired(modelRef.current.state)),
   };
 
   useEffect(() => {
@@ -256,7 +264,7 @@ export function App() {
       </main>
       {session.expired && session.auth === "in" ? (
         <SignInDialog
-          onClose={() => applySession(dialogCancelled(sessionRef.current))}
+          onClose={() => applySession(dialogCancelled(modelRef.current.state))}
           onUnset={() => applySession(adminDisabled())}
           onIn={() => {
             applySession(dialogSignedIn());
