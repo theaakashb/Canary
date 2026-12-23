@@ -200,6 +200,120 @@ describe("hostname cache", () => {
     await cache.addresses("partial.example.com");
     assert.equal(calls, 2);
   });
+
+  test("a partial answer replaces a cached complete failure", async () => {
+    const now = 0;
+    const pending: ((result: { addresses: string[]; complete: boolean } | Error) => void)[] = [];
+    const lookup: Lookup = () =>
+      new Promise((resolve, reject) => {
+        pending.push((result) => (result instanceof Error ? reject(result) : resolve(result)));
+      });
+    const cache = new HostnameCache(lookup, { ttlMs: 60_000, failureTtlMs: 10_000, now: () => now });
+    // A complete failure is cached first; an overlapping lookup then gets the
+    // A record but not the AAAA record.
+    const failure = cache.addresses("home.example.com");
+    const partial = cache.addresses("home.example.com");
+    assert.equal(pending.length, 2);
+    pending[0](new Error("SERVFAIL"));
+    assert.deepEqual(await failure, []);
+    pending[1]({ addresses: ["198.51.100.20"], complete: false });
+    // The records the second lookup got are used, not dropped for the failure.
+    assert.deepEqual((await partial).map(formatAddress), ["198.51.100.20"]);
+    assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["198.51.100.20"]);
+    assert.equal(pending.length, 2);
+  });
+
+  test("answering from a kept entry does not renew its expiry", async () => {
+    let now = 0;
+    const pending: ((result: { addresses: string[]; complete: boolean } | Error) => void)[] = [];
+    const lookup: Lookup = () =>
+      new Promise((resolve, reject) => {
+        pending.push((result) => (result instanceof Error ? reject(result) : resolve(result)));
+      });
+    const cache = new HostnameCache(lookup, { ttlMs: 60_000, failureTtlMs: 10_000, now: () => now });
+    const success = cache.addresses("home.example.com");
+    const lateFailure = cache.addresses("home.example.com");
+    pending[0]({ addresses: ["192.0.2.10"], complete: true }); // cached until 60 s
+    assert.deepEqual((await success).map(formatAddress), ["192.0.2.10"]);
+    now = 50_000;
+    pending[1](new Error("timed out"));
+    // Answered from the cache; the late failure must not renew the 60 s.
+    assert.deepEqual((await lateFailure).map(formatAddress), ["192.0.2.10"]);
+    now = 60_001;
+    const next = cache.addresses("home.example.com");
+    assert.equal(pending.length, 3, "the entry expired at 60 s");
+    pending[2]({ addresses: ["192.0.2.11"], complete: true });
+    assert.deepEqual((await next).map(formatAddress), ["192.0.2.11"]);
+  });
+
+  test("a newer failed lookup does not replace an unexpired answer", async () => {
+    let now = 0;
+    const pending: ((result: { addresses: string[]; complete: boolean } | Error) => void)[] = [];
+    const lookup: Lookup = () =>
+      new Promise((resolve, reject) => {
+        pending.push((result) => (result instanceof Error ? reject(result) : resolve(result)));
+      });
+    const cache = new HostnameCache(lookup, { ttlMs: 60_000, failureTtlMs: 10_000, now: () => now });
+    const first = cache.addresses("home.example.com");
+    now = 1_000;
+    const newer = cache.addresses("home.example.com");
+    pending[0]({ addresses: ["192.0.2.10"], complete: true }); // cached until 61 s
+    assert.deepEqual((await first).map(formatAddress), ["192.0.2.10"]);
+    pending[1](new Error("timed out"));
+    // The failure started later than the answer, but a failure never wins.
+    assert.deepEqual((await newer).map(formatAddress), ["192.0.2.10"]);
+    assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["192.0.2.10"]);
+    assert.equal(pending.length, 2);
+  });
+
+  test("with sharePending, concurrent requests share one lookup", async () => {
+    let calls = 0;
+    const pending: ((result: { addresses: string[]; complete: boolean }) => void)[] = [];
+    const lookup: Lookup = () => {
+      calls++;
+      return new Promise((resolve) => {
+        pending.push(resolve);
+      });
+    };
+    const cache = new HostnameCache(lookup, { sharePending: true });
+    const first = cache.addresses("home.example.com");
+    const second = cache.addresses("home.example.com");
+    const third = cache.addresses("home.example.com");
+    assert.equal(calls, 1);
+    pending[0]({ addresses: ["192.0.2.10"], complete: true });
+    assert.deepEqual((await first).map(formatAddress), ["192.0.2.10"]);
+    assert.deepEqual((await second).map(formatAddress), ["192.0.2.10"]);
+    assert.deepEqual((await third).map(formatAddress), ["192.0.2.10"]);
+    // Once the shared lookup has settled, later requests use the cache.
+    assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["192.0.2.10"]);
+    assert.equal(calls, 1);
+  });
+
+  test("with sharePending, a shared failure clears the way for a retry", async () => {
+    let now = 0;
+    let calls = 0;
+    let answer: string[] | Error = new Error("SERVFAIL");
+    const lookup: Lookup = async () => {
+      calls++;
+      if (answer instanceof Error) throw answer;
+      return { addresses: answer, complete: true };
+    };
+    const cache = new HostnameCache(lookup, {
+      sharePending: true,
+      ttlMs: 60_000,
+      failureTtlMs: 10_000,
+      now: () => now,
+    });
+    const first = cache.addresses("home.example.com");
+    const second = cache.addresses("home.example.com");
+    assert.deepEqual(await first, []);
+    assert.deepEqual(await second, []);
+    assert.equal(calls, 1);
+    now = 10_001;
+    answer = ["192.0.2.10"];
+    assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["192.0.2.10"]);
+    assert.equal(calls, 2);
+  });
 });
 
 // ---------------------------------------------------------------- Cloudflare
