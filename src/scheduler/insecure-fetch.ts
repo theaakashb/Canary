@@ -37,6 +37,9 @@ function decodersFor(header: string | null): Transform[] {
     .split(",")
     .map((part) => part.trim().toLowerCase())
     .filter((part) => part.length > 0 && part !== "identity");
+  // A header listing a pile of encodings would otherwise create a stream per
+  // entry; fetch refuses such an answer, so do not spend time on it here.
+  if (encodings.length > 4) return [];
   const decoders: Transform[] = [];
   // Encodings are listed in the order they were applied, so undo them in reverse.
   for (const encoding of encodings.reverse()) {
@@ -89,7 +92,12 @@ export const insecureFetch: FetchLike = (input, init, options) =>
         }
         const status = res.statusCode ?? 0;
         // Without a keyword the body is never read: close the connection now.
-        if (options?.readBody !== true) res.destroy();
+        // HEAD answers and 204, 205 and 304 have no body either, and Response
+        // refuses a body stream for those statuses.
+        const method = (init.method ?? "GET").toUpperCase();
+        const nullBodyStatus = status === 204 || status === 205 || status === 304;
+        const wantsBody = options?.readBody === true && method !== "HEAD" && !nullBodyStatus;
+        if (!wantsBody) res.destroy();
         // fetch fails on a 407 when no proxy is configured; do the same, so
         // both paths store the same message.
         if (status === 407) {
@@ -102,7 +110,7 @@ export const insecureFetch: FetchLike = (input, init, options) =>
         // Response refuses statuses outside 200-599, which fetch still reports
         // (Node's parser allows 100-999); keep the real one for the message.
         const inRange = status >= 200 && status <= 599;
-        const body = options?.readBody === true ? streamingBody(res, responseHeaders) : null;
+        const body = wantsBody ? streamingBody(res, responseHeaders) : null;
         const response = new Response(body, { status: inRange ? status : 200, headers: responseHeaders });
         if (!inRange) Object.defineProperty(response, "status", { value: status });
         resolve(response);

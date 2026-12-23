@@ -13,6 +13,7 @@ import {
   type OperationRequest,
 } from "../state/engine.ts";
 import { effectiveTimeoutMs, runHttpCheck, type CheckResult, type FetchLike } from "./http-check.ts";
+import { hasKeyword } from "./keyword.ts";
 import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
 import {
@@ -105,24 +106,43 @@ export function isCheckDue(row: MonitorRecord, now: number, limits: Pick<TickLim
 
 /**
  * Choose the pull checks for a tick: due monitors, oldest result first (never
- * checked first), up to `maxChecks` and the subrequest budget. Selection stops
- * at the first monitor that does not fit, so one that follows redirects is not
- * passed over by cheaper ones and goes first on the next tick.
+ * checked first), up to `maxChecks`, the subrequest budget and
+ * `keywordChecksPerTick`. A keyword check over that cap is left for the next
+ * tick without blocking the monitors behind it, so monitors without a keyword
+ * are not delayed and the deferred keyword checks stay oldest and go first on
+ * the next tick. For the subrequest budget, selection stops at the first
+ * monitor that does not fit, so one that follows redirects is not passed over
+ * by cheaper ones and goes first on the next tick.
  */
 export function planChecks(rows: readonly MonitorRecord[], now: number, limits: TickLimits): TickPlan {
   const due = rows
     .filter((row) => isCheckDue(row, now, limits))
     .sort((a, b) => (a.own_at ?? -1) - (b.own_at ?? -1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const checks: MonitorRecord[] = [];
+  const deferred: MonitorRecord[] = [];
   let reserved = 0;
-  let index = 0;
-  for (; index < due.length && checks.length < limits.maxChecks; index++) {
-    const cost = checkSubrequestCost(Boolean(due[index].follow_redirects), limits);
-    if (reserved + cost > limits.subrequests) break;
+  let keywordChecks = 0;
+  for (let index = 0; index < due.length; index++) {
+    const row = due[index];
+    if (checks.length >= limits.maxChecks) {
+      deferred.push(row);
+      continue;
+    }
+    const keyword = hasKeyword(row);
+    if (keyword && keywordChecks >= limits.keywordChecksPerTick) {
+      deferred.push(row);
+      continue;
+    }
+    const cost = checkSubrequestCost(Boolean(row.follow_redirects), limits);
+    if (reserved + cost > limits.subrequests) {
+      deferred.push(...due.slice(index));
+      break;
+    }
     reserved += cost;
-    checks.push(due[index]);
+    if (keyword) keywordChecks += 1;
+    checks.push(row);
   }
-  return { checks, deferred: due.slice(index), reserved };
+  return { checks, deferred, reserved };
 }
 
 /** Run `work` on every item, at most `concurrency` at once, in order of the list. */

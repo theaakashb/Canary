@@ -1,12 +1,13 @@
 // Keyword checks for pull monitors: an exact, case-sensitive text that must
 // appear in the response body.
 //
-// The body is read as a stream and scanning stops at the first match. At most
-// KEYWORD_BODY_LIMIT_BYTES decoded bytes are read, so an endless or huge body
-// costs bounded CPU: measured in local workerd, scanning the full 64 KB limit
-// with no match took about 56 us CPU per check (87 us in 4 KB chunks), so 40
-// checks at the full limit take about 2.2 to 3.5 ms, inside the 10 ms CPU
-// budget of a Workers Free scheduled run. See docs/SPEC.md.
+// The body is read as a stream and scanning stops at the first match. The
+// scheduler's limits set how many decoded bytes a check reads at most: 64 KB
+// on Cloudflare, 1 MB on Docker/Node. The scanner alone is cheap; reading the
+// body through fetch dominates the CPU cost. Cloudflare therefore also starts
+// at most 4 keyword checks a tick and the API allows at most 4 a minute. The
+// figures measured locally are in docs/SPEC.md; real CPU time on Cloudflare is
+// unmeasured.
 //
 // The body is decoded as UTF-8 with streaming TextDecoder, as `fetch().text()`
 // does: a multi-byte character split across two chunks is decoded whole, and
@@ -16,16 +17,16 @@
 /** Longest keyword accepted, in Unicode characters (code points). */
 export const KEYWORD_MAX_LENGTH = 200;
 
-/**
- * Bytes of decoded body read at most when looking for a keyword: 64 KB.
- * Chosen from measured local workerd CPU time, not guessed: 40 checks at
- * this limit take about 2.2 to 3.5 ms CPU, inside Workers Free's 10 ms per
- * scheduled run; 128 KB would take most of the budget by itself.
- */
-export const KEYWORD_BODY_LIMIT_BYTES = 64 * 1024;
+/** Whether a monitor row has a keyword check. */
+export function hasKeyword(row: { keyword?: string | null }): boolean {
+  return typeof row.keyword === "string" && row.keyword.length > 0;
+}
 
-/** `64 KB` for messages: the limit is a whole number of kilobytes. */
-export const KEYWORD_BODY_LIMIT_LABEL = `${KEYWORD_BODY_LIMIT_BYTES / 1024} KB`;
+/** `64 KB` or `1 MB` for messages: the limit is a whole number of KB or MB. */
+export function keywordBodyLimitLabel(limitBytes: number): string {
+  if (limitBytes % (1024 * 1024) === 0) return `${limitBytes / (1024 * 1024)} MB`;
+  return `${limitBytes / 1024} KB`;
+}
 
 export type KeywordScanResult =
   | { found: true }
@@ -42,7 +43,7 @@ export type KeywordScanResult =
 export async function scanBodyForKeyword(
   body: ReadableStream<Uint8Array> | null,
   keyword: string,
-  limitBytes: number = KEYWORD_BODY_LIMIT_BYTES,
+  limitBytes: number,
 ): Promise<KeywordScanResult> {
   if (body === null) return { found: false, reachedLimit: false };
   const reader = body.getReader();

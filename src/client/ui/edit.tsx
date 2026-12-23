@@ -197,7 +197,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
               <UnitField id="f-every" label="Check every" value={v.every} units={EVERY_UNITS} onInput={(x) => set("every", x)} problem={p.every} hint={minText ? `${minText} or more here.` : undefined} />
               <UnitField id="f-slow" label="Slow after" value={v.slow} units={SLOW_UNITS} onInput={(x) => set("slow", x)} problem={p.slow} hint="A slower answer counts as degraded. Leave it empty to never count one." />
             </div>
-            <details class="cn-more" open={!!(p.expected || p.timeout || p.keyword)}>
+            <details class="cn-more" open={!!(p.expected || p.timeout || p.keyword || existing?.keyword)}>
               <summary class="cn-btn cn-btn-text">More options</summary>
               <div class="cn-stack cn-more-body">
                 <div class="cn-field-row">
@@ -218,7 +218,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                   value={v.keyword}
                   onInput={(x) => set("keyword", x)}
                   problem={p.keyword}
-                  hint="Optional. Exact text, case-sensitive, that must appear in the page's source. Text that scripts draw later is not seen. Up to 200 characters."
+                  hint="Capital letters matter: Canary looks at the page's source in the first 64 KB (1 MB on Docker), and only UTF-8 pages match letters beyond plain English."
                 />
                 <Switch label="Follow redirects" note={cloudflare ? "Up to 3 hops. Counts as 4 checks toward the limit." : "Up to 3 hops."} checked={v.follow} onChange={(x) => set("follow", x)} />
                 <Switch

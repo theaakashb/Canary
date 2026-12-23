@@ -1,7 +1,14 @@
 // Target limits enforced by the API when a monitor is created, changed,
 // resumed, or when a pull configuration is checked against the budget.
 
-import { CLOUDFLARE_LIMITS, NODE_LIMITS, checkSubrequestCost } from "../scheduler/limits.ts";
+import {
+  CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES,
+  CLOUDFLARE_KEYWORD_PER_MINUTE,
+  CLOUDFLARE_LIMITS,
+  NODE_KEYWORD_BODY_LIMIT_BYTES,
+  NODE_LIMITS,
+  checkSubrequestCost,
+} from "../scheduler/limits.ts";
 import { ALERT_SEND_ROWS_PER_TICK } from "../alerts/limits.ts";
 import { ROW_COST, SUBCHECK_LIMIT, SUBCHECK_ROWS_PER_HOUR } from "../state/engine.ts";
 import type { ApiTarget } from "./types.ts";
@@ -19,6 +26,8 @@ export const MAX_GRACE_SECONDS = 31_536_000;
 export const CLOUDFLARE_PULL_PER_MINUTE = 40;
 /** Results per minute allowed in total (pull and push) on Cloudflare. */
 export const CLOUDFLARE_TOTAL_PER_MINUTE = 50;
+/** Keyword checks per minute allowed on Cloudflare, across all monitors. */
+export const CLOUDFLARE_KEYWORD_PER_MINUTE_LIMIT = CLOUDFLARE_KEYWORD_PER_MINUTE;
 
 /** Rows a day kept free on Cloudflare for every monitor but one runaway. */
 export const CLOUDFLARE_ROW_RESERVE_PER_DAY = 700;
@@ -62,6 +71,8 @@ export interface TargetLimits {
   maxPushLimitPerHour: number;
   maxPullPerMinute: number | null;
   maxTotalPerMinute: number | null;
+  maxKeywordPerMinute: number | null;
+  keywordBodyLimitBytes: number;
   maxTimeoutMs: number;
 }
 
@@ -73,6 +84,8 @@ export function limitsFor(target: ApiTarget): TargetLimits {
       maxPushLimitPerHour: NODE_MAX_PUSH_LIMIT_PER_HOUR,
       maxPullPerMinute: null,
       maxTotalPerMinute: null,
+      maxKeywordPerMinute: null,
+      keywordBodyLimitBytes: NODE_KEYWORD_BODY_LIMIT_BYTES,
       maxTimeoutMs: NODE_MAX_TIMEOUT_MS,
     };
   }
@@ -82,6 +95,8 @@ export function limitsFor(target: ApiTarget): TargetLimits {
     maxPushLimitPerHour: CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR,
     maxPullPerMinute: CLOUDFLARE_PULL_PER_MINUTE,
     maxTotalPerMinute: CLOUDFLARE_TOTAL_PER_MINUTE,
+    maxKeywordPerMinute: CLOUDFLARE_KEYWORD_PER_MINUTE_LIMIT,
+    keywordBodyLimitBytes: CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES,
     maxTimeoutMs: MAX_TIMEOUT_MS,
   };
 }
@@ -100,6 +115,13 @@ export interface BudgetMonitor {
    * counts as `1 + maxRedirects` checks (4).
    */
   follow_redirects?: boolean | number;
+  /** A pull monitor with a keyword reads its body, so it counts in the keyword budget. */
+  keyword?: string | null | boolean;
+}
+
+/** Whether a budget monitor has a keyword. */
+function hasKeywordBudget(monitor: BudgetMonitor): boolean {
+  return typeof monitor.keyword === "string" ? monitor.keyword.length > 0 : Boolean(monitor.keyword);
 }
 
 /** How many checks one run of a monitor counts as in the budget. */
@@ -154,21 +176,29 @@ function budgetEntry(monitor: BudgetMonitor): { interval: number; weight: number
  * Checks a minute as the budget counts them: pull alone, and pull and push
  * together. May be fractional (a 120 s monitor is 0.5).
  */
-export function budgetUsage(monitors: readonly BudgetMonitor[]): { pull: number; total: number } {
+export function budgetUsage(monitors: readonly BudgetMonitor[]): { pull: number; total: number; keyword: number } {
   // Summed as floating point: the exact fraction can overflow with many
   // unrelated intervals, and a figure for display needs no exactness.
   const rate = (list: readonly BudgetMonitor[]) =>
     list.reduce((sum, monitor) => sum + (60 * budgetWeight(monitor)) / monitor.interval_seconds, 0);
+  const keywordRate = (list: readonly BudgetMonitor[]) =>
+    list.reduce((sum, monitor) => sum + 60 / monitor.interval_seconds, 0);
   const active = activeMonitors(monitors);
-  return { pull: rate(active.filter((monitor) => monitor.type === "pull")), total: rate(active) };
+  return {
+    pull: rate(active.filter((monitor) => monitor.type === "pull")),
+    total: rate(active),
+    keyword: keywordRate(active.filter((monitor) => monitor.type === "pull" && hasKeywordBudget(monitor))),
+  };
 }
 
 export type BudgetResult = { ok: true } | { ok: false; code: "over_budget"; message: string };
 
 /**
  * Check a candidate monitor set against the Cloudflare budget: at most 40 pull
- * checks per minute and 50 results per minute in total. Paused monitors do not
- * run, so they are left out. Other targets have no budget.
+ * checks per minute, 50 results per minute in total, and 4 keyword checks per
+ * minute (each keyword monitor counts one keyword check per run, whatever its
+ * redirects). Paused monitors do not run, so they are left out. Other targets
+ * have no budget.
  */
 export function checkCheckBudget(
   monitors: readonly BudgetMonitor[],
@@ -200,6 +230,22 @@ export function checkCheckBudget(
         `per minute (pull and push) are allowed, but this configuration would need ` +
         `${formatRate(total.numerator, total.denominator)} per minute.`,
     };
+  }
+  if (limits.maxKeywordPerMinute !== null) {
+    const keywordIntervals = active
+      .filter((monitor) => monitor.type === "pull" && hasKeywordBudget(monitor))
+      .map((monitor) => ({ interval: monitor.interval_seconds, weight: 1 }));
+    const keyword = checksPerMinute(keywordIntervals);
+    if (keyword.numerator > BigInt(limits.maxKeywordPerMinute) * keyword.denominator) {
+      return {
+        ok: false,
+        code: "over_budget",
+        message:
+          `Keyword configuration is over the Cloudflare budget: at most ${limits.maxKeywordPerMinute} ` +
+          `keyword checks per minute are allowed, but this configuration would run ` +
+          `${formatRate(keyword.numerator, keyword.denominator)} per minute.`,
+      };
+    }
   }
   return { ok: true };
 }

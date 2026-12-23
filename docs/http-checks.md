@@ -52,31 +52,45 @@ Each check sends one request to the monitor's URL and records a result:
 ## Keyword checks
 
 A pull monitor may set an optional `keyword`: a text that must appear in the
-response body. It is an exact, case-sensitive match, as in Uptime Kuma: no
-patterns or regular expressions, no "must not appear" and no JSON paths. It
-looks at the page's source, not at the page as a browser draws it, so text
-that scripts add later is not seen. Empty or null means no keyword; at most
-200 characters; control characters are refused.
+response body. The match is exact and case-sensitive, as in Uptime Kuma: no
+patterns or regular expressions, no "must not appear" and no JSON paths.
+Canary looks at the page's source, not at the page as a browser draws it, so
+text that scripts add later is not seen. Empty or null means no keyword; at
+most 200 characters; control characters are refused. A `HEAD` monitor cannot
+have a keyword: a `HEAD` answer has no body, so the API refuses the
+combination with 400.
 
 - The answer's status is judged as today. Only when the response would be `up`
   or `degraded` is the body read; an unexpected status is reported as before
   and its body is not read.
 - If the text is missing, the result is `down` with the message
   `HTTP 200, keyword not found` (with the response's own status).
-- The body is read as a stream and reading stops at the first match. At most
-  **64 KB** of decoded body are read. If the limit is reached without a match,
-  the result is `down` with the message
-  `HTTP 200, keyword not found in the first 64 KB`: Canary only reports what it
-  verified, so it cannot call the monitor `up` on text it did not see, and the
-  message says plainly how much it read. Match a text that appears early in
-  the page, or check the response with an API that answers less.
+- The body is read as a stream and reading stops at the first match. Cloudflare
+  reads at most **64 KB** of decoded body; Docker / Node reads at most **1 MB**.
+  If the limit is reached without a match, the result is `down` with the
+  message `HTTP 200, keyword not found in the first 64 KB` (or `first 1 MB` on
+  Docker / Node): Canary reports only what it verified and says how much it
+  read, so it does not call a monitor `up` on text it did not see. Match a
+  text that appears early in the page, or check an API that answers less.
+- On Cloudflare, at most **4 keyword checks a minute** are allowed for the
+  whole installation, in the same budget as web checks a minute: a monitor
+  checked every 5 minutes counts one fifth, and each keyword monitor counts
+  one keyword check per run (following redirects does not multiply it). The
+  API refuses a create, change or resume over it with 400 `over_budget`, and
+  the form shows the reason at the keyword field. The scheduler starts at
+  most 4 keyword checks in one tick, after a gap too; the rest wait for the
+  next tick, oldest first, without delaying monitors that have no keyword.
+  Docker / Node has no keyword budget.
 - The body is decoded as UTF-8, as a browser's `fetch` does. A match works
   across chunk borders and inside multi-byte characters; invalid bytes become
-  `U+FFFD`. Bodies in other charsets are not converted (Workers can decode
-  only UTF-8), so their ASCII text matches but accented characters may not.
-  `gzip`, `deflate` and `brotli` answers are decoded before matching on both
-  request paths, including `ignore_tls` monitors. An empty body, or a `HEAD`
-  answer, never contains the keyword.
+  `U+FFFD`. Only UTF-8 pages match letters beyond plain English ones (Workers
+  can decode only UTF-8), so a page in another charset may not match its
+  accented text.
+- `gzip` and `brotli` answers are decoded on both request paths, including
+  `ignore_tls` monitors. Node's `fetch` also decodes `deflate`; local workerd
+  did not decode `deflate`, so a `deflate` answer may not match on Cloudflare.
+  On the `ignore_tls` path, `deflate` must be zlib-wrapped. An empty body, a
+  `204`, `205` or `304` answer, or a `HEAD` answer contains no keyword.
 - Redirects behave as today: only the final response's body is read; the
   bodies of redirect hops are discarded.
 - The timeout covers the whole check, the body read included. A server that
@@ -88,11 +102,16 @@ that scripts add later is not seen. Empty or null means no keyword; at most
   never returns it. Monitors without a keyword send the same requests as
   before and their bodies are not read.
 
-On Cloudflare, keyword checks stay inside Workers Free's 10 ms CPU time per
-scheduled run: the 64 KB limit is chosen from CPU time measured in local
-workerd, where scanning the full limit without a match took about 56 µs CPU
-per check (87 µs with 4 KB chunks), so 40 checks at the full limit take about
-2.2 to 3.5 ms (see [SPEC.md](SPEC.md)).
+**CPU cost.** Real CPU time on Cloudflare is not measured. In local workerd
+(miniflare; workerd process CPU from `/proc/<pid>/schedstat`, 40 checks of
+64 KB with 6 at once, median of 5 runs), reading and scanning the bodies added
+about 11 to 18 ms over the same 40 checks without a keyword on a quiet
+machine; the independent review measured 25 to 68 ms on a busy machine. The
+scanner alone took about 56 µs per check; reading the body through `fetch` is
+most of the cost. That is why Cloudflare reads 64 KB and allows 4 keyword
+checks a minute and 4 a tick. On Docker / Node, 40 checks of 1 MB took about
+85 to 95 ms CPU in total in a local measurement. See [SPEC.md](SPEC.md) for
+the full method.
 
 ## Self-signed certificates (Docker / Node only)
 

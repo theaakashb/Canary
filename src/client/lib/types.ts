@@ -123,6 +123,8 @@ export interface ApiInstallation {
   max_push_limit_per_hour: number;
   web_checks_per_minute?: ApiMeter;
   results_per_minute?: ApiMeter;
+  keyword_checks_per_minute?: ApiMeter;
+  keyword_body_limit_bytes?: number;
   unverified_certificates: boolean;
   heartbeat_configured?: boolean;
 }

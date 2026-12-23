@@ -1,25 +1,37 @@
 // Keyword checks for pull monitors: exact, case-sensitive text in the final
-// response body, streamed and bounded at 64 KB. Every check runs on both
-// databases and on both request paths (verified `fetch` and the Node-only
-// `insecureFetch` that `ignore_tls` uses), against local HTTPS stand-ins.
-// No real website is contacted.
+// response body, streamed and bounded per target (64 KB on Cloudflare, 1 MB
+// on Docker/Node). Every check runs on both databases and on both request
+// paths (verified `fetch` and the Node-only `insecureFetch` that `ignore_tls`
+// uses), against local HTTPS stand-ins. No real website is contacted.
 
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, test } from "node:test";
 import tls from "node:tls";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import * as ts from "typescript";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
 import type { DbAdapter } from "../src/db/types.ts";
-import { KEYWORD_BODY_LIMIT_BYTES, scanBodyForKeyword } from "../src/scheduler/keyword.ts";
+import { scanBodyForKeyword } from "../src/scheduler/keyword.ts";
 import { runHttpCheck } from "../src/scheduler/http-check.ts";
 import { insecureFetch } from "../src/scheduler/insecure-fetch.ts";
-import { CLOUDFLARE_LIMITS, NODE_LIMITS, type TickLimits } from "../src/scheduler/limits.ts";
+import {
+  CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES,
+  CLOUDFLARE_KEYWORD_CHECKS_PER_TICK,
+  CLOUDFLARE_KEYWORD_PER_MINUTE,
+  CLOUDFLARE_LIMITS,
+  NODE_KEYWORD_BODY_LIMIT_BYTES,
+  NODE_LIMITS,
+  type TickLimits,
+} from "../src/scheduler/limits.ts";
 import { runTick } from "../src/scheduler/tick.ts";
 import type { MonitorRecord, ResultEntry } from "../src/state/engine.ts";
 import {
@@ -43,13 +55,20 @@ const CF: TickLimits = { ...CLOUDFLARE_LIMITS, maxTimeoutMs: TIMEOUT, deadlineMs
 
 const NEEDLE = "NEEDLE";
 const BODY_SECRET = "body-secret-that-must-never-be-stored";
-const LIMIT = KEYWORD_BODY_LIMIT_BYTES;
+const LIMIT = CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES;
+const NODE_LIMIT = NODE_KEYWORD_BODY_LIMIT_BYTES;
+const CF_EXTENDED: TickLimits = { ...CF, maxTimeoutMs: 3000, deadlineMs: 10_000 };
+const NODE_EXTENDED: TickLimits = { ...NODE_LIMITS, maxTimeoutMs: 3000, deadlineMs: 10_000, allowPrivateTargets: true };
+
 
 interface KeywordTarget {
   base: string;
   hits: Map<string, number>;
   bytesWritten(key: string): number;
+  /** Responses the server saw close (the client went away or finished). */
+  closeCount(key: string): number;
   lastHeaders: IncomingMessage["headers"] | null;
+  reset(): void;
   close(): Promise<void>;
 }
 
@@ -57,6 +76,7 @@ interface KeywordTarget {
 async function startKeywordTarget(credentials: { key: string; cert: string }): Promise<KeywordTarget> {
   const hits = new Map<string, number>();
   const bytes = new Map<string, number>();
+  const closes = new Map<string, number>();
   const sockets = new Set<import("node:net").Socket>();
   let lastHeaders: IncomingMessage["headers"] | null = null;
   const write = (key: string, response: ServerResponse, chunk: Buffer): boolean => {
@@ -91,6 +111,7 @@ async function startKeywordTarget(credentials: { key: string; cert: string }): P
     const url = new URL(request.url ?? "/", "https://target.example");
     const key = url.pathname;
     hits.set(key, (hits.get(key) ?? 0) + 1);
+    response.once("close", () => closes.set(key, (closes.get(key) ?? 0) + 1));
     lastHeaders = request.headers;
     const delay = (ms: number, fn: () => void): void => {
       const timer = setTimeout(fn, ms);
@@ -134,7 +155,8 @@ async function startKeywordTarget(credentials: { key: string; cert: string }): P
         return;
       case "/status": {
         const code = Number(url.searchParams.get("code") ?? 503);
-        response.writeHead(code, { "content-type": "text/plain" }).end(NEEDLE);
+        const noBody = code === 204 || code === 205 || code === 304;
+        response.writeHead(code, { "content-type": "text/plain" }).end(noBody ? undefined : NEEDLE);
         return;
       }
       case "/chunked": {
@@ -217,6 +239,16 @@ async function startKeywordTarget(credentials: { key: string; cert: string }): P
         response.writeHead(200, { "content-type": "text/plain", "content-length": body.length }).end(body);
         return;
       }
+      case "/limit-1m-past": {
+        const body = Buffer.concat([Buffer.alloc(NODE_LIMIT, 97), Buffer.from(NEEDLE)]);
+        response.writeHead(200, { "content-type": "text/plain", "content-length": body.length }).end(body);
+        return;
+      }
+      case "/limit-1m-inside": {
+        const body = Buffer.concat([Buffer.alloc(NODE_LIMIT - NEEDLE.length, 97), Buffer.from(NEEDLE)]);
+        response.writeHead(200, { "content-type": "text/plain", "content-length": body.length }).end(body);
+        return;
+      }
       case "/redirect-needle":
         response.writeHead(302, { location: "/ok" }).end(NEEDLE);
         return;
@@ -238,8 +270,15 @@ async function startKeywordTarget(credentials: { key: string; cert: string }): P
     base: `https://127.0.0.1:${port}`,
     hits,
     bytesWritten: (key) => bytes.get(key) ?? 0,
+    closeCount: (key) => closes.get(key) ?? 0,
     get lastHeaders() {
       return lastHeaders;
+    },
+    reset() {
+      hits.clear();
+      bytes.clear();
+      closes.clear();
+      lastHeaders = null;
     },
     async close() {
       for (const socket of sockets) socket.destroy();
@@ -269,7 +308,7 @@ after(async () => {
 beforeEach(async () => {
   resetVisibilityCache();
   resetPublicStatusCache();
-  target.hits.clear();
+  target.reset();
   for (const backend of [sqlite, d1]) {
     await resetBackend(backend.adapter);
     await backend.adapter.prepare("DELETE FROM settings").run();
@@ -335,16 +374,16 @@ test("the scanner matches across every chunk split and inside multi-byte charact
     });
   // Every single split point, including inside the multi-byte characters.
   for (let i = 0; i <= bytes.length; i++) {
-    const result = await scanBodyForKeyword(streamOf([bytes.subarray(0, i), bytes.subarray(i)]), keyword);
+    const result = await scanBodyForKeyword(streamOf([bytes.subarray(0, i), bytes.subarray(i)]), keyword, LIMIT);
     assert.deepEqual(result, { found: true }, `split at ${i}`);
   }
   // One byte per chunk.
   const single = Array.from(bytes, (b) => Uint8Array.of(b));
-  assert.deepEqual(await scanBodyForKeyword(streamOf(single), keyword), { found: true });
+  assert.deepEqual(await scanBodyForKeyword(streamOf(single), keyword, LIMIT), { found: true });
   // Not found, empty and null bodies.
-  assert.deepEqual(await scanBodyForKeyword(streamOf([new TextEncoder().encode("nothing")]), keyword), { found: false, reachedLimit: false });
-  assert.deepEqual(await scanBodyForKeyword(streamOf([]), keyword), { found: false, reachedLimit: false });
-  assert.deepEqual(await scanBodyForKeyword(null, keyword), { found: false, reachedLimit: false });
+  assert.deepEqual(await scanBodyForKeyword(streamOf([new TextEncoder().encode("nothing")]), keyword, LIMIT), { found: false, reachedLimit: false });
+  assert.deepEqual(await scanBodyForKeyword(streamOf([]), keyword, LIMIT), { found: false, reachedLimit: false });
+  assert.deepEqual(await scanBodyForKeyword(null, keyword, LIMIT), { found: false, reachedLimit: false });
 });
 
 test("the scanner stops at the first match and at the byte limit", async () => {
@@ -367,14 +406,14 @@ test("the scanner stops at the first match and at the byte limit", async () => {
   // Keyword just inside the limit matches; the same bytes past the limit do not.
   const inside = new Uint8Array(LIMIT).fill(97);
   inside.set(new TextEncoder().encode(NEEDLE), LIMIT - NEEDLE.length);
-  assert.deepEqual(await scanBodyForKeyword(new Blob([inside]).stream(), NEEDLE), { found: true });
+  assert.deepEqual(await scanBodyForKeyword(new Blob([inside]).stream(), NEEDLE, LIMIT), { found: true });
   const outside = new Uint8Array(LIMIT + NEEDLE.length).fill(97);
   outside.set(new TextEncoder().encode(NEEDLE), LIMIT);
-  assert.deepEqual(await scanBodyForKeyword(new Blob([outside]).stream(), NEEDLE), { found: false, reachedLimit: true });
+  assert.deepEqual(await scanBodyForKeyword(new Blob([outside]).stream(), NEEDLE, LIMIT), { found: false, reachedLimit: true });
   // A match that starts inside the limit but ends past it is not a match.
   const split = new Uint8Array(LIMIT + NEEDLE.length).fill(97);
   split.set(new TextEncoder().encode(NEEDLE), LIMIT - 2);
-  assert.deepEqual(await scanBodyForKeyword(new Blob([split]).stream(), NEEDLE), { found: false, reachedLimit: true });
+  assert.deepEqual(await scanBodyForKeyword(new Blob([split]).stream(), NEEDLE, LIMIT), { found: false, reachedLimit: true });
 });
 
 // -------------------------------------------------------------------- checks
@@ -466,29 +505,45 @@ eachCase("redirects: only the final body is read", async (adapter, path, backend
   assert.match(results(await getMonitor(adapter, "nofollow")).at(-1)?.message ?? "", /HTTP 302, expected 2xx/);
 });
 
-eachCase("the 64 KB limit is reported plainly and stops an endless body", async (adapter, path, backend) => {
-  await insertMonitor(adapter, seedForPath(pullSeed("past", "/limit"), path));
-  await insertMonitor(adapter, seedForPath(pullSeed("inside", "/limit-match"), path));
-  await insertMonitor(adapter, seedForPath(pullSeed("split", "/limit-split"), path));
-  await insertMonitor(adapter, seedForPath(pullSeed("endless", "/endless", { timeout_ms: 3000 }), path));
-  const started = Date.now();
-  const report = await runTick(adapter, {
-    limits: { ...(backend === "d1" ? CF : NODE), maxTimeoutMs: 3000, deadlineMs: 10_000 },
-    now: H,
-    ...pathOptions(path),
-  });
-  assert.equal(report.results, 4);
-  assert.ok(Date.now() - started < 2000, "endless body did not wait for the timeout");
-  assert.equal(results(await getMonitor(adapter, "inside")).at(-1)?.status, "up");
-  for (const id of ["past", "split", "endless"]) {
-    const last = results(await getMonitor(adapter, id)).at(-1);
-    assert.equal(last?.status, "down", id);
-    assert.equal(last?.message, "HTTP 200, keyword not found in the first 64 KB", id);
+for (const [backend, get] of BACKENDS) {
+  for (const path of PATHS) {
+    test(`Cloudflare reads 64 KB, reports the limit plainly and stops an endless body [${backend}, ${path}]`, async () => {
+      const adapter = get().adapter;
+      await insertMonitor(adapter, seedForPath(pullSeed("past", "/limit"), path));
+      await insertMonitor(adapter, seedForPath(pullSeed("inside", "/limit-match"), path));
+      await insertMonitor(adapter, seedForPath(pullSeed("split", "/limit-split"), path));
+      await insertMonitor(adapter, seedForPath(pullSeed("endless", "/endless", { timeout_ms: 3000 }), path));
+      const started = Date.now();
+      const report = await runTick(adapter, { limits: CF_EXTENDED, now: H, ...pathOptions(path) });
+      assert.equal(report.results, 4);
+      assert.ok(Date.now() - started < 2000, "endless body did not wait for the timeout");
+      assert.equal(results(await getMonitor(adapter, "inside")).at(-1)?.status, "up");
+      for (const id of ["past", "split", "endless"]) {
+        const last = results(await getMonitor(adapter, id)).at(-1);
+        assert.equal(last?.status, "down", id);
+        assert.equal(last?.message, "HTTP 200, keyword not found in the first 64 KB", id);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      // The server kept writing until the client went away; socket buffers hold a bounded amount.
+      assert.ok(target.bytesWritten("/endless") < 16 * 1024 * 1024, `${target.bytesWritten("/endless")} bytes`);
+    });
+
+    test(`Docker reads 1 MB and reports that limit [${backend}, ${path}]`, async () => {
+      const adapter = get().adapter;
+      await insertMonitor(adapter, seedForPath(pullSeed("past", "/limit-1m-past"), path));
+      await insertMonitor(adapter, seedForPath(pullSeed("inside", "/limit-1m-inside"), path));
+      await insertMonitor(adapter, seedForPath(pullSeed("endless", "/endless", { timeout_ms: 3000 }), path));
+      const report = await runTick(adapter, { limits: NODE_EXTENDED, now: H, ...pathOptions(path) });
+      assert.equal(report.results, 3);
+      assert.equal(results(await getMonitor(adapter, "inside")).at(-1)?.status, "up");
+      for (const id of ["past", "endless"]) {
+        const last = results(await getMonitor(adapter, id)).at(-1);
+        assert.equal(last?.status, "down", id);
+        assert.equal(last?.message, "HTTP 200, keyword not found in the first 1 MB", id);
+      }
+    });
   }
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  // The server kept writing until the client went away; socket buffers hold a bounded amount.
-  assert.ok(target.bytesWritten("/endless") < 16 * 1024 * 1024, `${target.bytesWritten("/endless")} bytes`);
-});
+}
 
 eachCase("a keyword match stops an endless body at once", async (adapter, path, backend) => {
   await insertMonitor(adapter, seedForPath(pullSeed("endless-match", "/endless-needle", { timeout_ms: 3000 }), path));
@@ -548,6 +603,115 @@ eachCase("a monitor without a keyword writes the same rows as before", async (ad
   // (monitor row, finish update, first-run evaluation). D1 counts index entries too.
   assert.equal(recording.batchCount(), 2);
   assert.ok(recording.rowsWritten() <= (backend === "d1" ? 8 : 5), `${recording.rowsWritten()} rows`);
+});
+
+// ---------------------------------------------------- scheduler keyword cap
+
+for (const [backend, get] of BACKENDS) {
+  for (const path of PATHS) {
+    test(`Cloudflare starts at most ${CLOUDFLARE_KEYWORD_CHECKS_PER_TICK} keyword checks a tick without delaying plain monitors [${backend}, ${path}]`, async () => {
+      const adapter = get().adapter;
+      for (let i = 0; i < 6; i++) await insertMonitor(adapter, seedForPath(pullSeed(`k${i}`, "/needle"), path));
+      await insertMonitor(adapter, seedForPath(pullSeed("n0", "/needle", { keyword: null }), path));
+      await insertMonitor(adapter, seedForPath(pullSeed("n1", "/needle", { keyword: null }), path));
+      const limits = { ...CF_EXTENDED, maxTimeoutMs: TIMEOUT, deadlineMs: 10 * TIMEOUT };
+      const first = await runTick(adapter, { limits, now: H, ...pathOptions(path) });
+      assert.equal(first.checks, CLOUDFLARE_KEYWORD_CHECKS_PER_TICK + 2, "4 keyword and 2 plain");
+      assert.equal(first.results, CLOUDFLARE_KEYWORD_CHECKS_PER_TICK + 2);
+      assert.equal(first.deferred, 2, "the other two keyword checks wait for the next tick");
+      assert.equal(results(await getMonitor(adapter, "n0")).at(-1)?.status, "up");
+      assert.equal(results(await getMonitor(adapter, "n1")).at(-1)?.status, "up");
+      // The two deferred keyword monitors go first on the next tick: none starves.
+      await runTick(adapter, { limits, now: H + MIN, ...pathOptions(path) });
+      for (const id of ["k4", "k5"]) {
+        assert.equal(results(await getMonitor(adapter, id)).at(-1)?.status, "up", id);
+      }
+    });
+  }
+
+  test(`the keyword cap holds after a gap [${backend}]`, async () => {
+    const adapter = get().adapter;
+    for (let i = 0; i < 5; i++) await insertMonitor(adapter, pullSeed(`g${i}`, "/needle"));
+    await adapter
+      .prepare("UPDATE scheduler_state SET last_run_at = ?, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1")
+      .bind(H - 10 * MIN)
+      .run();
+    const limits = { ...CF_EXTENDED, maxTimeoutMs: TIMEOUT, deadlineMs: 10 * TIMEOUT };
+    const first = await runTick(adapter, { limits, now: H });
+    assert.equal(first.checks, CLOUDFLARE_KEYWORD_CHECKS_PER_TICK);
+    assert.equal(first.deferred, 1);
+    assert.equal(first.lastRunAt, H - 10 * MIN, "the gap was seen");
+    await runTick(adapter, { limits, now: H + MIN });
+    for (const id of ["g0", "g1", "g2", "g3", "g4"]) {
+      assert.equal(results(await getMonitor(adapter, id)).at(-1)?.status, "up", id);
+    }
+  });
+
+  test(`Docker has no per-tick keyword cap [${backend}]`, async () => {
+    const adapter = get().adapter;
+    for (let i = 0; i < 6; i++) await insertMonitor(adapter, pullSeed(`d${i}`, "/needle"));
+    const report = await runTick(adapter, { limits: { ...NODE_EXTENDED, maxTimeoutMs: TIMEOUT, deadlineMs: 10 * TIMEOUT }, now: H });
+    assert.equal(report.checks, 6);
+    assert.equal(report.results, 6);
+    assert.equal(report.deferred, 0);
+  });
+}
+
+// -------------------------------------------------- other response statuses
+
+eachCase("204, 205 and 304 answers work with and without a keyword on both paths", async (adapter, path, backend) => {
+  const cases: [string, string, Partial<MonitorRecord>][] = [
+    ["204-kw", "/status?code=204", { expected_status: 204, keyword: NEEDLE }],
+    ["204-plain", "/status?code=204", { expected_status: 204, keyword: null }],
+    ["205-kw", "/status?code=205", { expected_status: 205, keyword: NEEDLE }],
+    ["205-plain", "/status?code=205", { expected_status: 205, keyword: null }],
+    ["304-kw", "/status?code=304", { expected_status: 304, keyword: NEEDLE }],
+    ["304-plain", "/status?code=304", { expected_status: 304, keyword: null }],
+    ["304-default", "/status?code=304", { keyword: null }],
+  ];
+  for (const [id, pathname, seed] of cases) await insertMonitor(adapter, seedForPath(pullSeed(id, pathname, seed), path));
+  const report = await runTick(adapter, { limits: backend === "d1" ? CF : NODE, now: H, ...pathOptions(path) });
+  assert.equal(report.results, cases.length);
+  assert.equal(results(await getMonitor(adapter, "204-kw")).at(-1)?.message, "HTTP 204, keyword not found");
+  assert.equal(results(await getMonitor(adapter, "204-plain")).at(-1)?.status, "up");
+  assert.equal(results(await getMonitor(adapter, "205-kw")).at(-1)?.message, "HTTP 205, keyword not found");
+  assert.equal(results(await getMonitor(adapter, "205-plain")).at(-1)?.status, "up");
+  assert.equal(results(await getMonitor(adapter, "304-kw")).at(-1)?.message, "HTTP 304, keyword not found");
+  assert.equal(results(await getMonitor(adapter, "304-plain")).at(-1)?.status, "up");
+  assert.equal(results(await getMonitor(adapter, "304-default")).at(-1)?.message, "HTTP 304, expected 2xx");
+});
+
+test("without a keyword, ignore_tls closes the connection at the headers", async () => {
+  const row = (await insertMonitor(sqlite.adapter, pullSeed("close", "/stall-body", { keyword: null, ignore_tls: 1, timeout_ms: 2000 }))) as MonitorRecord;
+  const outcome = await runHttpCheck(row, { ...NODE, maxTimeoutMs: 2000 }, { fetch, insecureFetch });
+  assert.equal(outcome.result?.status, "up");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.ok(target.closeCount("/stall-body") >= 1, "the server saw the connection close");
+});
+
+test("the scanner runs in workerd (local miniflare)", async () => {
+  const source = await readFile(join(import.meta.dirname, "..", "src", "scheduler", "keyword.ts"), "utf8");
+  const js = ts
+    .transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } })
+    .outputText.replace(/^export /gm, "");
+  const script = `${js}
+export default { async fetch() {
+  const bytes = new TextEncoder().encode("x".repeat(65536 - 6) + "NEEDLE" + "tail");
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += 4096) chunks.push(bytes.subarray(i, i + 4096));
+  const stream = new ReadableStream({ start(c) { for (const part of chunks) c.enqueue(part); c.close(); } });
+  const hit = await scanBodyForKeyword(stream, "NEEDLE", 65536);
+  const big = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(65536 + 10).fill(97)); c.close(); } });
+  const miss = await scanBodyForKeyword(big, "NEEDLE", 65536);
+  return Response.json({ hit, miss });
+} };`;
+  const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script, compatibilityDate: "2026-12-22" }));
+  try {
+    const response = await mf.dispatchFetch("http://localhost/");
+    assert.deepEqual(await response.json(), { hit: { found: true }, miss: { found: false, reachedLimit: true } });
+  } finally {
+    await mf.dispose();
+  }
 });
 
 // -------------------------------------------------------------- API and UI
@@ -649,6 +813,143 @@ for (const [backend, get] of BACKENDS) {
     assert.equal(parsed.monitors[0]?.message, "HTTP 200, keyword not found");
     const admin = await call(env, "GET", `/api/v1/monitors/${monitor.id}`);
     assert.equal(((await admin.json()) as { keyword: string | null }).keyword, "hidden-keyword");
+  });
+
+  test(`HEAD with a keyword is refused with 400 in both orders [${backend}]`, async () => {
+    const env = envFor(get());
+    const base = { name: "Web - Example", type: "pull", interval_seconds: 60, url: "https://example.com/" };
+    const headCreate = await call(env, "POST", "/api/v1/monitors", { ...base, method: "HEAD", keyword: "ok" });
+    assert.equal(headCreate.status, 400);
+    assert.match(((await headCreate.json()) as { message: string }).message, /keyword cannot be checked with method HEAD/);
+    // Keyword first, then HEAD.
+    const withKeyword = await call(env, "POST", "/api/v1/monitors", { ...base, keyword: "ok" });
+    assert.equal(withKeyword.status, 201);
+    const keywordId = ((await withKeyword.json()) as { id: string }).id;
+    const toHead = await call(env, "PATCH", `/api/v1/monitors/${keywordId}`, { method: "HEAD" });
+    assert.equal(toHead.status, 400);
+    assert.match(((await toHead.json()) as { message: string }).message, /keyword cannot be checked with method HEAD/);
+    // HEAD first, then keyword.
+    const headOnly = await call(env, "POST", "/api/v1/monitors", { ...base, method: "HEAD" });
+    assert.equal(headOnly.status, 201);
+    const headId = ((await headOnly.json()) as { id: string }).id;
+    const addKeyword = await call(env, "PATCH", `/api/v1/monitors/${headId}`, { keyword: "ok" });
+    assert.equal(addKeyword.status, 400);
+    assert.match(((await addKeyword.json()) as { message: string }).message, /keyword cannot be checked with method HEAD/);
+    // Clearing the keyword while switching to HEAD is allowed, and so is switching back to GET.
+    const clearedWithHead = await call(env, "PATCH", `/api/v1/monitors/${keywordId}`, { method: "HEAD", keyword: null });
+    assert.equal(clearedWithHead.status, 200);
+    const backToGet = await call(env, "PATCH", `/api/v1/monitors/${keywordId}`, { method: "GET" });
+    assert.equal(backToGet.status, 200);
+    const readded = await call(env, "PATCH", `/api/v1/monitors/${keywordId}`, { keyword: "ok" });
+    assert.equal(readded.status, 200);
+  });
+
+  test(`a legacy HEAD+keyword row can be renamed but not given the combination again [${backend}]`, async () => {
+    const env = envFor(get());
+    await insertMonitor(get().adapter, {
+      id: "legacy",
+      type: "pull",
+      url: "https://example.com/",
+      method: "HEAD",
+      keyword: "ok",
+    });
+    const renamed = await call(env, "PATCH", "/api/v1/monitors/legacy", { name: "Renamed - Example" });
+    assert.equal(renamed.status, 200, await renamed.clone().text());
+    const keyword = await call(env, "PATCH", "/api/v1/monitors/legacy", { keyword: "other" });
+    assert.equal(keyword.status, 400);
+    const method = await call(env, "PATCH", "/api/v1/monitors/legacy", { method: "HEAD" });
+    assert.equal(method.status, 400);
+    const toGet = await call(env, "PATCH", "/api/v1/monitors/legacy", { method: "GET" });
+    assert.equal(toGet.status, 200);
+  });
+
+  test(`the keyword budget is enforced on Cloudflare and absent on Docker [${backend}]`, async () => {
+    const env = envFor(get());
+    const cf = backend === "d1";
+    const body = (name: string, interval = 60, keyword = "ok") => ({
+      name,
+      type: "pull",
+      interval_seconds: interval,
+      url: "https://example.com/",
+      keyword,
+    });
+    const installation = async () =>
+      (await (await call(env, "GET", "/api/v1/installation")).json()) as {
+        keyword_checks_per_minute: { used: number; allowed: number | null };
+        keyword_body_limit_bytes: number;
+      };
+    const before = await installation();
+    assert.deepEqual(before.keyword_checks_per_minute, { used: 0, allowed: cf ? CLOUDFLARE_KEYWORD_PER_MINUTE : null });
+    assert.equal(before.keyword_body_limit_bytes, cf ? CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES : NODE_KEYWORD_BODY_LIMIT_BYTES);
+    if (!cf) {
+      for (let i = 0; i < 6; i++) {
+        const created = await call(env, "POST", "/api/v1/monitors", body(`K${i}`));
+        assert.equal(created.status, 201, await created.clone().text());
+      }
+      const many = await installation();
+      assert.equal(many.keyword_checks_per_minute.allowed, null);
+      assert.equal(many.keyword_checks_per_minute.used, 6);
+      return;
+    }
+    // Three every-minute keyword monitors and five every-five-minute ones:
+    // 3 + 5 / 5 = 4 keyword checks a minute, exactly the budget.
+    const oneMinute: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const created = await call(env, "POST", "/api/v1/monitors", body(`K${i}`, 60));
+      assert.equal(created.status, 201, await created.clone().text());
+      oneMinute.push(((await created.json()) as { id: string }).id);
+    }
+    const fiveMinute: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const created = await call(env, "POST", "/api/v1/monitors", body(`K5-${i}`, 300));
+      assert.equal(created.status, 201, await created.clone().text());
+      fiveMinute.push(((await created.json()) as { id: string }).id);
+    }
+    const atLimit = (await installation()).keyword_checks_per_minute;
+    assert.equal(atLimit.allowed, 4);
+    assert.ok(Math.abs(atLimit.used - 4) < 1e-9, `used ${atLimit.used}`);
+
+    const over = await call(env, "POST", "/api/v1/monitors", body("Over", 300));
+    assert.equal(over.status, 400);
+    const overText = await over.text();
+    assert.match(overText, /over_budget/);
+    assert.match(overText, /at most 4 keyword checks per minute/);
+    assert.match(overText, /4\.2/);
+
+    // A monitor without a keyword is not counted and still fits.
+    const plain = await call(env, "POST", "/api/v1/monitors", {
+      name: "Plain",
+      type: "pull",
+      interval_seconds: 60,
+      url: "https://example.com/",
+    });
+    assert.equal(plain.status, 201, await plain.clone().text());
+    const plainId = ((await plain.json()) as { id: string }).id;
+
+    // Pausing a keyword monitor frees its place; resuming it is refused.
+    const paused = await call(env, "POST", `/api/v1/monitors/${oneMinute[0]}/pause`);
+    assert.equal(paused.status, 200);
+    const extra = await call(env, "POST", "/api/v1/monitors", body("Fits", 60));
+    assert.equal(extra.status, 201, await extra.clone().text());
+    const resume = await call(env, "POST", `/api/v1/monitors/${oneMinute[0]}/resume`);
+    assert.equal(resume.status, 400);
+    assert.match(await resume.text(), /at most 4 keyword checks per minute/);
+
+    // Changing a five-minute keyword monitor to every minute is refused, and so is adding a keyword to a plain monitor.
+    const faster = await call(env, "PATCH", `/api/v1/monitors/${fiveMinute[0]}`, { interval_seconds: 60 });
+    assert.equal(faster.status, 400);
+    assert.match(await faster.text(), /at most 4 keyword checks per minute/);
+    const addKeyword = await call(env, "PATCH", `/api/v1/monitors/${plainId}`, { keyword: "ok" });
+    assert.equal(addKeyword.status, 400);
+    assert.match(await addKeyword.text(), /at most 4 keyword checks per minute/);
+
+    // Resume-all is checked too: while everything is paused another keyword monitor fits, but resuming all does not.
+    assert.equal((await call(env, "POST", "/api/v1/monitors/pause")).status, 200);
+    const pausedExtra = await call(env, "POST", "/api/v1/monitors", body("Paused extra", 60));
+    assert.equal(pausedExtra.status, 201, await pausedExtra.clone().text());
+    const resumeAll = await call(env, "POST", "/api/v1/monitors/resume");
+    assert.equal(resumeAll.status, 400);
+    assert.match(await resumeAll.text(), /at most 4 keyword checks per minute/);
   });
 }
 

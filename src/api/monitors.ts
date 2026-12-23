@@ -404,6 +404,12 @@ function applyFields(
 
   const crossError = validateCrossFields(config);
   if (crossError !== null) return fail(crossError);
+  // A HEAD answer has no body, so a keyword could never match. Refused when
+  // either field is part of the request (or on create), not on a rename of a
+  // row that already held both.
+  if (config.keyword !== null && config.method === "HEAD" && (has("keyword") || has("method"))) {
+    return fail("keyword cannot be checked with method HEAD; use GET or clear the keyword");
+  }
   // Only a request that turns it on is refused, so a row that already has it
   // (moved from Docker/Node) can still be renamed, paused or switched off.
   if (has("ignore_tls") && body.ignore_tls === true && limits.target === "cloudflare") {
@@ -852,12 +858,13 @@ export async function budgetMonitors(
   excludeId: string | null,
 ): Promise<BudgetMonitor[]> {
   const result = await db
-    .prepare("SELECT id, type, interval_seconds, follow_redirects, paused, paused_until FROM monitors")
+    .prepare("SELECT id, type, interval_seconds, follow_redirects, keyword, paused, paused_until FROM monitors")
     .all<{
       id: string;
       type: MonitorType;
       interval_seconds: number;
       follow_redirects: number;
+      keyword: string | null;
       paused: number;
       paused_until: number | null;
     }>();
@@ -867,6 +874,7 @@ export async function budgetMonitors(
       type: row.type,
       interval_seconds: row.interval_seconds,
       follow_redirects: row.follow_redirects,
+      keyword: row.keyword !== null && row.keyword.length > 0,
       paused: row.paused !== 0,
       paused_until: row.paused_until ?? null,
     }));

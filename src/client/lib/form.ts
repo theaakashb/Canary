@@ -309,6 +309,9 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
       else if (Array.from(v.keyword).length > 200) p.keyword = "Use 200 characters or fewer.";
       else body.keyword = v.keyword;
     }
+    if ((send("keyword") || send("method")) && v.method === "HEAD" && v.keyword !== "" && !p.keyword) {
+      p.keyword = "A HEAD request has no body. Use GET or clear the keyword.";
+    }
   } else {
     if (send("pushEvery")) {
       const s = interval(v.pushEvery, "Expect a push every", min, p, "pushEvery");
@@ -377,6 +380,10 @@ export function saveProblem(code: string, message: string): string {
   if (code === "over_budget" && total) {
     return `This would take checks and pushes to ${total[2]} a minute. Cloudflare Free allows ${total[1]}. Check or expect pushes less often, or pause another monitor.`;
   }
+  const keyword = message.match(/at most (\d+) keyword checks per minute are allowed, but this configuration would run ([\d.]+) per minute/);
+  if (code === "over_budget" && keyword) {
+    return `This would take keyword checks to ${keyword[2]} a minute. Cloudflare Free allows ${keyword[1]}. Check less often, or remove the keyword from another web monitor.`;
+  }
   if (code === "push_token_in_use") return "Another monitor already uses this push token. Type a different one, or leave it empty.";
   return message ? `Canary answered: ${message}` : "Canary did not save it. Try again.";
 }
@@ -412,7 +419,10 @@ const API_FIELD: Record<string, Field | "interval"> = {
  */
 export function apiProblem(code: string, message: string, kind: "pull" | "push", inst?: ApiInstallation): ApiProblem {
   if (code === "push_token_in_use") return { field: "token", text: "Another monitor already uses this push token. Type a different one, or leave it empty." };
-  if (code === "over_budget") return { text: saveProblem(code, message) };
+  if (code === "over_budget") {
+    if (/keyword checks per minute/.test(message)) return { field: "keyword", text: saveProblem(code, message) };
+    return { text: saveProblem(code, message) };
+  }
   const named = message.match(/^([a-z_]+)\b/);
   let field: Field | undefined;
   if (named) {
@@ -465,7 +475,8 @@ export function apiProblem(code: string, message: string, kind: "pull" | "push",
       text = `Give up after 1 to ${(inst?.max_timeout_ms ?? 30_000) / 1000} seconds${inst ? " here" : ""}.`;
       break;
     case "keyword":
-      if (/at most/.test(lower)) text = "Use 200 characters or fewer.";
+      if (/head/.test(lower)) text = "A HEAD request has no body. Use GET or clear the keyword.";
+      else if (/at most/.test(lower)) text = "Use 200 characters or fewer.";
       else if (/control/.test(lower)) text = "Remove control characters from the keyword.";
       else if (/valid unicode/.test(lower)) text = "This text is not valid Unicode. Type the keyword again.";
       else if (/only allowed for pull/.test(lower)) text = "Keywords are only for web monitors.";

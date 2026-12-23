@@ -526,6 +526,50 @@ test("keyword: sent exactly, cleared as null, validated at the field, and only s
     text: "Use 200 characters or fewer.",
   });
   assert.equal(apiProblem("invalid_request", "keyword must not contain control characters", "pull", CLOUDFLARE).field, "keyword");
+
+  // HEAD has no body: a keyword is refused at the field, in both orders of changing them.
+  const headWithKeyword = buildBody(
+    { ...emptyForm("pull"), name: "Web", url: "https://example.com/", method: "HEAD", keyword: "ok" },
+    { installation: CLOUDFLARE, groups: true },
+  );
+  assert.ok("problems" in headWithKeyword && headWithKeyword.problems.keyword === "A HEAD request has no body. Use GET or clear the keyword.");
+  const toHead = edit(existing, (v) => ({ ...v, method: "HEAD" }));
+  assert.ok("problems" in toHead && toHead.problems.keyword === "A HEAD request has no body. Use GET or clear the keyword.");
+  const headExisting = monitor({ method: "HEAD", keyword: null });
+  const addKeyword = edit(headExisting, (v) => ({ ...v, keyword: "ok" }));
+  assert.ok("problems" in addKeyword && addKeyword.problems.keyword === "A HEAD request has no body. Use GET or clear the keyword.");
+  // Clearing the keyword while choosing HEAD is fine, and a rename of a row that already holds both is not blocked.
+  const clearedWithHead = edit(existing, (v) => ({ ...v, method: "HEAD", keyword: "" }));
+  assert.ok("body" in clearedWithHead);
+  assert.deepEqual(clearedWithHead.body, { method: "HEAD", keyword: null });
+  const legacy = monitor({ method: "HEAD", keyword: "ok" });
+  const renamed = edit(legacy, (v) => ({ ...v, name: "Renamed" }));
+  assert.ok("body" in renamed);
+  assert.deepEqual(renamed.body, { name: "Renamed" });
+  assert.deepEqual(apiProblem("invalid_request", "keyword cannot be checked with method HEAD; use GET or clear the keyword", "pull", CLOUDFLARE), {
+    field: "keyword",
+    text: "A HEAD request has no body. Use GET or clear the keyword.",
+  });
+  // The keyword budget refusal is pinned to the keyword field, in the page's words.
+  assert.deepEqual(
+    apiProblem(
+      "over_budget",
+      "Keyword configuration is over the Cloudflare budget: at most 4 keyword checks per minute are allowed, but this configuration would run 5 per minute.",
+      "pull",
+      CLOUDFLARE,
+    ),
+    {
+      field: "keyword",
+      text: "This would take keyword checks to 5 a minute. Cloudflare Free allows 4. Check less often, or remove the keyword from another web monitor.",
+    },
+  );
+  assert.equal(
+    saveProblem(
+      "over_budget",
+      "Keyword configuration is over the Cloudflare budget: at most 4 keyword checks per minute are allowed, but this configuration would run 4.2 per minute.",
+    ),
+    "This would take keyword checks to 4.2 a minute. Cloudflare Free allows 4. Check less often, or remove the keyword from another web monitor.",
+  );
 });
 
 test("telegram settings: topic ID and silent are sent when changed, and saved secrets stay saved", () => {

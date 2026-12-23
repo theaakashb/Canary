@@ -207,6 +207,7 @@ async function changePause(
       type: row.type,
       interval_seconds: row.interval_seconds,
       follow_redirects: row.follow_redirects,
+      keyword: row.keyword !== null && row.keyword.length > 0,
       paused,
       paused_until: paused ? until : null,
     });
@@ -351,6 +352,8 @@ async function getInstallation(c: Context<ApiEnv>): Promise<Response> {
       max_push_limit_per_hour: limits.maxPushLimitPerHour,
       web_checks_per_minute: { used: used.pull, allowed: limits.maxPullPerMinute },
       results_per_minute: { used: used.total, allowed: limits.maxTotalPerMinute },
+      keyword_checks_per_minute: { used: used.keyword, allowed: limits.maxKeywordPerMinute },
+      keyword_body_limit_bytes: limits.keywordBodyLimitBytes,
       unverified_certificates: limits.target === "node",
       heartbeat_configured: typeof c.env.HEARTBEAT_URL === "string" && c.env.HEARTBEAT_URL.trim() !== "",
     },
@@ -376,6 +379,7 @@ async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
     type: parsed.value.type,
     interval_seconds: parsed.value.interval_seconds,
     follow_redirects: parsed.value.follow_redirects,
+    keyword: parsed.value.keyword !== null,
     paused: false,
   });
   if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
@@ -430,6 +434,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
       type: row.type,
       interval_seconds: config.interval_seconds,
       follow_redirects: config.follow_redirects,
+      keyword: config.keyword !== null,
       paused: effectivePaused,
       paused_until: effectivePaused ? pausedUntil : null,
     });
@@ -590,6 +595,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
       type: row.type,
       interval_seconds: row.interval_seconds,
       follow_redirects: row.follow_redirects,
+      keyword: row.keyword !== null && row.keyword.length > 0,
       paused: false,
       paused_until: null,
     })),

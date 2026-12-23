@@ -85,7 +85,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
 | `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Changing `url` keeps it: switch it off when the new host has a valid certificate. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
-| `keyword` | `null` | Pull only. Exact, case-sensitive text that must appear in the response body; empty or `null` is no keyword. At most 200 Unicode characters; control characters and text that is not valid Unicode are refused. Not trimmed: spaces are part of the text. Refused on push monitors. The admin API returns it; the public status endpoint never does, and messages never quote the body or the keyword. See [HTTP checks](http-checks.md#keyword-checks). |
+| `keyword` | `null` | Pull only. Exact, case-sensitive text that must appear in the response body; empty or `null` is no keyword. At most 200 Unicode characters; control characters and text that is not valid Unicode are refused. Not trimmed: spaces are part of the text. Refused on push monitors, and refused with `method: "HEAD"` when `method` or `keyword` is part of the request (a `HEAD` answer has no body). The body read limit is 64 KB on Cloudflare and 1 MB on Docker/Node. On Cloudflare at most 4 keyword checks a minute are allowed across all monitors (a 5-minute monitor counts one fifth); a create, change or resume over it is refused with 400 `over_budget`. The admin API returns it; the public status endpoint never does, and messages never quote the body or the keyword. See [HTTP checks](http-checks.md#keyword-checks). |
 | `push_limit_per_hour` | `120` | 1 to 120 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. A supplied token must be random (the push endpoint has no other protection), not a guessable value such as `aaaaaaaaaa` or `1234567890`, which Canary does not detect and accepts. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
@@ -121,7 +121,8 @@ curl -X POST https://canary.example.com/api/v1/monitors \
 ```
 
 Add `"keyword":"ok"` to require an exact, case-sensitive text in the response
-body; `null` or `""` clears it on `PATCH`.
+body; `null` or `""` clears it on `PATCH`. On Cloudflare a keyword monitor
+counts towards 4 keyword checks a minute, and at most 4 run in one tick.
 
 ## Test alerts
 
@@ -186,12 +187,14 @@ The list is cheap to poll: the settled days of every monitor come from one store
   "max_push_limit_per_hour": 120,
   "web_checks_per_minute": {"used": 12.5, "allowed": 40},
   "results_per_minute": {"used": 14, "allowed": 50},
+  "keyword_checks_per_minute": {"used": 0.2, "allowed": 4},
+  "keyword_body_limit_bytes": 65536,
   "unverified_certificates": false,
   "heartbeat_configured": true
 }
 ```
 
-On Docker/Node `platform` is `"node"`, the limits are 10, 30000 and 86400, `allowed` is `null` (no budget) and `unverified_certificates` is `true`. `used` is the checks a minute the budget counts now (a pull monitor that follows redirects counts 4, an open-ended pause nothing, a timed pause its rate) and may be fractional. `heartbeat_configured` says whether `HEARTBEAT_URL` is set; the URL is never returned, and Canary does not store when it last sent one.
+On Docker/Node `platform` is `"node"`, the limits are 10, 30000 and 86400, `allowed` is `null` (no budget) and `unverified_certificates` is `true`; `keyword_body_limit_bytes` is 1048576. `used` is the checks a minute the budget counts now (a pull monitor that follows redirects counts 4, an open-ended pause nothing, a timed pause its rate) and may be fractional. `heartbeat_configured` says whether `HEARTBEAT_URL` is set; the URL is never returned, and Canary does not store when it last sent one.
 
 ## Pausing
 
@@ -251,7 +254,7 @@ Visibility is one setting for the whole instance, `off` by default:
 - `state` is `up`, `degraded`, `down` or `null` (no data, paused, or under maintenance).
 - `maintenance` is `null`, or `{"ends_at": <epoch ms>}` while an active maintenance window covers the monitor. The window's name is never public, at either visibility level.
 - `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters, each between 0 and 1; all are 0 when there is no data.
-- Target URLs, push tokens, notification settings, keywords and the last 60 results are never public. The public endpoint does not return `ignore_tls`, and stored messages never name it, and the common failure messages read the same whether a check verified the certificate or not; someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`. A keyword check's failure message says only that the keyword was not found (and whether the first 64 KB were read); it never quotes the body or the keyword. At `status` level, messages and check names are not public either.
+- Target URLs, push tokens, notification settings, keywords and the last 60 results are never public. The public endpoint does not return `ignore_tls`, and stored messages never name it, and the common failure messages read the same whether a check verified the certificate or not; someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`. A keyword check's failure message says only that the keyword was not found (and whether the first 64 KB, or 1 MB on Docker/Node, were read); it never quotes the body or the keyword. At `status` level, messages and check names are not public either.
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/settings \

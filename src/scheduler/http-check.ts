@@ -1,7 +1,7 @@
 import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 import type { TickLimits } from "./limits.ts";
 import { failureMessage } from "./failure.ts";
-import { KEYWORD_BODY_LIMIT_LABEL, scanBodyForKeyword } from "./keyword.ts";
+import { hasKeyword, keywordBodyLimitLabel, scanBodyForKeyword } from "./keyword.ts";
 import { checkTarget } from "./target.ts";
 
 /** Extra choices a check makes of its request function. */
@@ -69,8 +69,9 @@ function errorText(error: unknown): string {
  * monitor enables them, at most `limits.maxRedirects` hops, each target
  * checked again. The latency is the time to the final response's headers.
  * Without a keyword the body is never read; with one it is read as a stream
- * only when the status is the expected one, at most 64 KB decoded bytes,
- * stopping at the first exact, case-sensitive match. A missing keyword is
+ * only when the status is the expected one, at most `limits.keywordBodyLimitBytes`
+ * decoded bytes (64 KB on Cloudflare, 1 MB on Docker/Node), stopping at the
+ * first exact, case-sensitive match. A missing keyword is
  * `down`, with a message that never quotes the body. An unexpected status, a
  * timeout or a network error is `down`; a success slower than the monitor's
  * threshold is `degraded`. The timeout covers the body read too. Aborting
@@ -100,7 +101,7 @@ export async function runHttpCheck(
   let method = row.method.toUpperCase();
   if (!CHECKED_METHODS.has(method)) return fail(`method ${row.method} is not supported; use GET or HEAD`);
   const ignoreTls = Boolean(row.ignore_tls);
-  const keyword = typeof row.keyword === "string" && row.keyword.length > 0 ? row.keyword : null;
+  const keyword = hasKeyword(row) ? row.keyword! : null;
   if (ignoreTls && options.insecureFetch === undefined) {
     // Neutral on purpose: this message can be public at `details` visibility.
     return fail("this check is not supported on this target");
@@ -161,12 +162,12 @@ export async function runHttpCheck(
       if (keyword === null) {
         await discardBody(response);
       } else {
-        const scan = await scanBodyForKeyword(response.body, keyword);
+        const scan = await scanBodyForKeyword(response.body, keyword, limits.keywordBodyLimitBytes);
         if (timedOut) return fail(`timeout after ${timeoutMs} ms`);
         if (options.signal?.aborted) return { result: null, subrequests };
         if (!scan.found) {
           const message = scan.reachedLimit
-            ? `HTTP ${response.status}, keyword not found in the first ${KEYWORD_BODY_LIMIT_LABEL}`
+            ? `HTTP ${response.status}, keyword not found in the first ${keywordBodyLimitLabel(limits.keywordBodyLimitBytes)}`
             : `HTTP ${response.status}, keyword not found`;
           return fail(message, latencyMs);
         }
