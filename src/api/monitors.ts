@@ -17,6 +17,8 @@ import {
   type BudgetMonitor,
   type TargetLimits,
 } from "./limits.ts";
+import { destinationOf } from "../alerts/channels.ts";
+import { checkTarget } from "../scheduler/target.ts";
 
 const NAME_MAX_LENGTH = 200;
 const URL_MAX_LENGTH = 2048;
@@ -297,7 +299,28 @@ function applyFields(
 
   const crossError = validateCrossFields(config);
   if (crossError !== null) return fail(crossError);
+  if (Object.keys(body).some((key) => key.startsWith("notify_"))) {
+    const channelError = channelSettingsError(config, limits);
+    if (channelError !== null) return fail(channelError);
+  }
   return { ok: true, value: config };
+}
+
+/**
+ * Refuse notification settings that delivery would always refuse, so the
+ * first real alert is not given up at once: a bot token that is not one, a
+ * thread that is not a number, a webhook URL with credentials or a scheme
+ * other than http(s), and on Cloudflare a private-network or local host.
+ */
+function channelSettingsError(config: MonitorConfig, limits: TargetLimits): string | null {
+  const destination = destinationOf(config);
+  if (destination === null) return null;
+  if ("error" in destination) return destination.error;
+  if (destination.kind === "webhook") {
+    const target = checkTarget(destination.url, limits.target === "node");
+    if (!target.ok) return `notify_webhook_url is refused: ${target.reason}`;
+  }
+  return null;
 }
 
 const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> = {

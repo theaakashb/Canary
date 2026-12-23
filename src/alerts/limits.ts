@@ -37,11 +37,19 @@ export const RETRY_DELAYS_MS: readonly number[] = [60_000, 120_000, 240_000, 480
 /** A `retry_after` or `Retry-After` longer than this is cut to it. */
 export const MAX_RETRY_AFTER_MS = 3_600_000;
 
-/** Alerts of one monitor read and sent together, at most; the rest go in its next send. */
-export const MAX_ALERTS_PER_SEND = 50;
+/**
+ * Waiting alerts kept per monitor, the newest. Older ones are deleted and
+ * counted, and the next message says how many earlier changes it could not
+ * deliver. One request carries all of them, and Telegram shows them all.
+ */
+export const MAX_WAITING_PER_MONITOR = 10;
 
-/** Waiting alerts read per tick, at most. */
-export const MAX_ALERTS_READ = 500;
+/**
+ * Sends a tick keeps for retries (and for queues on a destination that is
+ * failing for another monitor) when they are due, whatever the first
+ * attempts waiting; they also get any send the first attempts leave.
+ */
+export const RETRY_SHARE = 2;
 
 /** One test alert per monitor in this window. */
 export const TEST_ALERT_INTERVAL_MS = 30_000;

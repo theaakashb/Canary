@@ -216,7 +216,7 @@ async function alertSchema(adapter: DbAdapter): Promise<{ index: boolean; status
 }
 
 for (const backend of ["sqlite", "d1"] as const) {
-  test(`0005 upgrades a database migrated by the previous version, keeping queued alerts [${backend}]`, async () => {
+  test(`0005 upgrades a database migrated by the previous version and marks its stored alerts never to be sent [${backend}]`, async () => {
     const d1 = backend === "d1" ? await createD1Backend({ migrate: false }) : null;
     const sqlite = backend === "sqlite" ? createSqliteAdapter(":memory:") : null;
     const adapter: DbAdapter = d1?.adapter ?? sqlite!;
@@ -236,10 +236,10 @@ for (const backend of ["sqlite", "d1"] as const) {
       // The previous version only inserts alerts, the same statement as the
       // state engine's, so it keeps working while 0005 is applied under it.
       await insertAlert();
-      const count = await adapter.prepare("SELECT COUNT(*) AS n FROM alerts").first<{ n: number }>();
-      assert.equal(count?.n, 2);
-      // 0005 itself can run again without harm (its statements are idempotent).
-      await applyMigrations(adapter, ALERTS_SCHEMA_SQL);
+      const marks = await adapter.prepare("SELECT sent_at FROM alerts ORDER BY id").all<{ sent_at: number | null }>();
+      // The alert stored before 0005 is marked never to be sent; the one the
+      // previous version stores after it waits to be sent.
+      assert.deepEqual(marks.results.map((row) => row.sent_at), [0, null]);
     } finally {
       sqlite?.close();
       await d1?.close();

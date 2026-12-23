@@ -4,6 +4,7 @@
 
 import { Hono, type Context } from "hono";
 import type { DbAdapter } from "../db/types.ts";
+import { CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR } from "../api/limits.ts";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
 import {
   applyPush,
@@ -15,6 +16,8 @@ import {
 
 export interface PushBindings {
   DB: DbAdapter;
+  /** Set by the Node entrypoint; absent means Cloudflare. */
+  TARGET?: "cloudflare" | "node";
 }
 
 export interface PushRouteOptions {
@@ -143,7 +146,11 @@ export function createPushRoutes(options: PushRouteOptions = {}): Hono<{ Binding
     const parsed = parsePushQuery(new URL(c.req.url).searchParams);
     if ("error" in parsed) return errorResponse(c, 400, parsed.error);
 
-    const context = await readSchedulerContext(adapter);
+    const context = {
+      ...(await readSchedulerContext(adapter)),
+      // On Cloudflare a push limit stored above today's cap is held to it.
+      pushLimitCap: c.env.TARGET === "node" ? undefined : CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR,
+    };
     const outcome = await applyPush(adapter, monitor.id, { ...parsed.input, at: now() }, context);
 
     if (!outcome.ok) {

@@ -12,7 +12,9 @@ import type { AddressInfo, Socket } from "node:net";
  *   `mode(chat, ...)` overrides that per chat.
  * - `POST /hook/<mode>[?...]`: `ok` 200, `fail` 500, `dead` never answers,
  *   `redirect` 302 to `/hook/ok`, `limited` 429 with `Retry-After: 300`,
- *   `gone` 410. `mode(path, ...)` overrides per hook name.
+ *   `hour` 429 with `Retry-After: 3600`, `gone` 410. `mode(path, ...)`
+ *   overrides per hook name. Telegram also has `blocked` (403) and `notok`
+ *   (200 without `"ok": true`).
  * - `GET /beat[?...]`: 200, or `dead` / `fail` when set with `mode("beat", ...)`.
  */
 export interface FakeRequest {
@@ -73,6 +75,8 @@ export async function startFakeAlerts(): Promise<FakeAlerts> {
           });
         }
         if (mode === "missing") return reply(response, 400, { ok: false, error_code: 400, description: "Bad Request: chat not found" });
+        if (mode === "blocked") return reply(response, 403, { ok: false, error_code: 403, description: "Forbidden: bot was blocked by the user" });
+        if (mode === "notok") return reply(response, 200, { ok: false });
         if (mode === "echo") {
           return reply(response, 400, { ok: false, error_code: 400, description: `Bad Request: no such path ${url.pathname}` });
         }
@@ -85,6 +89,7 @@ export async function startFakeAlerts(): Promise<FakeAlerts> {
         if (mode === "dead") return;
         if (mode === "redirect") return void response.writeHead(302, { location: "/hook/ok" }).end();
         if (mode === "limited") return reply(response, 429, {}, { "retry-after": "300" });
+        if (mode === "hour") return reply(response, 429, {}, { "retry-after": "3600" });
         if (mode === "gone") return reply(response, 410, {});
         return reply(response, 200, { received: true });
       }

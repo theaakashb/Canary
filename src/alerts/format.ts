@@ -59,15 +59,17 @@ export function formatDuration(ms: number): string {
   return hours % 24 === 0 ? `${days} d` : `${days} d ${hours % 24} h`;
 }
 
-function spellText(spell: { ms: number; states: MonitorState[] }): string {
-  const states = spell.states.length === 1 ? spell.states[0] : "down or degraded";
-  return `${states} for ${formatDuration(spell.ms)}`;
-}
-
-/** The words for one alert: the spec's label, and for a recovery how long it lasted. */
+/**
+ * The words for one alert: the spec's label, and for a recovery the time
+ * since the monitor stopped being up. That is time on the clock since the
+ * change, not measured downtime: a pause or a time Canary was not running in
+ * between is included, and the words say "since", not "for".
+ */
 export function alertText(alert: AlertItem): string {
   const label = alertLabel(alert.from_state, alert.to_state);
-  return alert.spell ? `${label} after being ${spellText(alert.spell)}` : label;
+  if (!alert.spell) return label;
+  const states = alert.spell.states.length === 1 ? alert.spell.states[0] : "down or degraded";
+  return `${label}, ${formatDuration(alert.spell.ms)} after it went ${states}`;
 }
 
 function utc(ms: number): string {
@@ -78,12 +80,18 @@ function utc(ms: number): string {
  * One request's content for a monitor's waiting alerts, oldest first.
  * Telegram gets plain text (no parse mode, so a name cannot inject Markdown
  * or HTML) with the last `TELEGRAM_LINES` changes; a webhook gets every
- * change as JSON, where the name is data.
+ * change as JSON, where the name is data. `skipped` counts earlier changes
+ * that were dropped without being delivered, and both say so.
  */
-export function alertContent(monitor: { id: string; name: string }, alerts: readonly AlertItem[]): AlertContent {
+export function alertContent(
+  monitor: { id: string; name: string },
+  alerts: readonly AlertItem[],
+  skipped = 0,
+): AlertContent {
   const name = safeLine(monitor.name, NAME_LIMIT) || monitor.id;
   const shown = alerts.slice(-TELEGRAM_LINES);
   const lines = [name];
+  if (skipped > 0) lines.push(`(${skipped} earlier ${skipped === 1 ? "change was" : "changes were"} dropped unsent)`);
   if (alerts.length > shown.length) lines.push(`(${alerts.length - shown.length} earlier changes not shown)`);
   for (const alert of shown) lines.push(`${alertText(alert)}, ${utc(alert.created_at)}`);
   const last = alerts[alerts.length - 1];
@@ -93,13 +101,14 @@ export function alertContent(monitor: { id: string; name: string }, alerts: read
       event: "state_change",
       monitor: { id: monitor.id, name: monitor.name },
       state: last?.to_state ?? null,
+      skipped,
       alerts: alerts.map((alert) => ({
         id: alert.id,
         from: alert.from_state,
         to: alert.to_state,
         at: new Date(alert.created_at).toISOString(),
         text: alertText(alert),
-        duration_seconds: alert.spell ? Math.round(alert.spell.ms / 1000) : null,
+        since_change_seconds: alert.spell ? Math.round(alert.spell.ms / 1000) : null,
       })),
     },
   };

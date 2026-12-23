@@ -216,6 +216,11 @@ export interface EngineContext {
    * before its end still get it, also after `lastRunAt` has moved on.
    */
   pendingOutage?: { from: number; to: number } | null;
+  /**
+   * The highest `push_limit_per_hour` the target allows now. A monitor that
+   * stored a higher one (allowed by an earlier version) is held to this.
+   */
+  pushLimitCap?: number;
 }
 
 export type MonitorOperation =
@@ -891,7 +896,8 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
       retryAfterSeconds: Math.max(1, Math.ceil((acceptedAt - now) / 1000)),
     });
   const ownCount = row.push_hour_start === windowStart ? row.push_hour_count : 0;
-  if (check === null && ownCount >= pushAllowancePerHour(row.push_limit_per_hour, row.interval_seconds)) {
+  const limit = Math.min(row.push_limit_per_hour, context.pushLimitCap ?? Number.POSITIVE_INFINITY);
+  if (check === null && ownCount >= pushAllowancePerHour(limit, row.interval_seconds)) {
     // Above the allowance, a steady sender still lands one push per half
     // interval, so it never misses its deadline, and is told to retry then.
     const halfInterval = row.own_at === null ? null : row.own_at + row.interval_seconds * 500;

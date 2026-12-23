@@ -209,7 +209,8 @@ async function sendTelegram(
   if (status === 200 && parsed.ok === true) return { ok: true, subrequests: 1 };
   const description = typeof parsed.description === "string" ? `: ${parsed.description}` : "";
   const error = scrub(`Telegram answered HTTP ${status}${description}`, destination);
-  return failure(1, !retryable(status), error, retryAfterMs(parsed.parameters?.retry_after));
+  // A 4xx says the request itself is wrong; any other answer without `"ok": true` may pass later.
+  return failure(1, status >= 400 && !retryable(status), error, retryAfterMs(parsed.parameters?.retry_after));
 }
 
 async function sendWebhook(

@@ -25,9 +25,16 @@ import { checkSubrequestCost, type TickLimits } from "./limits.ts";
  * Measured on local D1, a deleted row costs 1 row written whatever its
  * indexes: a run writes at most 2N + 20 + ⌈N / 12⌉ + 5 + 30 rows.
  */
-export function retentionBatch(monitors: number): { hourly: number; daily: number; events: number } {
-  return { hourly: 2 * monitors + 20, daily: Math.ceil(monitors / 12) + 5, events: 30 };
+export function retentionBatch(monitors: number): { hourly: number; daily: number; events: number; alerts: number } {
+  return { hourly: 2 * monitors + 20, daily: Math.ceil(monitors / 12) + 5, events: 30, alerts: RETIRED_ALERTS_PER_RUN };
 }
+
+/**
+ * Alerts marked never to be sent (`sent_at` set: those stored before alert
+ * delivery existed) deleted per retention run. Only that one-time backlog
+ * has them, so a run costs nothing once it is gone.
+ */
+export const RETIRED_ALERTS_PER_RUN = 200;
 
 export interface TickOptions {
   limits: TickLimits;
@@ -149,6 +156,9 @@ export function retentionStatements(adapter: DbAdapter, now: number, monitors: n
            SELECT id FROM events WHERE created_at < ? ORDER BY created_at LIMIT ?)`,
       )
       .bind(now - RETENTION.eventsMs, batch.events),
+    adapter
+      .prepare("DELETE FROM alerts WHERE id IN (SELECT id FROM alerts WHERE sent_at IS NOT NULL ORDER BY id LIMIT ?)")
+      .bind(batch.alerts),
   ];
 }
 
