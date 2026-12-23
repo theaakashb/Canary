@@ -180,7 +180,8 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
     const effectivePaused = paused ?? row.paused !== 0;
     // An existing timed pause keeps counting towards the budget; a new pause
     // from this request is open-ended unless the pause route set an end time.
-    const pausedUntil = paused === undefined ? (row.paused_until ?? null) : null;
+    const pausedUntil =
+      paused === undefined || paused === (row.paused !== 0) ? (row.paused_until ?? null) : null;
     const budgetError = await checkMonitorBudget(db, limits, id, {
       type: row.type,
       interval_seconds: config.interval_seconds,
