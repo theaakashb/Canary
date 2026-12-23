@@ -111,7 +111,7 @@ both("repeated public status requests do not repeat the database reads", async (
   assert.equal(recorder.readCount(), 1, "one settings read for all five");
 });
 
-both("concurrent public status requests share one load on Node", async (backend) => {
+both("concurrent public status requests share one load on Node and not on Workers", async (backend) => {
   await seed(backend);
   await setVisibility(backend.adapter, "status");
   const recorder = recordingAdapter(backend.adapter);
@@ -120,6 +120,18 @@ both("concurrent public status requests share one load on Node", async (backend)
   for (const response of responses) assert.equal(response.status, 200);
   // One load is the settings read, the monitors and the daily rollups.
   assert.equal(recorder.readCount(), 3);
+
+  // On Workers a pending load is never awaited by another request: in a cold
+  // isolate each concurrent request loads for itself.
+  resetPublicStatusCache();
+  recorder.reset();
+  const workersEnv: ApiBindings = { DB: recorder.adapter, ADMIN_TOKEN, TARGET: "cloudflare" };
+  const cold = await Promise.all(Array.from({ length: 4 }, () => getStatus(workersEnv)));
+  for (const response of cold) assert.equal(response.status, 200);
+  assert.equal(recorder.readCount(), 12);
+  // Once a payload is cached, further requests read nothing.
+  await getStatus(workersEnv);
+  assert.equal(recorder.readCount(), 12);
 });
 
 both("a failed public status load is not cached", async (backend) => {
@@ -312,10 +324,11 @@ test("on Node concurrent requests share one in-flight load, and a reset starts a
   cache.reset();
   const afterReset = cache.get(NO_DB, node);
   assert.equal(loader.calls(), 2);
-  loader.resolve(0, "details");
-  for (const request of requests) assert.equal((await request).visibility, "details");
   loader.resolve(1, "status");
   assert.equal((await afterReset).visibility, "status");
+  // The load from before the change finishes last and must not replace it.
+  loader.resolve(0, "details");
+  for (const request of requests) assert.equal((await request).visibility, "details");
   assert.equal((await cache.get(NO_DB, node)).visibility, "status");
   assert.equal(loader.calls(), 2);
 });
