@@ -18,6 +18,7 @@ export const FAILURE = {
   certificate: "certificate error",
   invalidResponse: "invalid HTTP response",
   connectTimeout: "timeout while connecting",
+  proxyAuth: "HTTP 407",
   other: "network error",
 } as const;
 
@@ -113,19 +114,52 @@ function chain(error: unknown): object[] {
   return errors;
 }
 
+/**
+ * The message for one failure. A certificate failure names its verification
+ * result, such as `certificate error (CERT_HAS_EXPIRED)`: only a verified
+ * request can fail this way, so there is no other path to read the same, and
+ * a code never holds an address.
+ */
+function messageOf(error: object, failure: Failure): string {
+  const code = codeOf(error);
+  return failure === FAILURE.certificate && code !== null ? `${failure} (${code})` : failure;
+}
+
+/**
+ * fetch's error for a 407 (it fails when no proxy is configured), which the
+ * unverified path copies: `fetch failed` with a bare `Error` that has no
+ * message and no code as its cause. With `redirect: "manual"`, as every
+ * check sends, fetch gives no other failure this shape.
+ */
+function isProxyAuthRequired(errors: object[]): boolean {
+  const [outer, cause] = errors;
+  return (
+    errors.length === 2 &&
+    outer instanceof TypeError &&
+    outer.message === "fetch failed" &&
+    cause instanceof Error &&
+    cause.constructor === Error &&
+    cause.message === "" &&
+    codeOf(cause) === null
+  );
+}
+
 /** The stored message for an error thrown by a check's request on Docker/Node. */
 export function failureMessage(error: unknown): string {
   const errors = chain(error);
+  if (isProxyAuthRequired(errors)) return FAILURE.proxyAuth;
   for (const current of errors) {
-    const found = classify(current);
-    if (found !== null) return found;
     // Several addresses tried for one name: the most useful of their failures.
+    // Read these first: Node gives the AggregateError the code of the first.
     const inner = (current as { errors?: unknown }).errors;
     if (Array.isArray(inner)) {
-      const found = inner.map((item: unknown) => (typeof item === "object" && item !== null ? classify(item) : null));
+      const items = inner.filter((item: unknown): item is object => typeof item === "object" && item !== null);
+      const found = items.map((item) => classify(item));
       const best = USEFULNESS.find((failure) => found.includes(failure));
-      if (best !== undefined) return best;
+      if (best !== undefined) return messageOf(items[found.indexOf(best)] as object, best);
     }
+    const found = classify(current);
+    if (found !== null) return messageOf(current, found);
   }
   // Unknown: name the innermost code, or a short cause with no address in it.
   for (const current of [...errors].reverse()) {

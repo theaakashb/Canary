@@ -145,17 +145,36 @@ both("an empty status counts as up, as in Uptime Kuma", async (adapter) => {
   assert.equal(row.own_message, "OK");
 });
 
-both("ping accepts a trailing ms, as Uptime Kuma's parseFloat does", async (adapter) => {
+both("ping is read as Uptime Kuma's parseFloat reads it, and never refuses the push", async (adapter) => {
   const monitor = await insertMonitor(adapter, { push_token: TOKEN });
   for (const [query, expected] of [
-    ["?status=up&msg=first&ping=12ms", 12],
-    ["?status=up&msg=second&ping=12.5MS", 12.5],
-    ["?status=up&msg=third&ping=7%20ms", 7],
-  ] as [string, number][]) {
+    ["?status=up&msg=a&ping=12ms", 12],
+    ["?status=up&msg=b&ping=12.5MS", 12.5],
+    ["?status=up&msg=c&ping=7%20ms", 7],
+    ["?status=up&msg=d&ping=12s", 12],
+    ["?status=up&msg=e&ping=12,5", 12],
+    ["?status=up&msg=f&ping=0.123%20s", 0.123],
+    ["?status=up&msg=g&ping=%2042", 42],
+    ["?status=up&msg=h&ping=1e3", 1000],
+    // No usable latency: the push is still written, with none.
+    ["?status=up&msg=i&ping=N/A", null],
+    ["?status=up&msg=j&ping=null", null],
+    ["?status=up&msg=k&ping=abc", null],
+    ["?status=up&msg=l&ping=ms", null],
+    ["?status=up&msg=m&ping=%20", null],
+    ["?status=up&msg=n&ping=-1", null],
+    ["?status=up&msg=o&ping=-1ms", null],
+    ["?status=up&msg=p&ping=Infinity", null],
+    ["?status=up&msg=r&ping=100000000000", 100_000_000_000],
+    ["?status=up&msg=s&ping=100000000001", null],
+    ["?status=up&msg=q&ping=1e400", null],
+  ] as [string, number | null][]) {
     const response = await call(app, adapter, pathFor(TOKEN, query));
     assert.equal(response.status, 200, query);
     const row = await getMonitor(adapter, monitor.id);
-    const results = JSON.parse(row.results) as { latency_ms: number | null }[];
+    assert.equal(row.own_state, "up", query);
+    const results = JSON.parse(row.results) as { latency_ms: number | null; message: string }[];
+    assert.equal(results.at(-1)?.message, new URLSearchParams(query).get("msg"), query);
     assert.equal(results.at(-1)?.latency_ms, expected, query);
   }
 });
@@ -176,12 +195,6 @@ both("bad input gives 400 and writes nothing", async (adapter) => {
   await insertMonitor(adapter, { push_token: TOKEN });
   const cases: [string, string][] = [
     ["unknown status", "?status=weird"],
-    ["negative ping", "?ping=-1"],
-    ["negative ping with ms", "?ping=-1ms"],
-    ["non-numeric ping", "?ping=abc"],
-    ["non-numeric ping with ms", "?ping=abms"],
-    ["bare ms ping", "?ping=ms"],
-    ["blank ping", "?ping=%20"],
     ["empty check name", "?check="],
     ["check name with slash", "?check=bad%2Fname"],
     ["check name too long", `?check=${"a".repeat(65)}`],
