@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
+import { dohLookup } from "../src/access/cloudflare.ts";
 import { contains, formatAddress, parseAddress, parseNetwork } from "../src/access/ip.ts";
 import { checkNodeRequest, nodeGatePolicy, withNodeGate } from "../src/access/node.ts";
 import { HostnameCache, parseClientList, type Lookup } from "../src/access/rules.ts";
@@ -58,6 +59,9 @@ describe("addresses and ranges", () => {
     assert.ok(contains(net("2001:db8:abcd::/48"), addr("2001:db8:abcd:12::1")));
     assert.ok(!contains(net("2001:db8:abcd::/48"), addr("2001:db8:abce::1")));
     assert.ok(!contains(net("192.0.2.0/24"), addr("2001:db8::1")));
+    // A range of one family never matches an address of the other.
+    assert.ok(!contains(net("0.0.0.0/0"), addr("2001:db8::1")));
+    assert.ok(!contains(net("::/0"), addr("203.0.113.1")));
     assert.ok(contains(net("::ffff:192.0.2.0/120"), addr("192.0.2.5")));
     assert.equal(parseNetwork("192.0.2.0/33"), null);
     assert.equal(parseNetwork("2001:db8::/129"), null);
@@ -88,7 +92,7 @@ describe("hostname cache", () => {
     const lookup: Lookup = async () => {
       calls++;
       if (answer instanceof Error) throw answer;
-      return answer;
+      return { addresses: answer, complete: true };
     };
     const cache = new HostnameCache(lookup, { ttlMs: 60_000, failureTtlMs: 10_000, now: () => now });
     assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["192.0.2.10"]);
@@ -107,6 +111,45 @@ describe("hostname cache", () => {
     assert.deepEqual(await cache.addresses("home.example.com"), []);
     assert.equal(calls, 3);
   });
+
+  test("shares one lookup between concurrent requests for the same name", async () => {
+    let calls = 0;
+    let release: ((result: { addresses: string[]; complete: boolean }) => void) | undefined;
+    const lookup: Lookup = () => {
+      calls++;
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    };
+    const cache = new HostnameCache(lookup, { now: () => 0 });
+    const requests = Array.from({ length: 20 }, () => cache.addresses("home.example.com"));
+    await Promise.resolve();
+    assert.equal(calls, 1);
+    release?.({ addresses: ["192.0.2.10"], complete: true });
+    for (const addresses of await Promise.all(requests)) {
+      assert.deepEqual(addresses.map(formatAddress), ["192.0.2.10"]);
+    }
+    assert.equal(calls, 1);
+    await cache.addresses("home.example.com");
+    assert.equal(calls, 1);
+  });
+
+  test("a partly failed lookup is cached only as briefly as a failed one", async () => {
+    let now = 0;
+    let calls = 0;
+    const lookup: Lookup = async () => {
+      calls++;
+      return { addresses: ["2001:db8::1"], complete: false };
+    };
+    const cache = new HostnameCache(lookup, { ttlMs: 60_000, failureTtlMs: 10_000, now: () => now });
+    assert.deepEqual((await cache.addresses("partial.example.com")).map(formatAddress), ["2001:db8::1"]);
+    now = 9_000;
+    await cache.addresses("partial.example.com");
+    assert.equal(calls, 1);
+    now = 10_001;
+    await cache.addresses("partial.example.com");
+    assert.equal(calls, 2);
+  });
 });
 
 // ---------------------------------------------------------------- Cloudflare
@@ -114,6 +157,7 @@ describe("hostname cache", () => {
 const DNS: Record<string, { A?: string[]; AAAA?: string[] }> = {
   "home4.example.com": { A: ["198.51.100.20"] },
   "home6.example.com": { AAAA: ["2001:db8:aa:bb::1234"] },
+  "partial.example.com": { AAAA: ["2001:db8:aa:bb::1234"] },
 };
 
 describe("Cloudflare gate", () => {
@@ -128,6 +172,32 @@ describe("Cloudflare gate", () => {
       const type = url.searchParams.get("type") as "A" | "AAAA";
       dohQueries.push(`${name} ${type}`);
       if (name === "broken.example.com") throw new TypeError("network error");
+      if (name === "partial.example.com" && type === "A") throw new TypeError("network error");
+      if (name === "http500.example.com") {
+        return Response.json(
+          { Status: 0, Answer: [{ name, type: type === "A" ? 1 : 28, TTL: 60, data: "198.51.100.20" }] },
+          { status: 500 },
+        );
+      }
+      if (name === "servfail.example.com") {
+        return Response.json({
+          Status: 2,
+          Answer: [{ name, type: type === "A" ? 1 : 28, TTL: 60, data: "198.51.100.20" }],
+        });
+      }
+      if (name === "wrongtype.example.com") {
+        return Response.json({
+          Status: 0,
+          Answer: [
+            {
+              name,
+              type: type === "A" ? 28 : 1,
+              TTL: 60,
+              data: type === "A" ? "198.51.100.20" : "2001:db8:aa:bb::1234",
+            },
+          ],
+        });
+      }
       const records = DNS[name]?.[type] ?? [];
       const body = {
         Status: DNS[name] ? 0 : 3,
@@ -206,6 +276,33 @@ describe("Cloudflare gate", () => {
     assert.ok(dohQueries.includes("broken.example.com A"));
   });
 
+  test("a DoH error, non-zero Status, wrong record type or HTTP error matches nothing", async () => {
+    assert.equal(await status("servfail.example.com", "198.51.100.20"), 403);
+    assert.equal(await status("wrongtype.example.com", "198.51.100.20"), 403);
+    assert.equal(await status("wrongtype.example.com", "2001:db8:aa:bb::1234"), 403);
+    assert.equal(await status("http500.example.com", "198.51.100.20"), 403);
+  });
+
+  test("a partial DoH failure still uses the records it got and is marked incomplete", async () => {
+    assert.equal(await status("partial.example.com", "2001:db8:aa:bb::1234"), 200);
+    assert.equal(await status("partial.example.com", "198.51.100.20"), 403);
+    assert.deepEqual(await dohLookup("partial.example.com"), {
+      addresses: ["2001:db8:aa:bb::1234"],
+      complete: false,
+    });
+    assert.deepEqual(await dohLookup("home4.example.com"), {
+      addresses: ["198.51.100.20"],
+      complete: true,
+    });
+  });
+
+  test("0.0.0.0/0 matches IPv4 only, not IPv6", async () => {
+    assert.equal(await status("0.0.0.0/0", "203.0.113.1"), 200);
+    assert.equal(await status("0.0.0.0/0", "2001:db8::1"), 403);
+    assert.equal(await status("::/0", "2001:db8::1"), 200);
+    assert.equal(await status("::/0", "203.0.113.1"), 403);
+  });
+
   test("addresses that match a literal entry need no DNS lookup", async () => {
     assert.equal(await status("192.0.2.1, nolookup.example.com", "192.0.2.1"), 200);
     assert.deepEqual(dohQueries, []);
@@ -246,9 +343,9 @@ describe("Cloudflare gate", () => {
 // ---------------------------------------------------------------------- Node
 
 const nodeDns: Lookup = async (name) => {
-  if (name === "home4.example.com") return ["198.51.100.20"];
-  if (name === "home6.example.com") return ["2001:db8:aa:bb::1234"];
-  if (name === "proxy.example.com") return ["2001:db8:ff::7"];
+  if (name === "home4.example.com") return { addresses: ["198.51.100.20"], complete: true };
+  if (name === "home6.example.com") return { addresses: ["2001:db8:aa:bb::1234"], complete: true };
+  if (name === "proxy.example.com") return { addresses: ["2001:db8:ff::7"], complete: true };
   throw new Error(`ENOTFOUND ${name}`);
 };
 
@@ -283,10 +380,10 @@ describe("Node gate", () => {
   });
 
   test("unset allows loopback and private ranges only", async () => {
-    for (const ok of ["127.0.0.1", "::1", "::ffff:127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.20", "fd00::5", "fe80::1%eth0", "::ffff:192.168.1.20"]) {
+    for (const ok of ["127.0.0.1", "::1", "::ffff:127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.20", "169.254.1.2", "::ffff:169.254.1.2", "fd00::5", "fe80::1%eth0", "::ffff:192.168.1.20"]) {
       assert.ok(await nodeAllowed({}, ok), ok);
     }
-    for (const bad of ["203.0.113.5", "172.32.0.1", "100.64.0.1", "2001:db8::1", "::ffff:203.0.113.5"]) {
+    for (const bad of ["203.0.113.5", "172.32.0.1", "100.64.0.1", "169.255.0.1", "2001:db8::1", "::ffff:203.0.113.5"]) {
       assert.ok(!(await nodeAllowed({}, bad)), bad);
     }
     assert.ok(await nodeAllowed({ ALLOWED_CLIENTS: "" }, "192.168.1.20"));
@@ -321,8 +418,16 @@ describe("Node gate", () => {
   });
 
   test("a proxied request is refused without a trusted proxy", async () => {
-    for (const header of ["CF-Connecting-IP", "X-Forwarded-For", "Forwarded", "X-Real-IP"]) {
-      const value = header === "Forwarded" ? "for=192.168.1.20" : "192.168.1.20";
+    const headers: Record<string, string> = {
+      "CF-Connecting-IP": "192.168.1.20",
+      "X-Forwarded-For": "192.168.1.20",
+      Forwarded: "for=192.168.1.20",
+      "X-Real-IP": "192.168.1.20",
+      Via: "1.1 proxy.example.com",
+      "X-Forwarded-Proto": "https",
+      "X-Forwarded-Host": "canary.example.com",
+    };
+    for (const [header, value] of Object.entries(headers)) {
       for (const socket of ["127.0.0.1", "172.18.0.3"]) {
         const refusal = await nodeCheck({}, socket, { [header]: value });
         assert.deepEqual(refusal, { kind: "untrusted-proxy", address: socket }, `${header} via ${socket}`);
@@ -348,11 +453,40 @@ describe("Node gate", () => {
     assert.ok(!(await nodeAllowed({ TRUSTED_PROXIES: "172.18.0.3" }, "172.18.0.3", { "X-Forwarded-For": "198.51.100.9" })));
   });
 
-  test("a trusted proxy without a forwarded address is refused, except on loopback", async () => {
+  test("a trusted proxy without a forwarded address is refused; loopback is exempt only for health", async () => {
     const refusal = await nodeCheck({ TRUSTED_PROXIES: "172.18.0.3" }, "172.18.0.3");
     assert.deepEqual(refusal, { kind: "no-forwarded-address", address: "172.18.0.3" });
     // The container health check comes from loopback with no headers.
-    assert.ok(await nodeAllowed({ ALLOWED_CLIENTS: "203.0.113.5", TRUSTED_PROXIES: "127.0.0.1" }, "127.0.0.1"));
+    const loopbackProxy = { ALLOWED_CLIENTS: "203.0.113.5", TRUSTED_PROXIES: "127.0.0.1" };
+    assert.ok(await nodeAllowed(loopbackProxy, "127.0.0.1", {}, "/api/health"));
+    assert.ok(await nodeAllowed(loopbackProxy, "127.0.0.1", {}, "/api/health?probe=1"));
+    // A local proxy that sends no X-Forwarded-For must not pass everyone off as local.
+    for (const path of ["/", "/api/healthz"]) {
+      assert.deepEqual(await nodeCheck(loopbackProxy, "127.0.0.1", {}, path), {
+        kind: "no-forwarded-address",
+        address: "127.0.0.1",
+      }, path);
+    }
+    const v6Proxy = { ALLOWED_CLIENTS: "203.0.113.5", TRUSTED_PROXIES: "::1" };
+    assert.deepEqual(await nodeCheck(v6Proxy, "::1", {}, "/"), {
+      kind: "no-forwarded-address",
+      address: "::1",
+    });
+    // A proxy on loopback that does send X-Forwarded-For is judged by it.
+    assert.ok(await nodeAllowed(loopbackProxy, "127.0.0.1", { "X-Forwarded-For": "203.0.113.5" }, "/"));
+    assert.deepEqual(await nodeCheck(loopbackProxy, "127.0.0.1", { "X-Forwarded-For": "198.51.100.9" }, "/"), {
+      kind: "not-allowed",
+      address: "198.51.100.9",
+    });
+    // Without loopback in TRUSTED_PROXIES a direct loopback request is still allowed.
+    assert.ok(await nodeAllowed({ ALLOWED_CLIENTS: "203.0.113.5" }, "127.0.0.1", {}, "/"));
+  });
+
+  test("0.0.0.0/0 matches IPv4 only, not IPv6", async () => {
+    assert.ok(await nodeAllowed({ ALLOWED_CLIENTS: "0.0.0.0/0" }, "203.0.113.1"));
+    assert.ok(!(await nodeAllowed({ ALLOWED_CLIENTS: "0.0.0.0/0" }, "2001:db8::1")));
+    assert.ok(await nodeAllowed({ ALLOWED_CLIENTS: "::/0" }, "2001:db8::1"));
+    assert.ok(!(await nodeAllowed({ ALLOWED_CLIENTS: "::/0" }, "203.0.113.1")));
   });
 
   test("trusted proxies by hostname match exactly, and * is not accepted", async () => {
@@ -392,6 +526,18 @@ describe("Node gate", () => {
     assert.ok(proxied instanceof Response);
     assert.equal(proxied.status, 403);
     assert.match(await proxied.text(), /TRUSTED_PROXIES/);
+    // With loopback trusted, only the health check skips the proxy rules.
+    const loopbackProxy = withNodeGate(
+      createNodeApp(staticRoot).fetch,
+      policy({ ALLOWED_CLIENTS: "192.0.2.1", TRUSTED_PROXIES: "127.0.0.1" }),
+    );
+    const page = await loopbackProxy(new Request("http://canary.local/"), from("127.0.0.1"));
+    assert.ok(page instanceof Response);
+    assert.equal(page.status, 403);
+    assert.match(await page.text(), /X-Forwarded-For/);
+    const health = await loopbackProxy(new Request("http://canary.local/api/health"), from("127.0.0.1"));
+    assert.ok(health instanceof Response);
+    assert.equal(health.status, 200);
   });
 
   test("the real server lets the loopback health check in and refuses proxied requests", async () => {

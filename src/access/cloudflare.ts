@@ -9,30 +9,31 @@ const DOH_URL = "https://cloudflare-dns.com/dns-query";
 
 /** A/AAAA lookup over Cloudflare's DNS-over-HTTPS JSON API. */
 export const dohLookup: Lookup = async (hostname) => {
-  const ask = async (type: "A" | "AAAA"): Promise<string[]> => {
+  const ask = async (type: "A" | "AAAA"): Promise<{ records: string[]; ok: boolean }> => {
     try {
       const url = `${DOH_URL}?name=${encodeURIComponent(hostname)}&type=${type}`;
       const response = await fetch(url, {
         headers: { accept: "application/dns-json" },
         signal: AbortSignal.timeout(3000),
       });
-      if (!response.ok) return [];
+      if (!response.ok) return { records: [], ok: false };
       const body: unknown = await response.json();
-      if (typeof body !== "object" || body === null) return [];
+      if (typeof body !== "object" || body === null) return { records: [], ok: false };
       const { Status, Answer } = body as { Status?: unknown; Answer?: unknown };
-      if (Status !== 0 || !Array.isArray(Answer)) return [];
+      if (Status !== 0 || !Array.isArray(Answer)) return { records: [], ok: false };
       const wanted = type === "A" ? 1 : 28;
-      return Answer.flatMap((record: unknown) => {
+      const records = Answer.flatMap((record: unknown) => {
         if (typeof record !== "object" || record === null) return [];
         const { type: rrType, data } = record as { type?: unknown; data?: unknown };
         return rrType === wanted && typeof data === "string" ? [data] : [];
       });
+      return { records, ok: true };
     } catch {
-      return [];
+      return { records: [], ok: false };
     }
   };
   const [a, aaaa] = await Promise.all([ask("A"), ask("AAAA")]);
-  return [...a, ...aaaa];
+  return { addresses: [...a.records, ...aaaa.records], complete: a.ok && aaaa.ok };
 };
 
 export interface CloudflareGateOptions {

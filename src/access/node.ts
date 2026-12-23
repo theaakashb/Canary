@@ -14,8 +14,16 @@ import {
   type Lookup,
 } from "./rules.ts";
 
-/** Headers a proxy uses to pass on the client address. */
-const FORWARDING_HEADERS = ["cf-connecting-ip", "x-forwarded-for", "forwarded", "x-real-ip"];
+/** Headers a proxy sets or uses to pass on the client address. */
+const FORWARDING_HEADERS = [
+  "cf-connecting-ip",
+  "x-forwarded-for",
+  "forwarded",
+  "x-real-ip",
+  "via",
+  "x-forwarded-proto",
+  "x-forwarded-host",
+];
 
 const DEFAULT_LIST: ClientList = {
   everyone: false,
@@ -32,7 +40,7 @@ export const systemLookup: Lookup = async (hostname) => {
   });
   try {
     const found = await Promise.race([lookup(hostname, { all: true }), timeout]);
-    return found.map((entry) => entry.address);
+    return { addresses: found.map((entry) => entry.address), complete: true };
   } finally {
     clearTimeout(timer);
   }
@@ -67,7 +75,10 @@ export function nodeGatePolicy(
  * Decides a request. `socketAddress` is the TCP peer.
  *
  * - Without forwarding headers the client is the socket address. Loopback is
- *   always allowed, so the container health check passes.
+ *   allowed so the container health check passes, unless loopback itself is
+ *   in `TRUSTED_PROXIES`: then only `/api/health` is exempt, because a local
+ *   proxy that sends no forwarding header would otherwise pass every visitor
+ *   off as local.
  * - With forwarding headers the sender must be in `TRUSTED_PROXIES`, and the
  *   client is the rightmost `X-Forwarded-For` entry, the one that proxy added.
  *   Otherwise anyone coming through a tunnel would look like a LAN client.
@@ -77,7 +88,8 @@ export async function checkNodeRequest(
   socketAddress: string | undefined,
   policy: NodeGatePolicy,
 ): Promise<Refusal | null> {
-  if (isPushPath(new URL(request.url).pathname)) return null;
+  const { pathname } = new URL(request.url);
+  if (isPushPath(pathname)) return null;
   if (policy.allowed?.everyone) return null;
   const peer = socketAddress === undefined ? null : parseAddress(socketAddress);
   if (!peer) return { kind: "unknown-address" };
@@ -89,10 +101,12 @@ export async function checkNodeRequest(
 
   let client = peer;
   if (!forwarded) {
-    if (LOOPBACK_NETWORKS.some((net) => contains(net, peer))) return null;
+    const loopback = LOOPBACK_NETWORKS.some((net) => contains(net, peer));
+    const trusted = await fromTrustedProxy();
+    if (loopback && (!trusted || pathname === "/api/health")) return null;
     // A trusted proxy that sends no client address would make every visitor
     // look like the proxy's own (private) address.
-    if (await fromTrustedProxy()) return { kind: "no-forwarded-address", address: peerText };
+    if (trusted) return { kind: "no-forwarded-address", address: peerText };
   } else {
     if (!(await fromTrustedProxy())) return { kind: "untrusted-proxy", address: peerText };
     const chain = request.headers.get("x-forwarded-for")?.split(",") ?? [];

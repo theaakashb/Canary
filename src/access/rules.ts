@@ -10,7 +10,17 @@ export interface ClientList {
 }
 
 /** Resolves a hostname to its A and AAAA addresses. May throw. */
-export type Lookup = (hostname: string) => Promise<string[]>;
+export type Lookup = (hostname: string) => Promise<LookupResult>;
+
+export interface LookupResult {
+  readonly addresses: readonly string[];
+  /**
+   * False when only some records could be fetched, for example when the A
+   * lookup failed and the AAAA lookup succeeded. Such a result is cached only
+   * as briefly as a failed one.
+   */
+  readonly complete: boolean;
+}
 
 const HOSTNAME =
   /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
@@ -55,8 +65,9 @@ export function parseClientList(
 /**
  * Resolves hostnames with a short cache. A failed or empty lookup gives no
  * addresses, so that entry lets nobody in until a later lookup succeeds.
- * Only settled results are cached: a pending lookup is never shared between
- * requests, which the Workers runtime does not allow.
+ * Concurrent requests for the same name share one lookup. A partly failed
+ * lookup is cached as briefly as a failed one, because the missing family may
+ * be someone's only address.
  */
 export class HostnameCache {
   readonly #lookup: Lookup;
@@ -64,6 +75,7 @@ export class HostnameCache {
   readonly #failureTtlMs: number;
   readonly #now: () => number;
   readonly #entries = new Map<string, { expires: number; addresses: Address[] }>();
+  readonly #pending = new Map<string, Promise<Address[]>>();
 
   constructor(
     lookup: Lookup,
@@ -79,14 +91,27 @@ export class HostnameCache {
     const now = this.#now();
     const cached = this.#entries.get(hostname);
     if (cached && cached.expires > now) return cached.addresses;
-    let addresses: Address[];
-    try {
-      const found = await this.#lookup(hostname);
-      addresses = found.map(parseAddress).filter((a): a is Address => a !== null);
-    } catch {
-      addresses = [];
+    let pending = this.#pending.get(hostname);
+    if (!pending) {
+      pending = this.#resolve(hostname).finally(() => {
+        if (this.#pending.get(hostname) === pending) this.#pending.delete(hostname);
+      });
+      this.#pending.set(hostname, pending);
     }
-    const ttl = addresses.length > 0 ? this.#ttlMs : this.#failureTtlMs;
+    return pending;
+  }
+
+  async #resolve(hostname: string): Promise<Address[]> {
+    let addresses: Address[] = [];
+    let complete = false;
+    try {
+      const result = await this.#lookup(hostname);
+      addresses = result.addresses.map(parseAddress).filter((a): a is Address => a !== null);
+      complete = result.complete;
+    } catch {
+      // A failed lookup matches nothing and is cached briefly.
+    }
+    const ttl = complete && addresses.length > 0 ? this.#ttlMs : this.#failureTtlMs;
     this.#entries.set(hostname, { expires: this.#now() + ttl, addresses });
     return addresses;
   }

@@ -18,9 +18,9 @@ Example: `ALLOWED_CLIENTS=home.example.com, 203.0.113.7, 198.51.100.0/24, 2001:d
 - On Cloudflare nobody gets in.
 - On Node and Docker only loopback and private ranges get in: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `::1`, `fc00::/7` and `fe80::/10`.
 
-On Node and Docker, a set list replaces those private ranges. A direct request from loopback is always allowed, so the container's own health check keeps working.
+On Node and Docker, a set list replaces those private ranges. A direct request from loopback with no forwarding headers is allowed, so the container's own health check keeps working. If loopback is itself listed in `TRUSTED_PROXIES`, only `/api/health` is exempt: every other request from loopback must come with a valid `X-Forwarded-For` from that proxy. Otherwise a local proxy that sends none would let everyone in as a local client.
 
-**Hostnames** are looked up for both A and AAAA records and cached for 60 seconds. A failed or empty lookup lets nobody in through that entry, and it is retried after 10 seconds. An IPv4 record matches that address only. An IPv6 record matches its whole /64. One AAAA record names one device, while the other devices at home have different addresses in the same /64. An IPv6 address you type in matches exactly; write a range such as `2001:db8:1:2::/64` to cover more. Use hostnames for home connections. A server in a data centre may share its /64 with other customers, so list such a server by its address instead.
+**Hostnames** are looked up for both A and AAAA records and cached for 60 seconds. Concurrent requests for the same name share one lookup. A failed or empty lookup lets nobody in through that entry, and it is retried after 10 seconds. A lookup where only one of the two record types succeeded still uses the records it got, and is retried after 10 seconds too. An IPv4 record matches that address only. An IPv6 record matches its whole /64. One AAAA record names one device, while the other devices at home have different addresses in the same /64. An IPv6 address you type in matches exactly; write a range such as `2001:db8:1:2::/64` to cover more. Use hostnames for home connections. A server in a data centre may share its /64 with other customers, so list such a server by its address instead.
 
 **Invalid entries** match nothing. Canary logs them as a warning when it reads the setting.
 
@@ -39,6 +39,8 @@ On Node and Docker, a set list replaces those private ranges. A direct request f
 - a VPN back home (WireGuard, Tailscale or similar), so your phone arrives from a home or VPN address. Tailscale addresses are in `100.64.0.0/10`, which is not a private range: add it to `ALLOWED_CLIENTS` if you use it;
 - Cloudflare Access with sign-in by email (below) instead of, or as well as, an address list;
 - or accept that Canary is only reachable from home.
+
+**A silent proxy on the same host cannot be detected without `TRUSTED_PROXIES`.** Canary lets a direct request from loopback in, for the health check. A reverse proxy on the same host, such as nginx with a plain `proxy_pass`, also connects from loopback. If it sends none of `X-Forwarded-For`, `Via`, `X-Forwarded-Proto` or `X-Forwarded-Host`, Canary cannot tell its requests from local ones and lets every visitor through, whatever `ALLOWED_CLIENTS` says. If you run a local proxy, add its loopback address to `TRUSTED_PROXIES` (`127.0.0.1, ::1` for one on the host). Canary then refuses requests from it that lack a valid `X-Forwarded-For`, except `/api/health`, and checks forwarded visitors against `ALLOWED_CLIENTS`.
 
 **Docker can hide the real client address.** The container may see every request as coming from Docker's own gateway (for example `172.17.0.1`) instead of from the visitor. This happens with Docker Desktop on macOS and Windows, with rootless Docker, and when an IPv6 client reaches a port published only for IPv4. The gateway is a private address, so the default lets everyone in who can reach the port, and a list cannot tell visitors apart. To check what Canary sees, set `ALLOWED_CLIENTS` to an address that is never used, such as `192.0.2.1`, restart, and open Canary from another device. The 403 page shows the address. If it shows the gateway for every device, do not rely on the list. Control who can reach the port instead (next section), or on Linux run the container with `--network host`.
 
@@ -81,7 +83,7 @@ services:
 
 A tunnel lets you reach the container from anywhere without opening a port. `cloudflared` runs next to Canary, keeps an outbound connection to Cloudflare, and forwards requests to Canary.
 
-Through a tunnel, Canary sees every request coming from `cloudflared`, with the visitor's real address in forwarding headers. Canary refuses any request that carries `CF-Connecting-IP`, `X-Forwarded-For`, `Forwarded` or `X-Real-IP` unless it comes from an address in `TRUSTED_PROXIES`. Without that rule, every tunnel visitor would look like a LAN client. If you set up a tunnel and get a 403 page naming `TRUSTED_PROXIES`, this rule is why.
+Through a tunnel, Canary sees every request coming from `cloudflared`, with the visitor's real address in forwarding headers. Canary refuses any request that carries `CF-Connecting-IP`, `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Via`, `X-Forwarded-Proto` or `X-Forwarded-Host` unless it comes from an address in `TRUSTED_PROXIES`. Without that rule, every tunnel visitor would look like a LAN client. If you set up a tunnel and get a 403 page naming `TRUSTED_PROXIES`, this rule is why.
 
 1. In the Cloudflare dashboard, go to **Networking > Tunnels**, select **Create a tunnel**, name it, and copy its token. Treat the token as a password.
 2. On the tunnel's **Routes** tab, select **Add route > Published application**. Choose a subdomain and domain, and set **Service URL** to `http://canary:3000`.
@@ -108,9 +110,11 @@ Through a tunnel, Canary sees every request coming from `cloudflared`, with the 
 
 From a trusted proxy, the client is the **last** address in `X-Forwarded-For`, the one the proxy added. Cloudflare always sets that header, and for a request through Cloudflare the last entry is the visitor's address. Canary does not read `CF-Connecting-IP` on Node: behind a proxy that is not Cloudflare, a visitor could send that header themselves. A request from a trusted proxy that carries no valid `X-Forwarded-For` is refused, so a proxy that drops the header cannot let everyone in under its own address.
 
+**A trusted proxy must set or append `X-Forwarded-For` itself.** A proxy that passes a visitor's own `X-Forwarded-For` through unchanged lets the visitor choose the address Canary sees, and Canary cannot detect that. For example, nginx adds the address it sees when configured with `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`; a plain `proxy_pass` adds nothing, so Canary refuses those requests. Check your proxy's documentation for how it appends the header.
+
 Tunnel visitors are then checked against `ALLOWED_CLIENTS` by their real address. Leaving it unset refuses them all, because they are not on a private network. Set it to your home name, or to `*` together with Cloudflare Access (below).
 
-If `cloudflared` runs on the host rather than in Docker, point it at `http://localhost:3000`, publish Canary as `-p 127.0.0.1:3000:3000`, and set `TRUSTED_PROXIES=127.0.0.1, ::1`. Docker may still show the request as coming from its gateway: use the 403 page to see which address to trust.
+If `cloudflared` runs on the host rather than in Docker, point it at `http://localhost:3000`, publish Canary as `-p 127.0.0.1:3000:3000`, and set `TRUSTED_PROXIES=127.0.0.1, ::1`. Because loopback is then trusted, only `/api/health` is allowed from it without `X-Forwarded-For`; other requests through cloudflared carry the header and are checked by it. Docker may still show the request as coming from its gateway: use the 403 page to see which address to trust.
 
 ## Cloudflare Access: sign-in by email
 
@@ -123,14 +127,14 @@ Cloudflare Access puts a sign-in page in front of Canary. It works with any devi
 1. In the Cloudflare dashboard, go to **Zero Trust > Access controls > Applications** and select **Create new application > Self-hosted and private > Add public hostname**. Enter the tunnel's hostname.
 2. Add an **Allow** policy that **includes** **Emails** with your address. Access is deny-by-default, so nobody else is let in.
 3. Keep push open. Under **Destinations > Public path overrides > Manage public paths**, add `/api/push` and `/api/push/*` as two separate patterns, because a pattern has no implicit wildcard. Select **Apply**, then **Save** the application. Requests to those paths skip Access entirely, so add nothing else there.
-4. In the tunnel route's settings, turn on **Protect with Access** so that `cloudflared` checks the Access token before forwarding.
+4. Leave **Protect with Access** off for the tunnel route. With it on, `cloudflared` rejects every request that has no Access token, and requests to the public push paths carry none, so every push monitor would fail. Access still checks the hostname at Cloudflare's edge before forwarding to the tunnel, so the application and its policy protect the hostname without that setting. The trade-off is that `cloudflared` does not check the token itself: keep Canary's port reachable only through the tunnel, because anything that reaches the container directly bypasses Access.
 5. Set `ALLOWED_CLIENTS=*` if Access alone should decide, or keep an address list to require both. Do not publish Canary's port anywhere else. With `*`, anyone who reaches the port directly gets past the gate.
-6. In a private browser window, check that `/` asks you to sign in and `/api/push` does not.
+6. Check that both paths work from outside. In a private browser window, `/` should ask you to sign in. Then send a real push to a monitor's push URL, for example `curl "https://canary.example.com/api/push/<token>?status=up&msg=test"`, and confirm the push reaches Canary: the monitor's last result shows it. If you get an Access sign-in page or a 403 from Cloudflare instead, Access or the tunnel route is blocking pushes. A push that reaches Canary gets Canary's own response (200 for a valid token, or 404 for an unknown path or token).
 
 Create the Access application before you add the tunnel route. Until it exists, the route is open to anyone on the internet, and only `ALLOWED_CLIENTS` stands in the way.
 
 ### For the Worker
 
-Add a self-hosted application for the Worker's hostname in the same way, with the same policy and the same two public path overrides for push. Then set `ALLOWED_CLIENTS=*`, or keep a list to require both.
+Add a self-hosted application for the Worker's hostname in the same way, with the same policy and the same two public path overrides for push. Then set `ALLOWED_CLIENTS=*`, or keep a list to require both. Check a push the same way as for the tunnel: it should reach Canary, not an Access sign-in page.
 
 The Worker also answers on its `workers.dev` hostname and on Preview URLs. A hostname application protects only the hostname you give it. Either turn those off for the Worker, or protect them too: **Workers & Pages > your Worker > Access > Protect this Worker behind Access** covers every hostname the Worker has, previews included. The most specific Access application wins, so the hostname application with the push overrides still applies to your hostname.
