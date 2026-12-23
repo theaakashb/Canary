@@ -28,7 +28,7 @@ test("health route responds with ok", async () => {
 test("cloudflare entrypoint serves the health route", async () => {
   const response = await worker.fetch(
     new Request("https://example.com/api/health"),
-    {} as Env,
+    { ALLOWED_CLIENTS: "*" } as Env,
     {} as ExecutionContext,
   );
   assert.equal(response.status, 200);

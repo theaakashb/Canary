@@ -40,7 +40,12 @@ jobs:
           done
           curl -fsS http://127.0.0.1:3100/api/health | grep -q '"status":"ok"'
           curl -fsS http://127.0.0.1:3100/ | grep -q "<title>Canary</title>"
+          # A proxied request is refused while no trusted proxy is configured.
+          status=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 192.168.1.20' http://127.0.0.1:3100/api/health)
+          test "$status" = "403"
       - name: smoke test cf dev
+        env:
+          ALLOWED_CLIENTS: 127.0.0.1
         run: |
           npx cf dev -- --port 5174 --strictPort --host 127.0.0.1 > cf-dev.log 2>&1 &
           dev_pid=$!
@@ -66,6 +71,41 @@ jobs:
           done
           curl -fsS http://127.0.0.1:5174/api/health | grep -q '"status":"ok"'
           curl -fsS http://127.0.0.1:5174/ | grep -q "<title>Canary</title>"
+          curl -fsS http://127.0.0.1:5174/src/client/main.ts >/dev/null
+      - name: cf dev refuses a client outside ALLOWED_CLIENTS
+        env:
+          ALLOWED_CLIENTS: 192.0.2.1
+        run: |
+          npx cf dev -- --port 5175 --strictPort --host 127.0.0.1 > cf-dev-refused.log 2>&1 &
+          dev_pid=$!
+          kill_tree() {
+            local pid=$1
+            for child in $(pgrep -P "$pid" 2>/dev/null); do
+              kill_tree "$child"
+            done
+            kill "$pid" 2>/dev/null || true
+          }
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              cat cf-dev-refused.log || true
+            fi
+            kill_tree "$dev_pid"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5175/api/health || true)
+            [ "$code" != "000" ] && break
+            sleep 0.5
+          done
+          for path in / /src/client/main.ts /api/health; do
+            status=$(curl -s -o refused.html -w '%{http_code}' "http://127.0.0.1:5175$path")
+            echo "$path -> $status"
+            test "$status" = "403"
+            grep -q "127.0.0.1" refused.html
+            grep -q "ALLOWED_CLIENTS" refused.html
+          done
 
   docker:
     runs-on: ubuntu-latest
@@ -110,3 +150,47 @@ jobs:
           tar -xzf gitleaks.tar.gz gitleaks
       - name: Scan full history
         run: ./gitleaks git --no-banner --redact --log-opts="--all" .
+
+  docker-access:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build -t canary:access .
+      - name: Health check passes while outside clients are refused
+        run: |
+          docker run -d --name canary-access -e ALLOWED_CLIENTS=192.0.2.1 -p 127.0.0.1:3000:3000 canary:access
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs canary-access || true
+              docker inspect canary-access || true
+            fi
+            docker rm -f canary-access || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/health || true)
+            [ "$code" != "000" ] && break
+            sleep 1
+          done
+          # From the host the request arrives through Docker, not from the container's loopback.
+          for path in / /api/health; do
+            status=$(curl -s -o refused.html -w '%{http_code}' "http://127.0.0.1:3000$path")
+            echo "$path -> $status"
+            test "$status" = "403"
+            grep -q "ALLOWED_CLIENTS" refused.html
+          done
+          health=""
+          for _ in $(seq 1 90); do
+            health=$(docker inspect --format '{{.State.Health.Status}}' canary-access)
+            [ "$health" = "healthy" ] && break
+            sleep 1
+          done
+          echo "Docker health status: $health"
+          test "$health" = "healthy"
+          docker exec canary-access node -e "fetch('http://127.0.0.1:3000/api/health', { headers: { 'X-Forwarded-For': '192.0.2.1' } }).then((r) => process.exit(r.status === 403 ? 0 : 1))"

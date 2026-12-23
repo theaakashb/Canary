@@ -1,0 +1,82 @@
+// The network gate on Cloudflare. The client is `CF-Connecting-IP`, which
+// Cloudflare's edge sets. Unset `ALLOWED_CLIENTS` lets nobody in.
+
+import { isPushPath, refusalResponse, type Refusal } from "./gate.ts";
+import { formatAddress, parseAddress } from "./ip.ts";
+import { HostnameCache, listMatches, parseClientList, type ClientList, type Lookup } from "./rules.ts";
+
+const DOH_URL = "https://cloudflare-dns.com/dns-query";
+
+/** A/AAAA lookup over Cloudflare's DNS-over-HTTPS JSON API. */
+export const dohLookup: Lookup = async (hostname) => {
+  const ask = async (type: "A" | "AAAA"): Promise<string[]> => {
+    try {
+      const url = `${DOH_URL}?name=${encodeURIComponent(hostname)}&type=${type}`;
+      const response = await fetch(url, {
+        headers: { accept: "application/dns-json" },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!response.ok) return [];
+      const body: unknown = await response.json();
+      if (typeof body !== "object" || body === null) return [];
+      const { Status, Answer } = body as { Status?: unknown; Answer?: unknown };
+      if (Status !== 0 || !Array.isArray(Answer)) return [];
+      const wanted = type === "A" ? 1 : 28;
+      return Answer.flatMap((record: unknown) => {
+        if (typeof record !== "object" || record === null) return [];
+        const { type: rrType, data } = record as { type?: unknown; data?: unknown };
+        return rrType === wanted && typeof data === "string" ? [data] : [];
+      });
+    } catch {
+      return [];
+    }
+  };
+  const [a, aaaa] = await Promise.all([ask("A"), ask("AAAA")]);
+  return [...a, ...aaaa];
+};
+
+export interface CloudflareGateOptions {
+  hostnames?: HostnameCache;
+}
+
+let defaultHostnames: HostnameCache | undefined;
+let parsed: { raw: string | undefined; list: ClientList | undefined } | undefined;
+
+function clientList(raw: string | undefined): ClientList | undefined {
+  if (!parsed || parsed.raw !== raw) {
+    const list = parseClientList(raw);
+    if (list && list.invalid.length > 0) {
+      console.warn(`ALLOWED_CLIENTS: ignoring invalid entries: ${list.invalid.join(", ")}`);
+    }
+    parsed = { raw, list };
+  }
+  return parsed.list;
+}
+
+/** Returns a 403 response for a refused request, or `null` to let it through. */
+export async function cloudflareGate(
+  request: Request,
+  allowedClients: string | undefined,
+  options: CloudflareGateOptions = {},
+): Promise<Response | null> {
+  const refusal = await checkCloudflareRequest(request, allowedClients, options);
+  return refusal ? refusalResponse(refusal) : null;
+}
+
+export async function checkCloudflareRequest(
+  request: Request,
+  allowedClients: string | undefined,
+  options: CloudflareGateOptions = {},
+): Promise<Refusal | null> {
+  if (isPushPath(new URL(request.url).pathname)) return null;
+  const list = clientList(allowedClients);
+  if (list?.everyone) return null;
+  const header = request.headers.get("CF-Connecting-IP");
+  const address = header === null ? null : parseAddress(header);
+  if (!address) return { kind: "unknown-address" };
+  const shown = formatAddress(address);
+  if (!list) return { kind: "not-allowed", address: shown };
+  const hostnames = options.hostnames ?? (defaultHostnames ??= new HostnameCache(dohLookup));
+  const allowed = await listMatches(list, address, hostnames, { hostnameV6Prefix: 64 });
+  return allowed ? null : { kind: "not-allowed", address: shown };
+}

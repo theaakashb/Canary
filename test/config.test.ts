@@ -8,6 +8,8 @@ test("cloudflare config declares the scaffold targets", () => {
     { type: "scheduled", schedule: "* * * * *" },
   ]);
   assert.equal(workerConfig.assets?.notFoundHandling, "single-page-application");
-  assert.deepEqual(workerConfig.assets?.runWorkerFirst, ["/api/*"]);
+  assert.equal(workerConfig.assets?.runWorkerFirst, true);
   assert.deepEqual(workerConfig.env.DB, { type: "d1", name: "canary" });
+  assert.deepEqual(workerConfig.env.ASSETS, { type: "assets" });
+  assert.deepEqual(workerConfig.env.ALLOWED_CLIENTS, { type: "secret" });
 });

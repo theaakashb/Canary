@@ -9,10 +9,13 @@ export default defineConfig({
     triggers: [triggers.scheduled({ schedule: "* * * * *" })],
     assets: {
       notFoundHandling: "single-page-application",
-      runWorkerFirst: ["/api/*"],
+      // Every request, assets included, passes the network gate first.
+      runWorkerFirst: true,
     },
     env: {
+      ASSETS: bindings.assets(),
       DB: bindings.d1({ name: "canary" }),
+      ALLOWED_CLIENTS: bindings.secret(),
     },
   },
 });

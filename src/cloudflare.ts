@@ -1,7 +1,16 @@
+import { cloudflareGate } from "./access/cloudflare.ts";
 import { app } from "./app.ts";
 
 export default {
-  fetch: app.fetch,
+  async fetch(request, env, ctx): Promise<Response> {
+    const refused = await cloudflareGate(request, env.ALLOWED_CLIENTS);
+    if (refused) return refused;
+    const { pathname } = new URL(request.url);
+    if (pathname === "/api" || pathname.startsWith("/api/")) {
+      return app.fetch(request, env, ctx);
+    }
+    return env.ASSETS.fetch(request);
+  },
   scheduled(): void {
     // Scheduler entry point; monitor checks are added in a later change.
   },
