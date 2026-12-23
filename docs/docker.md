@@ -227,16 +227,19 @@ stopped, move the live database out of the way by hand and run the restore
 again:
 
 ```sh
-docker compose stop canary
-sudo mkdir canary-data/moved-by-hand \
-  && sudo mv canary-data/canary.db canary-data/canary.db-wal canary-data/moved-by-hand/
+docker compose stop canary \
+  && sudo mkdir canary-data/moved-by-hand \
+  && sudo mv canary-data/canary.db canary-data/canary.db-wal canary-data/canary.db-shm canary-data/moved-by-hand/
 docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db \
   && docker compose up -d
 ```
 
-`mv` names a `-wal` file that is not there, and says so; that is fine. If the
-restore fails, for example because of a wrong name, run only the last command
-again: your database is already safe in `moved-by-hand`. Read
+`mv` may name a `-wal` or `-shm` file that is not there, and say so; that is
+fine. If `mkdir` says `File exists`, a folder of that name is left from an
+earlier time: use another name, such as `moved-by-hand-2`, in all three places.
+If the restore fails, for example because of a wrong name, check that
+`canary.db` is in `canary-data/moved-by-hand/`; if it is, your database is safe
+there and you only need to run the last command again. Read
 errors usually mean the card or disk is failing: copy `canary-data/backups/`
 elsewhere at once, and move Canary to a new one soon.
 
@@ -292,8 +295,16 @@ test -e canary-data-before-update && test ! -e canary-data-after-update \
   && sudo mv canary-data canary-data-after-update \
   && sudo mv canary-data-before-update canary-data \
   && docker tag canary:before-update canary \
-  && docker compose up -d --force-recreate
+  && docker compose up -d --force-recreate \
+  || echo "Stopped before the end. Nothing was deleted; see the Docker guide."
 ```
+
+If it stops after the first `mv`, pasting it again does nothing more, because
+`canary-data-after-update` now exists, and Canary stays stopped. Both data
+folders are intact: the data from after the update is in
+`canary-data-after-update`, and the copy from before it is in
+`canary-data-before-update`, or already in `canary-data` if the second `mv`
+ran. Run the remaining steps one at a time, from the one that failed.
 
 On a machine that loads the image from elsewhere, tag the current image the
 same way, load the new image, and run `docker compose up -d` without `build`.
