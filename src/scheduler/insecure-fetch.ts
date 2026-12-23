@@ -1,0 +1,60 @@
+// Node only: never import this from code bundled for Cloudflare.
+
+import { request } from "node:https";
+import type { FetchLike } from "./http-check.ts";
+
+/**
+ * One HTTPS request that does not verify the server's certificate, for a
+ * monitor that sets `ignore_tls`. Any certificate is accepted: self-signed,
+ * expired, or for another name.
+ *
+ * It is never pooled: `agent: false` gives every request its own agent, so
+ * its own connection and TLS session cache, closed once the headers arrive.
+ * A connection or session opened without verification is therefore never
+ * reused, neither by this monitor's next check nor by the global `fetch` pool
+ * that verified checks use. Nothing here changes process-wide TLS settings.
+ *
+ * It answers like `fetch` with `redirect: "manual"`: the response's status and
+ * headers, with no body (the check never reads it). `init.signal` aborts it.
+ */
+export const insecureFetch: FetchLike = (input, init) =>
+  new Promise<Response>((resolve, reject) => {
+    const url = new URL(input);
+    if (url.protocol !== "https:") {
+      reject(new TypeError("insecureFetch only sends https requests"));
+      return;
+    }
+    const signal = init.signal ?? undefined;
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+      return;
+    }
+    const headers: Record<string, string> = {};
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key] = value;
+    });
+    const req = request(
+      url.href,
+      { method: init.method ?? "GET", headers, agent: false, rejectUnauthorized: false, signal },
+      (res) => {
+        const responseHeaders = new Headers();
+        for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) {
+          try {
+            responseHeaders.append(res.rawHeaders[i] as string, res.rawHeaders[i + 1] as string);
+          } catch {
+            // A header value fetch would refuse; the check reads only Location.
+          }
+        }
+        const status = res.statusCode ?? 0;
+        // Close the connection without reading the body.
+        res.destroy();
+        try {
+          resolve(new Response(null, { status, headers: responseHeaders }));
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });

@@ -57,11 +57,17 @@ function errorText(error: unknown): string {
  * body is never read. An unexpected status, a timeout or a network error is
  * `down`; a success slower than the monitor's threshold is `degraded`.
  * Aborting `signal` (the tick stopping) drops the check without a result.
+ *
+ * A monitor with `ignore_tls` sends each `https:` hop to its own host (the
+ * hostname in its URL) through `insecureFetch`, which skips certificate
+ * verification; every other hop, including a redirect to another host, goes
+ * through `fetch` and is verified. Without `insecureFetch` (Cloudflare) such a
+ * monitor is `down` without a request.
  */
 export async function runHttpCheck(
   row: MonitorRecord,
   limits: TickLimits,
-  options: { fetch: FetchLike; signal?: AbortSignal; now?: () => number },
+  options: { fetch: FetchLike; insecureFetch?: FetchLike; signal?: AbortSignal; now?: () => number },
 ): Promise<CheckOutcome> {
   const now = options.now ?? Date.now;
   let subrequests = 0;
@@ -75,6 +81,10 @@ export async function runHttpCheck(
   if (!target.ok) return fail(`target refused: ${target.reason}`);
   let method = row.method.toUpperCase();
   if (!CHECKED_METHODS.has(method)) return fail(`method ${row.method} is not supported; use GET or HEAD`);
+  const ignoreTls = Boolean(row.ignore_tls);
+  if (ignoreTls && options.insecureFetch === undefined) {
+    return fail("ignore_tls is set, but this target cannot skip certificate verification");
+  }
   if (options.signal?.aborted) return { result: null, subrequests };
 
   const timeoutMs = effectiveTimeoutMs(row, limits);
@@ -89,10 +99,13 @@ export async function runHttpCheck(
 
   const started = now();
   let url = target.url;
+  const ownHost = target.url.hostname;
   try {
     for (let hops = 0; ; hops++) {
       subrequests += 1;
-      const response = await options.fetch(url.href, {
+      const unverified = ignoreTls && url.protocol === "https:" && url.hostname === ownHost;
+      const send = unverified && options.insecureFetch !== undefined ? options.insecureFetch : options.fetch;
+      const response = await send(url.href, {
         method,
         redirect: "manual",
         // Never answered from Cloudflare's cache: a cached 200 would hide a dead target.

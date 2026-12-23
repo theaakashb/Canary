@@ -34,6 +34,7 @@ const CREATE_FIELDS = new Set([
   "timeout_ms",
   "latency_threshold_ms",
   "follow_redirects",
+  "ignore_tls",
   "push_limit_per_hour",
   "notify_type",
   "notify_webhook_url",
@@ -1327,7 +1328,7 @@ test("local names, loopback and a second webhook notification", async () => {
   assert.ok(two.gaps.some((gap) => gap.includes("Additional notification") && gap.includes("Hook Two")));
 });
 
-test("oauth_audience is listed and ignore_tls is carried as a flag only", async () => {
+test("oauth_audience is listed, and ignore_tls is imported on Docker/Node and only marked on Cloudflare", async () => {
   const bytes = buildDatabase(true, (db) => {
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Audience", type: "http", url: "https://aud.example.test/", auth_method: "oauth2-cc", oauth_audience: "api://example" }));
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Self Signed", type: "http", url: "https://self.example.test/", ignore_tls: 1 }));
@@ -1336,12 +1337,23 @@ test("oauth_audience is listed and ignore_tls is carried as a flag only", async 
   assert.ok(monitorByName(preview, "Audience").gaps.some((gap) => gap.includes("oauth_audience")));
   const selfSigned = monitorByName(preview, "Self Signed");
   assert.equal(selfSigned.ignoreTls, true);
-  assert.ok(selfSigned.warnings.some((warning) => warning.includes("ignore_tls")));
+  assert.ok(selfSigned.warnings.some((warning) => warning.includes("ignore_tls") && warning.includes("cannot skip certificate verification on Cloudflare")));
   const request = buildCreateRequests(preview).requests.find((entry) => entry.body.name === "Self Signed");
   assert.equal(request?.ignoreTls, true);
-  assert.ok(!Object.keys(request?.body ?? {}).some((key) => /tls/i.test(key)), "no field the API lacks is sent");
+  assert.ok(!Object.keys(request?.body ?? {}).some((key) => /tls/i.test(key)), "Cloudflare refuses ignore_tls, so it is not sent");
   assertAllowedCreateFields(request!.body);
   assert.equal(buildCreateRequests(preview).requests.find((entry) => entry.body.name === "Audience")?.ignoreTls, false);
+
+  const node = await parseKumaDatabase(bytes, options({ target: "node" }));
+  const nodeSelfSigned = monitorByName(node, "Self Signed");
+  assert.equal(nodeSelfSigned.draft?.ignore_tls, true);
+  assert.ok(nodeSelfSigned.warnings.some((warning) => warning.includes("imported with ignore_tls")));
+  const nodeRequest = buildCreateRequests(node).requests.find((entry) => entry.body.name === "Self Signed");
+  assert.equal(nodeRequest?.body.ignore_tls, true);
+  assert.equal(nodeRequest?.ignoreTls, true);
+  assertAllowedCreateFields(nodeRequest!.body);
+  const audience = buildCreateRequests(node).requests.find((entry) => entry.body.name === "Audience");
+  assert.equal(audience?.body.ignore_tls, undefined, "off unless Uptime Kuma had it on");
 });
 
 test("a joined Health half's retries extend the suggested ttl (third review, case A)", async () => {

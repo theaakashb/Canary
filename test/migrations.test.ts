@@ -8,6 +8,7 @@ import {
   INITIAL_SCHEMA_SQL,
   SCHEDULER_SCHEMA_SQL,
   MIGRATIONS,
+  IGNORE_TLS_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
   applyMigrations,
@@ -27,23 +28,25 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(timedPause.trim(), TIMED_PAUSE_SCHEMA_SQL.trim());
   const scheduler = await readFile(join(dir, "0004_scheduler.sql"), "utf8");
   assert.equal(scheduler.trim(), SCHEDULER_SCHEMA_SQL.trim());
+  const ignoreTls = await readFile(join(dir, "0006_ignore_tls.sql"), "utf8");
+  assert.equal(ignoreTls.trim(), IGNORE_TLS_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
-    ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+    ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0006_ignore_tls"],
   );
 });
 
 test("migrations are recorded and not applied twice on sqlite", async () => {
   const adapter = createSqliteAdapter(":memory:");
   try {
-    assert.deepEqual(await applyMigrations(adapter), ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"]);
+    assert.deepEqual(await applyMigrations(adapter), ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0006_ignore_tls"]);
     assert.deepEqual(await applyMigrations(adapter), []);
     const applied = await adapter
       .prepare("SELECT id FROM schema_migrations ORDER BY id")
       .all<{ id: string }>();
     assert.deepEqual(
       applied.results.map((row) => row.id),
-      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0006_ignore_tls"],
     );
     await adapter
       .prepare("INSERT INTO settings (key, value) VALUES ('visibility', 'status')")
@@ -62,7 +65,7 @@ test("migrations are recorded on D1", async () => {
       .all<{ id: string }>();
     assert.deepEqual(
       applied.results.map((row) => row.id),
-      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0006_ignore_tls"],
     );
   } finally {
     await d1.close();
@@ -90,7 +93,7 @@ test("a database created by the first migration is upgraded in place", async () 
       .all();
     assert.equal(tablesBefore.results.length, 0);
 
-    assert.deepEqual(await applyMigrations(adapter), ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"]);
+    assert.deepEqual(await applyMigrations(adapter), ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0006_ignore_tls"]);
 
     const monitor = await adapter
       .prepare("SELECT name FROM monitors WHERE id = 'legacy-monitor'")
@@ -104,7 +107,7 @@ test("a database created by the first migration is upgraded in place", async () 
       .all<{ id: string }>();
     assert.deepEqual(
       applied.results.map((row) => row.id),
-      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0006_ignore_tls"],
     );
   } finally {
     adapter.close();
@@ -174,7 +177,7 @@ test("the Node server applies migrations at startup and serves the admin API", a
       .all<{ id: string }>();
     assert.deepEqual(
       applied.results.map((row) => row.id),
-      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0006_ignore_tls"],
     );
   } finally {
     adapter.close();
@@ -189,7 +192,7 @@ test("a Node database from the version before tracking, with 0001 and 0004, is u
     await applyMigrations(adapter, INITIAL_SCHEMA_SQL);
     await applyMigrations(adapter, SCHEDULER_SCHEMA_SQL);
     await adapter.prepare("UPDATE scheduler_state SET last_run_at = 12345 WHERE id = 1").run();
-    assert.deepEqual(await applyMigrations(adapter), ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"]);
+    assert.deepEqual(await applyMigrations(adapter), ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0006_ignore_tls"]);
     const row = await adapter.prepare("SELECT last_run_at FROM scheduler_state WHERE id = 1").first<{ last_run_at: number }>();
     assert.equal(row?.last_run_at, 12345, "re-running 0004 keeps the scheduler's row");
     assert.deepEqual(await applyMigrations(adapter), [], "a second run does nothing");
@@ -197,5 +200,28 @@ test("a Node database from the version before tracking, with 0001 and 0004, is u
     await adapter.prepare("SELECT key FROM settings").all();
   } finally {
     adapter.close();
+  }
+});
+
+test("0006 applies whether or not a 0005 migration was applied before it", async () => {
+  const other = { id: "0005_other", sql: "CREATE TABLE IF NOT EXISTS other_feature (id INTEGER PRIMARY KEY);" };
+  const withFive = [...MIGRATIONS.filter((m) => m.id < "0005"), other, ...MIGRATIONS.filter((m) => m.id > "0005")];
+  const later = createSqliteAdapter(":memory:");
+  const together = createSqliteAdapter(":memory:");
+  try {
+    // 0006 first, then 0005 lands in a later version.
+    await applyMigrations(later);
+    assert.deepEqual(await applyMigrations(later, withFive), ["0005_other"]);
+    // Both in order on a new database.
+    assert.deepEqual((await applyMigrations(together, withFive)).slice(-2), ["0005_other", "0006_ignore_tls"]);
+    for (const adapter of [later, together]) {
+      const column = await adapter
+        .prepare("SELECT dflt_value, \"notnull\" AS not_null FROM pragma_table_info('monitors') WHERE name = 'ignore_tls'")
+        .first<{ dflt_value: string; not_null: number }>();
+      assert.deepEqual({ ...column }, { dflt_value: "0", not_null: 1 });
+    }
+  } finally {
+    later.close();
+    together.close();
   }
 });

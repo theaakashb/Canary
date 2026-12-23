@@ -29,6 +29,40 @@ Each check sends one request to the monitor's URL and records a result:
   follows at most 3 redirects; a fourth is a failure.
 - The timeout covers the whole check, redirects included, and starts when the
   check itself starts, not when it was queued.
+- Certificates are verified. A self-signed, expired or wrongly named
+  certificate is a failure, unless the monitor sets `ignore_tls` (Docker /
+  Node only, see below).
+
+## Self-signed certificates (Docker / Node only)
+
+A pull monitor with `ignore_tls: true` accepts a certificate Canary cannot
+verify, such as a self-signed one on a router or NAS. It is off by default and
+applies to that one monitor only.
+
+**The risk.** With verification off, Canary cannot tell the real host from
+anyone who can intercept the connection on the way to it. `up` then only means
+"something answered at that address", and an expired certificate or one for
+the wrong name goes unnoticed too. Turn it on only for hosts you control on a
+network you trust, and prefer a valid certificate where you can.
+
+What it does and does not change:
+
+- Only that monitor's own requests skip verification, and only to the host
+  named in its URL (any port). A redirect to a different host is verified as
+  usual, so a self-signed host cannot vouch for another one.
+- Each unverified request opens its own connection, closed once the headers
+  arrive. It is never reused, by that monitor or any other; monitors without
+  the setting never share a connection with it.
+- Alerts, other monitors and everything else always verify. Nothing
+  process-wide is switched off.
+- Address checks, redirects, methods and the timeout work as for every check.
+- The admin API shows `ignore_tls` on the monitor. The public status endpoint
+  does not reveal it.
+
+On **Cloudflare** it is not available: a Worker always verifies the
+certificates of the hosts it calls, with no per-request way to skip that, so
+the API refuses `ignore_tls: true`. Run the Docker / Node target to check such
+hosts.
 
 ## Which URLs are checked
 

@@ -34,6 +34,12 @@ export interface TickOptions {
   /** The tick's start time: the evaluation time of everything in the tick. */
   now?: number;
   fetch?: FetchLike;
+  /**
+   * Sends the requests of monitors with `ignore_tls`, without certificate
+   * verification. Only the Node target has one; without it those monitors
+   * are `down`.
+   */
+  insecureFetch?: FetchLike;
   /** Aborting it stops the tick: no new checks start, running ones are dropped, the rest is written. */
   signal?: AbortSignal;
   /** Wall clock for the deadline and latencies. Defaults to `Date.now`. */
@@ -265,7 +271,12 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
         return;
       }
       report.checks += 1;
-      const outcome = await runHttpCheck(row, limits, { fetch: doFetch, signal: options.signal, now: clock });
+      const outcome = await runHttpCheck(row, limits, {
+        fetch: doFetch,
+        insecureFetch: options.insecureFetch,
+        signal: options.signal,
+        now: clock,
+      });
       report.subrequests += outcome.subrequests;
       if (outcome.result) results.set(row.id, { result: outcome.result, key: pullCheckKey(row) });
       else report.deferred += 1;

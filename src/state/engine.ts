@@ -111,6 +111,8 @@ export interface MonitorRecord {
   timeout_ms: number;
   latency_threshold_ms: number | null;
   follow_redirects: number;
+  /** 1 when the check skips TLS certificate verification for its own host (Docker/Node only). */
+  ignore_tls: number;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url: string | null;
@@ -374,6 +376,7 @@ export function pullCheckKey(row: MonitorRecord): string {
     row.timeout_ms,
     row.latency_threshold_ms,
     row.follow_redirects,
+    row.ignore_tls,
   ]);
 }
 
