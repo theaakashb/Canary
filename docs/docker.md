@@ -9,8 +9,9 @@ network, put a reverse proxy in front; see [HTTPS](#https) below.
 
 **Not tested with Docker yet.** The Docker and Compose commands on this page
 come from the `Dockerfile` and from the checks that build and start the image;
-nobody has run the whole page on a real Docker host. The backup script is
-tested with stand-ins for `docker` and `sudo`.
+nobody has run the whole page on a real Docker host. The backup tool is
+tested on real databases, and the checks run its backup and restore in the
+image.
 
 ## 1. Get the image
 
@@ -58,10 +59,8 @@ says the platform is not supported, set up emulation as described in Docker's
 [multi-platform build](https://docs.docker.com/build/building/multi-platform/)
 documentation.
 
-Make a new folder on the machine that will run Canary and copy three files
-into it: `canary-image.tar.gz`, `compose.example.yml`, and
-`scripts/docker-data.sh` into a `scripts` folder inside it. Then, in that
-folder:
+Make a new folder on the machine that will run Canary and copy
+`canary-image.tar.gz` and `compose.example.yml` into it. Then, in that folder:
 
 ```sh
 gunzip -c canary-image.tar.gz | docker load
@@ -175,72 +174,81 @@ API from another device. Use the API from the host itself, or set up
 ## Data folder and backup
 
 Canary keeps everything in `/data` inside the container, which is
-`./canary-data` on the host. The database is `canary.db`, with
-`canary.db-wal` and `canary.db-shm` next to it while Canary runs. Never copy
-the database while Canary is running.
+`./canary-data` on the host: the database `canary.db` (with `canary.db-wal` and
+`canary.db-shm` while it runs) and the `backups` folder. Do not copy the
+database files by hand; use the backup tool in the image.
 
-`scripts/docker-data.sh` backs up and restores this folder. Run it in the
-folder that holds `compose.yaml`. It stops Canary while it copies, checks that
-the copy is complete, and always starts Canary again or says how to.
-
-To back up:
+To back up, while Canary runs:
 
 ```sh
-sh scripts/docker-data.sh backup
+docker compose exec canary node dist-node/backup.js backup
 ```
 
-It prints `Backup saved in canary-data-backup-` followed by the date and time.
-If the copy fails, for example because the disk is full, it prints
-`BACKUP FAILED` and keeps no backup.
+SQLite writes one consistent copy to `canary-data/backups/`, the tool checks
+it, and only then gives it its name, such as `canary-20260101-120000.db` (the
+time is UTC). If anything fails, for example a full disk, it says so and keeps
+no backup. Canary keeps running.
 
-To restore, run it with no name first to list your backups, then with the one
-you want:
+**Backups are on the same disk as Canary** until you copy them elsewhere, for
+example to a USB disk mounted at `/media/usb`:
 
 ```sh
-sh scripts/docker-data.sh restore
-sh scripts/docker-data.sh restore canary-data-backup-20260101-120000
+sudo cp -a canary-data/backups/. /media/usb/canary-backups/
 ```
 
-Replace `canary-data-backup-20260101-120000` with a name from the list. The
-restore first checks that the backup holds a complete Canary database and
-copies it; only then does it stop Canary, move the current data aside to
-`canary-data-before-restore-...`, and put the copy in place. If anything goes
-wrong, nothing is deleted and it says what to do; you can run it again. Delete
-the `canary-data-before-restore-...` folder only once your monitors are there
-again.
+To restore, list your backups, then stop Canary, restore the one you want and
+start Canary again:
+
+```sh
+docker compose exec canary node dist-node/backup.js restore
+docker compose stop canary
+docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db
+docker compose up -d
+```
+
+Replace `canary-20260101-120000.db` with a name from the list. The tool first
+checks the backup and copies it next to the live database; only then does it
+move the live database aside into `canary-data/before-restore-<time>/` and put
+the copy in place. It refuses while Canary is running, and changes nothing if
+the backup is damaged, empty or not a Canary database. Nothing is deleted. If
+a restore is interrupted, run the same command again. Delete a
+`before-restore-...` folder only once your monitors are there again.
 
 ## Update
 
 Back up first, and keep the current image under a second name so you can go
-back. Then rebuild the image from the new code and replace the container:
+back. The `&&` stops everything if the backup fails:
 
 ```sh
-sh scripts/docker-data.sh backup
-docker tag canary canary:before-update
-git pull
-docker compose build
-docker compose up -d
+docker compose exec canary node dist-node/backup.js backup \
+  && docker tag canary canary:before-update \
+  && git pull \
+  && docker compose build \
+  && docker compose up -d
 ```
 
-Database migrations run by themselves when the new container starts, and an
-older image may not work with a migrated database. To go back, put the old
-image back under its name, then restore the backup you made before the update:
+Run it once per update: a second run would give the new image the name
+`canary:before-update`. Database migrations run by themselves when the new
+container starts, and an older image may not work with a migrated database. To
+go back, restore the backup made before the update, then start the old image:
 
 ```sh
+docker compose stop canary
+docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db
 docker tag canary:before-update canary
-sh scripts/docker-data.sh restore canary-data-backup-20260101-120000
+docker compose up -d --force-recreate
 ```
 
-The restore starts a new container from the old image on the old data. On a
-machine that loads the image from elsewhere, tag the current image the same
-way, load the new image, and run `docker compose up -d` without `build`.
+On a machine that loads the image from elsewhere, tag the current image the
+same way, load the new image, and run `docker compose up -d` without `build`.
 
 ## HTTPS
 
 Canary does not manage its own certificate. On Docker, put a reverse proxy on
 the host in front of the container: it terminates HTTPS and forwards requests to
-`http://127.0.0.1:3000`. The proxy must set or append `X-Forwarded-For` (see
-[Access](access.md#cloudflare-tunnel-to-the-docker-container) for nginx).
+`http://127.0.0.1:3000`. The proxy must overwrite or append `X-Forwarded-For`,
+never pass the visitor's own value on unchanged; in nginx that is
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
 
 **Until `TRUSTED_PROXIES` is set, a proxy that sends no `X-Forwarded-For`
 lets everyone in**: Canary cannot tell its requests from the host's own, which
@@ -266,8 +274,9 @@ proxy only after that:
    curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/health
    ```
 
-   A proxy that forgets the header is now refused instead of let in. The
-   container's own health check keeps working.
+   A proxy that sends no header is now refused instead of let in, unless a
+   visitor sends a forged one, so fix such a proxy before leaving it online.
+   The container's own health check keeps working.
 5. Start the proxy, pointing at `http://127.0.0.1:3000`, and open Canary
    through it. A 403 page that names `X-Forwarded-For` means the proxy does
    not send it: fix the proxy.
