@@ -77,6 +77,17 @@ When the write quota runs out, D1 rejects queries until 00:00 UTC and Canary is 
 - Notification secrets are write-only: the API never returns them.
 - Public visibility: `off` (default on both targets), `status` (state and uptime), `details` (adds check names and messages). Enforced on the server. Target URLs, tokens and notification settings are never public.
 
+### Network gate
+
+A first layer in front of everything except push. It does not replace the admin token. User guide: [`docs/access.md`](access.md).
+
+- `ALLOWED_CLIENTS`, on both targets: comma-separated IPs, CIDR ranges and hostnames, or `*` for everyone. Invalid entries match nothing and are logged.
+- **Cloudflare:** the client is `CF-Connecting-IP`; a request without it is refused. Unset means nobody gets in **(default)**. The Worker runs before static assets (`runWorkerFirst: true`), so the page and assets are gated too. The value is a Worker secret, so it survives deploys.
+- **Node / Docker:** the client is the socket address. Unset means loopback and private ranges only **(default)**. A direct request from loopback is always allowed, for the container health check. A request carrying `CF-Connecting-IP`, `X-Forwarded-For`, `Forwarded` or `X-Real-IP` is refused unless its sender is in `TRUSTED_PROXIES` (IPs, ranges, hostnames; no `*`). From a trusted proxy the client is the rightmost `X-Forwarded-For` entry. A trusted proxy that sends no valid one is refused. `CF-Connecting-IP` is not read on Node, because a proxy other than Cloudflare would pass on a forged one.
+- **Hostnames** resolve to A and AAAA records with a 60 s cache. A failed or empty lookup matches nothing and is retried after 10 s. Resolved IPv4 addresses match exactly. Resolved IPv6 addresses match by /64, because one AAAA record names one device and the others at home share its /64. Typed IPv6 addresses match exactly. Cloudflare resolves over DNS-over-HTTPS; Node uses the system resolver.
+- **Push** (`/api/push` and below) is outside the gate and needs only its token **(default)**, because senders can be anywhere.
+- A refusal is a 403 HTML page, marked `no-store`. It names the refused address and the setting to change, and nothing else.
+
 ## Alerts
 
 - Telegram and a generic JSON webhook, sent on state changes. Configurable per monitor. Messages name both states: `down` to `degraded` is "partially recovered, still degraded", and only a change to `up` is "recovered".

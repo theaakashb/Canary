@@ -40,9 +40,9 @@ describe("addresses and ranges", () => {
 
   test("refuses malformed addresses", () => {
     for (const bad of [
-      "", "1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4", "a.b.c.d",
+      "", "192.0.2", "192.0.2.1.5", "256.0.2.1", "192.0.02.1", "a.b.c.d",
       ":::", "1::2::3", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7", "12345::", "::g",
-      "fe80::1%", "[::1]", "192.0.2.1:80", "1.2.3.4::",
+      "fe80::1%", "[::1]", "192.0.2.1:80", "192.0.2.1::",
     ]) {
       assert.equal(parseAddress(bad), null, bad);
     }
@@ -68,12 +68,12 @@ describe("addresses and ranges", () => {
   test("parses lists of IPs, ranges, hostnames and *", () => {
     assert.equal(parseClientList(undefined), undefined);
     assert.equal(parseClientList("  "), undefined);
-    const list = parseClientList(" 192.0.2.1, 2001:db8::/32 ,home.example.com., ,bad host, 300.1.1.1, *");
+    const list = parseClientList(" 192.0.2.1, 2001:db8::/32 ,home.example.com., ,bad host, 300.0.2.1, *");
     assert.ok(list);
     assert.equal(list.everyone, true);
     assert.equal(list.networks.length, 2);
     assert.deepEqual(list.hostnames, ["home.example.com"]);
-    assert.deepEqual(list.invalid, ["bad host", "300.1.1.1"]);
+    assert.deepEqual(list.invalid, ["bad host", "300.0.2.1"]);
     const proxies = parseClientList("*, 192.0.2.1", { allowEveryone: false });
     assert.equal(proxies?.everyone, false);
     assert.deepEqual(proxies?.invalid, ["*"]);
@@ -365,7 +365,7 @@ describe("Node gate", () => {
 
   test("push stays outside the gate", async () => {
     assert.ok(await nodeAllowed({}, "203.0.113.5", {}, "/api/push/token"));
-    assert.ok(await nodeAllowed({}, "203.0.113.5", { "X-Forwarded-For": "1.1.1.1" }, "/api/push"));
+    assert.ok(await nodeAllowed({}, "203.0.113.5", { "X-Forwarded-For": "198.51.100.1" }, "/api/push"));
     assert.ok(!(await nodeAllowed({}, "203.0.113.5", {}, "/api/pushx")));
   });
 
