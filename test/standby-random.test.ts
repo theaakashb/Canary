@@ -21,20 +21,23 @@ import { createD1Backend, insertMonitor, resetBackend, type TestBackend } from "
  * that each side runs at its own interval and phase. Main's self-heartbeat
  * goes to the backup's push route for the `home` monitor.
  *
- * Each seed builds a world of a 90-minute run and then 60 minutes of settling
- * time, during which every outage and block is over and every sender and
- * target that is not permanently dead works again:
+ * Each seed builds a world of a 90-minute run, then any outage, cut or block
+ * still running to its end, and then 60 minutes of settling time, during
+ * which every outage and block is over and every sender and target that is
+ * not permanently dead works again:
  * - senders of different speeds (1, 5, 15 and 30 minutes), some dying for
  *   good, some recovering;
  * - web checks every 1, 5 or 15 minutes, main checking at a different phase;
  * - home internet cuts of 1 minute to 5 hours: main keeps running, but its
- *   alert sends and heartbeat fail and senders at home do not reach the
- *   backup. (Main's own web checks still reach their targets: the cut is of
- *   the path to the alert service and to the backup.)
+ *   alert sends, its heartbeat and its own web checks fail, and senders at
+ *   home do not reach the backup. A cut can outlast the 90-minute run; the
+ *   settling time starts when the last cut, outage or block ends.
  * - power cuts at home: main does not tick and senders at home do not push;
  * - backup outages: the backup does not tick and receives no pushes;
- * - alert services blocked on one side at a time (both at once is the
- *   documented "both alert services down" case, outside these rules).
+ * - alert services blocked on one side at a time, and never on the backup
+ *   while main is cut off from its alert service (both down at once for
+ *   longer than a few retries is the documented "both alert services down"
+ *   case, outside these rules).
  *
  * Properties checked at the end:
  * 1. A failure that lasts to the end of the run plus the settling time has
@@ -52,7 +55,6 @@ const H = 1_700_006_400_000;
 const SHORT = 300;
 const RUN_MINUTES = 90;
 const SETTLE_MINUTES = 60;
-const TOTAL_MINUTES = RUN_MINUTES + SETTLE_MINUTES;
 
 const CF_ALERTS: AlertLimits = { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs: SHORT, allowPrivateTargets: true };
 const NODE_ALERTS: AlertLimits = { ...NODE_ALERT_LIMITS, timeoutMs: SHORT };
@@ -116,6 +118,10 @@ interface World {
   backupOutages: Window[];
   mainBlocks: Window[];
   backupBlocks: Window[];
+  /** The end of the run: at least RUN_MINUTES, and the end of every cut, outage and block. */
+  runEnd: number;
+  /** `runEnd` plus the settling time. */
+  totalMinutes: number;
 }
 
 function pick<T>(r: () => number, items: readonly T[]): T {
@@ -187,13 +193,28 @@ function buildWorld(seed: number): World {
   const internetCuts = windows(int(r, 0, 2), [1, 2, 5, 10, 20, 45, 90, 180, 300]);
   const powerCuts = windows(int(r, 0, 1), [1, 2, 5, 15, 30, 60]);
   const backupOutages = windows(int(r, 0, 1), [1, 2, 5, 15, 30, 60]);
-  // Alert service blocks, one side at a time.
+  // Alert service blocks, one side at a time, and not on the backup while
+  // main is cut off from its alert service.
   const mainBlocks = windows(int(r, 0, 2), [1, 3, 10, 16, 25, 40]);
+  const mainUnreachable = [...mainBlocks, ...internetCuts];
   const backupBlocks: Window[] = [];
   for (const candidate of windows(int(r, 0, 2), [1, 3, 10, 16, 25, 40])) {
-    if (!mainBlocks.some((w) => candidate.from < w.to && w.from < candidate.to)) backupBlocks.push(candidate);
+    if (!mainUnreachable.some((w) => candidate.from < w.to && w.from < candidate.to)) backupBlocks.push(candidate);
   }
-  return { seed, senders, sites, internetCuts, powerCuts, backupOutages, mainBlocks, backupBlocks };
+  const all = [...internetCuts, ...powerCuts, ...backupOutages, ...mainBlocks, ...backupBlocks];
+  const runEnd = Math.max(RUN_MINUTES, ...all.map((w) => w.to));
+  return {
+    seed,
+    senders,
+    sites,
+    internetCuts,
+    powerCuts,
+    backupOutages,
+    mainBlocks,
+    backupBlocks,
+    runEnd,
+    totalMinutes: runEnd + SETTLE_MINUTES,
+  };
 }
 
 const inWindow = (windows: readonly Window[], minute: number): boolean =>
@@ -229,13 +250,13 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
   const clock = { now: H };
   const delivered: Delivered[] = [];
   const sideFor = (minute: number, side: "main" | "backup"): boolean => {
-    if (minute >= RUN_MINUTES) return false; // settling: nothing is blocked or down
+    if (minute >= world.runEnd) return false; // settling: nothing is blocked or down
     if (side === "main") return inWindow(world.mainBlocks, minute) || inWindow(world.internetCuts, minute);
     return inWindow(world.backupBlocks, minute);
   };
-  const homeOut = (minute: number): boolean => minute < RUN_MINUTES && inWindow(world.powerCuts, minute);
-  const internetCut = (minute: number): boolean => minute < RUN_MINUTES && inWindow(world.internetCuts, minute);
-  const backupOut = (minute: number): boolean => minute < RUN_MINUTES && inWindow(world.backupOutages, minute);
+  const homeOut = (minute: number): boolean => minute < world.runEnd && inWindow(world.powerCuts, minute);
+  const internetCut = (minute: number): boolean => minute < world.runEnd && inWindow(world.internetCuts, minute);
+  const backupOut = (minute: number): boolean => minute < world.runEnd && inWindow(world.backupOutages, minute);
 
   // The two push routes and the one fetch that answers every request in this process.
   const mainRoutes = new Hono<{ Bindings: { DB: DbAdapter; TARGET: "node" } }>().route("/api/push", createPushRoutes({ now: () => clock.now }));
@@ -247,7 +268,9 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       const url = new URL(input);
       if (url.hostname === "site.example") {
         const site = world.sites.find((s) => url.pathname === `/${s.id}`)!;
-        return new Response(null, { status: deadAt(site, minuteOf()) ? 503 : 200 });
+        // A home internet cut fails main's own web checks too.
+        const down = deadAt(site, minuteOf()) || (side === "main" && internetCut(minuteOf()));
+        return new Response(null, { status: down ? 503 : 200 });
       }
       if (url.hostname === "hook.example") {
         if (sideFor(minuteOf(), side)) return new Response("blocked", { status: 500 });
@@ -355,7 +378,7 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
     await push("backup", token(sender.id));
   }
   await push("backup", token("home"));
-  for (let m = 0; m < TOTAL_MINUTES; m++) {
+  for (let m = 0; m < world.totalMinutes; m++) {
     const tickAt = H + m * MIN;
     // Sender pushes of this minute, 15 s before the ticks.
     if (!homeOut(m)) {
@@ -402,9 +425,9 @@ function violations(world: World, result: Result): string[] {
     ...world.sites.map((s) => ({ id: s.id, kind: "site" as const, from: s.deadFrom, until: s.deadUntil })),
   ].filter((f): f is { id: string; kind: "sender" | "site"; from: number; until: number | null } => f.from !== null);
   const unableMain = (m: number): boolean =>
-    m < RUN_MINUTES && (inWindow(world.powerCuts, m) || inWindow(world.internetCuts, m) || inWindow(world.mainBlocks, m));
+    m < world.runEnd && (inWindow(world.powerCuts, m) || inWindow(world.internetCuts, m) || inWindow(world.mainBlocks, m));
   const unableBackup = (m: number): boolean =>
-    m < RUN_MINUTES && (inWindow(world.backupOutages, m) || inWindow(world.backupBlocks, m));
+    m < world.runEnd && (inWindow(world.backupOutages, m) || inWindow(world.backupBlocks, m));
   // Every alert delivered for a monitor, in the order it was delivered.
   const told = (id: string): { minute: number; to: string; at: number }[] =>
     result.delivered
@@ -420,12 +443,12 @@ function violations(world: World, result: Result): string[] {
       const latest = before[before.length - 1];
       return latest !== undefined && (latest.to === "down" || latest.to === "degraded");
     };
-    const permanent = failure.until === null || failure.until >= TOTAL_MINUTES;
+    const permanent = failure.until === null || failure.until >= world.totalMinutes;
     if (permanent) {
       // The owner's last word about this monitor is that it is down.
       if (last !== undefined && (last.to === "down" || last.to === "degraded")) continue;
       let bothUnable = true;
-      for (let m = failure.from; m < TOTAL_MINUTES; m++) {
+      for (let m = failure.from; m < world.totalMinutes; m++) {
         if (!(unableMain(m) && unableBackup(m))) {
           bothUnable = false;
           break;

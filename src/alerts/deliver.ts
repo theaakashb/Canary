@@ -4,7 +4,6 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 import { destinationOf, sendToDestination, type Destination, type SendOutcome } from "./channels.ts";
 import { alertContent, type AlertItem } from "./format.ts";
 import {
-  DELIVERY_TROUBLE_MS,
   MAX_ATTEMPTS,
   MAX_RETRY_AFTER_MS,
   MAX_WAITING_PER_MONITOR,
@@ -72,11 +71,6 @@ export interface DeliveryOptions {
   telegramApi?: string;
   /** Where failures are reported. Never given a secret. */
   log?: (message: string) => void;
-  /**
-   * Also find out whether alerts cannot be delivered (`trouble`), for the
-   * self-heartbeat: one more read of the delivery state when nothing waits.
-   */
-  checkTrouble?: boolean;
 }
 
 export interface DeliveryReport {
@@ -104,9 +98,9 @@ export interface DeliveryReport {
   heldDropped: number;
   heldDark: number;
   /**
-   * Alerts cannot be delivered: a send failed and its batch still waits for a
-   * retry, or a batch was given up in the last `DELIVERY_TROUBLE_MS`. Only
-   * read when nothing waits if `checkTrouble` is set.
+   * Alerts cannot be delivered now: a send failed and its batch still waits
+   * for a retry, or a batch was given up this tick. For the self-heartbeat,
+   * whose hour of `degraded` after a give-up is tracked in `heartbeat.ts`.
    */
   trouble: boolean;
 }
@@ -143,7 +137,6 @@ interface StateRow {
   /** The last state delivered for the monitor, and which note came with that message (migration 0008). */
   sent_state: MonitorState | null;
   sent_note: string | null;
-  failed_at: number | null;
 }
 
 interface Queue {
@@ -345,17 +338,11 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
 
   // A plain scan: about one row read per stored alert. Trimming keeps that to
   // about `MAX_WAITING_PER_MONITOR` per monitor.
-  const scan = adapter.prepare("SELECT id, monitor_id, from_state, to_state, created_at, sent_at FROM alerts ORDER BY id");
-  // The last give-up, for `trouble`: one row read per monitor with a delivery state.
-  const [scanned, lastFailure] = options.checkTrouble
-    ? await adapter.batch<Record<string, unknown>>([scan, adapter.prepare("SELECT MAX(failed_at) AS failed_at FROM alert_status")])
-    : [await scan.all<Record<string, unknown>>(), undefined];
-  const scannedRows = (scanned?.results ?? []) as unknown as AlertRow[];
-  const failedAt = (lastFailure?.results[0] as { failed_at: number | null } | undefined)?.failed_at ?? null;
-  const recentGiveUp = (at: number | null): boolean => at !== null && now - at < DELIVERY_TROUBLE_MS;
-  report.trouble = recentGiveUp(failedAt);
-  const retired = scannedRows.filter((row) => row.sent_at !== null).length;
-  const waitingRows = scannedRows.filter((row) => row.sent_at === null);
+  const scanned = await adapter
+    .prepare("SELECT id, monitor_id, from_state, to_state, created_at, sent_at FROM alerts ORDER BY id")
+    .all<AlertRow>();
+  const retired = scanned.results.filter((row) => row.sent_at !== null).length;
+  const waitingRows = scanned.results.filter((row) => row.sent_at === null);
   report.waiting = waitingRows.length;
   const finish: DbStatement[] = [];
   // Alerts stored before delivery existed are marked never to be sent (0005);
@@ -373,17 +360,14 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
               type, paused, state, own_state, own_message, own_at, interval_seconds, grace_seconds, up_since FROM monitors`,
     ),
     adapter.prepare(
-      "SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, sent_note, failed_at FROM alert_status",
+      "SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, sent_note FROM alert_status",
     ),
     adapter.prepare("SELECT value FROM settings WHERE key = 'standby_for'"),
   ]);
   const monitors = new Map<string, MonitorRow>();
   for (const row of (monitorRows?.results ?? []) as unknown as MonitorRow[]) monitors.set(row.id, row);
   const states = new Map<string, StateRow>();
-  for (const row of (stateRows?.results ?? []) as unknown as StateRow[]) {
-    states.set(row.monitor_id, row);
-    if (recentGiveUp(row.failed_at)) report.trouble = true;
-  }
+  for (const row of (stateRows?.results ?? []) as unknown as StateRow[]) states.set(row.monitor_id, row);
   const standbyFor = (standbyRows?.results[0] as { value: string } | undefined)?.value ?? null;
   const view = standbyView(standbyFor, monitors, now);
   const aliveSince = view?.alive ? (monitors.get(view.mainId)?.up_since ?? null) : null;
@@ -699,6 +683,5 @@ function emptyState(queue: Queue): StateRow {
     skipped: 0,
     sent_state: null,
     sent_note: null,
-    failed_at: null,
   };
 }

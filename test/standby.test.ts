@@ -7,7 +7,7 @@ import { Hono } from "hono";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { alertContent } from "../src/alerts/format.ts";
 import { DEGRADED_MESSAGE } from "../src/alerts/heartbeat.ts";
-import { CLOUDFLARE_ALERT_LIMITS, DELIVERY_TROUBLE_MS, NODE_ALERT_LIMITS, type AlertLimits } from "../src/alerts/limits.ts";
+import { CLOUDFLARE_ALERT_LIMITS, DEGRADED_WINDOW_MS, NODE_ALERT_LIMITS, type AlertLimits } from "../src/alerts/limits.ts";
 import { runScheduledTick, type ScheduledTickReport } from "../src/alerts/run.ts";
 import {
   HOLD_MS,
@@ -24,7 +24,7 @@ import type { FetchLike } from "../src/scheduler/http-check.ts";
 import { readSchedulerContext } from "../src/scheduler/last-run.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS, NODE_LIMITS, type TickLimits } from "../src/scheduler/limits.ts";
 import { applyPush, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
-import { createD1Backend, createSqliteBackend, insertMonitor, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { createD1Backend, createSqliteBackend, insertMonitor, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
 import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
 import { startTargets, type FakeTargets } from "./helpers/targets.ts";
 
@@ -761,7 +761,7 @@ for (const [mainName, backupName] of [["sqlite", "d1"], ["d1", "sqlite"]] as con
   });
 }
 
-both("the heartbeat says degraded while a batch waits for a retry, and for an hour after a give-up", async (adapter) => {
+both("the heartbeat says degraded while a batch waits for a retry, and for an hour from the heartbeat after a give-up", async (adapter) => {
   await insertMonitor(adapter, { id: "m1", ...webhook("gone") });
   const beat = fake.url("/beat?status=up&msg=OK");
   const run = (at: number) =>
@@ -783,9 +783,9 @@ both("the heartbeat says degraded while a batch waits for a retry, and for an ho
   assert.equal(report.alerts?.gaveUp, 1);
   assert.equal(report.degraded, true);
   assert.equal(beats().at(-1), `/beat?status=degraded&msg=${encodeURIComponent(DEGRADED_MESSAGE).replace(/%20/g, "+")}`);
-  // Nothing waits any more, but the give-up is recent.
-  assert.equal((await run(H + DELIVERY_TROUBLE_MS - MIN)).degraded, true);
-  assert.equal((await run(H + DELIVERY_TROUBLE_MS)).degraded, false);
+  // The heartbeat got through at the give-up tick, so the hour starts there.
+  assert.equal((await run(H + DEGRADED_WINDOW_MS - MIN)).degraded, true);
+  assert.equal((await run(H + DEGRADED_WINDOW_MS)).degraded, false);
   assert.equal(beats().at(-1), "/beat?status=up&msg=OK");
 });
 
@@ -861,4 +861,382 @@ test("a backup's messages say so on the first line and in the webhook, and other
   assert.deepEqual([backup.payload.backup, backup.payload.note], [true, null]);
   const note = alertContent({ id: MAIN, name: "Home Canary - Example" }, [alert], 0, { note: "Silent. This backup is alerting." });
   assert.equal(note.text.split("\n").at(-1), "Silent. This backup is alerting.");
+});
+
+// ------------------------------------------------------------ a give-up during an internet cut
+
+interface PairDelivery {
+  side: "main" | "backup";
+  minute: number;
+  monitor: string;
+  alerts: { from: string | null; to: string; at: number }[];
+}
+
+/**
+ * Two Canaries, each on its own database, and the network between them: the
+ * main one's heartbeat reaches the backup's push route, and alerts go to an
+ * in-process webhook that fails for main while the home internet is cut.
+ */
+function pair(mainDb: DbAdapter, backupDb: DbAdapter, clock: { now: number; internetCut: boolean }) {
+  const mainRoutes = new Hono<{ Bindings: { DB: DbAdapter; TARGET: "node" } }>().route("/api/push", createPushRoutes({ now: () => clock.now }));
+  const backupRoutes = new Hono<{ Bindings: { DB: DbAdapter; TARGET: "node" } }>().route("/api/push", createPushRoutes({ now: () => clock.now }));
+  const delivered: PairDelivery[] = [];
+  const fetchFor =
+    (side: "main" | "backup"): FetchLike =>
+    async (input, init) => {
+      const url = new URL(input);
+      if (url.hostname === "backup.example") {
+        if (clock.internetCut) throw new Error("network error");
+        return backupRoutes.fetch(new Request(url, init), { DB: backupDb, TARGET: "node" });
+      }
+      if (url.hostname === "main.example") return mainRoutes.fetch(new Request(url, init), { DB: mainDb, TARGET: "node" });
+      if (url.hostname === "hook.example") {
+        if (side === "main" && clock.internetCut) return new Response("blocked", { status: 500 });
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          monitor: { id: string };
+          alerts: { from: string | null; to: string; at: string }[];
+        };
+        delivered.push({
+          side,
+          minute: Math.floor((clock.now - H) / MIN),
+          monitor: body.monitor.id,
+          alerts: body.alerts.map((alert) => ({ from: alert.from, to: alert.to, at: Date.parse(alert.at) })),
+        });
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }
+      throw new Error(`unexpected request to ${url.hostname}`);
+    };
+  const heartbeatUrl = "http://backup.example/api/push/home-canary-token-01?status=up&msg=OK";
+  return {
+    delivered,
+    async push(side: "main" | "backup", token: string): Promise<void> {
+      const host = side === "main" ? "main.example" : "backup.example";
+      const routes = side === "main" ? mainRoutes : backupRoutes;
+      const db = side === "main" ? mainDb : backupDb;
+      const response = await routes.fetch(
+        new Request(`http://${host}/api/push`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" }),
+        { DB: db, TARGET: "node" },
+      );
+      assert.equal(response.status, 200, `push ${side} ${token}`);
+    },
+    mainTick(at: number): Promise<ScheduledTickReport> {
+      clock.now = at;
+      return runScheduledTick(mainDb, {
+        limits: NODE_TICK,
+        alertLimits: NODE_ALERTS,
+        subrequestLimit: Number.POSITIVE_INFINITY,
+        heartbeatUrl,
+        fetch: fetchFor("main"),
+        now: at,
+        log: () => undefined,
+      });
+    },
+    backupTick(at: number): Promise<ScheduledTickReport> {
+      clock.now = at;
+      return runScheduledTick(backupDb, {
+        limits: CF_TICK,
+        alertLimits: CF_ALERTS,
+        subrequestLimit: CLOUDFLARE_SUBREQUESTS,
+        fetch: fetchFor("backup"),
+        now: at,
+        log: () => undefined,
+      });
+    },
+  };
+}
+
+function pairHook(side: "main" | "backup", id: string): Partial<MonitorRecord> {
+  return { notify_type: "webhook", notify_webhook_url: `http://hook.example/${side}/${id}` };
+}
+
+async function pairSetup(mainDb: DbAdapter, backupDb: DbAdapter, ids: readonly string[]): Promise<void> {
+  for (const id of ids) {
+    for (const [side, db] of [
+      ["main", mainDb],
+      ["backup", backupDb],
+    ] as const) {
+      await insertMonitor(db, {
+        id,
+        name: `Watchdog - ${id.toUpperCase()}`,
+        interval_seconds: 60,
+        grace_seconds: 60,
+        push_token: `token-${id}-0000`,
+        ...pairHook(side, id),
+      });
+    }
+  }
+  await insertMonitor(backupDb, {
+    id: MAIN,
+    name: "Home Canary - Example",
+    interval_seconds: 60,
+    grace_seconds: 240,
+    push_token: "home-canary-token-01",
+    ...pairHook("backup", MAIN),
+  });
+  await setStandbyForStatement(backupDb, MAIN).run();
+}
+
+const PAIRS = [
+  ["sqlite", "d1"],
+  ["d1", "sqlite"],
+] as const;
+
+for (const [mainName, backupName] of PAIRS) {
+  for (const after of [80, 180, 300] as const) {
+    test(`a recovery given up during an internet cut is told when the connection returns, ${after} min after it [main ${mainName}, backup ${backupName}]`, async () => {
+      const mainDb = mainName === "d1" ? d1.adapter : sqlite.adapter;
+      const backupDb = backupName === "d1" ? d1.adapter : sqlite.adapter;
+      await pairSetup(mainDb, backupDb, ["x"]);
+      const clock = { now: H, internetCut: false };
+      const p = pair(mainDb, backupDb, clock);
+      // x fails at minute 30 (main tells it, the backup deletes its copy);
+      // internet cut from minute 60; x recovers at minute 75; the cut ends
+      // `after` minutes after the recovery, long after main gave the recovery up.
+      const cutStart = 60;
+      const recovery = 75;
+      const cutEnd = recovery + after;
+      const reports = new Map<number, ScheduledTickReport>();
+      for (let m = 0; m <= cutEnd + 1; m++) {
+        clock.internetCut = m >= cutStart && m < cutEnd;
+        clock.now = H + m * MIN - 15 * SEC;
+        if (m < 30 || m >= recovery) {
+          await p.push("main", "token-x-0000");
+          if (!clock.internetCut) await p.push("backup", "token-x-0000");
+        }
+        reports.set(m, await p.mainTick(H + m * MIN));
+        await p.backupTick(H + m * MIN);
+      }
+      // Main told the failure at minute 31; the backup deleted its copy at 36.
+      assert.ok(p.delivered.some((d) => d.side === "main" && d.monitor === "x" && d.alerts.some((a) => a.to === "down")));
+      assert.equal(
+        p.delivered.filter((d) => d.side === "backup" && d.monitor === "x" && d.minute < cutEnd).length,
+        0,
+        "no x message from the backup before the cut ends",
+      );
+      // Main gave the recovery up at minute 90, during the cut, and could not
+      // send a heartbeat: it is pending, so the heartbeat still says degraded
+      // when the cut ends.
+      assert.equal(reports.get(90)?.alerts?.gaveUp, 1);
+      assert.equal(reports.get(90)?.heartbeat?.ok, false);
+      assert.equal(reports.get(cutEnd - 1)?.degraded, true);
+      assert.equal(reports.get(cutEnd)?.heartbeat?.ok, true);
+      assert.equal(reports.get(cutEnd)?.degraded, true, "the hour of degraded starts at the first heartbeat that gets through");
+      // The backup heard degraded and sent the recovery it was holding.
+      const told = p.delivered.filter(
+        (d) => d.side === "backup" && d.monitor === "x" && d.alerts.some((a) => a.to === "up" && a.at >= H + recovery * MIN - 20 * SEC),
+      );
+      assert.equal(told.length, 1, "the recovery was told by the backup");
+    });
+  }
+}
+
+for (const [mainName, backupName] of PAIRS) {
+  for (const after of [80, 180, 300] as const) {
+    test(`a failure during an internet cut while the backup is offline is told when both return, ${after} min after the give-up [main ${mainName}, backup ${backupName}]`, async () => {
+      const mainDb = mainName === "d1" ? d1.adapter : sqlite.adapter;
+      const backupDb = backupName === "d1" ? d1.adapter : sqlite.adapter;
+      await pairSetup(mainDb, backupDb, ["x", "y"]);
+      const clock = { now: H, internetCut: false };
+      const p = pair(mainDb, backupDb, clock);
+      // y dies at minute 70, during a cut and a backup outage that start at
+      // minute 60. Main gives y's missed push up at minute 86; both return
+      // `after` minutes after that, long after the old hour would have ended.
+      const cutStart = 60;
+      const yDies = 70;
+      const cutEnd = 86 + after;
+      const reports = new Map<number, ScheduledTickReport>();
+      for (let m = 0; m < cutEnd + 5; m++) {
+        clock.internetCut = m >= cutStart && m < cutEnd;
+        const backupOnline = !clock.internetCut;
+        clock.now = H + m * MIN - 15 * SEC;
+        for (const [id, alive] of [["x", true], ["y", m < yDies]] as const) {
+          if (!alive) continue;
+          await p.push("main", `token-${id}-0000`);
+          if (!clock.internetCut) await p.push("backup", `token-${id}-0000`);
+        }
+        reports.set(m, await p.mainTick(H + m * MIN));
+        if (backupOnline) await p.backupTick(H + m * MIN);
+      }
+      assert.equal(reports.get(86)?.alerts?.gaveUp, 1, "main gave y's missed push up during the cut");
+      assert.equal(reports.get(cutEnd)?.degraded, true);
+      // The backup came back to a degraded main Canary and told y's failure.
+      const told = p.delivered.filter(
+        (d) => d.side === "backup" && d.monitor === "y" && d.minute >= cutEnd && d.alerts.some((a) => a.to === "down"),
+      );
+      assert.equal(told.length, 1, "the failure was told by the backup");
+    });
+  }
+}
+
+both("a given-up alert stays pending across heartbeats that fail, and its hour starts when one gets through", async (adapter) => {
+  await insertMonitor(adapter, { id: "m1", ...webhook("gone") });
+  const beat = fake.url("/beat");
+  const run = (at: number) =>
+    runScheduledTick(adapter, {
+      limits: NODE_TICK,
+      alertLimits: NODE_ALERTS,
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      heartbeatUrl: beat,
+      now: at,
+      log: () => undefined,
+    });
+  const state = () => adapter.prepare("SELECT value FROM settings WHERE key = 'heartbeat_degraded'").first<{ value: string }>();
+  await push(adapter, "m1", H - 2 * MIN);
+  await run(H - MIN);
+  assert.equal(await state(), null, "no state row without trouble");
+  // A 410 gives the batch up at once; the heartbeat fails (internet cut).
+  fake.mode("beat", "fail");
+  await push(adapter, "m1", H, "down");
+  const gaveUp = await run(H);
+  assert.equal(gaveUp.alerts?.gaveUp, 1);
+  assert.equal(gaveUp.degraded, true);
+  assert.equal(gaveUp.heartbeat?.ok, false);
+  assert.deepEqual(JSON.parse((await state())!.value), { pending: H, until: 0 });
+  // Five hours of failed heartbeats: still pending, still degraded, nothing changes.
+  for (const hours of [1, 2, 5]) {
+    const report = await run(H + hours * 60 * MIN);
+    assert.equal(report.heartbeat?.ok, false);
+    assert.equal(report.degraded, true);
+    assert.deepEqual(JSON.parse((await state())!.value), { pending: H, until: 0 });
+  }
+  // The first heartbeat that gets through starts the hour there.
+  fake.mode("beat", "ok");
+  const through = H + 5 * 60 * MIN + 7 * MIN;
+  const first = await run(through);
+  assert.equal(first.heartbeat?.ok, true);
+  assert.equal(first.degraded, true);
+  assert.deepEqual(JSON.parse((await state())!.value), { pending: null, until: through + DEGRADED_WINDOW_MS });
+  assert.equal((await run(through + DEGRADED_WINDOW_MS - MIN)).degraded, true);
+  assert.equal((await run(through + DEGRADED_WINDOW_MS)).degraded, false);
+});
+
+both("the degraded state writes nothing per heartbeat", async (adapter) => {
+  const recorder = recordingAdapter(adapter);
+  await insertMonitor(adapter, { id: "m1", ...webhook("ok") });
+  const beat = fake.url("/beat");
+  const run = (at: number, heartbeatUrl = beat) =>
+    runScheduledTick(recorder.adapter, {
+      limits: NODE_TICK,
+      alertLimits: NODE_ALERTS,
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      heartbeatUrl,
+      now: at,
+      log: () => undefined,
+    });
+  // A quiet tick writes the same with and without the heartbeat.
+  recorder.reset();
+  await run(H, "");
+  const without = recorder.rowsWritten();
+  recorder.reset();
+  const quiet = await run(H + MIN);
+  const withBeat = recorder.rowsWritten();
+  assert.equal(quiet.heartbeat?.ok, true);
+  assert.equal(withBeat, without, "no row written for the heartbeat");
+  assert.equal(await adapter.prepare("SELECT COUNT(*) AS n FROM settings WHERE key = 'heartbeat_degraded'").first<{ n: number }>().then((r) => r?.n), 0);
+  // A give-up with a heartbeat that gets through writes the state once.
+  await insertMonitor(adapter, { id: "m2", ...webhook("gone") });
+  await push(adapter, "m2", H + 2 * MIN);
+  await push(adapter, "m2", H + 3 * MIN, "down");
+  recorder.reset();
+  const gaveUp = await run(H + 3 * MIN);
+  assert.equal(gaveUp.alerts?.gaveUp, 1);
+  assert.equal(gaveUp.degraded, true);
+  const atGiveUp = recorder.rowsWritten();
+  // The give-up's delivery state and the alert deleted, plus the degraded
+  // state: 3 rows on SQLite, 4 on D1, which also counts the index entry.
+  assert.ok(atGiveUp - without >= 3 && atGiveUp - without <= 4, `give-up tick wrote ${atGiveUp - without} rows`);
+  const stored = await adapter.prepare("SELECT value FROM settings WHERE key = 'heartbeat_degraded'").first<{ value: string }>();
+  assert.deepEqual(JSON.parse(stored!.value), { pending: null, until: H + 3 * MIN + DEGRADED_WINDOW_MS });
+  // During the hour of degraded, a heartbeat each minute writes nothing.
+  for (let m = 1; m <= 5; m++) {
+    recorder.reset();
+    const report = await run(H + (3 + m) * MIN);
+    assert.equal(report.degraded, true);
+    assert.equal(recorder.rowsWritten(), without, `tick ${m} of the hour wrote nothing extra`);
+  }
+});
+
+test("the degraded state survives a restart of the main Canary [sqlite file]", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "canary-degraded-"));
+  const path = join(dir, "canary.db");
+  try {
+    let adapter = createSqliteAdapter(path);
+    await applyMigrations(adapter);
+    await insertMonitor(adapter, { id: "m1", ...webhook("gone") });
+    const beat = fake.url("/beat");
+    const run = (db: DbAdapter, at: number) =>
+      runScheduledTick(db, {
+        limits: NODE_TICK,
+        alertLimits: NODE_ALERTS,
+        subrequestLimit: Number.POSITIVE_INFINITY,
+        heartbeatUrl: beat,
+        now: at,
+        log: () => undefined,
+      });
+    fake.mode("beat", "fail");
+    await push(adapter, "m1", H - 2 * MIN);
+    await push(adapter, "m1", H, "down");
+    const gaveUp = await run(adapter, H);
+    assert.equal(gaveUp.alerts?.gaveUp, 1);
+    assert.equal(gaveUp.degraded, true);
+    // Restart: close the database and open it again.
+    adapter.close();
+    adapter = createSqliteAdapter(path);
+    await applyMigrations(adapter);
+    fake.mode("beat", "ok");
+    const back = H + 5 * 60 * MIN;
+    const first = await run(adapter, back);
+    assert.equal(first.degraded, true, "still pending after the restart");
+    assert.equal(first.heartbeat?.ok, true);
+    assert.equal((await run(adapter, back + DEGRADED_WINDOW_MS - MIN)).degraded, true);
+    assert.equal((await run(adapter, back + DEGRADED_WINDOW_MS)).degraded, false);
+    adapter.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the degraded state survives a restart of the main Canary [d1, persisted]", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "canary-degraded-d1-"));
+  const open = async (): Promise<{ adapter: DbAdapter; close(): Promise<void> }> => {
+    const mf = new Miniflare({
+      ...convertV4MiniflareOptions({
+        modules: true,
+        script: `export default { fetch() { return new Response("ok"); } };`,
+        compatibilityDate: "2026-12-22",
+        d1Databases: { DB: "canary-degraded" },
+      }),
+      resourcePersistencePath: dir,
+    });
+    const adapter: DbAdapter = await mf.getD1Database("DB");
+    await applyMigrations(adapter);
+    return { adapter, close: () => mf.dispose() };
+  };
+  let backend = await open();
+  try {
+    await insertMonitor(backend.adapter, { id: "m1", ...webhook("gone") });
+    const beat = fake.url("/beat");
+    const run = (db: DbAdapter, at: number) =>
+      runScheduledTick(db, {
+        limits: NODE_TICK,
+        alertLimits: NODE_ALERTS,
+        subrequestLimit: Number.POSITIVE_INFINITY,
+        heartbeatUrl: beat,
+        now: at,
+        log: () => undefined,
+      });
+    fake.mode("beat", "fail");
+    await push(backend.adapter, "m1", H - 2 * MIN);
+    await push(backend.adapter, "m1", H, "down");
+    assert.equal((await run(backend.adapter, H)).degraded, true);
+    await backend.close();
+    backend = await open();
+    fake.mode("beat", "ok");
+    const back = H + 5 * 60 * MIN;
+    assert.equal((await run(backend.adapter, back)).degraded, true);
+    assert.equal((await run(backend.adapter, back + DEGRADED_WINDOW_MS)).degraded, false);
+  } finally {
+    await backend.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

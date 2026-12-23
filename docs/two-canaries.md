@@ -136,7 +136,27 @@ How it decides:
 - **One broken alert channel at home keeps the backup alerting.** The main
   Canary reports itself `degraded` while a send is failing and for an hour
   after it gives one up, so the backup treats it as not alive and sends its
-  own copy meanwhile.
+  own copy meanwhile. That hour is counted from the first heartbeat that gets
+  through after the give-up, so it still reaches the backup after a long
+  internet cut.
+- **The longest hold** is the monitor's interval plus 5 minutes after the
+  later of the change and the moment the main one last became `up`: 24 h 5 min
+  for a daily web check (the API allows intervals up to a year). Any
+  `degraded` spell, however short, breaks the main one's `up` time: the backup
+  sends rather than holds while it lasts, and afterwards the main one has to
+  be `up` without a break for that long again.
+
+## Everything on one device
+
+Running the main Canary and its senders on one device, with the backup
+elsewhere, works: the backup holds their alerts while that device is alive,
+and alerts when it is not. When the device dies, the backup says that the
+home Canary is gone, but it cannot say what else is down: nothing at home
+reports, so missed pushes wait and the message reads "probably internet or
+power". A home server that dies with the device is not named.
+
+Two Canaries on the same device do not protect you against losing that
+device: both stop together, and nobody is left to tell you.
 
 What it does not cover:
 

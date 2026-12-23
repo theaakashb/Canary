@@ -2,7 +2,15 @@ import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { runTick, type TickOptions, type TickReport } from "../scheduler/tick.ts";
 import { deliverAlerts, type DeliveryReport } from "./deliver.ts";
-import { sendHeartbeat, type HeartbeatOutcome } from "./heartbeat.ts";
+import {
+  NO_DEGRADED_STATE,
+  nextDegradedState,
+  readDegradedState,
+  sendHeartbeat,
+  writeDegradedState,
+  type DegradedState,
+  type HeartbeatOutcome,
+} from "./heartbeat.ts";
 import type { AlertLimits } from "./limits.ts";
 
 export interface ScheduledTickOptions extends TickOptions {
@@ -33,7 +41,9 @@ export interface ScheduledTickReport {
  * sends neither; a tick that did not get the lease leaves both to the tick
  * that holds it. Alerts get what is left of the subrequest limit after the
  * checks and the heartbeat, and never more than their own cap. The heartbeat
- * goes last so it can say `degraded` when the alerts cannot be delivered.
+ * goes last so it can say `degraded` when the alerts cannot be delivered;
+ * the hour of `degraded` after a given-up batch starts at the first heartbeat
+ * that gets through, and is kept in the database so a restart keeps it.
  */
 export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTickOptions): Promise<ScheduledTickReport> {
   const tick = await runTick(adapter, options);
@@ -44,6 +54,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
   const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const heartbeatUrl = options.heartbeatUrl?.trim() ?? "";
   const left = options.subrequestLimit - tick.subrequests - (heartbeatUrl === "" ? 0 : 1);
+  const now = options.now ?? Date.now();
   let trouble: boolean;
   try {
     report.alerts = await deliverAlerts(adapter, {
@@ -55,7 +66,6 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       signal: options.signal,
       telegramApi: options.telegramApi,
       log,
-      checkTrouble: heartbeatUrl !== "",
     });
     report.subrequests += report.alerts.subrequests;
     trouble = report.alerts.trouble;
@@ -65,16 +75,33 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
     log(`alert delivery failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (heartbeatUrl !== "" && !options.signal?.aborted) {
+    // The degraded state: one settings row, read each tick, written only when it changes.
+    let stored: DegradedState = { ...NO_DEGRADED_STATE };
+    try {
+      stored = await readDegradedState(adapter);
+    } catch (error) {
+      log(`degraded state could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const gaveUp = (report.alerts?.gaveUp ?? 0) > 0;
+    const before = nextDegradedState(stored, { now, trouble, gaveUp, sent: false });
     report.heartbeat = await sendHeartbeat(heartbeatUrl, {
       fetch: doFetch,
       timeoutMs: options.alertLimits.timeoutMs,
       allowPrivateTargets: options.alertLimits.allowPrivateTargets,
       signal: options.signal,
-      degraded: trouble,
+      degraded: before.degraded,
     });
-    report.degraded = trouble;
+    report.degraded = before.degraded;
     if (report.heartbeat.requested) report.subrequests += 1;
     if (!report.heartbeat.ok) log(report.heartbeat.error);
+    const next = nextDegradedState(stored, { now, trouble, gaveUp, sent: report.heartbeat.ok });
+    if (next.changed) {
+      try {
+        await writeDegradedState(adapter, next.state);
+      } catch (error) {
+        log(`degraded state could not be stored: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
   return report;
 }
