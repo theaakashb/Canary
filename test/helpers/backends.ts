@@ -16,7 +16,7 @@ export interface TestBackend {
 
 const MINIFLARE_SCRIPT = `export default { fetch() { return new Response("ok"); } };`;
 
-export async function createD1Backend(): Promise<TestBackend> {
+export async function createD1Backend(options: { migrate?: boolean } = {}): Promise<TestBackend> {
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       modules: true,
@@ -27,7 +27,7 @@ export async function createD1Backend(): Promise<TestBackend> {
   );
   const db = await mf.getD1Database("DB");
   const adapter: DbAdapter = db;
-  await applyMigrations(adapter);
+  if (options.migrate !== false) await applyMigrations(adapter);
   return {
     name: "d1",
     adapter,

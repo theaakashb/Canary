@@ -17,7 +17,7 @@ import { runScheduledTick } from "../src/alerts/run.ts";
 import { sendTestAlert } from "../src/alerts/test-alert.ts";
 import type { DbAdapter, DbResult, DbStatement } from "../src/db/types.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS, type TickLimits } from "../src/scheduler/limits.ts";
-import { ROW_COST, applyPush, type EngineContext, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
+import { ROW_COST, applyPush, setMonitorPaused, type EngineContext, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
 import {
   createD1Backend,
   createSqliteBackend,
@@ -605,4 +605,72 @@ both("a test alert reports success, is rate limited, and reports errors without 
   assert.equal((await sendTestAlert(adapter, "none", { ...options, now: H })).ok === false, true);
   const missing = await sendTestAlert(adapter, "missing", { ...options, now: H });
   assert.equal(missing.ok === false && missing.reason, "not_found");
+});
+
+// ---------------------------------------------------------------- monitor changes and queued alerts
+
+both("a paused monitor's queued alerts are still sent: they describe changes that happened", async (adapter) => {
+  await downAlert(adapter, "m1", webhook("ok"));
+  assert.equal((await setMonitorPaused(adapter, "m1", true, H + 10 * SEC, RUNNING)).ok, true);
+  const report = await deliver(adapter, H + 20 * SEC);
+  assert.deepEqual([report.sent, report.delivered], [1, 1]);
+});
+
+both("a timed pause that ends in a tick raises no alert; queued ones go in that tick", async (adapter) => {
+  await downAlert(adapter, "m1", webhook("ok"), H - 5 * MIN);
+  assert.equal((await setMonitorPaused(adapter, "m1", true, H - 4 * MIN, RUNNING, H - 1 * MIN)).ok, true);
+  const report = await runScheduledTick(adapter, {
+    limits: CF_TICK,
+    alertLimits: CF_ALERTS,
+    subrequestLimit: CLOUDFLARE_SUBREQUESTS,
+    now: H,
+    log: () => undefined,
+  });
+  assert.equal((await adapter.prepare("SELECT paused FROM monitors WHERE id = 'm1'").first<{ paused: number }>())?.paused, 0);
+  assert.equal(report.alerts?.delivered, 1);
+  const [call] = fake.hooks();
+  assert.deepEqual((call.alerts as { to: string }[]).map((alert) => alert.to), ["down"], "only the queued alert, none for the resume");
+  assert.equal(await waitingCount(adapter), 0);
+});
+
+both("queued alerts follow the monitor's current settings: a new destination, or none", async (adapter) => {
+  await downAlert(adapter, "moved", webhook("old"));
+  await downAlert(adapter, "off", webhook("ok"));
+  await adapter.prepare("UPDATE monitors SET notify_webhook_url = ? WHERE id = 'moved'").bind(fake.url("/hook/new")).run();
+  await adapter.prepare("UPDATE monitors SET notify_type = NULL, notify_webhook_url = NULL WHERE id = 'off'").run();
+  const report = await deliver(adapter, H);
+  assert.deepEqual([report.sent, report.disabled], [1, 1]);
+  assert.equal(fake.hooks("/hook/new").length, 1);
+  assert.equal(fake.requests.length, 1);
+  assert.equal(await waitingCount(adapter), 0);
+});
+
+both("deleting a monitor deletes its queued alerts and its failure record, also during a send", async (adapter) => {
+  await downAlert(adapter, "gone", webhook("broken"));
+  await adapter.prepare("INSERT INTO alert_status (monitor_id, failed_at, failed_alerts, error) VALUES ('gone', 1, 1, 'x')").run();
+  await adapter.prepare("DELETE FROM monitors WHERE id = 'gone'").run();
+  assert.equal(await waitingCount(adapter), 0);
+  assert.equal(await status(adapter, "gone"), null);
+
+  // Deleted while its send is in flight: the result batch must not fail.
+  await downAlert(adapter, "racing", webhook("gone"));
+  await downAlert(adapter, "other", webhook("ok"), H + 1 * SEC);
+  const report = await deliver(adapter, H + 2 * SEC, {
+    fetch: async (url, init) => {
+      if (url.includes("/hook/gone")) await adapter.prepare("DELETE FROM monitors WHERE id = 'racing'").run();
+      return fetch(url, init);
+    },
+  });
+  // The deleted monitor's give-up record is skipped; the other monitor's delivery is kept.
+  assert.deepEqual([report.gaveUp, report.sent], [1, 1]);
+  assert.equal(await status(adapter, "racing"), null);
+  assert.equal(await waitingCount(adapter), 0);
+});
+
+both("on Docker a webhook at a private address is sent", async (adapter) => {
+  await downAlert(adapter, "m1", webhook("ok"));
+  const report = await deliver(adapter, H, { limits: NODE_ALERT_LIMITS });
+  assert.equal(NODE_ALERT_LIMITS.allowPrivateTargets, true);
+  assert.equal(CLOUDFLARE_ALERT_LIMITS.allowPrivateTargets, false);
+  assert.deepEqual([report.sent, report.subrequests], [1, 1]);
 });

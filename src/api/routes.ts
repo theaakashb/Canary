@@ -2,7 +2,7 @@
 
 import { Hono, type Context } from "hono";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
-import { commitOperations, setMonitorPaused, type EngineContext } from "../state/engine.ts";
+import { commitOperations, setMonitorPaused, type EngineContext, type MonitorRecord } from "../state/engine.ts";
 import {
   SESSION_TTL_SECONDS,
   adminTokenProblemMessage,
@@ -36,6 +36,8 @@ import {
 import { getVisibility, isVisibility, setVisibilityStatement } from "./settings.ts";
 import { resetVisibilityCache } from "./visibility.ts";
 import type { ApiBindings, ApiEnv } from "./types.ts";
+import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts";
+import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
 
 function errorResponse(
   c: Context<ApiEnv>,
@@ -50,6 +52,22 @@ function databaseUnavailable(c: Context<ApiEnv>): Response | null {
   return c.env.DB === undefined
     ? errorResponse(c, 503, "database_unavailable", "The database binding is not configured")
     : null;
+}
+
+/**
+ * Monitors as the admin API shows them, each with its last given-up alert
+ * delivery (`alert_failure`, or null): one more read.
+ */
+async function present(
+  db: NonNullable<ApiBindings["DB"]>,
+  rows: readonly MonitorRecord[],
+): Promise<(ReturnType<typeof adminMonitor> & { alert_failure: AlertFailure | null })[]> {
+  const failures = await readAlertFailures(db, rows.map((row) => row.id));
+  return rows.map((row) => ({ ...adminMonitor(row), alert_failure: failures.get(row.id) ?? null }));
+}
+
+async function presentOne(db: NonNullable<ApiBindings["DB"]>, row: MonitorRecord) {
+  return (await present(db, [row]))[0];
 }
 
 async function readJsonBody(c: Context<ApiEnv>): Promise<{ ok: true; value: unknown } | { ok: false }> {
@@ -153,7 +171,7 @@ async function listMonitors(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
   const rows = await listMonitorRows(c.env.DB!);
-  return c.json({ monitors: rows.map(adminMonitor) }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await present(c.env.DB!, rows) }, 200, { "Cache-Control": "no-store" });
 }
 
 async function getMonitor(c: Context<ApiEnv>): Promise<Response> {
@@ -161,7 +179,7 @@ async function getMonitor(c: Context<ApiEnv>): Promise<Response> {
   if (unavailable) return unavailable;
   const row = await getMonitorRow(c.env.DB!, c.req.param("id") ?? "");
   if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
-  return c.json(adminMonitor(row), 200, { "Cache-Control": "no-store" });
+  return c.json(await presentOne(c.env.DB!, row), 200, { "Cache-Control": "no-store" });
 }
 
 async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
@@ -182,7 +200,7 @@ async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
   const id = await insertMonitorRow(c.env.DB!, parsed.value, Date.now());
   const row = await getMonitorRow(c.env.DB!, id);
   if (row === null) return errorResponse(c, 500, "internal_error", "monitor was not created");
-  return c.json(adminMonitor(row), 201, { "Cache-Control": "no-store" });
+  return c.json(await presentOne(c.env.DB!, row), 201, { "Cache-Control": "no-store" });
 }
 
 async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
@@ -233,7 +251,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
     }
     const finalRow = await getMonitorRow(db, id);
     if (finalRow === null) return errorResponse(c, 404, "not_found", "monitor not found");
-    return c.json(adminMonitor(finalRow), 200, { "Cache-Control": "no-store" });
+    return c.json(await presentOne(db, finalRow), 200, { "Cache-Control": "no-store" });
   }
   return errorResponse(c, 503, "conflict", "monitor was changed concurrently; try again");
 }
@@ -244,6 +262,28 @@ async function removeMonitor(c: Context<ApiEnv>): Promise<Response> {
   const deleted = await deleteMonitorRow(c.env.DB!, c.req.param("id") ?? "");
   if (!deleted) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.body(null, 204, { "Cache-Control": "no-store" });
+}
+
+/**
+ * Send a test alert through the monitor's stored channel. Rate limited per
+ * monitor; one subrequest of this request at most; the answer names the
+ * error, never the bot token or the webhook URL.
+ */
+async function testAlert(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const limits = c.env.TARGET === "node" ? NODE_ALERT_LIMITS : CLOUDFLARE_ALERT_LIMITS;
+  const result = await sendTestAlert(c.env.DB!, c.req.param("id") ?? "", { limits, signal: c.req.raw.signal });
+  if (result.ok) return c.json({ ok: true }, 200, { "Cache-Control": "no-store" });
+  if (result.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
+  if (result.reason === "rate_limited") {
+    return c.json({ error: "rate_limited", message: result.error }, 429, {
+      "Cache-Control": "no-store",
+      "Retry-After": String(result.retryAfterSeconds),
+    });
+  }
+  if (result.reason === "failed") return errorResponse(c, 502, "delivery_failed", result.error);
+  return errorResponse(c, 409, result.reason, result.error);
 }
 
 const MAX_PAUSE_SECONDS = 31_536_000;
@@ -344,7 +384,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
   }
   const updated = await getMonitorRow(db, id);
   if (updated === null) return errorResponse(c, 404, "not_found", "monitor not found");
-  return c.json(adminMonitor(updated), 200, { "Cache-Control": "no-store" });
+  return c.json(await presentOne(db, updated), 200, { "Cache-Control": "no-store" });
 }
 
 async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
@@ -370,7 +410,7 @@ async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
   }
   const updated = await listMonitorRows(db);
-  return c.json({ monitors: updated.map(adminMonitor) }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await present(db, updated) }, 200, { "Cache-Control": "no-store" });
 }
 
 async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
@@ -404,7 +444,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
   }
   const updated = await listMonitorRows(db);
-  return c.json({ monitors: updated.map(adminMonitor) }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await present(db, updated) }, 200, { "Cache-Control": "no-store" });
 }
 
 // ------------------------------------------------------------------- public
@@ -463,6 +503,8 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
     await next();
     if (c.req.method === "GET") return;
     resetPublicStatusCache();
+    // A test alert changes no monitor, so it leaves the snapshot alone.
+    if (c.req.path.endsWith("/test-alert")) return;
     if (c.res.status < 400 && c.req.path.startsWith("/api/v1/monitors") && c.env.DB !== undefined) {
       try {
         await markPublicSnapshotDirty(c.env.DB).run();
@@ -481,6 +523,7 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
   v1.delete("/monitors/:id", removeMonitor);
   v1.post("/monitors/:id/pause", (c) => setPaused(c, true));
   v1.post("/monitors/:id/resume", (c) => setPaused(c, false));
+  v1.post("/monitors/:id/test-alert", testAlert);
   v1.get("/settings", getSettings);
   v1.patch("/settings", patchSettings);
 

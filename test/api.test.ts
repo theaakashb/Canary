@@ -10,6 +10,7 @@ import {
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
+import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
 import worker from "../src/cloudflare.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { applyPush, evaluateMonitor, resumeDueMonitors } from "../src/state/engine.ts";
@@ -1361,4 +1362,138 @@ both("the API allows the scheduler's check timeout on each target", async (backe
   });
   assert.equal(over.status, 400);
   assert.match(await over.text(), new RegExp(String(max)));
+});
+
+// -------------------------------------------------------------------- test alerts
+
+const BOT_TOKEN = "123456:TEST-not-a-real-token-0000000000";
+
+/** Send Telegram's API calls to the fake server for the length of `fn`. */
+async function withFakeTelegram<T>(fake: FakeAlerts, fn: () => Promise<T>): Promise<T> {
+  const real = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    return real(url.startsWith("https://api.telegram.org/") ? url.replace("https://api.telegram.org", fake.base) : input, init);
+  }) as typeof fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
+both("a signed-in admin can send a test alert; it is rate limited and never shows the secret", async (backend) => {
+  const fake = await startFakeAlerts();
+  try {
+    const env = envFor(backend);
+    const signIn = await call(env, "POST", "/api/v1/session", { body: { token: ADMIN_TOKEN }, origin: ORIGIN });
+    assert.equal(signIn.status, 200);
+    const session = sessionFrom(signIn).value;
+    const monitor = await createMonitor(env, {
+      name: "Watchdog - Example",
+      type: "push",
+      interval_seconds: 60,
+      notify_type: "telegram",
+      notify_telegram_bot_token: BOT_TOKEN,
+      notify_telegram_chat_id: "ok",
+    });
+    const path = `/api/v1/monitors/${String(monitor.id)}/test-alert`;
+    // Unauthenticated, and a cookie without a matching Origin, are refused before anything is sent.
+    assert.equal((await call(env, "POST", path)).status, 401);
+    assert.equal((await call(env, "POST", path, { cookie: session })).status, 403);
+    assert.equal(fake.requests.length, 0);
+
+    // A test alert is no monitor change: the public snapshot is not marked for a rebuild.
+    await backend.adapter
+      .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('public_snapshot', '{\"dirty\":0}')")
+      .run();
+    const sent = await withFakeTelegram(fake, () => call(env, "POST", path, { cookie: session, origin: ORIGIN }));
+    assert.equal(sent.status, 200);
+    const snapshot = await backend.adapter.prepare("SELECT value FROM settings WHERE key = 'public_snapshot'").first<{ value: string }>();
+    assert.equal(JSON.parse(snapshot?.value ?? "{}").dirty, 0);
+    assert.deepEqual(await sent.json(), { ok: true });
+    assert.equal(sent.headers.get("cache-control"), "no-store");
+    assert.equal(fake.telegram().length, 1);
+    assert.match(String(fake.telegram()[0].text), /Test alert from Canary/);
+
+    const limited = await withFakeTelegram(fake, () => call(env, "POST", path, { cookie: session, origin: ORIGIN }));
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get("retry-after")) >= 1);
+    assert.equal(fake.telegram().length, 1, "a refused test sends nothing");
+
+    // A failure names the error, not the token.
+    const failing = await createMonitor(env, {
+      name: "Failing",
+      type: "push",
+      interval_seconds: 60,
+      notify_type: "telegram",
+      notify_telegram_bot_token: BOT_TOKEN,
+      notify_telegram_chat_id: "echo",
+    });
+    const failed = await withFakeTelegram(fake, () =>
+      call(env, "POST", `/api/v1/monitors/${String(failing.id)}/test-alert`, { token: ADMIN_TOKEN }),
+    );
+    assert.equal(failed.status, 502);
+    const text = await failed.text();
+    assert.match(text, /delivery_failed/);
+    assert.match(text, /\[secret\]/);
+    assert.doesNotMatch(text, /TEST-not-a-real-token/);
+
+    // No channel, and no monitor.
+    const plain = await createMonitor(env, { name: "Plain", type: "push", interval_seconds: 60 });
+    assert.equal((await call(env, "POST", `/api/v1/monitors/${String(plain.id)}/test-alert`, { token: ADMIN_TOKEN })).status, 409);
+    assert.equal((await call(env, "POST", "/api/v1/monitors/nope/test-alert", { token: ADMIN_TOKEN })).status, 404);
+
+  } finally {
+    await fake.close();
+  }
+});
+
+both("on Cloudflare a test webhook to a private address is refused without a request; on Docker it is sent", async (backend) => {
+  const fake = await startFakeAlerts();
+  try {
+    const env = envFor(backend);
+    const monitor = await createMonitor(env, {
+      name: "Hook",
+      type: "push",
+      interval_seconds: 60,
+      notify_type: "webhook",
+      notify_webhook_url: fake.url("/hook/ok?secret=hook-secret"),
+    });
+    const response = await call(env, "POST", `/api/v1/monitors/${String(monitor.id)}/test-alert`, { token: ADMIN_TOKEN });
+    const text = await response.text();
+    assert.doesNotMatch(text, /hook-secret|127\.0\.0\.1/);
+    if (backend.name === "d1") {
+      assert.equal(response.status, 502);
+      assert.match(text, /webhook URL refused/);
+      assert.equal(fake.requests.length, 0);
+    } else {
+      assert.equal(response.status, 200);
+      assert.equal(fake.hooks()[0].event, "test");
+    }
+  } finally {
+    await fake.close();
+  }
+});
+
+both("the monitor answer shows the last given-up delivery, without secrets", async (backend) => {
+  const env = envFor(backend);
+  const monitor = await createMonitor(env, {
+    name: "Hook",
+    type: "push",
+    interval_seconds: 60,
+    notify_type: "webhook",
+    notify_webhook_url: "https://example.invalid/hook?secret=hook-secret",
+  });
+  const id = String(monitor.id);
+  assert.equal(monitor.alert_failure, null);
+  await backend.adapter
+    .prepare("INSERT INTO alert_status (monitor_id, failed_at, failed_alerts, error) VALUES (?, 1700000000000, 3, 'webhook answered HTTP 500')")
+    .bind(id)
+    .run();
+  const one = (await (await call(env, "GET", `/api/v1/monitors/${id}`, { token: ADMIN_TOKEN })).json()) as Record<string, unknown>;
+  assert.deepEqual(one.alert_failure, { at: 1700000000000, alerts: 3, error: "webhook answered HTTP 500" });
+  const list = (await (await call(env, "GET", "/api/v1/monitors", { token: ADMIN_TOKEN })).json()) as { monitors: Record<string, unknown>[] };
+  assert.deepEqual(list.monitors[0].alert_failure, one.alert_failure);
+  assert.doesNotMatch(JSON.stringify([one, list]), /hook-secret/);
 });

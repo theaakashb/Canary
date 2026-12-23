@@ -50,6 +50,7 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `DELETE` | `/api/v1/monitors/:id` | Delete a monitor and its rollups, events and alerts. 204, or 404. |
 | `POST` | `/api/v1/monitors/:id/pause` | Pause one monitor. Optional `{"duration_seconds": n}` for a timed pause. |
 | `POST` | `/api/v1/monitors/:id/resume` | Resume one monitor. |
+| `POST` | `/api/v1/monitors/:id/test-alert` | Send a test alert through the monitor's notification channel. See [Test alerts](#test-alerts). |
 | `POST` | `/api/v1/monitors/pause` | Pause every monitor, with the same optional duration body. |
 | `POST` | `/api/v1/monitors/resume` | Resume every monitor. |
 | `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details"}`. |
@@ -103,6 +104,24 @@ curl -X POST https://canary.example.com/api/v1/monitors \
   -H "Content-Type: application/json" \
   -d '{"name":"API - Example","type":"pull","interval_seconds":60,"url":"https://example.com/health"}'
 ```
+
+## Test alerts
+
+`POST /api/v1/monitors/:id/test-alert` sends one test message through the monitor's stored channel: a Telegram message, or a webhook call with `"event": "test"`. It needs the admin token or a session cookie (with a matching `Origin`), like every other admin route. No body.
+
+| Status | Body | When |
+|---|---|---|
+| `200` | `{"ok": true}` | The destination accepted it. |
+| `429` | `{"error": "rate_limited", ...}` with `Retry-After` | A test was sent for this monitor in the last 30 seconds. Nothing is sent. |
+| `502` | `{"error": "delivery_failed", "message": ...}` | The destination refused it, did not answer within the alert timeout (5 s on Cloudflare, 10 s on Docker), or its address is not allowed (on Cloudflare, a webhook at a private-network or local address). |
+| `409` | `{"error": "not_configured" \| "invalid_settings", ...}` | The monitor has no channel, or its settings cannot be used (for example a bot token that is not one). Nothing is sent. |
+| `404` | `{"error": "not_found", ...}` | No such monitor. |
+
+The message says what went wrong in Canary's own words with the HTTP status, and Telegram's description with the token removed; it never contains the bot token or the webhook URL. A test makes one request, never follows redirects, and on Cloudflare uses one subrequest of its own request. The rate limit is stored in the database (1 row written per test), so every Worker isolate shares it. A test alert changes nothing else.
+
+### Last delivery failure
+
+Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch ms>, "alerts": <count>, "error": <message>}` for the last time Canary gave up delivering its alerts (after 5 attempts over about 15 minutes, or at once when retrying cannot help). It stays until the next give-up replaces it, and holds no secret.
 
 ## Pausing
 

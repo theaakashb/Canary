@@ -7,6 +7,7 @@ import { test } from "node:test";
 import {
   INITIAL_SCHEMA_SQL,
   SCHEDULER_SCHEMA_SQL,
+  ALERTS_SCHEMA_SQL,
   MIGRATIONS,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
@@ -14,8 +15,11 @@ import {
   splitStatements,
 } from "../src/db/schema.ts";
 import { createSqliteAdapter } from "../src/db/sqlite.ts";
+import type { DbAdapter } from "../src/db/types.ts";
 import { startServer } from "../src/node.ts";
 import { createD1Backend } from "./helpers/backends.ts";
+
+const ALL_IDS = ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0005_alerts"];
 
 test("the migration files match the shared schema SQL", async () => {
   const dir = join(import.meta.dirname, "..", "migrations");
@@ -27,23 +31,25 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(timedPause.trim(), TIMED_PAUSE_SCHEMA_SQL.trim());
   const scheduler = await readFile(join(dir, "0004_scheduler.sql"), "utf8");
   assert.equal(scheduler.trim(), SCHEDULER_SCHEMA_SQL.trim());
+  const alerts = await readFile(join(dir, "0005_alerts.sql"), "utf8");
+  assert.equal(alerts.trim(), ALERTS_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
-    ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+    ALL_IDS,
   );
 });
 
 test("migrations are recorded and not applied twice on sqlite", async () => {
   const adapter = createSqliteAdapter(":memory:");
   try {
-    assert.deepEqual(await applyMigrations(adapter), ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"]);
+    assert.deepEqual(await applyMigrations(adapter), ALL_IDS);
     assert.deepEqual(await applyMigrations(adapter), []);
     const applied = await adapter
       .prepare("SELECT id FROM schema_migrations ORDER BY id")
       .all<{ id: string }>();
     assert.deepEqual(
       applied.results.map((row) => row.id),
-      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+      ALL_IDS,
     );
     await adapter
       .prepare("INSERT INTO settings (key, value) VALUES ('visibility', 'status')")
@@ -62,7 +68,7 @@ test("migrations are recorded on D1", async () => {
       .all<{ id: string }>();
     assert.deepEqual(
       applied.results.map((row) => row.id),
-      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+      ALL_IDS,
     );
   } finally {
     await d1.close();
@@ -90,7 +96,7 @@ test("a database created by the first migration is upgraded in place", async () 
       .all();
     assert.equal(tablesBefore.results.length, 0);
 
-    assert.deepEqual(await applyMigrations(adapter), ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"]);
+    assert.deepEqual(await applyMigrations(adapter), ALL_IDS);
 
     const monitor = await adapter
       .prepare("SELECT name FROM monitors WHERE id = 'legacy-monitor'")
@@ -104,7 +110,7 @@ test("a database created by the first migration is upgraded in place", async () 
       .all<{ id: string }>();
     assert.deepEqual(
       applied.results.map((row) => row.id),
-      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+      ALL_IDS,
     );
   } finally {
     adapter.close();
@@ -174,7 +180,7 @@ test("the Node server applies migrations at startup and serves the admin API", a
       .all<{ id: string }>();
     assert.deepEqual(
       applied.results.map((row) => row.id),
-      ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"],
+      ALL_IDS,
     );
   } finally {
     adapter.close();
@@ -189,7 +195,7 @@ test("a Node database from the version before tracking, with 0001 and 0004, is u
     await applyMigrations(adapter, INITIAL_SCHEMA_SQL);
     await applyMigrations(adapter, SCHEDULER_SCHEMA_SQL);
     await adapter.prepare("UPDATE scheduler_state SET last_run_at = 12345 WHERE id = 1").run();
-    assert.deepEqual(await applyMigrations(adapter), ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler"]);
+    assert.deepEqual(await applyMigrations(adapter), ALL_IDS);
     const row = await adapter.prepare("SELECT last_run_at FROM scheduler_state WHERE id = 1").first<{ last_run_at: number }>();
     assert.equal(row?.last_run_at, 12345, "re-running 0004 keeps the scheduler's row");
     assert.deepEqual(await applyMigrations(adapter), [], "a second run does nothing");
@@ -199,3 +205,44 @@ test("a Node database from the version before tracking, with 0001 and 0004, is u
     adapter.close();
   }
 });
+
+/** Indexes and tables a 0005 upgrade changes. */
+async function alertSchema(adapter: DbAdapter): Promise<{ index: boolean; status: boolean }> {
+  const rows = await adapter
+    .prepare("SELECT name FROM sqlite_master WHERE name IN ('idx_alerts_pending', 'alert_status')")
+    .all<{ name: string }>();
+  const names = rows.results.map((row) => row.name);
+  return { index: names.includes("idx_alerts_pending"), status: names.includes("alert_status") };
+}
+
+for (const backend of ["sqlite", "d1"] as const) {
+  test(`0005 upgrades a database migrated by the previous version, keeping queued alerts [${backend}]`, async () => {
+    const d1 = backend === "d1" ? await createD1Backend({ migrate: false }) : null;
+    const sqlite = backend === "sqlite" ? createSqliteAdapter(":memory:") : null;
+    const adapter: DbAdapter = d1?.adapter ?? sqlite!;
+    try {
+      // The previous version: 0001 to 0004 recorded, an alert waiting.
+      assert.deepEqual(await applyMigrations(adapter, MIGRATIONS.slice(0, 4)), ALL_IDS.slice(0, 4));
+      assert.deepEqual(await alertSchema(adapter), { index: true, status: false });
+      await adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES ('m', 'Watchdog - Example', 'push', 60, 'r', 0, 0)").run();
+      const insertAlert = () =>
+        adapter
+          .prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, next_attempt_at) VALUES ('m', 'up', 'down', 'x', 1, 1)")
+          .run();
+      await insertAlert();
+      assert.deepEqual(await applyMigrations(adapter), ["0005_alerts"]);
+      assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
+      assert.deepEqual(await applyMigrations(adapter), [], "applied once");
+      // The previous version only inserts alerts, the same statement as the
+      // state engine's, so it keeps working while 0005 is applied under it.
+      await insertAlert();
+      const count = await adapter.prepare("SELECT COUNT(*) AS n FROM alerts").first<{ n: number }>();
+      assert.equal(count?.n, 2);
+      // 0005 itself can run again without harm (its statements are idempotent).
+      await applyMigrations(adapter, ALERTS_SCHEMA_SQL);
+    } finally {
+      sqlite?.close();
+      await d1?.close();
+    }
+  });
+}

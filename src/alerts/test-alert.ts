@@ -70,3 +70,32 @@ export async function sendTestAlert(
   });
   return outcome.ok ? { ok: true } : { ok: false, reason: "failed", error: outcome.error };
 }
+
+/** A monitor's last given-up delivery, as the admin API shows it. Never holds a secret. */
+export interface AlertFailure {
+  /** When the alerts were given up (epoch ms). */
+  at: number;
+  /** How many alerts were given up. */
+  alerts: number;
+  error: string;
+}
+
+/** The last given-up delivery of each of `ids` that has one: one query. */
+export async function readAlertFailures(adapter: DbAdapter, ids: readonly string[]): Promise<Map<string, AlertFailure>> {
+  const failures = new Map<string, AlertFailure>();
+  if (ids.length === 0) return failures;
+  const query =
+    ids.length === 1
+      ? adapter
+          .prepare("SELECT monitor_id, failed_at, failed_alerts, error FROM alert_status WHERE monitor_id = ? AND failed_at IS NOT NULL")
+          .bind(ids[0])
+      : adapter.prepare("SELECT monitor_id, failed_at, failed_alerts, error FROM alert_status WHERE failed_at IS NOT NULL");
+  const wanted = new Set(ids);
+  const rows = await query.all<{ monitor_id: string; failed_at: number; failed_alerts: number; error: string | null }>();
+  for (const row of rows.results) {
+    if (wanted.has(row.monitor_id)) {
+      failures.set(row.monitor_id, { at: row.failed_at, alerts: row.failed_alerts, error: row.error ?? "" });
+    }
+  }
+  return failures;
+}
