@@ -40,10 +40,10 @@ before(async () => {
   project = join(work, "project");
   await mkdir(join(project, "scripts"), { recursive: true });
   await cp(join(repoRoot, "scripts", "workers-builds.ts"), join(project, "scripts", "workers-builds.ts"));
-  for (const file of ["cloudflare.config.ts", "index.html", "vite.config.ts", "package.json", "package-lock.json"]) {
+  for (const file of ["cloudflare.config.ts", "index.html", "status.html", "vite.config.ts", "vite.client.ts", "package.json", "package-lock.json"]) {
     await cp(join(repoRoot, file), join(project, file));
   }
-  for (const entry of ["node_modules", "src"]) await symlink(join(repoRoot, entry), join(project, entry));
+  for (const entry of ["node_modules", "src", "public"]) await symlink(join(repoRoot, entry), join(project, entry));
   const build = spawnSync(join(project, "node_modules", ".bin", "cf"), ["build"], {
     cwd: project,
     env: cfEnv(),

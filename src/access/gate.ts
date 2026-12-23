@@ -25,15 +25,21 @@ export function isPushPath(pathname: string): boolean {
  * `off`; any other path, method, trailing slash, prefix or percent-encoding
  * stays behind the gate.
  *
- * The UI task must serve the public page at `/status` with its own assets at
- * `/status/app.js` and `/status/app.css`, separate from the admin bundle. Any
- * further asset path must be added here as an exact path, never as a prefix.
+ * The public page is served at `/status`, separate from the admin page, with
+ * its script, the code it shares with the admin page, its stylesheet and its
+ * three fonts. The build refuses to give the public page any other file (see
+ * `vite.client.ts`). Any further asset path must be added here as an exact
+ * path, never as a prefix.
  */
 export const PUBLIC_STATUS_PATHS: readonly string[] = [
   "/api/status",
   "/status",
   "/status/app.js",
+  "/status/shared.js",
   "/status/app.css",
+  "/status/fonts/Doto.woff2",
+  "/status/fonts/Geist.woff2",
+  "/status/fonts/GeistMono.woff2",
 ];
 
 export function isPublicStatusPath(pathname: string): boolean {
@@ -41,8 +47,9 @@ export function isPublicStatusPath(pathname: string): boolean {
 }
 
 /**
- * The public page's own paths. Until the public page exists they answer 404,
- * so the admin page is never served at a path that passes the gate.
+ * The public page's own paths. They are served only from the public page's
+ * own built files, and answer 404 when a file is missing, so the admin page is
+ * never served at a path that passes the gate.
  */
 export function isPublicStatusPagePath(pathname: string): boolean {
   return pathname !== "/api/status" && isPublicStatusPath(pathname);

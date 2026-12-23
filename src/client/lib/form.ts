@@ -1,0 +1,515 @@
+// The add and edit form: numbers with units, checks before sending, and the
+// request body. Each problem says what is wrong and what to do.
+//
+// An edit sends only the fields the person touched, compared with the values
+// the form opened with: an untouched field is never sent, so a form left open
+// cannot undo someone else's change, and a stored value the installation no
+// longer allows (after moving to Cloudflare, say) blocks saving only when the
+// person changes that field.
+
+import { every } from "./format.ts";
+import type { ApiInstallation, ApiMonitor } from "./types.ts";
+
+export const UNITS = { milliseconds: 0.001, seconds: 1, minutes: 60, hours: 3_600, days: 86_400 } as const;
+export type Unit = keyof typeof UNITS;
+
+export interface Amount {
+  n: string;
+  unit: Unit;
+}
+
+/** Seconds as the largest of `units` that divides them: 3600 -> 1 hours. */
+export function toAmount(seconds: number, units: readonly Unit[]): Amount {
+  const sorted = [...units].sort((a, b) => UNITS[b] - UNITS[a]);
+  for (const unit of sorted) {
+    const n = seconds / UNITS[unit];
+    if (Number.isInteger(n) && n > 0) return { n: String(n), unit };
+  }
+  const unit = sorted[sorted.length - 1];
+  return { n: String(Math.round(seconds / UNITS[unit])), unit };
+}
+
+/**
+ * Milliseconds exactly: whole seconds as seconds (8000 -> 8 seconds), anything
+ * else in milliseconds (2500 -> 2500 milliseconds), so no stored value is rounded.
+ */
+export function toMsAmount(ms: number): Amount {
+  return ms % 1000 === 0 ? { n: String(ms / 1000), unit: "seconds" } : { n: String(ms), unit: "milliseconds" };
+}
+
+/** A whole, non-negative number typed by a person, or null. */
+export function whole(text: string): number | null {
+  const t = text.trim();
+  return /^\d{1,12}$/.test(t) ? Number(t) : null;
+}
+
+export function amountSeconds(a: Amount): number | null {
+  const n = whole(a.n);
+  return n === null ? null : n * UNITS[a.unit];
+}
+
+/** An amount in milliseconds, for timeouts and latency thresholds. */
+export function amountMs(a: Amount): number | null {
+  const n = whole(a.n);
+  return n === null ? null : n * UNITS[a.unit] * 1000;
+}
+
+export interface FormValues {
+  kind: "pull" | "push";
+  name: string;
+  group: string;
+  url: string;
+  every: Amount;
+  slow: Amount;
+  method: string;
+  expected: string;
+  timeout: Amount;
+  follow: boolean;
+  ignoreTls: boolean;
+  pushEvery: Amount;
+  grace: Amount;
+  token: string;
+  channel: "none" | "telegram" | "webhook";
+  bot: string;
+  chat: string;
+  thread: string;
+  silent: boolean;
+  hook: string;
+}
+
+export type Field = keyof FormValues;
+export type Problems = Partial<Record<Field, string>>;
+
+export function emptyForm(kind: "pull" | "push" = "pull"): FormValues {
+  return {
+    kind,
+    name: "",
+    group: "",
+    url: "",
+    every: { n: "1", unit: "minutes" },
+    slow: { n: "", unit: "milliseconds" },
+    method: "GET",
+    expected: "",
+    timeout: { n: "8", unit: "seconds" },
+    follow: false,
+    ignoreTls: false,
+    pushEvery: { n: "1", unit: "hours" },
+    grace: { n: "1", unit: "minutes" },
+    token: "",
+    channel: "none",
+    bot: "",
+    chat: "",
+    thread: "",
+    silent: false,
+    hook: "",
+  };
+}
+
+export const EVERY_UNITS: Unit[] = ["seconds", "minutes", "hours"];
+export const SLOW_UNITS: Unit[] = ["milliseconds", "seconds"];
+export const TIMEOUT_UNITS: Unit[] = ["milliseconds", "seconds"];
+export const PUSH_UNITS: Unit[] = ["seconds", "minutes", "hours", "days"];
+export const GRACE_UNITS: Unit[] = ["seconds", "minutes", "hours", "days"];
+
+/** The form as a monitor opens it, showing every stored value exactly. */
+export function formFrom(m: ApiMonitor): FormValues {
+  const base = emptyForm(m.type);
+  return {
+    ...base,
+    name: m.name,
+    group: m.group ?? "",
+    url: m.url ?? "",
+    every: m.type === "pull" ? toAmount(m.interval_seconds, EVERY_UNITS) : base.every,
+    slow: m.latency_threshold_ms === null ? base.slow : toMsAmount(m.latency_threshold_ms),
+    method: m.method,
+    expected: m.expected_status === null ? "" : String(m.expected_status),
+    timeout: toMsAmount(m.timeout_ms),
+    follow: m.follow_redirects,
+    ignoreTls: m.ignore_tls,
+    pushEvery: m.type === "push" ? toAmount(m.interval_seconds, PUSH_UNITS) : base.pushEvery,
+    grace: toAmount(m.grace_seconds, GRACE_UNITS),
+    channel: m.notify_type ?? "none",
+    chat: m.notify_telegram_chat_id ?? "",
+    thread: m.notify_telegram_thread_id ?? "",
+    silent: m.notify_telegram_silent,
+  };
+}
+
+const PRIVATE_SUFFIXES = [".local", ".lan", ".internal", ".home.arpa", ".localhost"];
+
+/** Whether a host is one Cloudflare can never reach: a private, local or single-label name or address. */
+export function isPrivateHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (h === "localhost" || PRIVATE_SUFFIXES.some((s) => h.endsWith(s))) return true;
+  const v4 = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224;
+  }
+  if (h.includes(":")) return h === "::1" || h === "::" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
+  return !h.includes(".");
+}
+
+/** Problems with an address, or undefined when it is fine. */
+export function addressProblem(text: string, platform?: ApiInstallation["platform"]): string | undefined {
+  const t = text.trim();
+  if (!t) return "Type the address Canary should visit.";
+  if (!/^https?:\/\//i.test(t)) return "Start the address with http:// or https://.";
+  let u: URL;
+  try {
+    u = new URL(t);
+  } catch {
+    return "This is not a web address. Check it for typing mistakes.";
+  }
+  if (u.username || u.password) return "Take the user name and password out of the address.";
+  if (platform === "cloudflare" && isPrivateHost(u.hostname)) {
+    return "Cloudflare cannot reach addresses on a private network. Use a public address, or run Canary on Docker.";
+  }
+  return undefined;
+}
+
+const TOKEN = /^[A-Za-z0-9_-]{10,32}$/;
+const BOT_TOKEN = /^\d+:[A-Za-z0-9_-]{20,100}$/;
+
+export interface Context {
+  /** The monitor being edited; undefined when adding. */
+  existing?: ApiMonitor;
+  /** The values the form opened with. Present for an edit: only fields that differ are sent. */
+  initial?: FormValues;
+  installation?: ApiInstallation;
+  /** Whether the server knows about groups. */
+  groups: boolean;
+}
+
+const tidy = (s: string) => s.trim().replace(/\s+/g, " ");
+
+/** Which fields differ from the values the form opened with. */
+export function touchedFields(v: FormValues, initial: FormValues): Record<Field, boolean> {
+  const amount = (a: Amount): string => {
+    const n = whole(a.n);
+    return n === null ? `typed:${a.n}` : String(n * UNITS[a.unit]);
+  };
+  return {
+    kind: v.kind !== initial.kind,
+    name: v.name.trim() !== initial.name.trim(),
+    group: tidy(v.group) !== tidy(initial.group),
+    url: v.url.trim() !== initial.url.trim(),
+    every: amount(v.every) !== amount(initial.every),
+    slow: amount(v.slow) !== amount(initial.slow),
+    method: v.method !== initial.method,
+    expected: v.expected.trim() !== initial.expected.trim(),
+    timeout: amount(v.timeout) !== amount(initial.timeout),
+    follow: v.follow !== initial.follow,
+    ignoreTls: v.ignoreTls !== initial.ignoreTls,
+    pushEvery: amount(v.pushEvery) !== amount(initial.pushEvery),
+    grace: amount(v.grace) !== amount(initial.grace),
+    token: v.token.trim() !== initial.token.trim(),
+    channel: v.channel !== initial.channel,
+    bot: v.bot.trim() !== initial.bot.trim(),
+    chat: v.chat.trim() !== initial.chat.trim(),
+    thread: v.thread.trim() !== initial.thread.trim(),
+    silent: v.silent !== initial.silent,
+    hook: v.hook.trim() !== initial.hook.trim(),
+  };
+}
+
+function interval(a: Amount, label: string, min: number, out: Problems, field: Field): number | undefined {
+  const s = amountSeconds(a);
+  if (s === null || s <= 0) {
+    out[field] = `${label} needs a whole number above 0.`;
+    return undefined;
+  }
+  if (s < min) {
+    out[field] = `${label} ${min === 60 ? "1 minute" : every(min)} or more here.`;
+    return undefined;
+  }
+  if (s > 31_536_000) {
+    out[field] = `${label} 1 year or less.`;
+    return undefined;
+  }
+  return s;
+}
+
+/**
+ * Check the form and build the request body. A new monitor sends every field.
+ * An edit sends only the fields that differ from `ctx.initial`, and checks
+ * only those: an untouched stored value is never validated or sent.
+ */
+export function buildBody(v: FormValues, ctx: Context): { problems: Problems } | { body: Record<string, unknown> } {
+  const p: Problems = {};
+  const inst = ctx.installation;
+  const min = inst?.min_interval_seconds ?? 1;
+  const edit = ctx.initial !== undefined;
+  const t = edit ? touchedFields(v, ctx.initial!) : null;
+  const send = (field: Field) => !t || t[field];
+  const body: Record<string, unknown> = {};
+
+  if (send("name")) {
+    const name = v.name.trim();
+    if (!name) p.name = "Give the monitor a name.";
+    else if (name.length > 200) p.name = "Use 200 characters or fewer.";
+    else body.name = name;
+  }
+  if (ctx.groups && send("group")) {
+    const group = tidy(v.group);
+    if (Array.from(group).length > 64) p.group = "Use 64 characters or fewer.";
+    else body.group = group || null;
+  }
+  if (!edit) body.type = v.kind;
+
+  if (v.kind === "pull") {
+    if (send("url")) {
+      const problem = addressProblem(v.url, inst?.platform);
+      if (problem) p.url = problem;
+      else body.url = v.url.trim();
+    }
+    if (send("every")) {
+      const s = interval(v.every, "Check every", min, p, "every");
+      if (s !== undefined) body.interval_seconds = s;
+    }
+    if (send("slow")) {
+      if (v.slow.n.trim() === "") body.latency_threshold_ms = null;
+      else {
+        const n = amountMs(v.slow);
+        if (n === null) p.slow = "Slow after needs a whole number, or leave it empty.";
+        else body.latency_threshold_ms = Math.round(n);
+      }
+    }
+    if (send("method")) body.method = v.method;
+    if (send("expected")) {
+      if (v.expected.trim() === "") body.expected_status = null;
+      else {
+        const n = whole(v.expected);
+        if (n === null || n < 100 || n > 599) p.expected = "Use a status code from 100 to 599, or leave it empty for any 2xx.";
+        else body.expected_status = n;
+      }
+    }
+    if (send("timeout")) {
+      const maxMs = inst?.max_timeout_ms ?? 30_000;
+      const maxS = maxMs % 1000 === 0 ? String(maxMs / 1000) : String(maxMs / 1000);
+      const ms = amountMs(v.timeout);
+      if (ms === null || ms < 1 || ms > maxMs) p.timeout = `Give up after 1 to ${maxS} seconds${inst ? " here" : ""}.`;
+      else body.timeout_ms = Math.round(ms);
+    }
+    if (send("follow")) body.follow_redirects = v.follow;
+    if (send("ignoreTls")) {
+      if (v.ignoreTls && inst?.unverified_certificates === false) {
+        p.ignoreTls = "Only on Docker. Cloudflare always verifies certificates.";
+      } else body.ignore_tls = v.ignoreTls;
+    }
+  } else {
+    if (send("pushEvery")) {
+      const s = interval(v.pushEvery, "Expect a push every", min, p, "pushEvery");
+      if (s !== undefined) body.interval_seconds = s;
+    }
+    if (send("grace")) {
+      const g = amountSeconds(v.grace);
+      if (g === null) p.grace = "Wait this much longer needs a whole number, 0 or more.";
+      else if (g > 31_536_000) p.grace = "Wait 1 year or less.";
+      else body.grace_seconds = g;
+    }
+    if (!edit && v.token.trim()) {
+      if (!TOKEN.test(v.token.trim())) p.token = "Use 10 to 32 letters, digits, _ or -, or leave it empty.";
+      else body.push_token = v.token.trim();
+    }
+  }
+
+  const channelTouched = !t || t.channel;
+  if (v.channel === "none") {
+    if (channelTouched) body.notify_type = null;
+  } else if (v.channel === "telegram") {
+    if (channelTouched) body.notify_type = "telegram";
+    const saved = ctx.existing?.notify_type === "telegram" && ctx.existing.notify_telegram_bot_token_set;
+    if (!t || t.bot) {
+      if (v.bot.trim()) {
+        if (!BOT_TOKEN.test(v.bot.trim())) p.bot = "A bot token is digits, a colon, then 20 to 100 letters, digits, _ or -. Copy it again from BotFather.";
+        else body.notify_telegram_bot_token = v.bot.trim();
+      } else if (channelTouched && !saved) p.bot = "Paste the bot token BotFather gave you.";
+    } else if (channelTouched && !saved) p.bot = "Paste the bot token BotFather gave you.";
+    if (channelTouched || !t || t.chat) {
+      if (!v.chat.trim()) p.chat = "Type the chat ID Canary should write to.";
+      else body.notify_telegram_chat_id = v.chat.trim();
+    }
+    if (channelTouched || !t || t.thread) {
+      if (v.thread.trim() && !/^\d+$/.test(v.thread.trim())) p.thread = "A topic ID is a number. Leave it empty for the main chat.";
+      else body.notify_telegram_thread_id = v.thread.trim() || null;
+    }
+    if (channelTouched || !t || t.silent) body.notify_telegram_silent = v.silent;
+  } else {
+    if (channelTouched) body.notify_type = "webhook";
+    const saved = ctx.existing?.notify_type === "webhook" && ctx.existing.notify_webhook_url_set;
+    if (!t || t.hook) {
+      if (v.hook.trim()) {
+        const problem = addressProblem(v.hook, inst?.platform);
+        if (problem) p.hook = problem.replace("Type the address Canary should visit.", "Type the webhook address.");
+        else body.notify_webhook_url = v.hook.trim();
+      } else if (channelTouched && !saved) p.hook = "Type the address Canary should send alerts to.";
+    } else if (channelTouched && !saved) p.hook = "Type the address Canary should send alerts to.";
+  }
+
+  if (Object.keys(p).length) return { problems: p };
+  return { body };
+}
+
+/**
+ * The form-wide problem for a refused save, in the page's words. The budget
+ * message is rewritten from the server's figures; anything else is the
+ * server's own message.
+ */
+export function saveProblem(code: string, message: string): string {
+  const pull = message.match(/at most (\d+) pull checks per minute are allowed, but this configuration would run ([\d.]+) per minute/);
+  if (code === "over_budget" && pull) {
+    return `This would take web checks to ${pull[2]} a minute. Cloudflare Free allows ${pull[1]}. Check less often, or pause another web monitor.`;
+  }
+  const total = message.match(/at most (\d+) results per minute \(pull and push\) are allowed, but this configuration would need ([\d.]+) per minute/);
+  if (code === "over_budget" && total) {
+    return `This would take checks and pushes to ${total[2]} a minute. Cloudflare Free allows ${total[1]}. Check or expect pushes less often, or pause another monitor.`;
+  }
+  if (code === "push_token_in_use") return "Another monitor already uses this push token. Type a different one, or leave it empty.";
+  return message ? `Canary answered: ${message}` : "Canary did not save it. Try again.";
+}
+
+export interface ApiProblem {
+  /** The field the problem belongs to, when the API names one the form shows. */
+  field?: Field;
+  text: string;
+}
+
+const API_FIELD: Record<string, Field | "interval"> = {
+  name: "name",
+  group: "group",
+  url: "url",
+  interval_seconds: "interval",
+  latency_threshold_ms: "slow",
+  method: "method",
+  expected_status: "expected",
+  timeout_ms: "timeout",
+  grace_seconds: "grace",
+  push_token: "token",
+  notify_telegram_bot_token: "bot",
+  notify_telegram_chat_id: "chat",
+  notify_telegram_thread_id: "thread",
+  notify_webhook_url: "hook",
+};
+
+/**
+ * Where a refused save belongs: on its field when the API names one the form
+ * shows, otherwise in the notice at the top. The server's words are rewritten
+ * in the page's wording.
+ */
+export function apiProblem(code: string, message: string, kind: "pull" | "push", inst?: ApiInstallation): ApiProblem {
+  if (code === "push_token_in_use") return { field: "token", text: "Another monitor already uses this push token. Type a different one, or leave it empty." };
+  if (code === "over_budget") return { text: saveProblem(code, message) };
+  const named = message.match(/^([a-z_]+)\b/);
+  let field: Field | undefined;
+  if (named) {
+    const key = API_FIELD[named[1]];
+    field = key === "interval" ? (kind === "pull" ? "every" : "pushEvery") : key;
+  }
+  // Cross-field refusals that still belong to one field.
+  if (/^pull monitors need a url/.test(message)) field = "url";
+  if (field === undefined) return { text: saveProblem(code, message) };
+  const lower = message.toLowerCase();
+  let text: string;
+  switch (field) {
+    case "name":
+      text = /at most/.test(lower) ? "Use 200 characters or fewer." : "Give the monitor a name.";
+      break;
+    case "group":
+      if (/at most 64/.test(lower)) text = "Use 64 characters or fewer.";
+      else if (/visible character/.test(lower)) text = "A group needs at least one visible character.";
+      else if (/control or format/.test(lower)) text = "A group cannot contain control or format characters.";
+      else if (/valid unicode/.test(lower)) text = "This text is not valid Unicode. Type the group again.";
+      else text = "Check the group name.";
+      break;
+    case "url":
+      if (/at most/.test(lower)) text = "This address is too long. Use 2,048 characters or fewer.";
+      else if (/valid url/.test(lower)) text = "This is not a web address. Check it for typing mistakes.";
+      else if (/http or https/.test(lower)) text = "Start the address with http:// or https://.";
+      else text = "Type the address Canary should visit.";
+      break;
+    case "every":
+    case "pushEvery": {
+      const label = field === "every" ? "Check every" : "Expect a push every";
+      const least = message.match(/at least (\d+) on/);
+      if (least) {
+        const s = Number(least[1]);
+        text = `${label} ${s === 60 ? "1 minute" : every(s)} or more here.`;
+      } else if (/at most/.test(lower)) text = `${label} 1 year or less.`;
+      else text = `${label} needs a whole number above 0.`;
+      break;
+    }
+    case "grace":
+      text = /at most/.test(lower) ? "Wait 1 year or less." : "Wait this much longer needs a whole number, 0 or more.";
+      break;
+    case "slow":
+      text = "Slow after needs a whole number, or leave it empty.";
+      break;
+    case "expected":
+      text = "Use a status code from 100 to 599, or leave it empty for any 2xx.";
+      break;
+    case "timeout":
+      text = `Give up after 1 to ${(inst?.max_timeout_ms ?? 30_000) / 1000} seconds${inst ? " here" : ""}.`;
+      break;
+    case "token":
+      text = "Use 10 to 32 letters, digits, _ or -, or leave it empty.";
+      break;
+    case "bot":
+      text = /required/.test(lower)
+        ? "Paste the bot token BotFather gave you."
+        : "A bot token is digits, a colon, then 20 to 100 letters, digits, _ or -. Copy it again from BotFather.";
+      break;
+    case "chat":
+      text = /at most/.test(lower) ? "Use 128 characters or fewer." : "Type the chat ID Canary should write to.";
+      break;
+    case "thread":
+      text = "A topic ID is a number. Leave it empty for the main chat.";
+      break;
+    case "hook":
+      if (/http and https|http or https/.test(lower)) text = "Start the webhook address with http:// or https://.";
+      else if (/credentials/.test(lower)) text = "Take the user name and password out of the webhook address.";
+      else if (/private-network|private network|local hosts/.test(lower)) text = "Cloudflare cannot reach addresses on a private network. Use a public address, or run Canary on Docker.";
+      else if (/invalid url/.test(lower)) text = "This is not a web address. Check it for typing mistakes.";
+      else if (/at most/.test(lower)) text = "This webhook address is too long. Use 2,048 characters or fewer.";
+      else text = "Type the address Canary should send alerts to.";
+      break;
+    default:
+      text = message;
+  }
+  return { field, text };
+}
+
+export type PauseChoice = "30m" | "1h" | "4h" | "morning" | "custom" | "open";
+
+/**
+ * The length of a pause in seconds, null for one that lasts until resumed,
+ * or a problem with the typed length. "morning" ends at 08:00 tomorrow.
+ */
+export function pauseSeconds(choice: PauseChoice, now: number, custom: Amount): number | null | { problem: string } {
+  switch (choice) {
+    case "30m":
+      return 1_800;
+    case "1h":
+      return 3_600;
+    case "4h":
+      return 14_400;
+    case "morning": {
+      const d = new Date(now);
+      d.setDate(d.getDate() + 1);
+      d.setHours(8, 0, 0, 0);
+      return Math.max(1, Math.round((d.getTime() - now) / 1000));
+    }
+    case "open":
+      return null;
+    case "custom": {
+      const s = amountSeconds(custom);
+      if (s === null || s <= 0) return { problem: "Type a whole number above 0." };
+      if (s > 31_536_000) return { problem: "Pause for 1 year at most, or choose Until I resume it." };
+      return s;
+    }
+  }
+}
+
+/** The first field with a problem, in the order the form shows them. */
+export const FIELD_ORDER: Field[] = ["name", "group", "url", "every", "slow", "expected", "timeout", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook"];

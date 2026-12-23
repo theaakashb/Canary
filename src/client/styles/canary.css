@@ -1,0 +1,413 @@
+/* Canary's design system: every colour, size and component of the page. Dark is the base theme. */
+
+@font-face { font-family: Doto; src: url("/status/fonts/Doto.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: Geist; src: url("/status/fonts/Geist.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("/status/fonts/GeistMono.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+
+:root {
+  color-scheme: dark;
+  --page: #000000; --card: #141414; --text: #f4f4f2; --soft: #b4b4b0; --muted: #a3a39f;
+  --line: #242424; --strong: #6f6f6b; --rule: rgba(128, 128, 128, 0.4); --edge: #6f6f6b;
+  --dot: #6f6f6b; --gap: #2b2b2b; --veil: rgba(0, 0, 0, 0.7);
+  --degraded: #ffd400; --down: #ff6b61; --nodata: #a3a39f;
+  --bird-healthy: #45d65f; --bird-healthy-wing: #c9f7c4;
+  --bird-degraded: #ffd400; --bird-degraded-wing: #fff0a3;
+  --bird-down: #ff3b30; --bird-down-wing: #ffb8b0;
+  --bird-resting: #a3a39f; --bird-resting-wing: #d6d6d2;
+  --bird-beak: #ff9500; --bird-nodata: #a3a39f; --bird-perch: #8c8c88; --bird-off: #2b2b2b;
+
+  --font-display: Doto, "Geist Mono", monospace;
+  --font-sans: Geist, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+
+  --radius-card: 28px; --radius-field: 14px; --radius-pill: 999px;
+  --control: 44px; --row: 44px; --row-group: 52px; --row-pinned: 56px;
+  --page-max: 1160px; --side: 560px;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --page: #e6e6e2; --card: #ffffff; --text: #141414; --soft: #4a4a46; --muted: #5f5f5b;
+  --line: #dcdcd8; --strong: #6b6b68; --edge: #6b6b68;
+  --dot: #8a8a86; --gap: #d2d2ce; --veil: rgba(20, 20, 20, 0.45);
+  --degraded: #805b00; --down: #bf2318; --nodata: #5f5f5b;
+  --bird-healthy: #18963a; --bird-healthy-wing: #0b5a1c;
+  --bird-degraded: #a87800; --bird-degraded-wing: #6b4b00;
+  --bird-down: #d92b20; --bird-down-wing: #8f1a12;
+  --bird-resting: #6b6b68; --bird-resting-wing: #3d3d3a;
+  --bird-beak: #c85f00; --bird-nodata: #6b6b68; --bird-perch: #55554f; --bird-off: #b4b4b0;
+}
+
+* { box-sizing: border-box; }
+html { background: var(--page); }
+body { margin: 0; min-height: 100vh; background: var(--page); color: var(--text); font: 400 16px/1.5 var(--font-sans); -webkit-text-size-adjust: 100%; }
+a { color: inherit; }
+h1, h2, h3, p, ul, ol, dl, dd, fieldset { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+fieldset { border: 0; min-width: 0; }
+legend { padding: 0; }
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+[hidden] { display: none !important; }
+.cn-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Type */
+.cn-headline { font: 900 clamp(44px, 5.4vw, 68px)/1 var(--font-display); letter-spacing: -0.03em; }
+.cn-title { font: 900 36px/1 var(--font-display); letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.cn-h2 { font: 500 20px/1.3 var(--font-sans); }
+.cn-lead { max-width: 560px; font-size: 18px; color: var(--soft); }
+.cn-soft { color: var(--soft); }
+.cn-data { font: 400 15px/1.5 var(--font-mono); }
+.cn-label { font: 400 14px/1.4 var(--font-mono); color: var(--muted); }
+.cn-caption { font: 400 13px/1.4 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+/* The decimal point in dot-matrix figures: the font's own point is a small plus, so it is drawn as a square. */
+.cn-pt { display: inline-block; width: 0.13em; height: 0.13em; margin: 0 0.05em; overflow: hidden; background: currentColor; text-indent: -9em; }
+.cn-is-degraded { color: var(--degraded); }
+.cn-is-down { color: var(--down); }
+.cn-is-quiet { color: var(--muted); }
+
+/* Page frame */
+.cn-page { display: flex; flex-direction: column; gap: 20px; max-width: var(--page-max); margin: 0 auto; padding: 20px 24px 40px; }
+.cn-page-narrow { max-width: 760px; }
+.cn-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.cn-brand { display: flex; align-items: center; gap: 12px; min-height: var(--control); font-size: 20px; font-weight: 500; text-decoration: none; }
+.cn-brand .cn-bird { width: 36px; }
+.cn-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; }
+.cn-nav a { display: flex; align-items: center; min-height: var(--control); padding: 0 14px; border-radius: var(--radius-pill); text-decoration: none; }
+.cn-nav a:hover { opacity: 0.7; }
+.cn-nav a[aria-current="page"] { box-shadow: inset 0 0 0 1px var(--edge); }
+.cn-nav .cn-btn { margin-left: 8px; }
+.cn-pagehead { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; padding: 12px 0 4px; }
+.cn-pagehead > div { display: flex; flex-direction: column; gap: 10px; }
+.cn-stack { display: flex; flex-direction: column; gap: 20px; }
+.cn-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+/* The bird. Its container sets the width. */
+.cn-bird { display: block; flex: none; width: 100%; aspect-ratio: 1 / 1; }
+.cn-disc { fill: var(--card); }
+.cn-on-card .cn-disc { fill: var(--page); }
+.cn-off { fill: var(--bird-off); }
+.cn-perch { fill: var(--bird-perch); }
+.cn-healthy .cn-body { fill: var(--bird-healthy); }
+.cn-healthy .cn-wing { fill: var(--bird-healthy-wing); }
+.cn-healthy .cn-beak, .cn-degraded .cn-beak { fill: var(--bird-beak); }
+.cn-degraded .cn-body { fill: var(--bird-degraded); }
+.cn-degraded .cn-wing { fill: var(--bird-degraded-wing); }
+.cn-down .cn-body { fill: var(--bird-down); }
+.cn-down .cn-wing { fill: var(--bird-down-wing); }
+.cn-down .cn-beak, .cn-resting .cn-beak { fill: var(--bird-perch); }
+.cn-resting .cn-body { fill: var(--bird-resting); }
+.cn-resting .cn-wing { fill: var(--bird-resting-wing); }
+.cn-nodata .cn-body, .cn-nodata .cn-wing, .cn-nodata .cn-beak { fill: var(--bird-nodata); }
+
+/* Button */
+.cn-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--control); padding: 0 22px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--text); font: 500 16px var(--font-sans); text-decoration: none; white-space: nowrap; cursor: pointer; }
+.cn-btn:hover { opacity: 0.7; }
+.cn-btn:disabled, .cn-btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.cn-btn-primary { background: var(--text); color: var(--page); }
+.cn-btn-outline { border: 1px solid var(--edge); }
+.cn-btn-text { padding: 0 14px; }
+.cn-btn-danger { border: 1px solid var(--down); color: var(--down); }
+.cn-btn-icon { width: var(--control); padding: 0; }
+
+/* Chip and state tag */
+.cn-chip { display: inline-block; padding: 2px 10px; border: 1px solid var(--edge); border-radius: var(--radius-pill); font: 400 13px/1.5 var(--font-mono); color: var(--soft); white-space: nowrap; }
+.cn-chip.cn-is-down { border-color: var(--down); color: var(--down); }
+.cn-tag { display: inline-flex; align-items: center; gap: 8px; font: 400 15px/1.5 var(--font-mono); white-space: nowrap; }
+.cn-tag .cn-bird { width: 30px; }
+
+/* Hero */
+.cn-hero { display: flex; flex-wrap: wrap; align-items: center; gap: 20px 32px; }
+.cn-hero-bird { flex: none; width: 168px; }
+.cn-hero-text { flex: 1 1 380px; display: flex; flex-direction: column; gap: 10px; }
+.cn-hero-side { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+
+/* Notice: a page-level message */
+.cn-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; padding: 16px 22px; border: 1px solid var(--edge); border-radius: var(--radius-card); }
+.cn-notice p { flex: 1 1 300px; }
+.cn-notice.cn-is-down { border-color: var(--down); color: var(--text); }
+.cn-notice strong { font-weight: 500; }
+.cn-notice.cn-is-down strong { color: var(--down); }
+
+/* Card */
+.cn-card { padding: 22px 28px; border-radius: var(--radius-card); background: var(--card); }
+.cn-card > .cn-h2 { margin-bottom: 4px; }
+.cn-card-list { display: flex; flex-direction: column; gap: 1px; overflow: hidden; border-radius: var(--radius-card); background: var(--gap); }
+.cn-card-list > * { padding: 20px 28px; background: var(--card); }
+
+/* Metric strip */
+.cn-metrics { display: flex; flex-wrap: wrap; gap: 1px; overflow: hidden; border-radius: var(--radius-card); background: var(--gap); }
+.cn-metric { flex: 1 1 220px; display: flex; flex-direction: column; gap: 10px; padding: 22px 28px; background: var(--card); }
+.cn-metric-label { display: flex; align-items: center; gap: 10px; font: 400 13px var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.cn-metric-label .cn-bird { width: 30px; }
+.cn-metric-value { font: 900 44px/1 var(--font-display); }
+
+/* Thirty-day dots */
+.cn-days { display: block; width: 100%; max-width: 400px; }
+.cn-days-base { stroke: var(--dot); }
+.cn-days-none { stroke: var(--dot); }
+.cn-days-past { fill: var(--card); stroke: var(--text); }
+.cn-days-today { fill: var(--text); }
+.cn-days-today.cn-is-degraded { fill: var(--degraded); }
+.cn-days-today.cn-is-down { fill: var(--down); }
+
+/* Uptime split: thin line is up, dotted is degraded, tall block is down. */
+.cn-split { display: inline-flex; align-items: center; gap: 2px; width: 72px; height: 6px; vertical-align: middle; }
+.cn-split i { display: block; min-width: 8px; }
+.cn-split-up { height: 2px; background: var(--bird-healthy); }
+.cn-split-degraded { height: 4px; background: radial-gradient(circle at 2px 2px, var(--degraded) 1.6px, transparent 1.8px) 0 0 / 4px 4px repeat-x; }
+.cn-split-down { height: 6px; background: var(--down); }
+.cn-split-wide { width: 100%; max-width: 240px; }
+.cn-uptime { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+
+/* Monitor table */
+.cn-table-card { padding: 8px 28px 12px; border-radius: var(--radius-card); background: var(--card); }
+.cn-table-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 8px 0; }
+.cn-search { flex: 0 1 300px; min-width: 0; height: var(--control); padding: 0 20px; border: 1px solid var(--edge); border-radius: var(--radius-pill); background: transparent; color: var(--text); font: 400 16px var(--font-sans); }
+.cn-search::placeholder, .cn-input::placeholder { color: var(--muted); opacity: 1; }
+.cn-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; text-align: left; }
+.cn-table th, .cn-table td { padding: 0; border-bottom: 1px solid var(--line); }
+.cn-table thead th { padding: 8px 0; border-bottom-color: var(--rule); font: 400 14px var(--font-mono); color: var(--muted); }
+.cn-table tbody th { height: var(--row); font-weight: 500; }
+.cn-table .cn-row-group th { height: var(--row-group); }
+.cn-table .cn-row-pinned th { height: var(--row-pinned); }
+.cn-table .cn-row-divider > * { border-bottom-color: var(--strong); }
+.cn-table tbody tr:last-child > * { border-bottom-color: transparent; }
+.cn-table td { font: 400 15px var(--font-mono); }
+.cn-table .cn-num { padding-left: 10px; text-align: right; }
+.cn-table .cn-col-now { white-space: nowrap; }
+.cn-table-plain tbody th, .cn-table-plain td { padding: 4px 16px 4px 0; }
+.cn-table-plain td:last-child, .cn-table-plain th:last-child { padding-right: 0; }
+.cn-group { display: flex; align-items: center; gap: 12px; width: 100%; min-height: var(--control); padding: 0; border: 0; background: transparent; color: var(--text); font: 500 16px var(--font-sans); text-align: left; cursor: pointer; }
+.cn-chevron { flex: none; fill: none; stroke: var(--muted); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+[aria-expanded="true"] > .cn-chevron { transform: rotate(90deg); }
+.cn-count { font: 400 14px var(--font-mono); color: var(--muted); }
+.cn-monitor { display: flex; align-items: center; gap: 12px; min-height: var(--control); padding-right: 16px; color: inherit; text-decoration: none; }
+.cn-monitor:hover { opacity: 0.7; }
+.cn-indent { padding-left: 26px; }
+.cn-monitor .cn-bird { width: 34px; }
+.cn-monitor .cn-chip { flex: none; }
+.cn-only-phone { display: none; }
+.cn-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cn-empty { padding: 20px 0; color: var(--soft); }
+
+/* Tiles */
+.cn-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.cn-tiles-title { display: flex; align-items: baseline; gap: 12px; padding: 12px 4px 0; font-weight: 500; }
+.cn-tile { display: flex; flex-direction: column; gap: 14px; padding: 18px 20px; border-radius: var(--radius-card); background: var(--card); text-decoration: none; }
+.cn-tile:hover { opacity: 0.8; }
+.cn-tile-top { display: flex; align-items: center; gap: 12px; min-width: 0; font-weight: 500; }
+.cn-tile-top .cn-bird { width: 44px; }
+.cn-tile-foot { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; font: 400 15px var(--font-mono); }
+.cn-tile-now { display: block; margin-top: 2px; font: 400 14px/1.4 var(--font-mono); color: var(--soft); white-space: normal; }
+.cn-monitor:has(.cn-tile-now) { padding-top: 8px; padding-bottom: 8px; }
+
+/* Side page: the monitor's details */
+.cn-side { position: fixed; top: 0; right: 0; bottom: 0; z-index: 11; display: flex; flex-direction: column; gap: 24px; width: min(var(--side), 100%); padding: 20px 28px 40px; overflow-y: auto; border-left: 1px solid var(--line); background: var(--page); }
+.cn-side-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.cn-side-who { display: flex; align-items: center; gap: 18px; min-width: 0; }
+.cn-side-who .cn-bird { width: 96px; }
+.cn-side-who > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.cn-side-who .cn-data { overflow-wrap: anywhere; }
+.cn-section { display: flex; flex-direction: column; gap: 12px; }
+.cn-section > .cn-caption { display: flex; justify-content: space-between; gap: 12px; }
+
+/* Check bars: one bar per check. Solid is up, dotted is degraded, an outlined full-height bar is a failure. */
+.cn-bars { display: flex; align-items: flex-end; gap: 2px; height: 56px; }
+.cn-bars i { flex: 1 1 0; min-width: 2px; background: var(--text); }
+.cn-bars .cn-bar-degraded { background: repeating-linear-gradient(to top, var(--degraded) 0 3px, transparent 3px 5px); }
+.cn-bars .cn-bar-down { height: 100%; border: 1.5px solid var(--down); background: transparent; }
+.cn-bars .cn-bar-none { height: 2px; background: var(--dot); }
+
+/* Definition rows, events, sub-checks */
+.cn-facts { display: grid; grid-template-columns: minmax(120px, 34%) 1fr; }
+.cn-facts > * { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.cn-facts dt { color: var(--muted); font: 400 14px/1.7 var(--font-mono); }
+.cn-facts dd { font: 400 15px/1.6 var(--font-mono); overflow-wrap: anywhere; }
+.cn-facts > :nth-last-child(-n + 2) { border-bottom: 0; }
+.cn-list > li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 16px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.cn-list > li:last-child { border-bottom: 0; }
+.cn-list .cn-data { color: var(--soft); }
+.cn-code { padding: 14px 18px; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-field); background: var(--card); font: 400 14px/1.6 var(--font-mono); white-space: pre; }
+
+/* Forms */
+.cn-form { display: flex; flex-direction: column; gap: 20px; }
+.cn-fieldset { display: flex; flex-direction: column; gap: 18px; padding: 24px 28px 28px; border-radius: var(--radius-card); background: var(--card); }
+.cn-fieldset > legend { float: left; width: 100%; padding: 0; font: 500 20px/1.3 var(--font-sans); }
+.cn-fieldset > legend + * { clear: both; }
+.cn-field { display: flex; flex-direction: column; gap: 6px; }
+.cn-field > label, .cn-field > .cn-field-name { font-weight: 500; }
+.cn-field-row { display: flex; flex-wrap: wrap; gap: 18px; }
+.cn-field-row > * { flex: 1 1 200px; }
+.cn-hint { font-size: 15px; color: var(--soft); }
+.cn-error { font-size: 15px; color: var(--down); }
+.cn-error::before { content: "Problem: "; font-weight: 500; }
+.cn-input, .cn-select { width: 100%; min-height: var(--control); padding: 0 16px; border: 1px solid var(--edge); border-radius: var(--radius-field); background: transparent; color: var(--text); font: 400 16px var(--font-sans); }
+.cn-input.cn-mono { font-family: var(--font-mono); font-size: 15px; }
+.cn-input[aria-invalid="true"] { border-color: var(--down); border-width: 2px; }
+.cn-input:disabled, .cn-select:disabled { opacity: 0.5; }
+.cn-select { appearance: none; padding-right: 40px; background: no-repeat right 16px center / 12px 8px; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-size: 6px 6px, 6px 6px; background-position: right 21px center, right 15px center; }
+.cn-select option { background: var(--card); color: var(--text); }
+.cn-with-unit { display: flex; gap: 8px; }
+.cn-with-unit .cn-input { flex: 1 1 90px; }
+.cn-with-unit .cn-select { flex: 1 1 130px; }
+
+/* More options: a summary with a small arrow that turns when open */
+.cn-more > summary { margin-left: -14px; list-style: none; }
+.cn-more > summary::-webkit-details-marker { display: none; }
+.cn-more > summary::before { content: ""; width: 7px; height: 7px; margin-top: -4px; border-right: 2px solid; border-bottom: 2px solid; transform: rotate(45deg); }
+.cn-more[open] > summary::before { margin-top: 4px; transform: rotate(-135deg); }
+
+/* Segmented choice: radio buttons drawn as pills. The chosen one is filled and has a tick. */
+.cn-seg { display: flex; flex-wrap: wrap; gap: 8px; }
+.cn-seg label { position: relative; display: inline-flex; align-items: center; gap: 8px; min-height: var(--control); padding: 0 18px; border: 1px solid var(--edge); border-radius: var(--radius-pill); cursor: pointer; }
+.cn-seg input { position: absolute; opacity: 0; }
+.cn-seg label:has(input:checked) { border-color: var(--text); background: var(--text); color: var(--page); font-weight: 500; }
+.cn-seg label:has(input:checked)::before { content: ""; width: 10px; height: 6px; margin-top: -3px; border-left: 2px solid; border-bottom: 2px solid; transform: rotate(-45deg); }
+.cn-seg label:has(input:focus-visible) { outline: 2px solid var(--text); outline-offset: 3px; }
+.cn-seg label:has(input:disabled) { opacity: 0.45; cursor: not-allowed; }
+
+/* Choice list: radio or checkbox rows with a line of explanation */
+.cn-choice { display: flex; align-items: flex-start; gap: 14px; padding: 12px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+.cn-choice:last-child { border-bottom: 0; }
+.cn-choice input { flex: none; width: 22px; height: 22px; margin: 1px 0 0; accent-color: var(--text); }
+.cn-choice span { display: flex; flex-direction: column; }
+.cn-choice small { font-size: 15px; color: var(--soft); }
+.cn-checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 20px; }
+.cn-checks .cn-choice { border-bottom: 0; padding: 8px 0; }
+
+/* Switch: a checkbox drawn as a switch. On shows a tick, so it does not depend on colour. */
+.cn-switch { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; cursor: pointer; }
+.cn-switch > span { display: flex; flex-direction: column; }
+.cn-switch small { font-size: 15px; color: var(--soft); }
+.cn-switch input { appearance: none; position: relative; flex: none; width: 52px; height: 30px; margin: 0; border: 1px solid var(--edge); border-radius: var(--radius-pill); background: transparent; cursor: pointer; }
+.cn-switch input::before { content: ""; position: absolute; top: 4px; left: 4px; width: 20px; height: 20px; border-radius: 50%; background: var(--muted); }
+.cn-switch input:checked { border-color: var(--text); background: var(--text); }
+.cn-switch input:checked::before { left: 26px; background: var(--page); }
+.cn-switch input:checked::after { content: ""; position: absolute; top: 9px; left: 9px; width: 10px; height: 6px; border-left: 2px solid var(--page); border-bottom: 2px solid var(--page); transform: rotate(-45deg); }
+.cn-switch input:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Meter: how much of a limit is used */
+.cn-meter { display: flex; flex-direction: column; gap: 8px; }
+.cn-meter-top { display: flex; justify-content: space-between; gap: 12px; }
+.cn-meter-track { height: 8px; background: radial-gradient(circle at 4px 4px, var(--dot) 2px, transparent 2.4px) 0 0 / 8px 8px repeat-x; }
+.cn-meter-fill { display: block; height: 8px; background: radial-gradient(circle at 4px 4px, var(--text) 3.6px, transparent 4px) 0 0 / 8px 8px repeat-x; }
+
+/* Dialog */
+.cn-dialog { width: min(480px, calc(100% - 32px)); max-height: calc(100% - 32px); padding: 28px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--card); color: var(--text); }
+.cn-dialog::backdrop { background: var(--veil); }
+.cn-dialog form { display: flex; flex-direction: column; gap: 18px; }
+.cn-dialog .cn-row-actions { justify-content: flex-end; }
+
+/* Sign-in and first run */
+.cn-center { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; min-height: 100vh; padding: 24px; }
+.cn-center .cn-fieldset { width: min(440px, 100%); }
+.cn-first { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.cn-first .cn-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+
+/* Phone */
+@media (max-width: 720px) {
+  .cn-page { padding: 12px 16px 32px; gap: 16px; }
+  /* Links and "Add monitor" line up with the page margins: no negative margin on the row,
+     the first link flush left, and the button at the right edge of the content column. */
+  /* Links line up with the page margins (the first link's box starts at the left
+     margin, the button ends at the right one) and every link keeps room for its ring. */
+  .cn-nav { width: 100%; margin: 0; flex-wrap: nowrap; overflow-x: auto; }
+  .cn-nav a { flex: none; padding: 0 12px; }
+  .cn-head .cn-btn-primary { position: absolute; top: 0; right: 0; }
+  .cn-head { position: relative; }
+  .cn-hero-bird { width: 120px; }
+  .cn-hero-text { flex-basis: 100%; }
+  .cn-lead { font-size: 17px; }
+  .cn-metric { flex-basis: 100%; flex-direction: row; align-items: center; justify-content: space-between; padding: 16px 20px; }
+  .cn-metric-value { font-size: 32px; }
+  .cn-table-card, .cn-card, .cn-fieldset { padding-left: 20px; padding-right: 20px; }
+  .cn-card-list > * { padding: 18px 20px; }
+  .cn-search { flex-basis: 100%; }
+  /* The table becomes a list: name and state on the first line, type and uptime on the second. */
+  .cn-table-rows, .cn-table-rows tbody { display: block; }
+  .cn-table-rows thead { display: none; }
+  .cn-table-rows tr { display: grid; grid-template-columns: minmax(45%, 1fr) auto; align-items: center; border-bottom: 1px solid var(--line); }
+  .cn-table .cn-col-now { white-space: normal; }
+  .cn-table-rows .cn-monitor { padding-right: 8px; }
+  .cn-table-rows .cn-monitor .cn-chip { display: none; }
+  .cn-table-rows .cn-name { white-space: normal; }
+  .cn-only-phone { display: inline; }
+  .cn-col-split { display: none; }
+  .cn-table-rows tr:last-child { border-bottom: 0; }
+  .cn-table-rows th, .cn-table-rows td { border: 0; }
+  .cn-table-rows tbody th { height: auto; }
+  .cn-table-rows .cn-row-group td, .cn-table-rows .cn-col-days { display: none; }
+  .cn-table-rows .cn-row-group .cn-col-now { display: block; font-size: 14px; }
+  .cn-table-rows .cn-row-monitor { padding: 6px 0 12px; row-gap: 2px; }
+  .cn-table-rows .cn-col-now { grid-column: 2; grid-row: 1; }
+  .cn-table-rows .cn-col-type { grid-column: 1; grid-row: 2; }
+  .cn-table-rows .cn-col-uptime { grid-column: 2; grid-row: 2; }
+  .cn-indent { padding-left: 0; }
+  .cn-table-plain, .cn-table-plain tbody { display: block; }
+  .cn-table-plain thead { display: none; }
+  .cn-table-plain tr { display: flex; flex-direction: column; gap: 4px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+  .cn-table-plain tr:last-child { border-bottom: 0; }
+  .cn-table-plain tbody th, .cn-table-plain td { height: auto; padding: 0; border: 0; text-align: left; }
+  .cn-tiles { grid-template-columns: 1fr; }
+  .cn-side { padding: 12px 16px 32px; border-left: 0; }
+  .cn-side-who .cn-bird { width: 72px; }
+  .cn-title { font-size: 30px; }
+  .cn-dialog { padding: 22px 20px; }
+  /* More options on phones: keep a clear gap between each label and the control under it. */
+  .cn-more-body .cn-field-row { gap: 22px; }
+  .cn-more-body .cn-field { gap: 8px; }
+  /* The state line in the list keeps a little space above the uptime figure. */
+  .cn-pmonitor { row-gap: 6px; }
+}
+
+/* ---------- The built page: parts the sample pages draw with inline styles or do not have ---------- */
+.cn-live:empty { display: none; }
+.cn-is-stale { opacity: 0.6; }
+.cn-locked, .cn-locked body { overflow: hidden; }
+[tabindex="-1"]:focus { outline: none; }
+.cn-page-public { max-width: 860px; }
+.cn-table-card-top { padding-top: 14px; }
+.cn-signin-bird { width: 120px; }
+.cn-more-body { padding-top: 18px; }
+.cn-form-actions { justify-content: space-between; }
+/* The Now column keeps its width: without the left padding the longest state line ("Maintenance · until 03:00") fits its column at 1440 px, and anything longer is clipped rather than spilling over the card. */
+.cn-table .cn-col-now { padding-left: 0; overflow: hidden; text-overflow: ellipsis; }
+.cn-w-uptime { width: 16%; }
+.cn-w-now { width: 26%; }
+.cn-tiles-group { gap: 12px; }
+.cn-tiles > li { display: flex; min-width: 0; }
+.cn-tiles > li > .cn-tile { flex: 1 1 auto; min-width: 0; }
+
+/* The side page is a modal <dialog> on the right edge. */
+dialog.cn-side { inset: 0 0 0 auto; height: 100%; max-width: 100%; max-height: none; margin: 0; border: 0; border-left: 1px solid var(--line); color: var(--text); }
+dialog.cn-side::backdrop { background: var(--veil); }
+
+/* On phones the monitors are a real list: name and state on the first line, kind and uptime on the second. */
+.cn-only-narrow { display: none; }
+.cn-plist .cn-pitem, .cn-plist .cn-pgroup > .cn-group { border-bottom: 1px solid var(--line); }
+.cn-plist > :last-child, .cn-plist > .cn-pgroup:last-child > ul > :last-child { border-bottom: 0; }
+.cn-plist > .cn-pgroup:last-child > .cn-group[aria-expanded="false"] { border-bottom: 0; }
+.cn-plist .cn-group { min-height: var(--row-group); }
+.cn-pcount { margin-left: auto; }
+.cn-pmonitor { display: grid; grid-template-columns: minmax(45%, 1fr) auto; align-items: center; gap: 2px 8px; padding: 6px 0 12px; color: inherit; text-decoration: none; }
+.cn-pmonitor:hover { opacity: 0.7; }
+.cn-pname { display: flex; align-items: center; gap: 12px; min-height: var(--control); font-weight: 500; overflow-wrap: anywhere; }
+.cn-pname .cn-bird { width: 34px; }
+.cn-pnow, .cn-pup { justify-self: end; text-align: right; font: 400 15px var(--font-mono); }
+.cn-pchips { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 720px) {
+  .cn-only-wide { display: none; }
+  .cn-only-narrow { display: block; }
+  dialog.cn-side { border-left: 0; }
+}
+
+/* Revealed command with the push token: shown only when copying was not allowed. */
+.cn-reveal { height: auto; min-height: var(--control); padding: 10px 16px; resize: none; line-height: 1.6; overflow-wrap: anywhere; }
+/* Phone list: the group count is text colour, coloured only for a group with a slow or down monitor. */
+.cn-pcount { color: var(--text); }
+.cn-pcount.cn-is-degraded { color: var(--degraded); }
+.cn-pcount.cn-is-down { color: var(--down); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .cn-chevron { transition: transform 0.15s ease-out; }
+  .cn-switch input::before { transition: left 0.15s ease-out; }
+}

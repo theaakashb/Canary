@@ -2,6 +2,7 @@ import { cloudflareGate } from "./access/cloudflare.ts";
 import { isPublicStatusPagePath, publicStatusPageNotFound } from "./access/gate.ts";
 import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app } from "./app.ts";
+import { assetNotFound, isHashedAssetPath, publicPageFile, withPageHeaders } from "./page-headers.ts";
 import { CLOUDFLARE_ALERT_LIMITS } from "./alerts/limits.ts";
 import { runScheduledTick } from "./alerts/run.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS } from "./scheduler/limits.ts";
@@ -13,6 +14,10 @@ import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS } from "./scheduler/limits.ts
  */
 type OptionalEnv = { HEARTBEAT_URL?: string };
 
+function devServer(): boolean {
+  return (import.meta as { env?: { DEV?: boolean } }).env?.DEV === true;
+}
+
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const refused = await cloudflareGate(request, env.ALLOWED_CLIENTS, {
@@ -23,9 +28,27 @@ export default {
     if (pathname === "/api" || pathname.startsWith("/api/")) {
       return app.fetch(request, env, ctx);
     }
-    // The public page is not built yet: never fall back to the admin page here.
-    if (isPublicStatusPagePath(pathname)) return publicStatusPageNotFound();
-    return env.ASSETS.fetch(request);
+    const asset = await env.ASSETS.fetch(request);
+    // A hashed file that is missing (or that the asset store answers with the
+    // admin page's HTML) is a 404, never a page that could be kept for a year.
+    if (isHashedAssetPath(pathname) && asset.status !== 304 && (!asset.ok || /text\/html/i.test(asset.headers.get("Content-Type") ?? ""))) {
+      await asset.body?.cancel();
+      return assetNotFound();
+    }
+    // The public page's paths pass the gate: serve only its own files there,
+    // never the admin page that unknown paths fall back to. A 304 Not Modified
+    // is the asset store's answer to a returning browser and passes like a 200.
+    if (isPublicStatusPagePath(pathname)) {
+      const { type } = publicPageFile(pathname);
+      const usable = asset.status === 304 || (asset.ok && type.test(asset.headers.get("Content-Type") ?? ""));
+      if (!usable) {
+        await asset.body?.cancel();
+        return publicStatusPageNotFound();
+      }
+    }
+    // Under `cf dev` the page comes from Vite's dev server, which injects
+    // styles inline; the policy applies to built pages.
+    return devServer() ? asset : withPageHeaders(asset, pathname);
   },
   async scheduled(_controller, env): Promise<void> {
     await runScheduledTick(env.DB, {

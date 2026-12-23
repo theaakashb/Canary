@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
@@ -39,7 +39,26 @@ before(async () => {
   sqlite = await createSqliteBackend();
   staticRoot = await mkdtemp(join(tmpdir(), "canary-public-"));
   await writeFile(join(staticRoot, "index.html"), "<h1>Canary</h1>");
+  // The public page's own files, except its stylesheet, to show that a missing
+  // file answers 404 and never falls back to the admin page.
+  await writeFile(join(staticRoot, "status.html"), "<html>public page</html>");
+  await mkdir(join(staticRoot, "status", "fonts"), { recursive: true });
+  await writeFile(join(staticRoot, "status", "app.js"), "/* public page script */");
+  await writeFile(join(staticRoot, "status", "shared.js"), "/* shared script */");
+  await writeFile(join(staticRoot, "status", "fonts", "Geist.woff2"), "wOF2");
+  await mkdir(join(staticRoot, "assets"), { recursive: true });
+  await writeFile(join(staticRoot, "assets", "index-abc123.js"), "/* hashed admin script */");
 });
+
+/** The page's built files, as the Cloudflare asset store would answer them: [body, type, etag]. */
+const PUBLIC_ASSETS: Record<string, [string, string, string]> = {
+  "/status": ["<html>public page</html>", "text/html; charset=utf-8", '"etag-status"'],
+  "/status/app.js": ["/* public page script */", "text/javascript", '"etag-app"'],
+  "/status/shared.js": ["/* shared script */", "text/javascript", '"etag-shared"'],
+  "/status/fonts/Geist.woff2": ["wOF2", "font/woff2", '"etag-font"'],
+  "/assets/index-abc123.js": ["/* hashed admin script */", "text/javascript", '"etag-admin"'],
+  "/": ["<h1>Canary</h1>", "text/html; charset=utf-8", '"etag-index"'],
+};
 
 after(async () => {
   await d1.close();
@@ -105,11 +124,16 @@ function cloudflareCaller(adapter: DbAdapter): GateCaller {
     DB: adapter,
     ADMIN_TOKEN,
     ASSETS: {
-      fetch: async () =>
-        new Response("<html>public page</html>", {
-          status: 200,
-          headers: { "content-type": "text/html" },
-        }),
+      // Unknown paths fall back to the admin page, like single-page-application handling.
+      // Like the real asset store, an If-None-Match that matches the ETag answers 304,
+      // and the store sets its own Cache-Control, which the Worker replaces.
+      fetch: async (request: Request) => {
+        const [body, type, etag] = PUBLIC_ASSETS[new URL(request.url).pathname] ?? ["<h1>Canary</h1>", "text/html; charset=utf-8", '"etag-index"'];
+        if (request.headers.get("If-None-Match") === etag) {
+          return new Response(null, { status: 304, headers: { etag, "cache-control": "public, max-age=0, must-revalidate" } });
+        }
+        return new Response(body, { status: 200, headers: { "content-type": type, etag, "cache-control": "public, max-age=0, must-revalidate" } });
+      },
     },
   } as unknown as Env;
   return {
@@ -162,7 +186,16 @@ async function callGate(
 
 both("public status paths pass the gate only while visible, and only as exact GET paths", async (backend) => {
   const adapter = backend.adapter;
-  const publicPaths = ["/api/status", "/status", "/status/app.js", "/status/app.css"];
+  const publicPaths = [
+    "/api/status",
+    "/status",
+    "/status/app.js",
+    "/status/shared.js",
+    "/status/app.css",
+    "/status/fonts/Doto.woff2",
+    "/status/fonts/Geist.woff2",
+    "/status/fonts/GeistMono.woff2",
+  ];
 
   // Default off: the gate applies as today and the response does not reveal the page.
   for (const path of publicPaths) {
@@ -182,19 +215,78 @@ both("public status paths pass the gate only while visible, and only as exact GE
   assert.equal(status.status, 200);
   assertPublicCacheControl(status);
   assert.deepEqual(await status.json(), { visibility: "status", monitors: [] });
-  // The page paths pass the gate, but until the public page exists they answer
-  // 404 and never serve the admin page, to outsiders and allowed clients alike.
-  for (const path of ["/status", "/status/app.js", "/status/app.css"]) {
+  // The page paths pass the gate and serve the public page's own files, with
+  // the page headers, to outsiders and allowed clients alike.
+  for (const [path, expected] of [
+    ["/status", "public page"],
+    ["/status/app.js", "public page script"],
+    ["/status/shared.js", "shared script"],
+    ["/status/fonts/Geist.woff2", "wOF2"],
+  ]) {
     for (const as of ["outsider", "allowed"] as const) {
       const response = await callGate(backend, adapter, path, { as });
-      assert.equal(response.status, 404, `visible ${as} ${path}`);
+      assert.equal(response.status, 200, `visible ${as} ${path}`);
+      assert.ok((await response.text()).includes(expected), `${as} ${path}`);
+      assert.match(response.headers.get("content-security-policy") ?? "", /script-src 'self'/, `${as} ${path} policy`);
+      assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    }
+  }
+  // A public page file that is missing answers 404 and never the admin page.
+  for (const path of ["/status/app.css", "/status/fonts/Doto.woff2"]) {
+    for (const as of ["outsider", "allowed"] as const) {
+      const response = await callGate(backend, adapter, path, { as });
+      assert.equal(response.status, 404, `missing ${as} ${path}`);
       const body = await response.text();
-      assert.ok(!body.includes("public page") && !body.includes("<h1>Canary</h1>"), `${as} ${path} served the admin page`);
+      assert.ok(!body.includes("<h1>Canary</h1>"), `${as} ${path} served the admin page`);
     }
   }
   // The admin page is still served to allowed clients elsewhere.
   const adminPage = await callGate(backend, adapter, "/", { as: "allowed" });
   assert.equal(adminPage.status, 200);
+  // With the page's security headers, on both targets.
+  assert.match(adminPage.headers.get("content-security-policy") ?? "", /default-src 'self'.*frame-ancestors 'none'/);
+  assert.equal(adminPage.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(adminPage.headers.get("referrer-policy"), "no-referrer");
+  const deepLink = await callGate(backend, adapter, "/monitors/some-id", { as: "allowed" });
+  assert.equal(deepLink.status, 200);
+  assert.match(await deepLink.text(), /<h1>Canary<\/h1>/);
+  assert.match(deepLink.headers.get("content-security-policy") ?? "", /script-src 'self'/);
+  // The API keeps its own headers: no page policy, and no-store.
+  const api = await callGate(backend, adapter, "/api/v1/monitors", { as: "allowed", headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
+  assert.equal(api.headers.get("cache-control"), "no-store");
+  // Fixed file names are always revalidated; a hashed script may be kept for ever.
+  for (const path of ["/", "/monitors/some-id", "/status", "/status/app.js", "/status/shared.js", "/status/fonts/Geist.woff2"]) {
+    const response = await callGate(backend, adapter, path, { as: "allowed" });
+    assert.equal(response.status, 200, `cache ${path}`);
+    assert.equal(response.headers.get("cache-control"), "no-cache", `cache ${path}`);
+  }
+  const hashed = await callGate(backend, adapter, "/assets/index-abc123.js", { as: "allowed" });
+  assert.equal(hashed.status, 200);
+  assert.equal(hashed.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  // A hashed file that does not exist is a 404 and is never cached, not the admin page kept for a year.
+  for (const path of ["/assets/index-missing.js", "/assets/other-12345678.css"]) {
+    const missing = await callGate(backend, adapter, path, { as: "allowed" });
+    assert.equal(missing.status, 404, `missing asset ${path}`);
+    assert.equal(missing.headers.get("cache-control"), "no-store", `missing asset cache ${path}`);
+    assert.ok(!(await missing.text()).includes("<h1>Canary</h1>"), `missing asset ${path} served the admin page`);
+  }
+  // On Cloudflare, a returning browser asks with If-None-Match and the asset
+  // store answers 304: it passes with the same headers and access rules, for
+  // every page and file the page loads.
+  if (backend.name === "d1") {
+    for (const path of ["/", "/status", "/status/app.js", "/status/shared.js", "/status/fonts/Geist.woff2", "/assets/index-abc123.js"]) {
+      const first = await callGate(backend, adapter, path, { as: "allowed" });
+      const etag = first.headers.get("etag");
+      assert.ok(etag, `etag ${path}`);
+      const again = await callGate(backend, adapter, path, { as: "allowed", headers: { "If-None-Match": etag } });
+      assert.equal(again.status, 304, `304 ${path}`);
+      assert.equal(await again.text(), "", `304 body ${path}`);
+      assert.equal(again.headers.get("etag"), etag, `304 etag ${path}`);
+      assert.match(again.headers.get("content-security-policy") ?? "", /default-src 'self'/, `304 policy ${path}`);
+      assert.equal(again.headers.get("x-content-type-options"), "nosniff", `304 nosniff ${path}`);
+      assert.equal(again.headers.get("cache-control"), path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache", `304 cache ${path}`);
+    }
+  }
 
   // Exact paths only: no trailing slash, prefix, encoding or case bypass.
   const bypasses = [
@@ -202,6 +294,13 @@ both("public status paths pass the gate only while visible, and only as exact GE
     "/status/app.js/",
     "/status/app.css/",
     "/status/app.js/extra",
+    "/status/fonts",
+    "/status/fonts/",
+    "/status/fonts/Doto-OFL.txt",
+    "/status/fonts/doto.woff2",
+    "/status/shared.css",
+    "/status.html",
+    "/index.html",
     "/api/status/",
     "/api/%73tatus",
     "/api/status%2F",
@@ -268,6 +367,9 @@ both("public status paths pass the gate only while visible, and only as exact GE
     const response = await callGate(backend, adapter, path);
     assert.equal(response.status, 403, `off again ${path}`);
   }
+  // A conditional request from a browser that is not allowed is refused too.
+  const off304 = await callGate(backend, adapter, "/status/app.js", { headers: { "If-None-Match": '"etag-app"' } });
+  assert.equal(off304.status, 403, "conditional outsider refused");
 });
 
 both("reading visibility failures refuse public paths and return 503 to allowed clients", async (backend) => {
