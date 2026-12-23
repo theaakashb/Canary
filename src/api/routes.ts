@@ -1,7 +1,8 @@
 // HTTP routes: the admin API under /api/v1 and the public status endpoint.
 
 import { Hono, type Context } from "hono";
-import { commitOperations, setMonitorPaused } from "../state/engine.ts";
+import { readSchedulerLastRunAt } from "../scheduler/last-run.ts";
+import { commitOperations, setMonitorPaused, type EngineContext } from "../state/engine.ts";
 import {
   SESSION_TTL_SECONDS,
   adminTokenProblemMessage,
@@ -29,7 +30,7 @@ import {
 import { publicStatusCache, resetPublicStatusCache } from "./public-cache.ts";
 import { getVisibility, isVisibility, setVisibility } from "./settings.ts";
 import { resetVisibilityCache } from "./visibility.ts";
-import type { ApiEnv } from "./types.ts";
+import type { ApiBindings, ApiEnv } from "./types.ts";
 
 function errorResponse(
   c: Context<ApiEnv>,
@@ -52,6 +53,15 @@ async function readJsonBody(c: Context<ApiEnv>): Promise<{ ok: true; value: unkn
   } catch {
     return { ok: false };
   }
+}
+
+/**
+ * The engine context for an admin write: the scheduler's real last run, so an
+ * edit or pause after Canary was not running credits no state across the gap
+ * and cannot raise a false `down`.
+ */
+async function engineContext(db: NonNullable<ApiBindings["DB"]>): Promise<EngineContext> {
+  return { lastRunAt: await readSchedulerLastRunAt(db) };
 }
 
 // ------------------------------------------------------------------ session
@@ -172,6 +182,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
 
+  const context = await engineContext(db);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const row = await getMonitorRow(db, id);
     if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
@@ -193,14 +204,14 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
 
     let current = row;
     if (changed) {
-      const written = await updateMonitorRow(db, row, config, Date.now(), { lastRunAt: null });
+      const written = await updateMonitorRow(db, row, config, Date.now(), context);
       if (!written) continue;
       const reread = await getMonitorRow(db, id);
       if (reread === null) return errorResponse(c, 404, "not_found", "monitor not found");
       current = reread;
     }
     if (paused !== undefined && paused !== (current.paused !== 0)) {
-      const outcome = await setMonitorPaused(db, id, paused, Date.now(), { lastRunAt: null });
+      const outcome = await setMonitorPaused(db, id, paused, Date.now(), context);
       if (!outcome.ok) {
         if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
         if (outcome.reason === "conflict") continue;
@@ -288,7 +299,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
       });
       if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
     }
-    const outcome = await setMonitorPaused(db, id, true, now, { lastRunAt: null }, until);
+    const outcome = await setMonitorPaused(db, id, true, now, await engineContext(db), until);
     if (!outcome.ok) {
       if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
       if (outcome.reason === "conflict") {
@@ -307,7 +318,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
       });
       if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
     }
-    const outcome = await setMonitorPaused(db, id, false, Date.now(), { lastRunAt: null });
+    const outcome = await setMonitorPaused(db, id, false, Date.now(), await engineContext(db));
     if (!outcome.ok) {
       if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
       if (outcome.reason === "conflict") {
@@ -338,7 +349,7 @@ async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
       // until resumed, and are not put back into the budget.
       operation: { kind: "set_paused" as const, paused: true, until, at: now, keepOpenEnded: true },
     })),
-    { lastRunAt: null },
+    await engineContext(db),
   );
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
@@ -371,7 +382,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
       monitorId: row.id,
       operation: { kind: "set_paused" as const, paused: false, at: now },
     })),
-    { lastRunAt: null },
+    await engineContext(db),
   );
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");

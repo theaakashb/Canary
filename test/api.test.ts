@@ -1143,3 +1143,75 @@ both("changing the interval through the API moves the pending deadline", async (
   await evaluateMonitor(backend.adapter, id, pushedAt + (65 + row.grace_seconds) * 1000, { lastRunAt: null });
   assert.equal((await getMonitor(backend.adapter, id)).state, "up");
 });
+
+// ------------------------------------------------- scheduler's last run
+
+async function withSchedulerLastRun(
+  adapter: DbAdapter,
+  lastRunAt: number,
+  fn: () => Promise<void>,
+): Promise<void> {
+  // The table the scheduler will create; until then the reader returns null.
+  await adapter
+    .prepare("CREATE TABLE scheduler_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_run_at INTEGER NOT NULL)")
+    .run();
+  try {
+    await adapter.prepare("INSERT INTO scheduler_state (id, last_run_at) VALUES (1, ?)").bind(lastRunAt).run();
+    await fn();
+  } finally {
+    await adapter.prepare("DROP TABLE scheduler_state").run();
+  }
+}
+
+both("admin edits and pauses after an outage use the scheduler's last run and raise no false down", async (backend) => {
+  const env = envFor(backend);
+  const now = Date.now();
+  const lastRun = now - 590_000;
+  const seed = {
+    type: "push" as const,
+    interval_seconds: 60,
+    grace_seconds: 10,
+    notify_type: "webhook" as const,
+    notify_webhook_url: "https://hooks.example.invalid/hook",
+    state: "up" as const,
+    last_state: "up" as const,
+    own_state: "up" as const,
+    own_message: "ok",
+    own_at: now - 600_000,
+    evaluated_at: now - 600_000,
+    deadline_at: now - 530_000,
+    open_hour: now - 600_000 - ((now - 600_000) % 3_600_000),
+  };
+  const edited = await insertMonitor(backend.adapter, { ...seed, name: "Edited - Example" });
+  const paused = await insertMonitor(backend.adapter, { ...seed, name: "Paused - Example" });
+
+  await withSchedulerLastRun(backend.adapter, lastRun, async () => {
+    // The deadline passed while Canary was not running: not a missed push.
+    const patch = await call(env, "PATCH", `/api/v1/monitors/${edited.id}`, {
+      token: ADMIN_TOKEN,
+      body: { interval_seconds: 120 },
+    });
+    assert.equal(patch.status, 200, await patch.clone().text());
+    const row = await getMonitor(backend.adapter, edited.id);
+    assert.notEqual(row.state, "down");
+    assert.equal((await getAlerts(backend.adapter, edited.id)).length, 0);
+    assert.equal((await getEvents(backend.adapter, edited.id)).length, 0);
+
+    const pause = await call(env, "POST", `/api/v1/monitors/${paused.id}/pause`, { token: ADMIN_TOKEN });
+    assert.equal(pause.status, 200);
+    assert.equal((await getAlerts(backend.adapter, paused.id)).length, 0);
+    const pausedRow = await getMonitor(backend.adapter, paused.id);
+    assert.equal(pausedRow.down_ms, 0);
+  });
+
+  // Without the last run the same edit would record a missed push: the
+  // context really comes from the table.
+  const control = await insertMonitor(backend.adapter, { ...seed, name: "Control - Example" });
+  const patch = await call(env, "PATCH", `/api/v1/monitors/${control.id}`, {
+    token: ADMIN_TOKEN,
+    body: { interval_seconds: 120 },
+  });
+  assert.equal(patch.status, 200);
+  assert.equal((await getMonitor(backend.adapter, control.id)).state, "down");
+});
+
