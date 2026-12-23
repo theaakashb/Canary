@@ -52,6 +52,7 @@ export async function createSqliteBackend(): Promise<TestBackend> {
 export async function resetBackend(adapter: DbAdapter): Promise<void> {
   await adapter.batch([
     adapter.prepare("DELETE FROM alerts"),
+    adapter.prepare("DELETE FROM alert_status"),
     adapter.prepare("DELETE FROM events"),
     adapter.prepare("DELETE FROM rollup_daily"),
     adapter.prepare("DELETE FROM rollup_hourly"),

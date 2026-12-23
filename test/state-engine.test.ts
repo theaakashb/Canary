@@ -1223,10 +1223,10 @@ const SUBCHECK_ROWS_BOUND =
 const MONITOR_ROWS_PER_HOUR = OWN_ROWS_PER_HOUR + SUBCHECK_ROWS_BOUND + 1 + 2 * ROW_COST.rollup;
 
 test("the write budget bound for one 1-minute monitor", () => {
-  assert.equal(OWN_ROWS_PER_HOUR, 1920);
-  assert.equal(SUBCHECK_ROWS_BOUND, 1660);
-  assert.equal(MONITOR_ROWS_PER_HOUR, 3585);
-  assert.equal(MONITOR_ROWS_PER_HOUR * 24, 86_040);
+  assert.equal(OWN_ROWS_PER_HOUR, 2160);
+  assert.equal(SUBCHECK_ROWS_BOUND, 1680);
+  assert.equal(MONITOR_ROWS_PER_HOUR, 3845);
+  assert.equal(MONITOR_ROWS_PER_HOUR * 24, 92_280);
   assert.equal(pushAllowancePerHour(120, 60), 120);
   assert.equal(pushAllowancePerHour(120, 20), 360);
   assert.equal(pushAllowancePerHour(3, 3600), 3);
@@ -1462,7 +1462,7 @@ both("the monitor's own push is never refused because of its sub-checks", async 
     ...WEBHOOK,
   });
   await push(adapter, monitor.id, H);
-  // One looping sub-check that changes state on every push (8 rows each)...
+  // One looping sub-check that changes state on every push (9 rows each)...
   let second = 1;
   for (; second < 3600; second++) {
     const outcome = await push(adapter, monitor.id, H + second * SEC, {
@@ -1475,7 +1475,7 @@ both("the monitor's own push is never refused because of its sub-checks", async 
       break;
     }
   }
-  assert.equal(second, Math.floor(SUBCHECK_ROWS_PER_HOUR / 8) + 1);
+  assert.equal(second, Math.floor(SUBCHECK_ROWS_PER_HOUR / 9) + 1);
   // ...and then without a change (1 row each) uses up the shared budget,
   const last = second % 2 === 0 ? "down" : "up";
   for (; ; second++) {
@@ -1505,18 +1505,18 @@ both("a TTL expiry is charged to the sub-check budget", async (adapter) => {
   await push(adapter, monitor.id, H + 1 * SEC, { check: "db", ttlSeconds: 5 });
   const pushed = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
   assert.equal(pushed.rows_hour_count, 1);
-  // The expiry writes the monitor row, an event and an alert: 8 rows on D1.
+  // The expiry writes the monitor row, an event and an alert: 9 rows charged.
   await evaluateMonitor(adapter, monitor.id, H + 10 * SEC, RUNNING);
   const expired = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
-  assert.deepEqual([expired.message, expired.rows_hour_count], ["expired", 1 + 8]);
+  assert.deepEqual([expired.message, expired.rows_hour_count], ["expired", 1 + 9]);
   // The recovery push costs its row, an event and an alert.
   await push(adapter, monitor.id, H + 20 * SEC, { check: "db", ttlSeconds: 5 });
   const recovered = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
-  assert.deepEqual([recovered.state, recovered.rows_hour_count], ["up", 1 + 8 + 8]);
+  assert.deepEqual([recovered.state, recovered.rows_hour_count], ["up", 1 + 9 + 9]);
   // An expiry inside the push itself is not charged twice.
   await push(adapter, monitor.id, H + 30 * SEC, { check: "db", ttlSeconds: 5 });
   const again = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
-  assert.equal(again.rows_hour_count, 1 + 8 + 8 + 15);
+  assert.equal(again.rows_hour_count, 1 + 9 + 9 + 17);
 });
 
 both("above its allowance the monitor's own push is accepted every half interval", async (adapter) => {

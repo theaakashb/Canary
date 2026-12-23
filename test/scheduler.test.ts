@@ -367,7 +367,8 @@ both("one failure does not mark a monitor down; two in a row do", async (adapter
   assert.equal(events.length, 1);
   assert.equal(events[0].to_state, "down");
   assert.equal((await getAlerts(adapter, "flaky")).length, 1);
-  if (backend === "d1") assert.equal(recorder.rowsWritten(), 2 + 1 + 4 + 3, "lease, last run, monitor, event, alert");
+  // The alert costs 2 rows to insert; its claim and delete come with its send.
+  if (backend === "d1") assert.equal(recorder.rowsWritten(), 2 + 1 + 4 + 2, "lease, last run, monitor, event, alert");
 });
 
 both("a success slower than the threshold is degraded; an expected non-2xx status is up", async (adapter) => {

@@ -52,8 +52,12 @@ export const ROW_COST = {
   monitor: 1,
   /** The row, two indexes and the AUTOINCREMENT sequence. */
   event: 4,
-  /** The row, one index and the AUTOINCREMENT sequence. */
-  alert: 3,
+  /**
+   * An alert's whole life, charged when it is raised: the row and the
+   * AUTOINCREMENT sequence (2), the claim before it is sent (1) and its delete
+   * once delivered or given up (1). See `src/alerts/deliver.ts`.
+   */
+  alert: 4,
   /** The row and its primary-key index when new; 1 when updated. */
   rollup: 2,
 } as const;
@@ -287,13 +291,19 @@ export function shouldAlert(from: MonitorState | null, to: MonitorState): boolea
   return from !== null || to === "down";
 }
 
+/**
+ * The words for a change, naming both states: only a change to `up` is
+ * "recovered", and `down` to `degraded` is "partially recovered, still degraded".
+ */
+export function alertLabel(from: MonitorState | null, to: MonitorState): string {
+  if (from === null) return `no data to ${to}`;
+  if (to === "up") return `recovered (${from} to up)`;
+  if (from === "down" && to === "degraded") return "partially recovered, still degraded (down to degraded)";
+  return `${from} to ${to}`;
+}
+
 export function alertMessage(name: string, from: MonitorState | null, to: MonitorState): string {
-  if (from === null) return `${name}: no data to ${to}`;
-  if (to === "up") return `${name}: recovered (${from} to up)`;
-  if (from === "down" && to === "degraded") {
-    return `${name}: partially recovered, still degraded (down to degraded)`;
-  }
-  return `${name}: ${from} to ${to}`;
+  return `${name}: ${alertLabel(from, to)}`;
 }
 
 /**

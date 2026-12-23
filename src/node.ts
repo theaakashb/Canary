@@ -127,7 +127,7 @@ async function main(): Promise<void> {
   const database = createSqliteAdapter(databasePathFromEnv());
   await applyMigrations(database);
   const server = startServer({ database });
-  const scheduler = startNodeScheduler(database);
+  const scheduler = startNodeScheduler(database, { heartbeatUrl: process.env.HEARTBEAT_URL });
   installShutdownHandlers(server, scheduler, database);
 }
 

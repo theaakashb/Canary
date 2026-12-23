@@ -1,7 +1,9 @@
 import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "./http-check.ts";
+import { NODE_ALERT_LIMITS, type AlertLimits } from "../alerts/limits.ts";
+import { runScheduledTick, type ScheduledTickReport } from "../alerts/run.ts";
 import { NODE_LIMITS, NODE_TICK_MS, type TickLimits } from "./limits.ts";
-import { runTick, type TickReport } from "./tick.ts";
+import type { TickReport } from "./tick.ts";
 
 export interface NodeScheduler {
   /**
@@ -14,8 +16,12 @@ export interface NodeScheduler {
 export interface NodeSchedulerOptions {
   periodMs?: number;
   limits?: TickLimits;
+  alertLimits?: AlertLimits;
+  /** The optional self-heartbeat URL, sent after every tick whose write succeeded. */
+  heartbeatUrl?: string;
+  telegramApi?: string;
   fetch?: FetchLike;
-  onTick?: (report: TickReport) => void;
+  onTick?: (report: TickReport, sent: ScheduledTickReport) => void;
   onError?: (error: unknown) => void;
 }
 
@@ -37,8 +43,16 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
     timer = undefined;
     if (controller.signal.aborted) return;
     const started = Date.now();
-    running = runTick(adapter, { limits, fetch: options.fetch, signal: controller.signal })
-      .then((report) => options.onTick?.(report), onError)
+    running = runScheduledTick(adapter, {
+      limits,
+      alertLimits: options.alertLimits ?? NODE_ALERT_LIMITS,
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      heartbeatUrl: options.heartbeatUrl,
+      telegramApi: options.telegramApi,
+      fetch: options.fetch,
+      signal: controller.signal,
+    })
+      .then((report) => options.onTick?.(report.tick, report), onError)
       .finally(() => {
         running = undefined;
         if (controller.signal.aborted) return;
