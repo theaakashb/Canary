@@ -2,6 +2,7 @@ import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { pathToFileURL } from "node:url";
+import { isPublicStatusPagePath, publicStatusPageNotFound } from "./access/gate.ts";
 import { nodeGatePolicy, withNodeGate } from "./access/node.ts";
 import { adminTokenProblemMessage, checkAdminToken } from "./api/auth.ts";
 import type { ApiBindings } from "./api/types.ts";
@@ -20,6 +21,11 @@ function isApiPath(path: string): boolean {
 export function createNodeApp(staticRoot: string = DEFAULT_STATIC_ROOT): Hono {
   const nodeApp = new Hono();
   nodeApp.route("/", apiApp);
+  // The public page is not built yet: never fall back to the admin page here.
+  nodeApp.use("/*", async (c, next) => {
+    if (isPublicStatusPagePath(c.req.path)) return publicStatusPageNotFound();
+    await next();
+  });
   nodeApp.use("/*", serveStatic({ root: staticRoot }));
   // Deep links fall back to the SPA entry, matching the Cloudflare target's
   // single-page-application asset handling. Unknown API paths stay 404.

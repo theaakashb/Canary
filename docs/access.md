@@ -38,10 +38,11 @@ On Node and Docker, a set list replaces those private ranges. A direct request f
 
 Public visibility is `off` by default. Once you set it to `status` or `details` through the API (see [API and public status](api.md)), anyone with the link can read the public status page and `GET /api/status`, without being in `ALLOWED_CLIENTS`.
 
-- Only these exact paths, and only for `GET`, pass the gate: `/api/status`, `/status`, `/status/app.js` and `/status/app.css`. A trailing slash, a prefix, a different case, percent-encoding or a `..` path is refused.
+- Only these exact paths, and only for `GET`, pass the gate: `/api/status`, `/status`, `/status/app.js` and `/status/app.css`. A trailing slash, a prefix, a different case or percent-encoding is refused. A `..` path is resolved first, as browsers do, so `/assets/../status` is the same as `/status` and passes, while `/status/../api/v1/monitors` is `/api/v1/monitors` and is refused.
+- The public page is not built yet, so `/status`, `/status/app.js` and `/status/app.css` answer 404 for now, never the admin page.
 - Everything else stays gated for outsiders: the admin page and its assets, sign-in, every other `/api/v1` route, and the rest of the site.
 - While visibility is `off`, the gate applies as today. An outsider sees the same 403 page as for any other path, and nothing reveals that a public page exists.
-- Turning visibility `off` closes the exemption for outsiders within 60 seconds, the documented public cache time. Public responses themselves carry `Cache-Control: public, max-age=60`.
+- Turning visibility `off` closes the exemption for outsiders within 60 seconds, the documented public cache time. Public answers are never more than 60 seconds old, counting the server's in-memory copy and the browser's cache together.
 - If Canary cannot read the visibility setting, it refuses: outsiders get the 403 page and allowed clients get a 503 from the endpoint. The gate caches the visibility answer (60 seconds for a success, 10 seconds for a failure), so a flood of requests to the public paths cannot cause unbounded database reads.
 
 On Cloudflare Access, if you use it (see below), add the public paths to the Access application's public path overrides as well, or visitors will see the Access sign-in page before Canary's gate runs.

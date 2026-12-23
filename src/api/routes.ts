@@ -26,7 +26,7 @@ import {
   parseUpdateBody,
   updateMonitorRow,
 } from "./monitors.ts";
-import { PUBLIC_CACHE_CONTROL, loadPublicMonitors, publicStatusPayload } from "./public.ts";
+import { publicStatusCache, resetPublicStatusCache } from "./public-cache.ts";
 import { getVisibility, isVisibility, setVisibility } from "./settings.ts";
 import { resetVisibilityCache } from "./visibility.ts";
 import type { ApiEnv } from "./types.ts";
@@ -122,6 +122,7 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   }
   await setVisibility(c.env.DB!, fields.visibility);
   resetVisibilityCache();
+  resetPublicStatusCache();
   return c.json({ visibility: fields.visibility }, 200, { "Cache-Control": "no-store" });
 }
 
@@ -192,7 +193,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
 
     let current = row;
     if (changed) {
-      const written = await updateMonitorRow(db, id, row.rev, config, Date.now());
+      const written = await updateMonitorRow(db, row, config, Date.now(), { lastRunAt: null });
       if (!written) continue;
       const reread = await getMonitorRow(db, id);
       if (reread === null) return errorResponse(c, 404, "not_found", "monitor not found");
@@ -275,6 +276,18 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
     if (!parsed.ok) return parsed.response;
     const now = Date.now();
     const until = parsed.durationSeconds === null ? null : now + parsed.durationSeconds * 1000;
+    if (row.paused !== 0 && row.paused_until === null && until !== null) {
+      // An open-ended pause frees its place in the budget; a timed pause
+      // resumes by itself, so it must fit again.
+      const limits = limitsFor(c.env.TARGET ?? "cloudflare");
+      const budgetError = await checkMonitorBudget(db, limits, id, {
+        type: row.type,
+        interval_seconds: row.interval_seconds,
+        paused: true,
+        paused_until: until,
+      });
+      if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
+    }
     const outcome = await setMonitorPaused(db, id, true, now, { lastRunAt: null }, until);
     if (!outcome.ok) {
       if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
@@ -321,7 +334,9 @@ async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
     db,
     rows.map((row) => ({
       monitorId: row.id,
-      operation: { kind: "set_paused" as const, paused: true, until, at: now },
+      // A timed pause-all leaves open-ended pauses as they are: they stay off
+      // until resumed, and are not put back into the budget.
+      operation: { kind: "set_paused" as const, paused: true, until, at: now, keepOpenEnded: true },
     })),
     { lastRunAt: null },
   );
@@ -371,16 +386,15 @@ async function publicStatus(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
   try {
-    const visibility = await getVisibility(c.env.DB!);
-    if (visibility === "off") {
-      return c.json({ error: "not_found" }, 404, { "Cache-Control": PUBLIC_CACHE_CONTROL });
+    // Served from the per-isolate cache; the query string is ignored.
+    const snapshot = await publicStatusCache.get(c.env.DB!, { sharePending: c.env.TARGET === "node" });
+    const cacheControl = publicStatusCache.cacheControl(snapshot);
+    if (snapshot.payload === null) {
+      return c.json({ error: "not_found" }, 404, { "Cache-Control": cacheControl });
     }
-    const monitors = await loadPublicMonitors(c.env.DB!);
-    return c.json(publicStatusPayload(visibility, monitors), 200, {
-      "Cache-Control": PUBLIC_CACHE_CONTROL,
-    });
+    return c.json(snapshot.payload, 200, { "Cache-Control": cacheControl });
   } catch {
-    // A failed visibility read is refused, never treated as visible.
+    // A failed read is refused, never treated as visible, and not cached.
     return errorResponse(c, 503, "unavailable", "Public status is temporarily unavailable");
   }
 }
@@ -394,6 +408,12 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
   // middleware that guards every other /api/v1 route.
   v1.post("/session", signIn);
   v1.use("*", requireAdmin);
+  // A change made through the admin API shows on the public endpoint at once
+  // in this process or isolate; other isolates follow within the cache time.
+  v1.use("*", async (c, next) => {
+    await next();
+    if (c.req.method !== "GET") resetPublicStatusCache();
+  });
   v1.delete("/session", signOut);
   v1.get("/monitors", listMonitors);
   v1.post("/monitors", createMonitor);

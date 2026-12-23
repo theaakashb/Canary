@@ -1,7 +1,15 @@
 // Monitor validation, persistence and admin representation.
 
-import type { DbAdapter } from "../db/types.ts";
-import type { MonitorRecord, MonitorType, ResultEntry, SubCheck } from "../state/engine.ts";
+import type { DbAdapter, DbStatement } from "../db/types.ts";
+import {
+  planOperation,
+  writeStatements,
+  type EngineContext,
+  type MonitorRecord,
+  type MonitorType,
+  type ResultEntry,
+  type SubCheck,
+} from "../state/engine.ts";
 import {
   MAX_GRACE_SECONDS,
   MAX_INTERVAL_SECONDS,
@@ -545,14 +553,20 @@ export async function insertMonitorRow(
   return id;
 }
 
-export async function updateMonitorRow(
+/**
+ * The configuration update, guarded by `guardRev` and setting `newRev`. Pass
+ * the same rev for both to add it to a batch after an engine write that
+ * already moved the row to that rev.
+ */
+export function updateMonitorStatement(
   db: DbAdapter,
   id: string,
-  previousRev: string,
+  guardRev: string,
+  newRev: string,
   config: MonitorConfig,
   now: number,
-): Promise<boolean> {
-  const result = await db
+): DbStatement {
+  return db
     .prepare(
       `UPDATE monitors SET
          name = ?, interval_seconds = ?, grace_seconds = ?,
@@ -580,13 +594,50 @@ export async function updateMonitorRow(
       config.notify_telegram_thread_id,
       config.notify_telegram_silent,
       config.push_limit_per_hour,
-      crypto.randomUUID(),
+      newRev,
       now,
       id,
-      previousRev,
-    )
-    .run();
-  return (result.meta.changes ?? 0) > 0;
+      guardRev,
+    );
+}
+
+/**
+ * Write a changed configuration, guarded by `row.rev`. When the interval or
+ * grace changes, the same batch first credits elapsed time under the old
+ * deadline and moves a pending deadline to one new period from `now` (the
+ * engine's `reschedule` operation). Returns false when the row changed
+ * concurrently.
+ */
+export async function updateMonitorRow(
+  db: DbAdapter,
+  row: MonitorRecord,
+  config: MonitorConfig,
+  now: number,
+  context: EngineContext,
+): Promise<boolean> {
+  const timingChanged =
+    config.interval_seconds !== row.interval_seconds || config.grace_seconds !== row.grace_seconds;
+  if (!timingChanged) {
+    const result = await updateMonitorStatement(db, row.id, row.rev, crypto.randomUUID(), config, now).run();
+    return (result.meta.changes ?? 0) > 0;
+  }
+  const plan = planOperation(
+    { ...row },
+    {
+      kind: "reschedule",
+      at: now,
+      interval_seconds: config.interval_seconds,
+      grace_seconds: config.grace_seconds,
+    },
+    context,
+  );
+  if (plan.kind !== "write") return false;
+  const newRev = plan.write.row.rev;
+  const results = await db.batch([
+    ...writeStatements(db, plan.write),
+    updateMonitorStatement(db, row.id, newRev, newRev, config, now),
+  ]);
+  return (results[0]?.meta.changes ?? 0) > 0;
 }
 
 export async function deleteMonitorRow(db: DbAdapter, id: string): Promise<boolean> {

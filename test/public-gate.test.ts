@@ -6,6 +6,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { nodeGatePolicy, withNodeGate } from "../src/access/node.ts";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
+import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import {
   VISIBILITY_CACHE_TTL_MS,
   VISIBILITY_ERROR_CACHE_TTL_MS,
@@ -46,6 +47,7 @@ after(async () => {
 
 beforeEach(async () => {
   resetVisibilityCache();
+  resetPublicStatusCache();
   for (const backend of [d1, sqlite]) {
     await resetBackend(backend.adapter);
     await backend.adapter.prepare("DELETE FROM settings").run();
@@ -59,6 +61,11 @@ function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
   test(`${name} [sqlite]`, async () => {
     await fn(sqlite);
   });
+}
+
+/** Server cache age plus browser max-age stays within 60 s. */
+function assertPublicCacheControl(response: Response): void {
+  assert.match(response.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
 }
 
 function envFor(backend: TestBackend, overrides: Partial<ApiBindings> = {}): ApiBindings {
@@ -171,12 +178,21 @@ both("public status paths pass the gate only while visible, and only as exact GE
   // Outsiders get the endpoint and the page paths while visibility is not off.
   const status = await callGate(backend, adapter, "/api/status");
   assert.equal(status.status, 200);
-  assert.equal(status.headers.get("cache-control"), "public, max-age=60");
+  assertPublicCacheControl(status);
   assert.deepEqual(await status.json(), { visibility: "status", monitors: [] });
+  // The page paths pass the gate, but until the public page exists they answer
+  // 404 and never serve the admin page, to outsiders and allowed clients alike.
   for (const path of ["/status", "/status/app.js", "/status/app.css"]) {
-    const response = await callGate(backend, adapter, path);
-    assert.equal(response.status, 200, `visible ${path}`);
+    for (const as of ["outsider", "allowed"] as const) {
+      const response = await callGate(backend, adapter, path, { as });
+      assert.equal(response.status, 404, `visible ${as} ${path}`);
+      const body = await response.text();
+      assert.ok(!body.includes("public page") && !body.includes("<h1>Canary</h1>"), `${as} ${path} served the admin page`);
+    }
   }
+  // The admin page is still served to allowed clients elsewhere.
+  const adminPage = await callGate(backend, adapter, "/", { as: "allowed" });
+  assert.equal(adminPage.status, 200);
 
   // Exact paths only: no trailing slash, prefix, encoding or case bypass.
   const bypasses = [

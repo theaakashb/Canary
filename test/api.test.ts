@@ -2,17 +2,20 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import { createSessionValue, SESSION_COOKIE_NAME } from "../src/api/auth.ts";
+import { CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR } from "../src/api/limits.ts";
 import type { ApiBindings } from "../src/api/types.ts";
+import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
 import worker from "../src/cloudflare.ts";
 import type { DbAdapter } from "../src/db/types.ts";
-import { applyPush, resumeDueMonitors } from "../src/state/engine.ts";
+import { applyPush, evaluateMonitor, resumeDueMonitors } from "../src/state/engine.ts";
 import {
   createD1Backend,
   createSqliteBackend,
   getAlerts,
   getEvents,
   getMonitor,
+  insertMonitor,
   resetBackend,
   type TestBackend,
 } from "./helpers/backends.ts";
@@ -35,11 +38,17 @@ after(async () => {
 
 beforeEach(async () => {
   resetVisibilityCache();
+  resetPublicStatusCache();
   for (const backend of [d1, sqlite]) {
     await resetBackend(backend.adapter);
     await backend.adapter.prepare("DELETE FROM settings").run();
   }
 });
+
+/** Server cache age plus browser max-age stays within 60 s. */
+function assertPublicCacheControl(response: Response): void {
+  assert.match(response.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
+}
 
 function envFor(backend: TestBackend, overrides: Partial<ApiBindings> = {}): ApiBindings {
   return {
@@ -220,8 +229,12 @@ both("tampered, expired and foreign-signed cookies are rejected", async (backend
   const env = envFor(backend);
   const valid = await createSessionValue(Date.now() + 60_000, ADMIN_TOKEN);
   const [payload, signature] = valid.split(".");
+  // Replace the first signature character with one that always differs, so
+  // the tampered value can never equal the valid one.
+  const tampered = `${signature[0] === "A" ? "B" : "A"}${signature.slice(1)}`;
+  assert.notEqual(tampered, signature);
   for (const cookie of [
-    `${payload}.${signature.slice(0, -1)}A`,
+    `${payload}.${tampered}`,
     `${payload}x.${signature}`,
     "not-a-cookie",
     "",
@@ -525,6 +538,15 @@ both("monitor validation rejects malformed and type-mismatched fields", async (b
 
 // -------------------------------------------------------------------- limits
 
+test("the Cloudflare push limit keeps one runaway monitor and the scheduler inside the D1 write quota", () => {
+  // From docs/SPEC.md: 192 x limit + 63,000 rows a day for one monitor at a
+  // 60 s interval, plus the scheduler's 2,880 rows a day.
+  const rowsPerDay = (limit: number): number => 192 * limit + 63_000 + 2_880;
+  assert.equal(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR, 177);
+  assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR) <= 100_000);
+  assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR + 1) > 100_000);
+});
+
 both("intervals and push limits follow the target", async (backend) => {
   const env = envFor(backend);
   const cloudflare = backend.name === "d1";
@@ -540,17 +562,17 @@ both("intervals and push limits follow the target", async (backend) => {
   if (cloudflare) {
     const tooHigh = await call(env, "POST", "/api/v1/monitors", {
       token: ADMIN_TOKEN,
-      body: { name: "Loud", type: "push", interval_seconds: 60, push_limit_per_hour: 186 },
+      body: { name: "Loud", type: "push", interval_seconds: 60, push_limit_per_hour: 178 },
     });
     assert.equal(tooHigh.status, 400);
     const text = await tooHigh.text();
-    assert.match(text, /185/);
+    assert.match(text, /177/);
     assert.match(text, /daily D1 write quota/);
     await createMonitor(env, {
       name: "At Limit",
       type: "push",
       interval_seconds: 60,
-      push_limit_per_hour: 185,
+      push_limit_per_hour: 177,
     });
   } else {
     const high = await createMonitor(env, {
@@ -723,7 +745,7 @@ both("the public status endpoint is off by default and shows exact fields per le
   const off = await call(env, "GET", "/api/status");
   assert.equal(off.status, 404);
   assert.deepEqual(await off.json(), { error: "not_found" });
-  assert.equal(off.headers.get("cache-control"), "public, max-age=60");
+  assertPublicCacheControl(off);
 
   // Settings are admin-only.
   assert.equal((await call(env, "GET", "/api/v1/settings")).status, 401);
@@ -771,7 +793,7 @@ both("the public status endpoint is off by default and shows exact fields per le
 
   const statusResponse = await call(env, "GET", "/api/status");
   assert.equal(statusResponse.status, 200);
-  assert.equal(statusResponse.headers.get("cache-control"), "public, max-age=60");
+  assertPublicCacheControl(statusResponse);
   const statusText = await statusResponse.clone().text();
   assert.deepEqual(JSON.parse(statusText), {
     visibility: "status",
@@ -797,7 +819,7 @@ both("the public status endpoint is off by default and shows exact fields per le
   assert.equal(toDetails.status, 200);
   const detailsResponse = await call(env, "GET", "/api/status");
   assert.equal(detailsResponse.status, 200);
-  assert.equal(detailsResponse.headers.get("cache-control"), "public, max-age=60");
+  assertPublicCacheControl(detailsResponse);
   const detailsText = await detailsResponse.clone().text();
   assert.deepEqual(JSON.parse(detailsText), {
     visibility: "details",
@@ -825,7 +847,7 @@ both("the public status endpoint is off by default and shows exact fields per le
   const afterOff = await call(env, "GET", "/api/status");
   assert.equal(afterOff.status, 404);
   assert.deepEqual(await afterOff.json(), { error: "not_found" });
-  assert.equal(afterOff.headers.get("cache-control"), "public, max-age=60");
+  assertPublicCacheControl(afterOff);
 });
 
 both("paused and no-data monitors show a null state publicly", async (backend) => {
@@ -929,7 +951,8 @@ both("timed pause, pause-all and resume-all through the API", async (backend) =>
   assert.equal(openBody.paused, true);
   assert.equal(openBody.paused_until, null);
 
-  // Pause all with a duration updates both monitors in one call.
+  // Pause all with a duration updates the running and timed-paused monitors in
+  // one call, and leaves the open-ended pause open-ended.
   const beforeAll = Date.now();
   const all = await call(env, "POST", "/api/v1/monitors/pause", {
     token: ADMIN_TOKEN,
@@ -943,6 +966,10 @@ both("timed pause, pause-all and resume-all through the API", async (backend) =>
   assert.equal(allBody.monitors.length, 2);
   for (const monitor of allBody.monitors) {
     assert.equal(monitor.paused, true);
+    if (monitor.id === second.id) {
+      assert.equal(monitor.paused_until, null, "an open-ended pause stays open-ended");
+      continue;
+    }
     assert.ok(monitor.paused_until !== null);
     assert.ok(monitor.paused_until! >= beforeAll + 600_000);
     assert.ok(monitor.paused_until! <= afterAll + 600_000);
@@ -1040,4 +1067,79 @@ test("changing a timed-paused monitor still counts it towards the budget [d1]", 
   });
   assert.equal(faster.status, 400);
   assert.match(await faster.text(), /over_budget/);
+});
+
+both("a timed pause cannot bring an open-ended pause back into the budget", async (backend) => {
+  const env = envFor(backend);
+  const cloudflare = backend.name === "d1";
+  // Six pull monitors at 6 s (10 a minute each), seeded directly. Two are
+  // paused open-ended, so 40 pull checks a minute are active.
+  const ids: string[] = [];
+  for (let index = 0; index < 6; index += 1) {
+    const row = await insertMonitor(backend.adapter, {
+      name: `Fast ${index} - Example`,
+      type: "pull",
+      interval_seconds: 6,
+      url: `https://example.invalid/${index}`,
+      paused: index < 2 ? 1 : 0,
+    });
+    ids.push(row.id);
+  }
+
+  // Pause all for one second: the open-ended pauses stay open-ended.
+  const all = await call(env, "POST", "/api/v1/monitors/pause", {
+    token: ADMIN_TOKEN,
+    body: { duration_seconds: 1 },
+  });
+  assert.equal(all.status, 200);
+  for (const id of ids.slice(0, 2)) {
+    const row = await getMonitor(backend.adapter, id);
+    assert.equal(row.paused, 1);
+    assert.equal(row.paused_until, null, "an open-ended pause stays open-ended");
+  }
+  // After the automatic resume only the four monitors that were running are back.
+  await resumeDueMonitors(backend.adapter, Date.now() + 2000, { lastRunAt: null });
+  let running = 0;
+  for (const id of ids) running += (await getMonitor(backend.adapter, id)).paused === 0 ? 1 : 0;
+  assert.equal(running, 4);
+
+  // Turning one open-ended pause into a timed one runs the budget check.
+  const timed = await call(env, "POST", `/api/v1/monitors/${ids[0]}/pause`, {
+    token: ADMIN_TOKEN,
+    body: { duration_seconds: 60 },
+  });
+  if (cloudflare) {
+    assert.equal(timed.status, 400);
+    assert.match(await timed.text(), /over_budget/);
+    assert.equal((await getMonitor(backend.adapter, ids[0])).paused_until, null);
+  } else {
+    assert.equal(timed.status, 200, "Docker/Node has no budget");
+    assert.notEqual((await getMonitor(backend.adapter, ids[0])).paused_until, null);
+  }
+  // Pausing it open-ended again needs no budget.
+  const open = await call(env, "POST", `/api/v1/monitors/${ids[0]}/pause`, { token: ADMIN_TOKEN });
+  assert.equal(open.status, 200);
+});
+
+both("changing the interval through the API moves the pending deadline", async (backend) => {
+  const env = envFor(backend);
+  const created = await createMonitor(env, { name: "Edit - Example", type: "push", interval_seconds: 60 });
+  const id = created.id as string;
+  const pushedAt = Date.now();
+  await applyPush(backend.adapter, id, { status: "up", message: "ok", at: pushedAt }, { lastRunAt: null });
+  const before = Date.now();
+  const response = await call(env, "PATCH", `/api/v1/monitors/${id}`, {
+    token: ADMIN_TOKEN,
+    body: { interval_seconds: 3600, name: "Edited - Example" },
+  });
+  const after = Date.now();
+  assert.equal(response.status, 200, await response.clone().text());
+  const row = await getMonitor(backend.adapter, id);
+  assert.equal(row.name, "Edited - Example");
+  assert.equal(row.interval_seconds, 3600);
+  const period = (3600 + row.grace_seconds) * 1000;
+  assert.ok(row.deadline_at! >= before + period && row.deadline_at! <= after + period, String(row.deadline_at));
+  // Past the old deadline (60 s + grace): still up.
+  await evaluateMonitor(backend.adapter, id, pushedAt + (65 + row.grace_seconds) * 1000, { lastRunAt: null });
+  assert.equal((await getMonitor(backend.adapter, id)).state, "up");
 });

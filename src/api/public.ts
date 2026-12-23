@@ -5,9 +5,8 @@ import type { DbAdapter } from "../db/types.ts";
 import type { MonitorState, SubCheck } from "../state/engine.ts";
 import type { Visibility } from "./settings.ts";
 
-/** How long public status responses may be cached, in seconds. */
+/** How stale a public status answer may be, server and browser cache together, in seconds. */
 export const PUBLIC_CACHE_SECONDS = 60;
-export const PUBLIC_CACHE_CONTROL = `public, max-age=${PUBLIC_CACHE_SECONDS}`;
 
 export interface PublicUptime {
   up: number;

@@ -29,6 +29,21 @@ export function isPublicStatusPath(pathname: string): boolean {
   return PUBLIC_STATUS_PATHS.includes(pathname);
 }
 
+/**
+ * The public page's own paths. Until the public page exists they answer 404,
+ * so the admin page is never served at a path that passes the gate.
+ */
+export function isPublicStatusPagePath(pathname: string): boolean {
+  return pathname !== "/api/status" && isPublicStatusPath(pathname);
+}
+
+export function publicStatusPageNotFound(): Response {
+  return new Response("Not Found", {
+    status: 404,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
+
 /** Whether a request is eligible for the public-status gate exemption. */
 export function isPublicStatusRequest(request: Request): boolean {
   if (request.method !== "GET") return false;

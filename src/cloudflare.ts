@@ -1,4 +1,5 @@
 import { cloudflareGate } from "./access/cloudflare.ts";
+import { isPublicStatusPagePath, publicStatusPageNotFound } from "./access/gate.ts";
 import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app } from "./app.ts";
 
@@ -12,6 +13,8 @@ export default {
     if (pathname === "/api" || pathname.startsWith("/api/")) {
       return app.fetch(request, env, ctx);
     }
+    // The public page is not built yet: never fall back to the admin page here.
+    if (isPublicStatusPagePath(pathname)) return publicStatusPageNotFound();
     return env.ASSETS.fetch(request);
   },
   scheduled(): void {

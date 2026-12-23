@@ -74,7 +74,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `timeout_ms` | `8000` | 1 to 8000. |
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
 | `follow_redirects` | `false` | Pull only. |
-| `push_limit_per_hour` | `120` | 1 to 185 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
+| `push_limit_per_hour` | `120` | 1 to 177 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
 | `notify_webhook_url` | `null` | Write-only secret. Required when `notify_type` is `webhook`. |
 | `notify_telegram_bot_token` | `null` | Write-only secret. Required when `notify_type` is `telegram`. |
@@ -92,7 +92,7 @@ Unknown fields are refused with 400. A created push monitor gets a random `push_
 ### Limits
 
 - **Intervals:** under 60 s is refused on Cloudflare and under 10 s on Docker/Node, with a message naming the target.
-- **Push limit:** `push_limit_per_hour` above 185 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
+- **Push limit:** `push_limit_per_hour` above 177 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
 - **Pull budget (Cloudflare only):** at most 40 pull checks per minute and 50 results per minute in total (pull and push). A create, change, resume or resume-all that would exceed either is refused with 400 `over_budget` and the reason. Paused monitors are left out, except timed pauses, which resume by themselves and still count. Docker has no such budget.
 
 Example: create a pull monitor:
@@ -106,7 +106,9 @@ curl -X POST https://canary.example.com/api/v1/monitors \
 
 ## Pausing
 
-`POST /api/v1/monitors/:id/pause` with no body pauses until resumed. With `{"duration_seconds": 3600}` it sets `paused_until` (epoch milliseconds in responses) and the monitor resumes by itself on the first scheduler tick at or after that time. Pause-all and resume-all work the same way over every monitor. A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed.
+`POST /api/v1/monitors/:id/pause` with no body pauses until resumed. With `{"duration_seconds": 3600}` it sets `paused_until` (epoch milliseconds in responses) and the monitor resumes by itself on the first scheduler tick at or after that time. Pause-all and resume-all work the same way over every monitor, except that pause-all with a duration leaves a monitor that is already paused open-ended as it is. Turning one monitor's open-ended pause into a timed pause puts it back into the Cloudflare budget, so it is checked first and may be refused with `over_budget`. A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed. Pausing credits the time up to the pause to the state the monitor was in; a monitor already `down` after a missed push, or with a sub-check already expired, is credited up to the pause, less any time Canary was not running.
+
+Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied), then moves a pending deadline to one full new interval plus grace from the change, so the change itself never causes a missed push and a shorter interval takes effect at once.
 
 ## Public visibility
 
@@ -131,6 +133,6 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
 curl https://canary.example.com/api/status
 ```
 
-Public responses carry `Cache-Control: public, max-age=60`. Changing visibility to `off` takes effect on the next request to the server, and any cached copy expires within 60 seconds; the network gate's exemption for outsiders follows the same 60-second cache time. If reading visibility fails, the endpoint answers 503 with `no-store`.
+The server keeps the answer in memory for up to 30 seconds, whatever the query string, and `Cache-Control: public, max-age=N` gives the browser what is left of 60 seconds, so an answer is never more than 60 seconds old. Changing visibility through the API takes effect at once on the server that handled the change and within 60 seconds everywhere else, including turning it `off` or from `details` to `status`; the network gate's exemption for outsiders follows the same 60-second limit. If reading the database fails, the endpoint answers 503 with `no-store`, and nothing is cached.
 
-When visibility is `status` or `details`, the network gate lets anyone read the public status page paths `/status`, `/status/app.js`, `/status/app.css` and the endpoint `/api/status`, as exact `GET` paths only. Everything else, including the admin UI, sign-in and every other `/api/v1` route, stays behind the gate. While visibility is `off`, the gate applies as usual and outsiders cannot tell the page exists. See [Access](access.md).
+When visibility is `status` or `details`, the network gate lets anyone read the public status page paths `/status`, `/status/app.js`, `/status/app.css` and the endpoint `/api/status`, as exact `GET` paths only. The public page itself is not built yet, so its three paths answer 404 for now. Everything else, including the admin UI, sign-in and every other `/api/v1` route, stays behind the gate. While visibility is `off`, the gate applies as usual and outsiders cannot tell the page exists. See [Access](access.md).
