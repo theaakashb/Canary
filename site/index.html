@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Canary is an uptime monitor you run yourself. It messages you when something breaks. Try the demo with made-up monitors.">
+<meta property="og:title" content="Canary: an uptime monitor you run yourself">
+<meta property="og:description" content="It messages you when something breaks. Try the demo with made-up monitors.">
+<meta property="og:image" content="https://YOUR-DOMAIN/card.png">
+<meta property="og:url" content="https://YOUR-DOMAIN/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image:alt" content="Canary: a green bird made of dots, singing on its perch. An uptime monitor with three states: up, degraded, down.">
+<title>Canary: an uptime monitor you run yourself</title>
+</head>
+<body>
+<a class="st-jump" href="#demo">Go to the demo</a>
+
+<header class="st-top">
+  <h1 class="st-say">Canary is an uptime monitor you run yourself. It messages you when something breaks.</h1>
+  <a class="cn-btn cn-btn-text" href="https://github.com/theaakashb/Canary">GitHub</a>
+</header>
+
+<!-- The demo: the guide first (keyboard and screen readers meet it first), then the real dashboard. -->
+<section class="st-demo" id="demo" aria-label="Demo dashboard with made-up monitors">
+  <div class="st-guide" data-guide></div>
+  <div class="st-app" data-app></div>
+  <p class="st-note cn-label">This is a demo with made-up monitors. Nothing you enter leaves your browser.</p>
+</section>
+
+<section class="st-part" aria-labelledby="diff">
+  <h2 class="st-hide" id="diff">What is different</h2>
+  <ul class="st-points">
+    <li>Slow counts too. Each monitor is up, degraded or down. <span class="st-states"><span class="cn-tag"><span data-bird="healthy" data-mini data-label=""></span>Up</span><span class="cn-tag cn-is-degraded"><span data-bird="degraded" data-mini data-label=""></span>Degraded</span><span class="cn-tag cn-is-down"><span data-bird="down" data-mini data-label=""></span>Down</span></span></li>
+    <li>Canary checks your websites and APIs. Backups and scripts can report to it.</li>
+    <li>Run it on Cloudflare’s free plan or on your own machine.</li>
+    <li>Run two, and each one tells you if the other stops.</li>
+  </ul>
+</section>
+
+<section class="st-part st-run" id="run" aria-labelledby="run-title">
+  <div class="st-run-text">
+    <h2 class="cn-title" id="run-title">Run your own</h2>
+    <p class="cn-soft">Canary is open source under the MIT licence. You need Node.js 24.</p>
+    <p class="cn-row-actions">
+      <a class="cn-btn cn-btn-primary" href="https://github.com/theaakashb/Canary">Get Canary on GitHub</a>
+      <a class="cn-btn cn-btn-text" href="https://github.com/theaakashb/Canary/blob/main/docs/README.md">Read the guides</a>
+    </p>
+  </div>
+  <div class="st-run-code">
+    <pre class="cn-code" tabindex="0" aria-label="Commands to run Canary locally">git clone https://github.com/theaakashb/Canary.git
+cd Canary
+npm ci
+npm run build
+ADMIN_TOKEN=canary-demo-token-0123456789abcdef npm start</pre>
+    <p class="cn-hint">The last command sets the admin token. Open <code>http://localhost:3000</code> and sign in with <code>canary-demo-token-0123456789abcdef</code>.</p>
+  </div>
+</section>
+
+<footer class="st-foot">
+  <span class="cn-brand"><span data-bird="healthy" data-mini data-label=""></span>Canary</span>
+  <p>MIT licence. No tracking.</p>
+</footer>
+
+<script type="module" src="./main.tsx"></script>
+</body>
+</html>

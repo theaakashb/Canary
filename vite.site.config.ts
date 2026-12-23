@@ -1,0 +1,77 @@
+// The public page's own build: site/ -> dist-site/. Separate from the app's
+// build, so nothing of it ends up in the Worker or the container.
+
+import type { Plugin } from "vite";
+import { defineConfig } from "vite";
+
+const PLACEHOLDER = "https://YOUR-DOMAIN";
+
+function siteUrl(): string {
+  const raw = process.env.SITE_URL?.trim();
+  if (!raw) {
+    throw new Error(
+      "SITE_URL is required for the site build. Set it to the page's public address, for example: SITE_URL=https://example.com npm run build:site",
+    );
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`SITE_URL must be an absolute address such as https://example.com, not "${raw}".`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`SITE_URL must start with https:// or http://, not "${raw}".`);
+  }
+  return raw.replace(/\/+$/, "");
+}
+
+function sitePlugin(base: string): Plugin {
+  return {
+    name: "canary-site",
+    enforce: "pre",
+    // The dashboard's stylesheet names its fonts under /status/fonts; the public
+    // page keeps its own copies next to itself, at relative addresses.
+    transform(code, id) {
+      if (id.replace(/\\/g, "/").endsWith("src/client/styles/canary.css")) {
+        return { code: code.replaceAll("/status/fonts/", "/fonts/"), map: null };
+      }
+      return null;
+    },
+    transformIndexHtml(html) {
+      return html.replaceAll(PLACEHOLDER, base);
+    },
+    generateBundle(_options, bundle) {
+      for (const file of Object.values(bundle)) {
+        if (file.type === "asset" && file.fileName === "site.css") {
+          const source = typeof file.source === "string" ? file.source : new TextDecoder().decode(file.source);
+          file.source = source.replace(/url\((["']?)\/fonts\//g, "url($1./fonts/");
+        }
+      }
+    },
+  };
+}
+
+export default defineConfig(({ command }) => {
+  const base = command === "build" ? siteUrl() : PLACEHOLDER;
+  return {
+    root: "site",
+    base: "./",
+    publicDir: "public",
+    plugins: [sitePlugin(base)],
+    oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
+    build: {
+      outDir: "../dist-site",
+      emptyOutDir: true,
+      modulePreload: { polyfill: false },
+      rolldownOptions: {
+        input: { site: "index.html" },
+        output: {
+          entryFileNames: "assets/site-[hash].js",
+          chunkFileNames: "assets/[name]-[hash].js",
+          assetFileNames: (asset) =>
+            asset.names.some((n) => n.endsWith(".css")) ? "site.css" : "assets/[name]-[hash][extname]",
+        },
+      },
+    },
+  };
+});

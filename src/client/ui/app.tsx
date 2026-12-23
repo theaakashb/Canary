@@ -7,6 +7,7 @@ import { api, ApiError } from "../lib/api.ts";
 import type { Mood } from "../lib/bird.ts";
 import { hero } from "../lib/monitor.ts";
 import { href, onUnauthorized, parseRoute, section, type Route } from "../lib/route.ts";
+import { currentLocation, ownsLocation, pushLocation } from "../lib/router.ts";
 import type { ApiInstallation, ApiMonitor } from "../lib/types.ts";
 import { AlertsPage, SettingsPage } from "./pages.tsx";
 import { EditPage } from "./edit.tsx";
@@ -47,14 +48,25 @@ type Auth = "unknown" | "in" | "out" | "unset";
 function useNow(): number {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 15_000);
-    return () => clearInterval(t);
+    const tick = () => setNow(Date.now());
+    const t = setInterval(tick, 15_000);
+    const onVisible = () => {
+      if (!document.hidden) tick();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
   return now;
 }
 
 export function App() {
-  const [route, setRoute] = useState<Route>(() => parseRoute(location.pathname, location.search));
+  const [route, setRoute] = useState<Route>(() => {
+    const here = currentLocation();
+    return parseRoute(here.pathname, here.search);
+  });
   const [auth, setAuth] = useState<Auth>("unknown");
   const [data, setData] = useState<Omit<Data, "now">>({});
   const [flash, setFlash] = useState<{ text: string; path: string }>();
@@ -132,21 +144,25 @@ export function App() {
 
   const lastPage = useRef(route.page);
   const navigate = useCallback((to: string, replace = false) => {
-    if (replace) history.replaceState(null, "", to);
-    else history.pushState(null, "", to);
+    pushLocation(to, replace);
     const url = new URL(to, location.href);
     setRoute(parseRoute(url.pathname, url.search));
   }, []);
 
   useEffect(() => {
-    const onPop = () => setRoute(parseRoute(location.pathname, location.search));
+    const onPop = () => {
+      const here = currentLocation();
+      setRoute(parseRoute(here.pathname, here.search));
+    };
     // Links inside the page change the screen without loading it again.
     const onClick = (e: MouseEvent) => {
       if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       const a = (e.target as Element | null)?.closest?.("a[href]");
       if (!(a instanceof HTMLAnchorElement) || a.target || a.hasAttribute("download")) return;
+      // A link inside the page (#run, #demo) is not a screen of the app.
+      if (a.getAttribute("href")?.startsWith("#")) return;
       const url = new URL(a.href);
-      if (url.origin !== location.origin || url.pathname.startsWith("/status") || url.pathname.startsWith("/api")) return;
+      if (url.origin !== location.origin || !ownsLocation(url)) return;
       e.preventDefault();
       navigate(url.pathname + url.search);
     };
@@ -173,7 +189,7 @@ export function App() {
     put: (m) => setData((d) => ({ ...d, monitors: d.monitors?.some((x) => x.id === m.id) ? d.monitors.map((x) => (x.id === m.id ? m : x)) : [...(d.monitors ?? []), m] })),
     drop: (id) => setData((d) => ({ ...d, monitors: d.monitors?.filter((x) => x.id !== id) })),
     // Shown on the screen that is open now, and forgotten when it changes.
-    say: (text) => setFlash({ text, path: location.pathname }),
+    say: (text) => setFlash({ text, path: currentLocation().pathname }),
     signOut: async () => {
       try {
         await api.signOut();
@@ -206,7 +222,7 @@ export function App() {
     <div class={`cn-page${narrow ? " cn-page-narrow" : ""}`}>
       <Header here={section(route)} mood={mood} />
       <main class="cn-stack">
-        <div class="cn-live" role="status">{flash && flash.path === location.pathname ? <Notice lead={flash.text} /> : null}</div>
+        <div class="cn-live" role="status">{flash && flash.path === currentLocation().pathname ? <Notice lead={flash.text} /> : null}</div>
         <Screen route={route} data={full} actions={actions} />
       </main>
       {expired && auth === "in" ? (

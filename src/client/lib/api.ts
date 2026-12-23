@@ -16,10 +16,20 @@ export class ApiError extends Error {
   }
 }
 
+/** The one request function the page uses: fetch in the app, a local stand-in in the demo. */
+export type ApiRequest = (url: string, init: RequestInit) => Promise<Response>;
+
+let request: ApiRequest = (url, init) => fetch(url, init);
+
+/** Replace the request function (the demo does). The app never calls this. */
+export function setRequest(next: ApiRequest): void {
+  request = next;
+}
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`/api/v1${path}`, {
+    response = await request(`/api/v1${path}`, {
       method,
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),

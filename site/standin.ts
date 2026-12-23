@@ -1,0 +1,1198 @@
+// The demo's stand-in API: every request the real dashboard makes is answered
+// here, in this browser. Nothing is sent anywhere; the state is kept in this
+// browser's storage and survives a reload. The monitors, history, checks and
+// maintenance windows are invented.
+
+import { sharesFromTime } from "../src/client/lib/format.ts";
+import type { ApiFigure, ApiInstallation, ApiMonitor, ApiResult, ApiShares, ApiState, ApiSubCheck, ApiUptime, Visibility } from "../src/client/lib/types.ts";
+
+const STORAGE_KEY = "canary.demo.v1";
+const DAY_MS = 86_400_000;
+
+export interface StoredAlert {
+  id: number;
+  from_state: ApiState | null;
+  to_state: ApiState;
+  created_at: number;
+  spell?: { ms: number; states: ApiState[] } | null;
+}
+
+export interface MaintenanceWindow {
+  id: string;
+  name: string;
+  monitor_ids: string[] | null;
+  mode: "once" | "repeating";
+  starts_at: number | null;
+  ends_at: number | null;
+  weekdays: number[] | null;
+  local_start: string | null;
+  duration_seconds: number | null;
+  timezone: string | null;
+  current: { starts_at: number; ends_at: number } | null;
+  created_at: number;
+  updated_at: number;
+  /** Internal: when a running occurrence was ended early. */
+  _ended_at?: number;
+}
+
+export type TourStep = "1" | "2" | "2b" | "3" | "4" | "5" | "done";
+
+export interface TourState {
+  step: TourStep;
+  monitorId?: string;
+}
+
+interface StoredMonitor {
+  id: string;
+  name: string;
+  type: "pull" | "push";
+  group: string | null;
+  url: string | null;
+  method: string;
+  expected_status: number | null;
+  timeout_ms: number;
+  latency_threshold_ms: number | null;
+  follow_redirects: boolean;
+  ignore_tls: boolean;
+  push_token: string | null;
+  notify_type: "telegram" | "webhook" | null;
+  notify_webhook_url_set: boolean;
+  notify_telegram_bot_token_set: boolean;
+  notify_telegram_chat_id: string | null;
+  notify_telegram_thread_id: string | null;
+  notify_telegram_silent: boolean;
+  interval_seconds: number;
+  grace_seconds: number;
+  push_limit_per_hour: number;
+  created_at: number;
+  results: ApiResult[];
+  days: (ApiFigure | null)[];
+  days_start: number;
+  own_state: ApiState | null;
+  own_message: string | null;
+  own_at: number | null;
+  subchecks: ApiSubCheck[];
+  state: ApiState | null;
+  alert_failure: null;
+  // What the stand-in keeps for itself.
+  base_ms: number;
+  manual_paused: boolean;
+  manual_paused_until: number | null;
+  paused_by_window_until: number | null;
+  forced_down: boolean;
+  scripted: { at: number; status: ApiState }[];
+  next_check_at: number | null;
+  alerts: StoredAlert[];
+  last_credit_at: number | null;
+  down_since: number | null;
+}
+
+interface DemoState {
+  v: 1;
+  seeded_at: number;
+  next_id: number;
+  next_alert_id: number;
+  monitors: StoredMonitor[];
+  windows: MaintenanceWindow[];
+  visibility: Visibility;
+  tour: TourState;
+  last_created_id: string | null;
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface StandinOptions {
+  storage?: StorageLike | null;
+  now?: () => number;
+  /** Start the clock that runs checks and timed pauses. Off in tests. */
+  autoTick?: boolean;
+  onRequest?: (method: string, path: string) => void;
+}
+
+interface SeedMonitor {
+  id: string;
+  group: string;
+  name: string;
+  type: "pull" | "push";
+  url?: string;
+  every: number;
+  alert: "telegram" | "webhook" | "none";
+  shares: [number, number, number] | null;
+  past: number[];
+  base_ms?: number;
+  state?: "up" | "paused" | "maintenance" | "nodata";
+  subchecks?: string[];
+}
+
+// Invented monitors, public example.com addresses and nothing faster than a minute.
+const SEED: SeedMonitor[] = [
+  { id: "shop", group: "Websites", name: "Shop front", type: "pull", url: "https://shop.example.com/", every: 60, alert: "telegram", shares: [99.98, 0.02, 0], past: [], base_ms: 212 },
+  { id: "docs", group: "Websites", name: "Docs", type: "pull", url: "https://docs.example.com/", every: 300, alert: "webhook", shares: [100, 0, 0], past: [], base_ms: 148 },
+  { id: "blog", group: "Websites", name: "Blog", type: "pull", url: "https://blog.example.com/", every: 300, alert: "telegram", shares: [99.71, 0.08, 0.21], past: [6, 19], base_ms: 301 },
+  { id: "help", group: "Websites", name: "Help centre", type: "pull", url: "https://help.example.com/", every: 300, alert: "none", shares: [99.99, 0.01, 0], past: [], base_ms: 187 },
+  { id: "landing", group: "Websites", name: "Landing page", type: "pull", url: "https://www.example.com/", every: 60, alert: "telegram", shares: [100, 0, 0], past: [], base_ms: 96 },
+  { id: "api", group: "APIs", name: "API", type: "pull", url: "https://api.example.com/health", every: 60, alert: "telegram", shares: [99.91, 0.07, 0.02], past: [11], base_ms: 63 },
+  { id: "signin", group: "APIs", name: "Sign-in service", type: "pull", url: "https://id.example.com/health", every: 60, alert: "telegram", shares: [99.97, 0.03, 0], past: [], base_ms: 88 },
+  { id: "pay", group: "APIs", name: "Payments", type: "pull", url: "https://pay.example.com/health", every: 60, alert: "webhook", shares: [99.99, 0, 0.01], past: [23], base_ms: 120 },
+  { id: "search", group: "APIs", name: "Search", type: "pull", url: "https://search.example.com/health", every: 120, alert: "telegram", shares: [99.84, 0.16, 0], past: [], base_ms: 240 },
+  { id: "img", group: "APIs", name: "Image resizer", type: "pull", url: "https://img.example.com/health", every: 300, alert: "webhook", shares: [99.95, 0.05, 0], past: [], base_ms: 174, state: "maintenance" },
+  { id: "backup", group: "Jobs", name: "Nightly backup", type: "push", every: 86_400, alert: "telegram", shares: [99.6, 0, 0.4], past: [3] },
+  { id: "invoice", group: "Jobs", name: "Invoice run", type: "push", every: 3_600, alert: "webhook", shares: [100, 0, 0], past: [] },
+  { id: "mailer", group: "Jobs", name: "Report mailer", type: "push", every: 3_600, alert: "telegram", shares: [99.9, 0, 0.1], past: [14], state: "paused" },
+  { id: "cache", group: "Jobs", name: "Cache warm-up", type: "push", every: 900, alert: "telegram", shares: [99.93, 0.07, 0], past: [] },
+  { id: "cert", group: "Jobs", name: "Certificate renewal", type: "push", every: 86_400, alert: "telegram", shares: null, past: [], state: "nodata" },
+  { id: "wd1", group: "Watchdogs", name: "Watchdog - Example", type: "push", every: 60, alert: "telegram", shares: [99.96, 0.02, 0.02], past: [27], subchecks: ["health", "disk", "queue"] },
+  { id: "wd2", group: "Watchdogs", name: "Watchdog - Warehouse", type: "push", every: 60, alert: "telegram", shares: [99.95, 0.03, 0.02], past: [27], subchecks: ["health", "disk"] },
+  { id: "wd3", group: "Watchdogs", name: "Watchdog - Office", type: "push", every: 60, alert: "webhook", shares: [99.97, 0.01, 0.02], past: [27], subchecks: ["health"] },
+];
+
+function dayStart(t: number): number {
+  const d = new Date(t);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function sharesOf(days: readonly (ApiFigure | null)[]): ApiShares | null {
+  let up = 0;
+  let degraded = 0;
+  let down = 0;
+  for (const day of days) {
+    if (!day) continue;
+    up += day.up_ms;
+    degraded += day.degraded_ms;
+    down += day.down_ms;
+  }
+  const total = up + degraded + down;
+  if (total <= 0) return null;
+  return { up: up / total, degraded: degraded / total, down: down / total };
+}
+
+/** Small deterministic generator so the invented history is the same on every first visit. */
+function seededRandom(text: string): () => number {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return () => {
+    h = Math.imul(h ^ (h >>> 15), 2246822507);
+    h = Math.imul(h ^ (h >>> 13), 3266489909);
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967296;
+  };
+}
+
+function seedDays(seed: SeedMonitor, now: number): (ApiFigure | null)[] {
+  const start = dayStart(now) - 29 * DAY_MS;
+  const days: (ApiFigure | null)[] = Array.from({ length: 30 }, () => null);
+  if (!seed.shares) return days;
+  for (let i = 0; i < 30; i++) days[i] = { up_ms: DAY_MS, degraded_ms: 0, down_ms: 0 };
+  const total = 30 * DAY_MS;
+  const [, degradedPct, downPct] = seed.shares;
+  let downLeft = Math.round((downPct / 100) * total);
+  const downDays = seed.past;
+  if (downDays.length && downLeft > 0) {
+    for (let k = 0; k < downDays.length; k++) {
+      const index = downDays[k];
+      const amount = k === downDays.length - 1 ? downLeft : Math.floor(downLeft / (downDays.length - k));
+      downLeft -= amount;
+      const day = days[index];
+      if (day) {
+        day.down_ms += amount;
+        day.up_ms -= amount;
+      }
+    }
+  }
+  const degradedLeft = Math.round((degradedPct / 100) * total);
+  if (degradedLeft > 0) {
+    const target = downDays.length ? downDays[downDays.length - 1] : 29;
+    const day = days[target];
+    if (day) {
+      day.degraded_ms += degradedLeft;
+      day.up_ms -= degradedLeft;
+    }
+  }
+  void start;
+  return days;
+}
+
+function seedMonitor(seed: SeedMonitor, index: number, now: number): StoredMonitor {
+  const random = seededRandom(seed.id);
+  const intervalMs = seed.every * 1000;
+  const lastAt = now - 40_000 - (index % 7) * 1000;
+  const nodata = seed.state === "nodata";
+  const results: ApiResult[] = [];
+  if (!nodata) {
+    const base = seed.base_ms ?? 120;
+    for (let i = 0; i < 60; i++) {
+      const at = lastAt - (60 - 1 - i) * intervalMs;
+      const latency = seed.type === "pull" ? Math.max(8, Math.round(base * (0.86 + 0.28 * random()))) : null;
+      results.push({ at, status: "up", message: "", latency_ms: latency });
+    }
+  }
+  const subchecks: ApiSubCheck[] = (seed.subchecks ?? []).map((name) => ({
+    name,
+    state: "up",
+    message: "ok",
+    updated_at: lastAt,
+    ttl_seconds: null,
+    expires_at: null,
+  }));
+  const days = seedDays(seed, now);
+  return {
+    id: seed.id,
+    name: seed.name,
+    type: seed.type,
+    group: seed.group,
+    url: seed.type === "pull" ? (seed.url ?? "") : null,
+    method: "GET",
+    expected_status: null,
+    timeout_ms: 8000,
+    latency_threshold_ms: seed.type === "pull" ? 800 : null,
+    follow_redirects: false,
+    ignore_tls: false,
+    push_token: seed.type === "push" ? `demo-${seed.id}-push` : null,
+    notify_type: seed.alert === "none" ? null : seed.alert,
+    notify_webhook_url_set: seed.alert === "webhook",
+    notify_telegram_bot_token_set: seed.alert === "telegram",
+    notify_telegram_chat_id: seed.alert === "telegram" ? `-10000000000${String(index).padStart(2, "0")}` : null,
+    notify_telegram_thread_id: null,
+    notify_telegram_silent: false,
+    interval_seconds: seed.every,
+    grace_seconds: seed.type === "push" ? 60 : 0,
+    push_limit_per_hour: 120,
+    created_at: now - (40 + index) * DAY_MS,
+    results,
+    days,
+    days_start: dayStart(now) - 29 * DAY_MS,
+    own_state: nodata ? null : "up",
+    own_message: null,
+    own_at: nodata ? null : lastAt,
+    subchecks,
+    state: nodata ? null : "up",
+    alert_failure: null,
+    base_ms: seed.base_ms ?? 120,
+    manual_paused: seed.state === "paused",
+    manual_paused_until: seed.state === "paused" ? now + 48 * 60_000 : null,
+    paused_by_window_until: null,
+    forced_down: false,
+    scripted: [],
+    next_check_at: nodata ? null : lastAt + intervalMs,
+    alerts: [],
+    last_credit_at: nodata ? null : now,
+    down_since: null,
+  };
+}
+
+function seedState(now: number): DemoState {
+  const monitors = SEED.map((seed, index) => seedMonitor(seed, index, now));
+  // One running maintenance window for the monitor shown in maintenance, ending at 03:00.
+  const d = new Date(now);
+  const end = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 3, 0, 0, 0);
+  if (end.getTime() <= now) end.setDate(end.getDate() + 1);
+  const ends_at = end.getTime();
+  const starts_at = now - 30 * 60_000;
+  const window: MaintenanceWindow = {
+    id: "w-seed",
+    name: "Nightly maintenance",
+    monitor_ids: ["img"],
+    mode: "once",
+    starts_at,
+    ends_at,
+    weekdays: null,
+    local_start: null,
+    duration_seconds: null,
+    timezone: null,
+    current: { starts_at, ends_at },
+    created_at: starts_at,
+    updated_at: starts_at,
+  };
+  return {
+    v: 1,
+    seeded_at: now,
+    next_id: 19,
+    next_alert_id: 1,
+    monitors,
+    windows: [window],
+    visibility: "off",
+    tour: { step: "1" },
+    last_created_id: null,
+  };
+}
+
+// ------------------------------------------------------------ time zones
+
+interface Parts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+function formatter(tz: string): Intl.DateTimeFormat {
+  let f = formatters.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    formatters.set(tz, f);
+  }
+  return f;
+}
+
+function zoneParts(tz: string, t: number): Parts {
+  const out: Parts = { year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0 };
+  for (const p of formatter(tz).formatToParts(new Date(t))) {
+    if (p.type === "year") out.year = Number(p.value);
+    else if (p.type === "month") out.month = Number(p.value);
+    else if (p.type === "day") out.day = Number(p.value);
+    else if (p.type === "hour") out.hour = Number(p.value) % 24;
+    else if (p.type === "minute") out.minute = Number(p.value);
+    else if (p.type === "second") out.second = Number(p.value);
+  }
+  return out;
+}
+
+function zoneOffset(tz: string, t: number): number {
+  const p = zoneParts(tz, t);
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(t / 1000) * 1000;
+}
+
+function resolveLocal(tz: string, year: number, month: number, day: number, hour: number, minute: number): number {
+  const desired = Date.UTC(year, month - 1, day, hour, minute);
+  const offsets = new Set<number>();
+  for (const probe of [desired - DAY_MS, desired, desired + DAY_MS]) offsets.add(zoneOffset(tz, probe));
+  for (const o of [...offsets]) offsets.add(zoneOffset(tz, desired - o));
+  for (const o of [...offsets]) offsets.add(zoneOffset(tz, desired - o));
+  const candidates = [...offsets].map((o) => desired - o);
+  const matches = candidates.filter((t) => {
+    const p = zoneParts(tz, t);
+    return p.year === year && p.month === month && p.day === day && p.hour === hour && p.minute === minute;
+  });
+  if (matches.length) return Math.min(...matches);
+  const shifted = candidates.filter((t) => {
+    const p = zoneParts(tz, t);
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) > desired;
+  });
+  return Math.min(...(shifted.length ? shifted : candidates));
+}
+
+function windowCurrent(w: MaintenanceWindow, now: number): { starts_at: number; ends_at: number } | null {
+  if (w.mode === "once") {
+    if (w.starts_at !== null && w.ends_at !== null && w.starts_at <= now && now < w.ends_at) {
+      if (w._ended_at !== undefined && w._ended_at >= w.starts_at && w._ended_at < w.ends_at) return null;
+      return { starts_at: w.starts_at, ends_at: w.ends_at };
+    }
+    return null;
+  }
+  if (w.weekdays === null || w.local_start === null || w.duration_seconds === null || w.timezone === null) return null;
+  const [hour, minute] = w.local_start.split(":").map(Number);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return null;
+  const days = new Set(w.weekdays);
+  let p: Parts;
+  try {
+    p = zoneParts(w.timezone, now);
+  } catch {
+    return null;
+  }
+  for (let offset = -1; offset <= 1; offset++) {
+    const d = new Date(Date.UTC(p.year, p.month - 1, p.day + offset));
+    if (!days.has(d.getUTCDay())) continue;
+    const start = resolveLocal(w.timezone, d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), hour, minute);
+    const end = start + w.duration_seconds * 1000;
+    if (start <= now && now < end) {
+      if (w._ended_at !== undefined && w._ended_at >= start && w._ended_at < end) return null;
+      return { starts_at: start, ends_at: end };
+    }
+  }
+  return null;
+}
+
+function activeWindow(monitorId: string, windows: readonly MaintenanceWindow[], now: number): { id: string; name: string; starts_at: number; ends_at: number } | null {
+  for (const w of windows) {
+    const current = windowCurrent(w, now);
+    if (!current) continue;
+    if (w.monitor_ids === null || w.monitor_ids.includes(monitorId)) {
+      return { id: w.id, name: w.name, ...current };
+    }
+  }
+  return null;
+}
+
+function publicWindow(w: MaintenanceWindow, now: number): MaintenanceWindow {
+  const copy: MaintenanceWindow = {
+    id: w.id,
+    name: w.name,
+    monitor_ids: w.monitor_ids,
+    mode: w.mode,
+    starts_at: w.starts_at,
+    ends_at: w.ends_at,
+    weekdays: w.weekdays,
+    local_start: w.local_start,
+    duration_seconds: w.duration_seconds,
+    timezone: w.timezone,
+    current: windowCurrent(w, now),
+    created_at: w.created_at,
+    updated_at: w.updated_at,
+  };
+  return copy;
+}
+
+// ------------------------------------------------------------ the store
+
+export interface Standin {
+  request(url: string, init: RequestInit): Promise<Response>;
+  start(): void;
+  stop(): void;
+  reset(): void;
+  tick(now?: number): void;
+  subscribe(listener: () => void): () => void;
+  getMonitor(id: string): ApiMonitor | undefined;
+  getAlerts(id: string): StoredAlert[];
+  getTour(): TourState;
+  setTour(tour: TourState): void;
+  getLastCreated(): string | null;
+  clearLastCreated(): void;
+  listMonitors(): ApiMonitor[];
+  /** The tour's "Take it down": the next two checks fail, about a second apart. */
+  takeDown(id: string): void;
+  /** The tour's "Bring it back": the next check passes. */
+  bringBack(id: string): void;
+}
+
+export function createStandin(options: StandinOptions = {}): Standin {
+  const nowFn = options.now ?? (() => Date.now());
+  const storage = options.storage === undefined ? browserStorage() : options.storage;
+  const listeners = new Set<() => void>();
+  let state: DemoState;
+  let emitScheduled = false;
+  let dirtyAt = 0;
+  let timer: ReturnType<typeof setInterval> | undefined;
+
+  function load(): DemoState | null {
+    if (!storage) return null;
+    try {
+      const raw = storage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<DemoState> | null;
+      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.monitors) || !Array.isArray(parsed.windows) || !parsed.tour) return null;
+      if (typeof parsed.next_id !== "number" || typeof parsed.next_alert_id !== "number") return null;
+      return parsed as DemoState;
+    } catch {
+      return null;
+    }
+  }
+
+  function save(): void {
+    if (!storage) return;
+    try {
+      storage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Storage is full or blocked: the demo keeps working in memory.
+    }
+  }
+
+  function emit(): void {
+    if (emitScheduled) return;
+    emitScheduled = true;
+    setTimeout(() => {
+      emitScheduled = false;
+      for (const listener of [...listeners]) {
+        try {
+          listener();
+        } catch {
+          // A broken listener must not stop the others or the page.
+        }
+      }
+    }, 0);
+  }
+
+  function json(data: unknown, status = 200): Response {
+    return new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+  }
+
+  function fail(status: number, error: string, message: string): Response {
+    return json({ error, message }, status);
+  }
+
+  // ---------------------------------------------------------- time and uptime
+
+  function rollDays(m: StoredMonitor, now: number): void {
+    const start = dayStart(now) - 29 * DAY_MS;
+    if (typeof m.days_start !== "number") m.days_start = start;
+    if (start > m.days_start) {
+      const shift = Math.round((start - m.days_start) / DAY_MS);
+      if (shift >= 30) m.days = Array.from({ length: 30 }, () => null);
+      else m.days = [...m.days.slice(shift), ...Array.from({ length: shift }, () => null)];
+      m.days_start = start;
+    }
+  }
+
+  function addTime(m: StoredMonitor, from: number, to: number, status: ApiState): void {
+    let t = from;
+    let guard = 0;
+    while (t < to && guard++ < 100) {
+      const d = new Date(t);
+      const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+      const end = Math.min(to, next);
+      const midnight = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const index = Math.round((midnight - m.days_start) / DAY_MS);
+      if (index >= 0 && index < 30) {
+        let day = m.days[index];
+        if (!day) {
+          day = { up_ms: 0, degraded_ms: 0, down_ms: 0 };
+          m.days[index] = day;
+        }
+        const ms = end - t;
+        if (status === "up") day.up_ms += ms;
+        else if (status === "degraded") day.degraded_ms += ms;
+        else day.down_ms += ms;
+      }
+      t = end;
+    }
+  }
+
+  function credit(m: StoredMonitor, now: number, active: { starts_at: number } | null): boolean {
+    if (m.last_credit_at === null) {
+      m.last_credit_at = now;
+      return false;
+    }
+    const from = m.last_credit_at;
+    if (now <= from) return false;
+    let credited = false;
+    if (m.state !== null && !m.manual_paused) {
+      let end = now;
+      if (active) end = Math.min(now, active.starts_at);
+      if (end > from) {
+        addTime(m, from, end, m.state);
+        credited = true;
+      }
+    }
+    m.last_credit_at = now;
+    return credited;
+  }
+
+  function applyCheck(m: StoredMonitor, at: number, status: ApiState, active: { starts_at: number } | null): void {
+    credit(m, at, active);
+    const random = seededRandom(`${m.id}:${at}`);
+    const latency = m.type === "pull" ? (status === "up" ? Math.max(8, Math.round(m.base_ms * (0.9 + 0.2 * random()))) : status === "degraded" ? Math.max((m.latency_threshold_ms ?? 800) + 50, 1200) : null) : null;
+    const message = status === "down" ? (m.type === "push" ? "No push arrived" : "HTTP 503") : m.type === "push" ? "OK" : "";
+    m.results.push({ at, status, message, latency_ms: latency });
+    if (m.results.length > 60) m.results = m.results.slice(-60);
+    m.own_state = status;
+    m.own_at = at;
+    m.own_message = message;
+
+    let next: ApiState | null;
+    if (status === "down") {
+      let run = 0;
+      for (let i = m.results.length - 1; i >= 0 && m.results[i].status === "down"; i--) run++;
+      next = run >= 2 ? "down" : (m.state ?? null);
+    } else if (status === "degraded") {
+      next = "degraded";
+    } else {
+      next = "up";
+    }
+
+    const old = m.state;
+    if (next !== old) {
+      if (old !== null && next !== null) {
+        const spell = next === "up" && old !== "up" ? { ms: Math.max(0, at - (m.down_since ?? at)), states: [old] } : null;
+        m.alerts.push({ id: state.next_alert_id++, from_state: old, to_state: next, created_at: at, spell });
+        if (m.alerts.length > 20) m.alerts = m.alerts.slice(-20);
+      }
+      if (next === "down") m.down_since = at;
+      if (next === "up") m.down_since = null;
+      m.state = next;
+    }
+  }
+
+  function tick(now = nowFn()): void {
+    let changed = false;
+    let credited = false;
+    for (const m of state.monitors) {
+      rollDays(m, now);
+      const active = activeWindow(m.id, state.windows, now);
+
+      // A running maintenance window: remember its end so the time inside it is not counted.
+      if (active) {
+        if (m.paused_by_window_until !== active.ends_at) {
+          m.paused_by_window_until = active.ends_at;
+          changed = true;
+        }
+      } else if (m.paused_by_window_until !== null) {
+        const end = Math.min(now, m.paused_by_window_until);
+        if (m.last_credit_at === null || end > m.last_credit_at) m.last_credit_at = end;
+        m.paused_by_window_until = null;
+        m.next_check_at = now + 800;
+        changed = true;
+      }
+
+      // A timed pause that has run out.
+      if (m.manual_paused && m.manual_paused_until !== null && m.manual_paused_until <= now) {
+        const end = Math.min(now, m.manual_paused_until);
+        if (m.last_credit_at === null || end > m.last_credit_at) m.last_credit_at = end;
+        m.manual_paused = false;
+        m.manual_paused_until = null;
+        m.next_check_at = now + 800;
+        changed = true;
+      }
+
+      const paused = m.manual_paused || active !== null;
+
+      // Scripted checks (the tour's "Take it down" and "Bring it back").
+      while (m.scripted.length && m.scripted[0].at <= now) {
+        const item = m.scripted.shift()!;
+        applyCheck(m, item.at, item.status, activeWindow(m.id, state.windows, item.at));
+        if (m.scripted.length === 0) m.next_check_at = item.at + m.interval_seconds * 1000;
+        changed = true;
+      }
+
+      // The next scheduled check or push.
+      if (!paused && m.scripted.length === 0 && m.next_check_at !== null && m.next_check_at <= now) {
+        const at = now;
+        const status: ApiState = m.forced_down ? "down" : "up";
+        applyCheck(m, at, status, active);
+        m.next_check_at = at + m.interval_seconds * 1000;
+        changed = true;
+      }
+
+      if (credit(m, now, active)) credited = true;
+    }
+    if (changed) {
+      save();
+      dirtyAt = 0;
+      emit();
+    } else if (credited && now - dirtyAt >= 5000) {
+      save();
+      dirtyAt = now;
+    }
+  }
+
+  // ---------------------------------------------------------- API shapes
+
+  function toApi(m: StoredMonitor, now: number): ApiMonitor {
+    const active = activeWindow(m.id, state.windows, now);
+    const paused = m.manual_paused || active !== null;
+    const days = m.days.map((d) => (d ? { up_ms: d.up_ms, degraded_ms: d.degraded_ms, down_ms: d.down_ms } : null));
+    return {
+      id: m.id,
+      name: m.name,
+      type: m.type,
+      interval_seconds: m.interval_seconds,
+      grace_seconds: m.grace_seconds,
+      url: m.url,
+      method: m.method,
+      expected_status: m.expected_status,
+      timeout_ms: m.timeout_ms,
+      latency_threshold_ms: m.latency_threshold_ms,
+      follow_redirects: m.follow_redirects,
+      ignore_tls: m.ignore_tls,
+      push_token: m.push_token,
+      notify_type: m.notify_type,
+      notify_webhook_url_set: m.notify_webhook_url_set,
+      notify_telegram_bot_token_set: m.notify_telegram_bot_token_set,
+      notify_telegram_chat_id: m.notify_telegram_chat_id,
+      notify_telegram_thread_id: m.notify_telegram_thread_id,
+      notify_telegram_silent: m.notify_telegram_silent,
+      paused,
+      paused_until: active ? active.ends_at : m.manual_paused ? m.manual_paused_until : null,
+      push_limit_per_hour: m.push_limit_per_hour,
+      state: m.state,
+      own_state: m.own_state,
+      own_message: m.own_message,
+      own_at: m.own_at,
+      subchecks: m.subchecks,
+      results: m.results,
+      deadline_at: m.type === "push" && m.own_at !== null ? m.own_at + (m.interval_seconds + m.grace_seconds) * 1000 : null,
+      created_at: m.created_at,
+      alert_failure: m.alert_failure,
+      group: m.group,
+      days_start: m.days_start,
+      days,
+      uptime_30d: sharesOf(m.days),
+      pause_reason: active ? "maintenance" : m.manual_paused ? "manual" : null,
+      maintenance: active ? { id: active.id, name: active.name, ends_at: active.ends_at } : null,
+    };
+  }
+
+  function find(id: string): StoredMonitor | undefined {
+    return state.monitors.find((m) => m.id === id);
+  }
+
+  function installation(): ApiInstallation {
+    const now = nowFn();
+    let web = 0;
+    let total = 0;
+    for (const m of state.monitors) {
+      if (m.manual_paused || activeWindow(m.id, state.windows, now)) continue;
+      const rate = 60 / m.interval_seconds;
+      total += rate;
+      if (m.type === "pull") web += rate;
+    }
+    const round = (n: number) => Math.round(n * 10) / 10;
+    return {
+      platform: "cloudflare",
+      min_interval_seconds: 60,
+      max_timeout_ms: 8000,
+      max_push_limit_per_hour: 120,
+      web_checks_per_minute: { used: round(web), allowed: 40 },
+      results_per_minute: { used: round(total), allowed: 50 },
+      unverified_certificates: false,
+      heartbeat_configured: false,
+    };
+  }
+
+  function uptimeFor(m: StoredMonitor): ApiUptime {
+    const days = m.days;
+    const sharesOfLast = (count: number): ApiShares | null => sharesOf(days.slice(30 - count));
+    const last = days[29];
+    const last24 = last ? sharesFromTime(last.up_ms, last.degraded_ms, last.down_ms) : null;
+    const changes = [...m.alerts]
+      .reverse()
+      .slice(0, 20)
+      .map((a) => ({
+        at: a.created_at,
+        from: a.from_state,
+        to: a.to_state,
+        message: null,
+        since_change_ms: a.spell ? a.spell.ms : null,
+      }));
+    return {
+      uptime: {
+        "24h": last24 ? { up: last24[0] / 100, degraded: last24[1] / 100, down: last24[2] / 100 } : null,
+        "7d": sharesOfLast(7),
+        "30d": sharesOf(days),
+      },
+      changes,
+    };
+  }
+
+  // ---------------------------------------------------------- requests
+
+  function parseBody(init: RequestInit): Record<string, unknown> | null {
+    if (init.body === undefined || init.body === null) return {};
+    try {
+      const value = JSON.parse(String(init.body)) as unknown;
+      return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function createMonitor(body: Record<string, unknown>, now: number): StoredMonitor | string {
+    const type = body.type === "push" ? "push" : body.type === "pull" ? "pull" : null;
+    if (!type) return "type must be pull or push";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) return "name must not be empty";
+    if (name.length > 200) return "name must be at most 200 characters";
+    const interval = typeof body.interval_seconds === "number" ? body.interval_seconds : NaN;
+    if (!Number.isFinite(interval) || interval < 60) return "interval_seconds must be at least 60";
+    if (interval > 31_536_000) return "interval_seconds must be at most 31536000";
+    let url: string | null = null;
+    if (type === "pull") {
+      if (typeof body.url !== "string" || !/^https?:\/\//i.test(body.url)) return "url must start with http:// or https://";
+      url = body.url;
+    }
+    const id = `m${state.next_id++}`;
+    const group = typeof body.group === "string" && body.group.trim() ? body.group.trim().slice(0, 64) : null;
+    const notify = body.notify_type === "telegram" || body.notify_type === "webhook" ? body.notify_type : null;
+    const monitor: StoredMonitor = {
+      id,
+      name,
+      type,
+      group,
+      url,
+      method: typeof body.method === "string" ? body.method : "GET",
+      expected_status: typeof body.expected_status === "number" ? body.expected_status : null,
+      timeout_ms: typeof body.timeout_ms === "number" ? body.timeout_ms : 8000,
+      latency_threshold_ms: typeof body.latency_threshold_ms === "number" ? body.latency_threshold_ms : null,
+      follow_redirects: body.follow_redirects === true,
+      ignore_tls: false,
+      push_token: type === "push" ? (typeof body.push_token === "string" && body.push_token ? body.push_token : `demo-new-${id}-token`) : null,
+      notify_type: notify,
+      notify_webhook_url_set: notify === "webhook" && typeof body.notify_webhook_url === "string" && body.notify_webhook_url !== "",
+      notify_telegram_bot_token_set: notify === "telegram" && typeof body.notify_telegram_bot_token === "string" && body.notify_telegram_bot_token !== "",
+      notify_telegram_chat_id: notify === "telegram" && typeof body.notify_telegram_chat_id === "string" ? body.notify_telegram_chat_id : null,
+      notify_telegram_thread_id: notify === "telegram" && typeof body.notify_telegram_thread_id === "string" ? body.notify_telegram_thread_id : null,
+      notify_telegram_silent: body.notify_telegram_silent === true,
+      interval_seconds: interval,
+      grace_seconds: typeof body.grace_seconds === "number" ? body.grace_seconds : type === "push" ? 60 : 0,
+      push_limit_per_hour: 120,
+      created_at: now,
+      results: [],
+      days: Array.from({ length: 30 }, () => null),
+      days_start: dayStart(now) - 29 * DAY_MS,
+      own_state: null,
+      own_message: null,
+      own_at: null,
+      subchecks: [],
+      state: null,
+      alert_failure: null,
+      base_ms: type === "pull" ? 160 : 0,
+      manual_paused: false,
+      manual_paused_until: null,
+      paused_by_window_until: null,
+      forced_down: false,
+      scripted: [],
+      // The stand-in's first check (or first push) arrives a moment after saving.
+      next_check_at: now + 1200,
+      alerts: [],
+      last_credit_at: null,
+      down_since: null,
+    };
+    state.monitors.push(monitor);
+    state.last_created_id = id;
+    return monitor;
+  }
+
+  function updateMonitor(m: StoredMonitor, body: Record<string, unknown>, now: number): string | null {
+    const text = (key: string, max: number): string | null | undefined => {
+      if (!(key in body)) return undefined;
+      const value = body[key];
+      if (value === null) return null;
+      if (typeof value !== "string") return undefined;
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      return trimmed.slice(0, max);
+    };
+    const name = text("name", 200);
+    if (name === null) return "name must not be empty";
+    if (name !== undefined) m.name = name;
+    const group = text("group", 64);
+    if (group !== undefined) m.group = group;
+    if (typeof body.url === "string" && m.type === "pull") m.url = body.url;
+    if (typeof body.interval_seconds === "number" && Number.isFinite(body.interval_seconds)) m.interval_seconds = body.interval_seconds;
+    if (typeof body.grace_seconds === "number" && Number.isFinite(body.grace_seconds)) m.grace_seconds = body.grace_seconds;
+    if ("latency_threshold_ms" in body) m.latency_threshold_ms = typeof body.latency_threshold_ms === "number" ? body.latency_threshold_ms : null;
+    if ("expected_status" in body) m.expected_status = typeof body.expected_status === "number" ? body.expected_status : null;
+    if (typeof body.method === "string") m.method = body.method;
+    if (typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)) m.timeout_ms = body.timeout_ms;
+    if (typeof body.follow_redirects === "boolean") m.follow_redirects = body.follow_redirects;
+    if (typeof body.ignore_tls === "boolean") m.ignore_tls = body.ignore_tls;
+    if ("notify_type" in body) {
+      const next = body.notify_type === "telegram" || body.notify_type === "webhook" ? body.notify_type : null;
+      if (next !== m.notify_type) {
+        m.notify_telegram_bot_token_set = false;
+        m.notify_telegram_chat_id = null;
+        m.notify_telegram_thread_id = null;
+        m.notify_webhook_url_set = false;
+      }
+      m.notify_type = next;
+    }
+    if (m.notify_type === "telegram") {
+      if (typeof body.notify_telegram_bot_token === "string" && body.notify_telegram_bot_token) m.notify_telegram_bot_token_set = true;
+      if (typeof body.notify_telegram_chat_id === "string") m.notify_telegram_chat_id = body.notify_telegram_chat_id;
+      if ("notify_telegram_thread_id" in body) m.notify_telegram_thread_id = typeof body.notify_telegram_thread_id === "string" ? body.notify_telegram_thread_id : null;
+      if (typeof body.notify_telegram_silent === "boolean") m.notify_telegram_silent = body.notify_telegram_silent;
+    }
+    if (m.notify_type === "webhook" && typeof body.notify_webhook_url === "string" && body.notify_webhook_url) {
+      m.notify_webhook_url_set = true;
+    }
+    void now;
+    return null;
+  }
+
+  function createWindow(body: Record<string, unknown>, now: number): MaintenanceWindow | string {
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) return "name must not be empty";
+    const mode = body.mode === "repeating" ? "repeating" : "once";
+    const w: MaintenanceWindow = {
+      id: `w${state.next_id++}`,
+      name: name.slice(0, 200),
+      monitor_ids: Array.isArray(body.monitor_ids) ? body.monitor_ids.filter((x): x is string => typeof x === "string") : null,
+      mode,
+      starts_at: mode === "once" && typeof body.starts_at === "number" ? body.starts_at : null,
+      ends_at: mode === "once" && typeof body.ends_at === "number" ? body.ends_at : null,
+      weekdays: mode === "repeating" && Array.isArray(body.weekdays) ? body.weekdays.filter((x): x is number => typeof x === "number") : null,
+      local_start: mode === "repeating" && typeof body.local_start === "string" ? body.local_start : null,
+      duration_seconds: mode === "repeating" && typeof body.duration_seconds === "number" ? body.duration_seconds : null,
+      timezone: mode === "repeating" && typeof body.timezone === "string" ? body.timezone : null,
+      current: null,
+      created_at: now,
+      updated_at: now,
+    };
+    state.windows.push(w);
+    return w;
+  }
+
+  function updateWindow(w: MaintenanceWindow, body: Record<string, unknown>, now: number): string | null {
+    if (typeof body.name === "string") {
+      const name = body.name.trim();
+      if (!name) return "name must not be empty";
+      w.name = name.slice(0, 200);
+    }
+    if ("monitor_ids" in body) w.monitor_ids = Array.isArray(body.monitor_ids) ? body.monitor_ids.filter((x): x is string => typeof x === "string") : null;
+    if (body.mode === "once" || body.mode === "repeating") {
+      if (body.mode !== w.mode) {
+        if (body.mode === "once") {
+          w.weekdays = null;
+          w.local_start = null;
+          w.duration_seconds = null;
+          w.timezone = null;
+        } else {
+          w.starts_at = null;
+          w.ends_at = null;
+        }
+        w.mode = body.mode;
+      }
+    }
+    if (w.mode === "once") {
+      if (typeof body.starts_at === "number") w.starts_at = body.starts_at;
+      if (typeof body.ends_at === "number") w.ends_at = body.ends_at;
+    } else {
+      if (Array.isArray(body.weekdays)) w.weekdays = body.weekdays.filter((x): x is number => typeof x === "number");
+      if (typeof body.local_start === "string") w.local_start = body.local_start;
+      if (typeof body.duration_seconds === "number") w.duration_seconds = body.duration_seconds;
+      if (typeof body.timezone === "string") w.timezone = body.timezone;
+    }
+    delete w._ended_at;
+    w.updated_at = now;
+    return null;
+  }
+
+  async function request(url: string, init: RequestInit): Promise<Response> {
+    const method = (init.method ?? "GET").toUpperCase();
+    const path = url.replace(/^\/api\/v1/, "").split("?")[0] || "/";
+    options.onRequest?.(method, path);
+    const now = nowFn();
+    tick(now);
+
+    if (path === "/session") {
+      if (method === "POST") return json({ expires_at: now + 7 * DAY_MS });
+      if (method === "DELETE") return new Response(null, { status: 204 });
+    }
+    if (path === "/monitors" && method === "GET") {
+      return json({ monitors: state.monitors.map((m) => toApi(m, now)) });
+    }
+    if (path === "/monitors" && method === "POST") {
+      const body = parseBody(init);
+      if (!body) return fail(400, "invalid_request", "The request body is not valid JSON.");
+      const created = createMonitor(body, now);
+      if (typeof created === "string") return fail(400, "invalid_request", created);
+      save();
+      emit();
+      return json(toApi(created, now), 201);
+    }
+    if (path === "/settings") {
+      if (method === "GET") return json({ visibility: state.visibility });
+      if (method === "PATCH") {
+        const body = parseBody(init);
+        const v = body?.visibility;
+        if (v === "off" || v === "status" || v === "details") {
+          state.visibility = v;
+          save();
+          emit();
+          return json({ visibility: state.visibility });
+        }
+        return fail(400, "invalid_settings", "visibility must be off, status or details");
+      }
+    }
+    if (path === "/installation" && method === "GET") return json(installation());
+    if (path === "/maintenance-windows" || path.startsWith("/maintenance-windows/")) {
+      const rest = path.slice("/maintenance-windows".length);
+      if (rest === "" && method === "GET") return json({ windows: state.windows.map((w) => publicWindow(w, now)) });
+      if (rest === "" && method === "POST") {
+        const body = parseBody(init);
+        if (!body) return fail(400, "invalid_request", "The request body is not valid JSON.");
+        const created = createWindow(body, now);
+        if (typeof created === "string") return fail(400, "invalid_request", created);
+        save();
+        emit();
+        return json(publicWindow(created, now), 201);
+      }
+      const parts = rest.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+      const w = state.windows.find((x) => x.id === parts[0]);
+      if (!w) return fail(404, "not_found", "This window no longer exists.");
+      if (parts.length === 1 && method === "PATCH") {
+        const body = parseBody(init);
+        if (!body) return fail(400, "invalid_request", "The request body is not valid JSON.");
+        const problem = updateWindow(w, body, now);
+        if (problem) return fail(400, "invalid_request", problem);
+        save();
+        emit();
+        return json(publicWindow(w, now));
+      }
+      if (parts.length === 1 && method === "DELETE") {
+        state.windows = state.windows.filter((x) => x.id !== w.id);
+        save();
+        emit();
+        return new Response(null, { status: 204 });
+      }
+      if (parts.length === 2 && parts[1] === "end" && method === "POST") {
+        const current = windowCurrent(w, now);
+        if (!current) return fail(400, "not_active", "This window is not running now.");
+        if (w.mode === "once") {
+          w.ends_at = now;
+        } else {
+          w._ended_at = now;
+        }
+        w.updated_at = now;
+        save();
+        emit();
+        return json(publicWindow(w, now));
+      }
+    }
+    if (path.startsWith("/monitors/")) {
+      const parts = path.slice("/monitors/".length).split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+      const m = find(parts[0]);
+      if (!m) return fail(404, "not_found", "This monitor does not exist, or it was deleted.");
+      if (parts.length === 1 && method === "GET") return json(toApi(m, now));
+      if (parts.length === 1 && method === "PATCH") {
+        const body = parseBody(init);
+        if (!body) return fail(400, "invalid_request", "The request body is not valid JSON.");
+        if (typeof body.paused === "boolean") {
+          credit(m, now, activeWindow(m.id, state.windows, now));
+          m.manual_paused = body.paused;
+          m.manual_paused_until = null;
+          if (!body.paused) m.next_check_at = now + 800;
+        }
+        const problem = updateMonitor(m, body, now);
+        if (problem) return fail(400, "invalid_request", problem);
+        save();
+        emit();
+        return json(toApi(m, now));
+      }
+      if (parts.length === 1 && method === "DELETE") {
+        state.monitors = state.monitors.filter((x) => x.id !== m.id);
+        for (const w of state.windows) {
+          if (w.monitor_ids) w.monitor_ids = w.monitor_ids.filter((id) => id !== m.id);
+        }
+        save();
+        emit();
+        return new Response(null, { status: 204 });
+      }
+      if (parts.length === 2 && parts[1] === "pause" && method === "POST") {
+        const body = parseBody(init) ?? {};
+        const seconds = typeof body.duration_seconds === "number" && Number.isFinite(body.duration_seconds) && body.duration_seconds > 0 ? body.duration_seconds : null;
+        credit(m, now, activeWindow(m.id, state.windows, now));
+        m.manual_paused = true;
+        m.manual_paused_until = seconds === null ? null : now + seconds * 1000;
+        save();
+        emit();
+        return json(toApi(m, now));
+      }
+      if (parts.length === 2 && parts[1] === "resume" && method === "POST") {
+        credit(m, now, activeWindow(m.id, state.windows, now));
+        m.manual_paused = false;
+        m.manual_paused_until = null;
+        m.next_check_at = now + 800;
+        save();
+        emit();
+        return json(toApi(m, now));
+      }
+      if (parts.length === 2 && parts[1] === "test-alert" && method === "POST") {
+        if (m.notify_type === null) return fail(400, "not_configured", "This monitor has no channel. Add one on its edit page.");
+        return json({ ok: true });
+      }
+      if (parts.length === 2 && parts[1] === "uptime" && method === "GET") {
+        return json(uptimeFor(m));
+      }
+    }
+    return fail(404, "not_found", `No stand-in route for ${method} ${path}.`);
+  }
+
+  state = load() ?? seedState(nowFn());
+  tick(nowFn());
+
+  return {
+    request,
+    start() {
+      if (timer || options.autoTick === false) return;
+      timer = setInterval(() => tick(), 1000);
+    },
+    stop() {
+      if (timer) clearInterval(timer);
+      timer = undefined;
+    },
+    reset() {
+      if (storage) {
+        try {
+          storage.removeItem(STORAGE_KEY);
+        } catch {
+          // Storage is blocked; the fresh state below is still used.
+        }
+      }
+      state = seedState(nowFn());
+      save();
+      emit();
+    },
+    tick,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getMonitor(id) {
+      const m = find(id);
+      return m ? toApi(m, nowFn()) : undefined;
+    },
+    getAlerts(id) {
+      return find(id)?.alerts ?? [];
+    },
+    getTour() {
+      return state.tour;
+    },
+    setTour(tour) {
+      state.tour = { ...tour };
+      save();
+    },
+    getLastCreated() {
+      return state.last_created_id;
+    },
+    clearLastCreated() {
+      state.last_created_id = null;
+      save();
+    },
+    listMonitors() {
+      return state.monitors.map((m) => toApi(m, nowFn()));
+    },
+    takeDown(id) {
+      const m = find(id);
+      if (!m) return;
+      const now = nowFn();
+      tick(now);
+      m.forced_down = true;
+      m.scripted = [
+        { at: now + 800, status: "down" },
+        { at: now + 1800, status: "down" },
+      ];
+      m.next_check_at = null;
+      save();
+      emit();
+    },
+    bringBack(id) {
+      const m = find(id);
+      if (!m) return;
+      const now = nowFn();
+      tick(now);
+      m.forced_down = false;
+      m.scripted = [{ at: now + 800, status: "up" }];
+      m.next_check_at = null;
+      save();
+      emit();
+    },
+  };
+}
+
+function browserStorage(): StorageLike | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
