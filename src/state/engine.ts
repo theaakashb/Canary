@@ -32,10 +32,16 @@ export const MAX_WRITE_ATTEMPTS = 4;
  */
 export const PUSH_ALLOWANCE_FACTOR = 2;
 /**
- * All sub-checks of one monitor share this many D1 rows written per clock
- * hour: their pushes, the state changes those cause, and TTL expiries.
+ * All sub-checks of one monitor share at least this many D1 rows written per
+ * clock hour: their pushes, the state changes those cause, and TTL expiries.
+ * See `subcheckRowsPerHour` for monitors pushed more often than every minute.
  */
 export const SUBCHECK_ROWS_PER_HOUR = 1500;
+/**
+ * Rows per expected push in the sub-check budget, so that 20 sub-checks pushed
+ * once per interval fit at any interval: 25 × 60 = 1,500 at 1 minute.
+ */
+export const SUBCHECK_ROWS_PER_PUSH = 25;
 /** D1 rows written per statement kind, index entries included. */
 export const ROW_COST = {
   /** The monitor row; no index covers a column it changes. */
@@ -281,6 +287,14 @@ export function pushAllowancePerHour(limitPerHour: number, intervalSeconds: numb
   return Math.max(limitPerHour, PUSH_ALLOWANCE_FACTOR * Math.ceil(3600 / intervalSeconds));
 }
 
+/**
+ * The rows all sub-checks of a monitor share per clock hour: never fewer than
+ * `SUBCHECK_ROWS_PER_HOUR`, and more when the interval is under a minute.
+ */
+export function subcheckRowsPerHour(intervalSeconds: number): number {
+  return Math.max(SUBCHECK_ROWS_PER_HOUR, SUBCHECK_ROWS_PER_PUSH * Math.ceil(3600 / intervalSeconds));
+}
+
 /** Rows charged to a sub-check in the clock hour starting at `windowStart`. */
 function subcheckRowsInHour(check: SubCheck, windowStart: number): number {
   return (check.rows_hour_start ?? 0) === windowStart ? (check.rows_hour_count ?? 0) : 0;
@@ -294,8 +308,11 @@ export function subcheckRowsUsed(subchecks: readonly SubCheck[], windowStart: nu
 }
 
 function chargeSubcheck(check: SubCheck, windowStart: number, rows: number): void {
-  check.rows_hour_count = subcheckRowsInHour(check, windowStart) + rows;
-  check.rows_hour_start = windowStart;
+  // A write stamped before a newer hour already counted goes to that hour,
+  // so it never resets the newer hour's count.
+  const hour = Math.max(windowStart, check.rows_hour_start ?? 0);
+  check.rows_hour_count = subcheckRowsInHour(check, hour) + rows;
+  check.rows_hour_start = hour;
 }
 
 /** The not-running window implied by the scheduler's last run, if any. */
@@ -790,21 +807,29 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
 
   // The monitor's own pushes are counted in the monitor row; sub-checks share
   // a budget of rows kept in their entries. Neither limits the other, so
-  // sub-checks can never cause the monitor's own push to be refused.
-  const windowStart = hourStart(now);
-  const rateLimited = (): MonitorPlan =>
+  // sub-checks can never cause the monitor's own push to be refused. A push
+  // stamped before a newer hour already counted is counted in that hour.
+  const windowStart = Math.max(
+    hourStart(now),
+    row.push_hour_start,
+    ...existing.map((entry) => entry.rows_hour_start ?? 0),
+  );
+  const rateLimited = (acceptedAt = windowStart + HOUR_MS): MonitorPlan =>
     skip({
       ...baseOutcome(row),
       ok: false,
       reason: "rate_limited",
-      retryAfterSeconds: Math.max(1, Math.ceil((windowStart + HOUR_MS - now) / 1000)),
+      // Rounded up, so a sender that waits this long is accepted.
+      retryAfterSeconds: Math.max(1, Math.ceil((acceptedAt - now) / 1000)),
     });
   const ownCount = row.push_hour_start === windowStart ? row.push_hour_count : 0;
   if (check === null && ownCount >= pushAllowancePerHour(row.push_limit_per_hour, row.interval_seconds)) {
     // Above the allowance, a steady sender still lands one push per half
-    // interval, so it never misses its deadline.
-    const halfIntervalPassed = row.own_at !== null && now - row.own_at >= row.interval_seconds * 500;
-    if (!halfIntervalPassed) return rateLimited();
+    // interval, so it never misses its deadline, and is told to retry then.
+    const halfInterval = row.own_at === null ? null : row.own_at + row.interval_seconds * 500;
+    if (halfInterval === null || now < halfInterval) {
+      return rateLimited(Math.min(windowStart + HOUR_MS, halfInterval ?? Number.POSITIVE_INFINITY));
+    }
   }
 
   if (check !== null && !existing.some((entry) => entry.name === check) && existing.length >= SUBCHECK_LIMIT) {
@@ -851,7 +876,7 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
     // refuse it if the monitor's sub-checks would go over their shared budget.
     const used = subcheckRowsUsed(draft.subchecks, windowStart);
     const rows = Math.max(ROW_COST.monitor, writeRowCost(draft) - draft.expiryRowsCharged);
-    if (used + rows > SUBCHECK_ROWS_PER_HOUR) return rateLimited();
+    if (used + rows > subcheckRowsPerHour(row.interval_seconds)) return rateLimited();
     const entry = draft.subchecks.find((item) => item.name === check);
     if (entry) chargeSubcheck(entry, windowStart, rows);
   }
