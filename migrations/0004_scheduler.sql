@@ -1,4 +1,4 @@
--- Migration number: 0003
+-- Migration number: 0004
 -- The scheduler's own row: the time of its last completed tick and the lease
 -- that stops overlapping ticks from running the same checks twice.
 --

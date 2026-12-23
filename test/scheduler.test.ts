@@ -368,9 +368,11 @@ both("one failure does not mark a monitor down; two in a row do", async (adapter
 });
 
 both("a success slower than the threshold is degraded; an expected non-2xx status is up", async (adapter) => {
-  await insertPull(adapter, "slow", targets.url("/slow?ms=80&m=slow"), H - MIN, { latency_threshold_ms: 20 });
-  await insertPull(adapter, "gone", targets.url("/status?code=404&m=gone"), H - MIN, { expected_status: 404 });
-  await tick(adapter, H, CF);
+  // A long timeout, so a loaded machine cannot turn the slow success into a timeout.
+  const roomy: TickLimits = { ...CF, maxTimeoutMs: 5000, deadlineMs: 10_000 };
+  await insertPull(adapter, "slow", targets.url("/slow?ms=80&m=slow"), H - MIN, { latency_threshold_ms: 20, timeout_ms: 5000 });
+  await insertPull(adapter, "gone", targets.url("/status?code=404&m=gone"), H - MIN, { expected_status: 404, timeout_ms: 5000 });
+  await tick(adapter, H, roomy);
   const slow = await getMonitor(adapter, "slow");
   assert.equal(slow.state, "degraded");
   assert.ok((results(slow).at(-1)?.latency_ms ?? 0) >= 80);
@@ -429,11 +431,12 @@ both("at most 6 checks run at once, and 40 dead targets finish inside one tick",
 });
 
 both("a slow target does not use up the timeout of a queued check", async (adapter) => {
-  const one: TickLimits = { ...CF, concurrency: 1 };
+  const timeout = 1000;
+  const one: TickLimits = { ...CF, concurrency: 1, maxTimeoutMs: timeout, deadlineMs: 10_000 };
   // Each takes 60% of its timeout: if the second check's timeout had started
   // with the tick, it would run out while the second waited for the first.
-  await insertPull(adapter, "q1", targets.url(`/slow?ms=${TIMEOUT * 0.6}&m=q1`), H - 2 * MIN);
-  await insertPull(adapter, "q2", targets.url(`/slow?ms=${TIMEOUT * 0.6}&m=q2`), H - MIN);
+  await insertPull(adapter, "q1", targets.url(`/slow?ms=${timeout * 0.6}&m=q1`), H - 2 * MIN, { timeout_ms: timeout });
+  await insertPull(adapter, "q2", targets.url(`/slow?ms=${timeout * 0.6}&m=q2`), H - MIN, { timeout_ms: timeout });
   await tick(adapter, H, one);
   assert.equal((await getMonitor(adapter, "q1")).fail_count, 0);
   const q2 = await getMonitor(adapter, "q2");
@@ -716,4 +719,24 @@ test("the Node timer starts ticks one period apart", async () => {
   for (let index = 1; index < reports.length; index++) {
     assert.ok(reports[index].startedAt - reports[index - 1].startedAt >= 55);
   }
+});
+
+// ------------------------------------------------------------- the budget
+
+test("one 1-minute pull monitor across a clock hour, in D1 rows written [d1]", async () => {
+  const adapter = d1.adapter;
+  await insertPull(adapter, "budget", "https://example.com/health", H);
+  await setLastRun(adapter, H);
+  const ok: FetchLike = async () => new Response("ok");
+  const recorder = recordingAdapter(adapter);
+  // 60 ticks, H+1 min to H+60 min: the last one closes hour H.
+  for (let minute = 1; minute <= 60; minute++) {
+    const report = await tick(recorder.adapter, H + minute * MIN, CLOUDFLARE_LIMITS, { fetch: ok });
+    assert.equal(report.results, 1);
+  }
+  // Per tick: the lease, the last run and the monitor row (3 × 60), plus the
+  // hour's rollups when it closes: hourly and daily, both new (2 + 2). The
+  // retention run at the new hour has nothing to delete.
+  assert.equal(recorder.rowsWritten(), 3 * 60 + 4);
+  assert.equal(recorder.batchCount(), 2 * 60);
 });

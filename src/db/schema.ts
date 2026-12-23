@@ -119,8 +119,8 @@ CREATE INDEX IF NOT EXISTS idx_alerts_pending
   ON alerts (sent_at, next_attempt_at);
 `;
 
-/** `migrations/0003_scheduler.sql`; a test asserts the two stay identical. */
-export const SCHEDULER_SCHEMA_SQL = `-- Migration number: 0003
+/** `migrations/0004_scheduler.sql`; a test asserts the two stay identical. */
+export const SCHEDULER_SCHEMA_SQL = `-- Migration number: 0004
 -- The scheduler's own row: the time of its last completed tick and the lease
 -- that stops overlapping ticks from running the same checks twice.
 --
@@ -144,7 +144,7 @@ INSERT OR IGNORE INTO scheduler_state (id, last_run_at, lease_id, lease_until)
 /** Every migration, in order, with the file that holds it for D1. */
 export const MIGRATIONS: readonly { file: string; sql: string }[] = [
   { file: "0001_init.sql", sql: INITIAL_SCHEMA_SQL },
-  { file: "0003_scheduler.sql", sql: SCHEDULER_SCHEMA_SQL },
+  { file: "0004_scheduler.sql", sql: SCHEDULER_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */
