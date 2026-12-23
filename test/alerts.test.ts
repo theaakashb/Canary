@@ -313,7 +313,7 @@ both("a send whose result is never written is sent again, but never more than fi
 
 both("an alert is never lost when its write fails once", async (adapter) => {
   await downAlert(adapter, "m1", webhook("ok"));
-  const once = failingBatches(adapter, /^DELETE FROM alerts/, 1);
+  const once = failingBatches(adapter, /^INSERT INTO alert_status \(monitor_id, skipped/, 1);
   await assert.rejects(deliver(once, H));
   assert.equal(await waitingCount(adapter), 1);
   // Sent again on its next attempt (a duplicate), then deleted.
@@ -580,12 +580,13 @@ both("an alert costs the rows charged for it", async (adapter, backend) => {
     // The push: monitor row 1, event 4, alert 2.
     assert.equal(inserting.rowsWritten(), 1 + 4 + 2);
     // The first send: the claim, which creates the monitor's state row (2 the
-    // first time), and the delete. Later sends: claim 1, delete 1.
-    assert.equal(sending.rowsWritten(), 2 + 1);
-    assert.equal(again.rowsWritten(), 1 + 1);
+    // first time), the state write that ends the batch, and the delete. Later
+    // sends: claim 1, end 1, delete 1.
+    assert.equal(sending.rowsWritten(), 2 + 1 + 1);
+    assert.equal(again.rowsWritten(), 1 + 1 + 1);
     // Charged: the insert and the delete per alert; the claim per tick.
     assert.equal(2 + 1, ROW_COST.alert);
-    assert.ok(again.rowsWritten() - 1 <= ALERT_SEND_ROWS_PER_TICK);
+    assert.ok(again.rowsWritten() - 1 <= ALERT_SEND_ROWS_PER_TICK, "the delete is charged to the alert");
   }
 });
 
@@ -798,7 +799,8 @@ both("a runaway monitor with a dead destination keeps a bounded backlog, and the
       raised += 1;
     }
     const report = await deliver(adapter, H + tick * MIN + 30 * SEC, { limits: CF_ALERTS });
-    assert.ok(report.waiting <= 10);
+    // At most the 10 kept plus the 8 raised since the last tick are read.
+    assert.ok(report.waiting <= 18, `${report.waiting} read`);
     assert.ok((await waitingCount(adapter)) <= 10);
   }
   fake.mode("loop", "ok");
@@ -862,7 +864,7 @@ both("stopping the process aborts sends in flight", async (adapter) => {
   assert.equal(await waitingCount(adapter), 1, "kept for a later tick");
 });
 
-both("alerts stored before 0005 are never sent, and retention deletes them", async (adapter) => {
+both("alerts stored before 0005 are never sent, and the first sender deletes them", async (adapter) => {
   await downAlert(adapter, "m1", webhook("ok"));
   // What 0005 does to alerts stored by a version that never sent them.
   await adapter.prepare("UPDATE alerts SET sent_at = 0 WHERE sent_at IS NULL").run();
@@ -870,6 +872,128 @@ both("alerts stored before 0005 are never sent, and retention deletes them", asy
   await push(adapter, "m1", H + 10 * SEC, "up");
   await deliver(adapter, H + 20 * SEC);
   assert.deepEqual(fake.hooks().map((call) => (call.alerts as { to: string }[]).map((alert) => alert.to)), [["up"]]);
-  await runScheduledTick(adapter, { limits: CF_TICK, alertLimits: CF_ALERTS, subrequestLimit: CLOUDFLARE_SUBREQUESTS, now: H + 2 * MIN });
+  // Deleted in that same tick, so later ticks never read them.
   assert.equal(await waitingCount(adapter), 0);
+});
+
+// ---------------------------------------------------------------- re-review: explicit batch state
+
+both("a flapping monitor's dead webhook is given up and recorded", async (adapter) => {
+  await insertMonitor(adapter, { id: "m1", ...webhook("fail") });
+  // Two changes every 3 minutes: a pull monitor failing two checks in three.
+  for (let minute = 0, n = 0; minute <= 60; minute++) {
+    for (; n * 1.5 <= minute; n++) await storeAlert(adapter, "m1", n % 2 ? "down" : "up", n % 2 ? "up" : "down", H + n * 1.5 * MIN);
+    await deliver(adapter, H + minute * MIN);
+  }
+  assert.notEqual((await status(adapter, "m1"))?.failed_at, null);
+});
+
+both("Retry-After holds while the monitor keeps changing", async (adapter) => {
+  await insertMonitor(adapter, { id: "m1", ...webhook("hour") });
+  for (let minute = 0; minute < 60; minute++) {
+    if (minute % 5 === 0) await storeAlert(adapter, "m1", "up", "down", H + minute * MIN);
+    await deliver(adapter, H + minute * MIN);
+  }
+  assert.equal(fake.hooks().length, 1);
+});
+
+both("one alert is sent at most five times, also when others on its destination succeed", async (adapter) => {
+  await insertMonitor(adapter, { id: "p", ...webhook("shared") });
+  await insertMonitor(adapter, { id: "x", ...webhook("shared") });
+  await storeAlert(adapter, "p", "up", "down", H);
+  let received = 0;
+  for (let minute = 0; minute <= 120; minute++) {
+    if (minute % 10 === 2) await storeAlert(adapter, "x", "up", "down", H + minute * MIN);
+    await deliver(adapter, H + minute * MIN, {
+      fetch: async (_url, init) => {
+        if (!String(init.body).includes('"id":"p"')) return new Response(null, { status: 200 });
+        received += 1; // it arrives, but the answer is lost
+        throw new Error("lost");
+      },
+    });
+  }
+  assert.ok(received <= MAX_ATTEMPTS, `received ${received} times`);
+  assert.notEqual((await status(adapter, "p"))?.failed_at, null);
+});
+
+both("on a destination that fails for others, an untried batch goes before their retries", async (adapter) => {
+  for (let index = 0; index < 20; index++) {
+    await insertMonitor(adapter, { id: `f${String(index).padStart(2, "0")}`, ...webhook("shared") });
+    await storeAlert(adapter, `f${String(index).padStart(2, "0")}`, "up", "down", H);
+  }
+  await insertMonitor(adapter, { id: "n", ...webhook("shared") });
+  let sentAt = -1;
+  // All 20 have failed once, so the destination counts as failing.
+  for (let minute = 0; minute <= 12; minute++) {
+    if (minute === 3) await storeAlert(adapter, "n", "up", "down", H + 3 * MIN);
+    await deliver(adapter, H + minute * MIN, {
+      limits: minute === 0 ? NODE_ALERTS : CF_ALERTS,
+      fetch: async (_url, init) => {
+        const body = String(init.body);
+        if (body.includes('"id":"n"')) {
+          if (sentAt < 0) sentAt = minute;
+          return new Response(null, { status: 200 });
+        }
+        return new Response(null, { status: 500 });
+      },
+    });
+  }
+  assert.ok(sentAt >= 3 && sentAt <= 4, `first sent at minute ${sentAt}`);
+});
+
+both("a wait longer than any Canary sets counts as due (the clock went back)", async (adapter) => {
+  await downAlert(adapter, "m1", webhook("ok"));
+  await adapter
+    .prepare("INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest) VALUES ('m1', 1, ?, 999999, 'x')")
+    .bind(H + 30 * 24 * 60 * MIN)
+    .run();
+  assert.equal((await deliver(adapter, H)).sent, 1);
+  // The test alert's rate limit is not stuck either.
+  await adapter.prepare("UPDATE alert_status SET test_at = ? WHERE monitor_id = 'm1'").bind(H + 30 * 24 * 60 * MIN).run();
+  assert.deepEqual(await sendTestAlert(adapter, "m1", { limits: NODE_ALERTS, now: H }), { ok: true });
+});
+
+both("a new destination starts without the old one's wait, and keeps the count", async (adapter) => {
+  await downAlert(adapter, "m1", webhook("hour"));
+  await deliver(adapter, H);
+  assert.equal((await state(adapter, "m1"))?.next_attempt_at, H + 3_600_000);
+  await adapter.prepare("UPDATE monitors SET notify_webhook_url = ? WHERE id = 'm1'").bind(fake.url("/hook/ok")).run();
+  const report = await deliver(adapter, H + 1 * MIN);
+  assert.equal(report.sent, 1);
+  assert.equal(fake.hooks("/hook/ok").length, 1);
+});
+
+both("retries keep their share when first sends fill the tick", async (adapter) => {
+  await downAlert(adapter, "broken", webhook("broken"), H - 5 * MIN);
+  fake.mode("broken", "fail");
+  await deliver(adapter, H - 5 * MIN, { limits: CF_ALERTS });
+  for (let index = 0; index < 12; index++) await downAlert(adapter, `h${String(index).padStart(2, "0")}`, webhook(`h${index}`), H);
+  const before = fake.hooks("/hook/broken?secret=hook-secret-broken").length;
+  const report = await deliver(adapter, H + 1 * MIN, { limits: CF_ALERTS });
+  assert.equal(report.subrequests, CLOUDFLARE_ALERT_LIMITS.maxSends);
+  assert.equal(fake.hooks("/hook/broken?secret=hook-secret-broken").length, before + 1, "the retry went despite 12 first sends");
+});
+
+both("trimming by an overlapping tick does not make the next message claim drops", async (adapter) => {
+  await insertMonitor(adapter, { id: "m1", ...webhook("slow") });
+  for (let n = 0; n < 10; n++) await storeAlert(adapter, "m1", n % 2 ? "down" : "up", n % 2 ? "up" : "down", H + n * SEC);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const first = deliver(adapter, H + 20 * SEC, {
+    fetch: async () => {
+      await gate;
+      return new Response(null, { status: 200 });
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // A second tick while the first is sending: 5 more changes, so it trims 5.
+  for (let n = 10; n < 15; n++) await storeAlert(adapter, "m1", n % 2 ? "down" : "up", n % 2 ? "up" : "down", H + n * SEC);
+  await deliver(adapter, H + 25 * SEC, { fetch: async () => new Response(null, { status: 200 }) });
+  release();
+  await first;
+  // The 5 newest are sent next, and nothing is reported as dropped.
+  fake.reset();
+  await deliver(adapter, H + 2 * MIN);
+  const [call] = fake.hooks();
+  assert.equal((call as { skipped: number }).skipped, 0);
 });

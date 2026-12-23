@@ -44,9 +44,10 @@ export async function sendTestAlert(
         `INSERT INTO alert_status (monitor_id, test_at)
          SELECT ?, ? WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
          ON CONFLICT (monitor_id) DO UPDATE SET test_at = excluded.test_at
-         WHERE alert_status.test_at IS NULL OR alert_status.test_at <= ?`,
+         WHERE alert_status.test_at IS NULL OR alert_status.test_at <= ? OR alert_status.test_at > ?`,
       )
-      .bind(monitorId, now, monitorId, now - TEST_ALERT_INTERVAL_MS),
+      // A last test in the future means the clock went back: it does not block.
+      .bind(monitorId, now, monitorId, now - TEST_ALERT_INTERVAL_MS, now),
     adapter.prepare("SELECT test_at FROM alert_status WHERE monitor_id = ?").bind(monitorId),
   ]);
   if ((taken?.meta.changes ?? 0) === 0) {

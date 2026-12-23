@@ -186,8 +186,8 @@ export const ALERTS_SCHEMA_SQL = `-- Migration number: 0005
 DROP INDEX IF EXISTS idx_alerts_pending;
 
 -- No version before this one sent alerts, so those already stored are old
--- news: mark them as never to be sent (sent_at 0), and retention deletes
--- them. The changes themselves stay in events.
+-- news: mark them as never to be sent (sent_at 0). The first sender that
+-- sees them deletes them. The changes themselves stay in events.
 UPDATE alerts SET sent_at = 0 WHERE sent_at IS NULL;
 
 -- Per monitor: the delivery state of its waiting alerts, the earlier changes
@@ -199,9 +199,12 @@ CREATE TABLE IF NOT EXISTS alert_status (
   -- Sends of the current batch, and when the next may start (epoch ms).
   attempts INTEGER NOT NULL DEFAULT 0,
   next_attempt_at INTEGER NOT NULL DEFAULT 0,
-  -- The newest alert id in the current batch's first attempt; NULL, or below
-  -- the oldest waiting alert, when there is no batch.
+  -- The newest alert id in the open batch's first send; NULL when no batch
+  -- is open. A batch ends only when delivered or given up.
   tried_upto INTEGER,
+  -- A digest of the destination the open batch is sent to; a new one starts
+  -- without the old one's wait.
+  dest TEXT,
   skipped INTEGER NOT NULL DEFAULT 0,
   failed_at INTEGER,
   failed_alerts INTEGER NOT NULL DEFAULT 0,
