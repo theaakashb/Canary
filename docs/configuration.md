@@ -14,6 +14,7 @@ skeleton; each new feature adds its settings here.
 | Static assets | `cloudflare.config.ts`, `worker.assets` | SPA fallback; every request runs the Worker first, so the network gate covers the page and assets | How the Worker serves the page and the API. |
 | `ALLOWED_CLIENTS` | Worker secret on Cloudflare; environment variable on Node and Docker | Cloudflare: nobody. Node and Docker: loopback and private ranges | Comma-separated IPs, CIDR ranges and hostnames, or `*` for everyone, that may reach Canary. Push paths are always outside it. See [Access](access.md). |
 | `TRUSTED_PROXIES` | Environment variable, Node target and Docker only | No proxy is trusted | Comma-separated IPs, CIDR ranges and hostnames of proxies whose `X-Forwarded-For` is trusted. `*` is not accepted. See [Access](access.md). |
+| `HEARTBEAT_URL` | Worker secret on Cloudflare; environment variable on Node and Docker | Unset: no heartbeat | One `GET` is sent to this URL after every scheduler tick whose database write succeeded, so an outside service notices when Canary stops or its database stops accepting writes. `http` or `https`, no credentials; on Cloudflare no private-network or local host. See [SPEC.md](SPEC.md). It is optional: on Cloudflare set it as a secret on the Worker, and do not declare it in `cloudflare.config.ts`, where every declared secret must be set or the deploy stops. |
 
 Not set yet: Canary has no admin token, no monitor options and no notification
 settings. Those arrive with their features, and their guides will document

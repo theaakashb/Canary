@@ -211,8 +211,10 @@ both("an answer that says retrying cannot help gives up at once", async (adapter
 both("one broken destination blocks neither other monitors nor newer alerts", async (adapter) => {
   await downAlert(adapter, "dead", webhook("dead"), H);
   await downAlert(adapter, "fine", webhook("fine"), H + 1 * SEC);
+  const started = Date.now();
   const first = await deliver(adapter, H + 2 * SEC);
   // Both were sent in the same tick; the hanging one timed out.
+  assert.ok(Date.now() - started < 5 * SHORT, "the send's own timeout ends it");
   assert.deepEqual([first.sent, first.retrying], [1, 1]);
   assert.equal(fake.hooks("/hook/fine?secret=hook-secret-fine").length, 1);
   // While the broken one waits for its next attempt, newer alerts of others go at once.
