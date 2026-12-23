@@ -70,6 +70,7 @@ class SqliteStatement implements DbStatement {
  * index entries.
  */
 export class SqliteAdapter implements DbAdapter {
+  readonly target = "node" as const;
   private readonly db: DatabaseSync;
 
   constructor(filename: string) {

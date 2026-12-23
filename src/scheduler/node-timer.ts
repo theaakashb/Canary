@@ -4,6 +4,13 @@ import { NODE_ALERT_LIMITS, type AlertLimits } from "../alerts/limits.ts";
 import { runScheduledTick, type ScheduledTickReport } from "../alerts/run.ts";
 import { insecureFetch } from "./insecure-fetch.ts";
 import { NODE_LIMITS, NODE_TICK_MS, type TickLimits } from "./limits.ts";
+import {
+  CLOCK_STEP_MS,
+  clearActiveClockStep,
+  startClockTracker,
+  stopClockTracker,
+  updateClockTracker,
+} from "./clock-tracker.ts";
 import type { TickReport } from "./tick.ts";
 
 export interface NodeScheduler {
@@ -24,6 +31,10 @@ export interface NodeSchedulerOptions {
   fetch?: FetchLike;
   /** For monitors with `ignore_tls`; defaults to `insecureFetch`. Never used for alerts or the heartbeat. */
   insecureFetch?: FetchLike;
+  /** Wall clock; defaults to `Date.now`. */
+  clock?: () => number;
+  /** Monotonic clock; defaults to `performance.now`. */
+  monotonic?: () => number;
   onTick?: (report: TickReport, sent: ScheduledTickReport) => void;
   onError?: (error: unknown) => void;
 }
@@ -38,14 +49,33 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
   const periodMs = options.periodMs ?? NODE_TICK_MS;
   const limits = options.limits ?? NODE_LIMITS;
   const onError = options.onError ?? ((error: unknown) => console.error("scheduler tick failed:", error));
+  const wall = options.clock ?? Date.now;
+  const monotonic = options.monotonic ?? (() => performance.now());
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
+  let lastWall: number | undefined;
+  let lastMono: number | undefined;
+  startClockTracker(wall, monotonic);
 
   const tick = (): void => {
     timer = undefined;
     if (controller.signal.aborted) return;
-    const started = Date.now();
+    const started = wall();
+    const mono = monotonic();
+    // Wall time advancing more than monotonic time between tick starts is a
+    // step forward; the extra wall interval did not actually elapse.
+    let clockStep: { from: number; to: number } | null = null;
+    if (lastWall !== undefined && lastMono !== undefined) {
+      const monoDelta = mono - lastMono;
+      const wallDelta = started - lastWall;
+      if (wallDelta - monoDelta > CLOCK_STEP_MS) {
+        clockStep = { from: lastWall + monoDelta, to: started };
+      }
+    }
+    lastWall = started;
+    lastMono = mono;
+    updateClockTracker(started, mono, clockStep);
     running = runScheduledTick(adapter, {
       limits,
       alertLimits: options.alertLimits ?? NODE_ALERT_LIMITS,
@@ -55,12 +85,17 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       fetch: options.fetch,
       insecureFetch: options.insecureFetch ?? insecureFetch,
       signal: controller.signal,
+      now: started,
+      target: "node",
+      clockStep,
     })
       .then((report) => options.onTick?.(report.tick, report), onError)
       .finally(() => {
         running = undefined;
+        clearActiveClockStep();
         if (controller.signal.aborted) return;
-        timer = setTimeout(tick, Math.max(0, started + periodMs - Date.now()));
+        const wait = Math.max(0, started + periodMs - wall());
+        timer = setTimeout(tick, Math.min(periodMs, wait));
       });
   };
   timer = setTimeout(tick, 0);
@@ -71,6 +106,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
       await running;
+      stopClockTracker();
     },
   };
 }

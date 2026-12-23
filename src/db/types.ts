@@ -24,4 +24,6 @@ export interface DbStatement {
 export interface DbAdapter {
   prepare(query: string): DbStatement;
   batch<T = unknown>(statements: DbStatement[]): Promise<DbResult<T>[]>;
+  /** Set by the Node SQLite adapter; D1 leaves it unset. */
+  readonly target?: "node" | "cloudflare";
 }

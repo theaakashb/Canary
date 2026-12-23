@@ -102,6 +102,7 @@ export function recordingAdapter(adapter: DbAdapter): {
   const unwrap = (statement: DbStatement): DbStatement => originals.get(statement) ?? statement;
 
   const wrapped: DbAdapter = {
+    ...(adapter.target === undefined ? {} : { target: adapter.target }),
     prepare(query: string) {
       return wrapStatement(adapter.prepare(query));
     },
@@ -152,6 +153,7 @@ export function racingAdapter(
   };
   const unwrap = (statement: DbStatement): DbStatement => originals.get(statement) ?? statement;
   const wrapped: DbAdapter = {
+    ...(adapter.target === undefined ? {} : { target: adapter.target }),
     prepare(query: string) {
       return wrapStatement(adapter.prepare(query));
     },
@@ -178,6 +180,7 @@ export function losingAdapter(
   const lose = alwaysConflictAdapter(adapter);
   return {
     adapter: {
+      ...(adapter.target === undefined ? {} : { target: adapter.target }),
       prepare: (query: string) => adapter.prepare(query),
       async batch<T = unknown>(statements: DbStatement[]): Promise<DbResult<T>[]> {
         batches += 1;
@@ -200,6 +203,7 @@ export function alwaysConflictAdapter(adapter: DbAdapter): DbAdapter {
     run: <T = Record<string, unknown>>() => statement.run<T>(),
   });
   return {
+    ...(adapter.target === undefined ? {} : { target: adapter.target }),
     prepare(query: string) {
       return wrapStatement(adapter.prepare(query));
     },

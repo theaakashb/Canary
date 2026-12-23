@@ -228,18 +228,6 @@ export const IGNORE_TLS_SCHEMA_SQL = `-- Migration number: 0006
 ALTER TABLE monitors ADD COLUMN ignore_tls INTEGER NOT NULL DEFAULT 0;
 `;
 
-/**
- * `migrations/0007_clock_reset.sql`; a test asserts the two stay identical.
- * Numbered 0007 and recorded by id, so it applies with or without earlier ones.
- */
-export const CLOCK_RESET_SCHEMA_SQL = `-- Migration number: 0007
--- A one-time clock correction in progress: the tick start time that stored
--- future times are clamped to, or NULL when there is none. Written only by
--- the scheduler tick, once per correction.
-
-ALTER TABLE scheduler_state ADD COLUMN clock_reset_at INTEGER;
-`;
-
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -259,7 +247,6 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0004_scheduler", sql: SCHEDULER_SCHEMA_SQL },
   { id: "0005_alerts", sql: ALERTS_SCHEMA_SQL },
   { id: "0006_ignore_tls", sql: IGNORE_TLS_SCHEMA_SQL },
-  { id: "0007_clock_reset", sql: CLOCK_RESET_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */

@@ -6,6 +6,7 @@ import { Hono, type Context } from "hono";
 import type { DbAdapter } from "../db/types.ts";
 import { CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR } from "../api/limits.ts";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
+import { pendingClockStep } from "../scheduler/clock-tracker.ts";
 import {
   applyPush,
   isValidSubCheckName,
@@ -146,12 +147,22 @@ export function createPushRoutes(options: PushRouteOptions = {}): Hono<{ Binding
     const parsed = parsePushQuery(new URL(c.req.url).searchParams);
     if ("error" in parsed) return errorResponse(c, 400, parsed.error);
 
+    const at = now();
+    const stored = await readSchedulerContext(adapter);
+    const step = pendingClockStep(at);
+    const pendingOutage =
+      step === null
+        ? stored.pendingOutage
+        : stored.pendingOutage === null || stored.pendingOutage === undefined
+          ? step
+          : { from: Math.min(stored.pendingOutage.from, step.from), to: Math.max(stored.pendingOutage.to, step.to) };
     const context = {
-      ...(await readSchedulerContext(adapter)),
+      ...stored,
+      ...(pendingOutage === null || pendingOutage === undefined ? {} : { pendingOutage }),
       // On Cloudflare a push limit stored above today's cap is held to it.
       pushLimitCap: c.env.TARGET === "node" ? undefined : CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR,
     };
-    const outcome = await applyPush(adapter, monitor.id, { ...parsed.input, at: now() }, context);
+    const outcome = await applyPush(adapter, monitor.id, { ...parsed.input, at }, context);
 
     if (!outcome.ok) {
       switch (outcome.reason) {
