@@ -51,6 +51,7 @@ export interface ApiMonitor {
   latency_threshold_ms: number | null;
   follow_redirects: boolean;
   ignore_tls: boolean;
+  keyword?: string | null;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url_set: boolean;

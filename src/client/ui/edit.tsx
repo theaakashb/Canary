@@ -191,7 +191,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
               <UnitField id="f-every" label="Check every" value={v.every} units={EVERY_UNITS} onInput={(x) => set("every", x)} problem={p.every} hint={minText ? `${minText} or more here.` : undefined} />
               <UnitField id="f-slow" label="Slow after" value={v.slow} units={SLOW_UNITS} onInput={(x) => set("slow", x)} problem={p.slow} hint="A slower answer counts as degraded. Leave it empty to never count one." />
             </div>
-            <details class="cn-more" open={!!(p.expected || p.timeout)}>
+            <details class="cn-more" open={!!(p.expected || p.timeout || p.keyword)}>
               <summary class="cn-btn cn-btn-text">More options</summary>
               <div class="cn-stack cn-more-body">
                 <div class="cn-field-row">
@@ -205,6 +205,15 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                   <TextField id="f-expected" label="Expected answer" inputMode="numeric" placeholder="Any 2xx" value={v.expected} onInput={(x) => set("expected", x)} problem={p.expected} hint="Leave empty for any success (200 to 299)." />
                   <UnitField id="f-timeout" label="Give up after" value={v.timeout} units={TIMEOUT_UNITS} onInput={(x) => set("timeout", x)} problem={p.timeout} hint={maxTimeout ? `${maxTimeout} seconds at most here.` : undefined} />
                 </div>
+                <TextField
+                  id="f-keyword"
+                  label="Keyword"
+                  placeholder="Optional"
+                  value={v.keyword}
+                  onInput={(x) => set("keyword", x)}
+                  problem={p.keyword}
+                  hint="Optional. Exact text, case-sensitive, that must appear in the page's source. Text that scripts draw later is not seen. Up to 200 characters."
+                />
                 <Switch label="Follow redirects" note={cloudflare ? "Up to 3 hops. Counts as 4 checks toward the limit." : "Up to 3 hops."} checked={v.follow} onChange={(x) => set("follow", x)} />
                 <Switch
                   label="Accept unverified certificates"

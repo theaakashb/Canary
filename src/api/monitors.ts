@@ -18,6 +18,7 @@ import {
   type TargetLimits,
 } from "./limits.ts";
 import { destinationOf } from "../alerts/channels.ts";
+import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
 import { checkTarget } from "../scheduler/target.ts";
 import {
   PUSH_TOKEN_MAX_LENGTH,
@@ -45,6 +46,7 @@ const CREATE_FIELDS = new Set([
   "latency_threshold_ms",
   "follow_redirects",
   "ignore_tls",
+  "keyword",
   "push_limit_per_hour",
   "notify_type",
   "notify_webhook_url",
@@ -71,6 +73,8 @@ export interface MonitorConfig {
   latency_threshold_ms: number | null;
   follow_redirects: number;
   ignore_tls: number;
+  /** Exact, case-sensitive text that must appear in the body; null means none. */
+  keyword: string | null;
   /** Null means no group. */
   group_name: string | null;
   notify_type: "telegram" | "webhook" | null;
@@ -234,6 +238,23 @@ function parseLatencyThreshold(value: unknown): ParseResult<number | null> {
   return { ok: true, value: value as number };
 }
 
+/**
+ * A keyword: exact, case-sensitive text that must appear in the response
+ * body. Empty or null is no keyword. At most 200 Unicode characters, no
+ * control characters, valid Unicode. Not trimmed: spaces are part of the text.
+ */
+export function parseKeyword(value: unknown): ParseResult<string | null> {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== "string") return fail("keyword must be a string or null");
+  if (!value.isWellFormed()) return fail("keyword must be valid Unicode text");
+  if (/\p{Cc}/u.test(value)) return fail("keyword must not contain control characters");
+  if (value.length === 0) return { ok: true, value: null };
+  if (Array.from(value).length > KEYWORD_MAX_LENGTH) {
+    return fail(`keyword must be at most ${KEYWORD_MAX_LENGTH} characters`);
+  }
+  return { ok: true, value };
+}
+
 function parsePushToken(value: unknown): ParseResult<string> {
   if (typeof value !== "string") return fail("push_token must be a string");
   if (!isValidPushToken(value)) {
@@ -301,6 +322,7 @@ function validateCrossFields(config: MonitorConfig): string | null {
     }
     if (config.follow_redirects !== 0) return "follow_redirects is only allowed for pull monitors";
     if (config.ignore_tls !== 0) return "ignore_tls is only allowed for pull monitors";
+    if (config.keyword !== null) return "keyword is only allowed for pull monitors";
     if (config.method !== "GET") return "method is only configurable for pull monitors";
   } else if (config.url === null) {
     return "pull monitors need a url";
@@ -358,6 +380,7 @@ function applyFields(
     apply("latency_threshold_ms", parseLatencyThreshold, (value) => (config.latency_threshold_ms = value)),
     apply("follow_redirects", (value) => parseBoolean(value, "follow_redirects"), (value) => (config.follow_redirects = value ? 1 : 0)),
     apply("ignore_tls", (value) => parseBoolean(value, "ignore_tls"), (value) => (config.ignore_tls = value ? 1 : 0)),
+    apply("keyword", parseKeyword, (value) => (config.keyword = value)),
     apply("group", parseGroup, (value) => (config.group_name = value)),
     apply("push_limit_per_hour", (value) => parsePushLimit(value, limits), (value) => (config.push_limit_per_hour = value)),
     apply("notify_type", parseNotifyType, (value) => (config.notify_type = value)),
@@ -419,6 +442,7 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
   latency_threshold_ms: null,
   follow_redirects: 0,
   ignore_tls: 0,
+  keyword: null,
   group_name: null,
   notify_type: null,
   notify_webhook_url: null,
@@ -491,6 +515,7 @@ export function parseUpdateBody(
     latency_threshold_ms: existing.latency_threshold_ms,
     follow_redirects: existing.follow_redirects,
     ignore_tls: existing.ignore_tls,
+    keyword: existing.keyword ?? null,
     group_name: existing.group_name ?? null,
     notify_type: existing.notify_type,
     notify_webhook_url: existing.notify_webhook_url,
@@ -532,6 +557,8 @@ export interface AdminMonitor {
   follow_redirects: boolean;
   /** The check skips TLS certificate verification for the monitor's own host. */
   ignore_tls: boolean;
+  /** Exact text that must appear in the body, or null. Never public. */
+  keyword: string | null;
   /** The admin list's group, or null. Never public. */
   group: string | null;
   push_token: string | null;
@@ -580,6 +607,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     latency_threshold_ms: row.latency_threshold_ms,
     follow_redirects: row.follow_redirects !== 0,
     ignore_tls: row.ignore_tls !== 0,
+    keyword: row.keyword ?? null,
     group: row.group_name ?? null,
     push_token: row.push_token,
     notify_type: row.notify_type,
@@ -662,11 +690,14 @@ export async function insertMonitorRow(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         group_name, push_token,
+         keyword, group_name, push_token,
          notify_type, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, push_limit_per_hour, rev, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?)`,
+       ) VALUES (
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+         ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
+       )`,
     )
     .bind(
       id,
@@ -681,6 +712,7 @@ export async function insertMonitorRow(
       config.latency_threshold_ms,
       config.follow_redirects,
       config.ignore_tls,
+      config.keyword,
       config.group_name,
       pushToken,
       config.notify_type,
@@ -717,7 +749,7 @@ export function updateMonitorStatement(
       `UPDATE monitors SET
          name = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?,
-         latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, group_name = ?,
+         latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, keyword = ?, group_name = ?,
          notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -735,6 +767,7 @@ export function updateMonitorStatement(
       config.latency_threshold_ms,
       config.follow_redirects,
       config.ignore_tls,
+      config.keyword,
       config.group_name,
       config.notify_type,
       config.notify_webhook_url,
@@ -775,7 +808,8 @@ export async function updateMonitorRow(
     config.timeout_ms !== row.timeout_ms ||
     config.latency_threshold_ms !== row.latency_threshold_ms ||
     config.follow_redirects !== row.follow_redirects ||
-    config.ignore_tls !== row.ignore_tls;
+    config.ignore_tls !== row.ignore_tls ||
+    config.keyword !== (row.keyword ?? null);
   if (!timingChanged) {
     const result = await updateMonitorStatement(
       db,
