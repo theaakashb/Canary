@@ -3,13 +3,13 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, truncateSync, writeFileSync, writeSync, closeSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, beforeEach, test } from "node:test";
-import { BackupError, backup, listBackups, problemWith, restore, type Paths, type RestoreStep } from "../src/backup.ts";
+import { BackupError, backup, inUse, listBackups, problemWith, restore, type Paths, type RestoreStep } from "../src/backup.ts";
 import { MIGRATIONS, applyMigrations } from "../src/db/schema.ts";
 import { createSqliteAdapter } from "../src/db/sqlite.ts";
 
@@ -178,6 +178,84 @@ test("a restore refuses while Canary has the database open", async () => {
   assert.equal(marker(paths.database), "live");
 });
 
+test("a restore refuses while another process has a healthy database open", async () => {
+  const path = backup(paths, at(0));
+  const child = spawn(process.execPath, ["-e", `
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("PRAGMA journal_mode = WAL");
+    db.prepare("SELECT 1").get();
+    console.log("open");
+    setTimeout(() => db.close(), 60_000);`, paths.database], { stdio: ["ignore", "pipe", "inherit"] });
+  try {
+    await new Promise((resolve) => child.stdout.once("data", resolve));
+    assert.equal(inUse(paths.database), true);
+    assert.throws(() => restore(paths, path), /Canary is still running/);
+  } finally {
+    child.kill();
+  }
+  await new Promise((resolve) => child.on("exit", resolve));
+  assert.equal(inUse(paths.database), false);
+});
+
+test("a restore checks again before it moves the live database", () => {
+  const path = backup(paths, at(0));
+  setMarker(paths.database, "live");
+  let started: DatabaseSync | undefined;
+  try {
+    assert.throws(
+      () =>
+        restore(paths, path, {
+          now: at(10),
+          beforeSetAside: () => {
+            // Canary is started while the copy is made.
+            started = new DatabaseSync(paths.database);
+            started.exec("PRAGMA journal_mode = WAL");
+            started.prepare("SELECT 1").get();
+          },
+        }),
+      /Canary is still running/,
+    );
+  } finally {
+    started?.close();
+  }
+  assert.equal(marker(paths.database), "live");
+  const dir = join(paths.database, "..");
+  assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith("before-restore-") || name.endsWith(".restoring")), []);
+});
+
+/** Ways the live database can be damaged; each must be set aside, not reported as running. */
+const DAMAGE: [string, (database: string) => void][] = [
+  ["header zeroed", (db) => overwrite(db, 0, Buffer.alloc(4096))],
+  ["header overwritten", (db) => overwrite(db, 0, Buffer.alloc(100, 0x41))],
+  ["table list on page 1 overwritten", (db) => overwrite(db, 100, Buffer.alloc(3996, 0x41))],
+  ["later pages overwritten", (db) => overwrite(db, 4096 * 2, Buffer.alloc(4096 * 4, 0x41))],
+  ["random WAL", (db) => writeFileSync(`${db}-wal`, Buffer.alloc(64 * 1024, 0x5a))],
+  ["empty file", (db) => truncateSync(db, 0)],
+  ["cut off", (db) => truncateSync(db, 4096 + 100)],
+];
+
+function overwrite(path: string, offset: number, bytes: Buffer): void {
+  const fd = openSync(path, "r+");
+  writeSync(fd, bytes, 0, bytes.length, offset);
+  closeSync(fd);
+}
+
+for (const [kind, damage] of DAMAGE) {
+  test(`a restore over a damaged live database (${kind}) sets it aside and goes on`, () => {
+    const path = backup(paths, at(0));
+    damage(paths.database);
+    const damagedBytes = readFileSync(paths.database);
+    assert.equal(inUse(paths.database), false);
+    const result = restore(paths, path, { now: at(10) });
+    assert.equal(marker(paths.database), "first");
+    assert.equal(problemWith(paths.database), null);
+    assert.ok(result.replaced !== null);
+    assert.ok(existsSync(join(result.replaced, "canary.db")), "the damaged file is kept");
+    if (kind !== "random WAL") assert.equal(readFileSync(join(result.replaced, "canary.db")).length, damagedBytes.length);
+  });
+}
+
 test("a restore sets the live database aside and puts the backup in place; twice works too", () => {
   const name = "canary-20260101-120000.db";
   backup(paths, at(0));
@@ -190,6 +268,9 @@ test("a restore sets the live database aside and puts the backup in place; twice
   const second = restore(paths, name, { now: at(10) });
   assert.equal(second.setAside.length, 2);
   assert.deepEqual(second.setAside.map((folder) => marker(join(folder, "canary.db"))), ["changed", "first"]);
+  // After the clock went back, the folder named is still the one this restore made.
+  const third = restore(paths, name, { now: at(5) });
+  assert.equal(third.replaced, join(paths.database, "..", "before-restore-20260101-120005"));
   assert.equal(marker(paths.database), "first");
   assert.equal(problemWith(paths.database), null);
 });

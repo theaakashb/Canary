@@ -196,12 +196,16 @@ example to a USB disk mounted at `/media/usb`:
 sudo cp -a canary-data/backups/. /media/usb/canary-backups/
 ```
 
-To restore, list your backups, then stop Canary, restore the one you want and
-start Canary again:
+To restore, stop Canary and list your backups:
 
 ```sh
-docker compose exec canary node dist-node/backup.js restore
 docker compose stop canary
+docker compose run --rm canary node dist-node/backup.js restore
+```
+
+Then restore the one you want and start Canary again:
+
+```sh
 docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db
 docker compose up -d
 ```
@@ -210,7 +214,9 @@ Replace `canary-20260101-120000.db` with a name from the list. The tool first
 checks the backup and copies it next to the live database; only then does it
 move the live database aside into `canary-data/before-restore-<time>/` and put
 the copy in place. It refuses while Canary is running, and changes nothing if
-the backup is damaged, empty or not a Canary database. Nothing is deleted. If
+the backup is damaged, empty or not a Canary database. A damaged live database,
+for example one that stops Canary from starting after a power cut, is set
+aside like any other. Nothing is deleted. If
 a restore is interrupted, run the same command again. Delete a
 `before-restore-...` folder only once your monitors are there again.
 
@@ -228,7 +234,10 @@ docker compose exec canary node dist-node/backup.js backup \
 ```
 
 Run it once per update: a second run would give the new image the name
-`canary:before-update`. Database migrations run by themselves when the new
+`canary:before-update`. If the first command says `Cannot find module`, your
+image is older than the backup tool: stop Canary, run
+`sudo cp -a canary-data canary-data-before-update`, and run the block again
+without its first line. Database migrations run by themselves when the new
 container starts, and an older image may not work with a migrated database. To
 go back, restore the backup made before the update, then start the old image:
 

@@ -92,6 +92,11 @@ export function listBackups(paths: Paths): string[] {
 export function backup(paths: Paths, now: Date = new Date()): string {
   if (!existsSync(paths.database)) throw new BackupError(`There is no database at ${paths.database}.`);
   mkdirSync(paths.backups, { recursive: true, mode: 0o700 });
+  // Unfinished copies left by a backup that was killed an hour or more ago.
+  for (const entry of readdirSync(paths.backups)) {
+    const file = join(paths.backups, entry);
+    if (/\.partial(-journal)?$/.test(entry) && now.getTime() - statSync(file).mtimeMs > 3_600_000) rmSync(file, { force: true });
+  }
   const name = `canary-${stamp(now)}.db`;
   const target = join(paths.backups, name);
   if (existsSync(target)) throw new BackupError(`${name} already exists. Wait a second and try again.`);
@@ -110,23 +115,32 @@ export function backup(paths: Paths, now: Date = new Date()): string {
   }
 }
 
-/** Whether another process (a running Canary) has the database open. */
-function inUse(database: string): boolean {
-  const db = new DatabaseSync(database);
+/**
+ * Whether another process (a running Canary) has the database open. Only a
+ * lock counts: a damaged file is not in use, and is set aside as it is.
+ */
+export function inUse(database: string): boolean {
+  // A running Canary has written its tables; an empty file is left as it is.
+  if (!existsSync(database) || statSync(database).size === 0) return false;
+  let db: DatabaseSync | undefined;
   try {
+    db = new DatabaseSync(database);
     db.exec("PRAGMA busy_timeout = 0");
     db.exec("PRAGMA locking_mode = EXCLUSIVE");
-    try {
-      db.exec("BEGIN EXCLUSIVE");
-      db.exec("COMMIT");
-    } catch {
-      return true;
-    }
+    db.exec("BEGIN EXCLUSIVE");
+    db.exec("COMMIT");
     // Write everything from the WAL into the file, so the file alone holds it.
     const result = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number } | undefined;
     return result !== undefined && result.busy !== 0;
+  } catch (error) {
+    // SQLITE_BUSY (5, with its extended codes) is another process's lock.
+    return ((error as { errcode?: number }).errcode ?? 0) % 256 === 5;
   } finally {
-    db.close();
+    try {
+      db?.close();
+    } catch {
+      // A damaged file can fail to close cleanly; it is set aside anyway.
+    }
   }
 }
 
@@ -157,9 +171,13 @@ function resolveBackup(paths: Paths, name: string): string {
 export type RestoreStep = "checked" | "staged" | "set-aside-database" | "set-aside";
 
 export interface RestoreResult {
+  /** The folder this restore moved the live database into, if there was one. */
+  replaced: string | null;
   /** Folders that hold databases set aside by this and earlier restores. */
   setAside: string[];
 }
+
+const RUNNING = "Canary is still running. Stop it first, then try again. Nothing was changed.";
 
 /**
  * Restore a backup while Canary is stopped. The backup is checked, copied
@@ -167,16 +185,19 @@ export interface RestoreResult {
  * its WAL files are moved into `before-restore-<time>/`, and the copy is
  * renamed into place. `stopAfter` ends the run early, for tests.
  */
-export function restore(paths: Paths, name: string, options: { now?: Date; stopAfter?: RestoreStep } = {}): RestoreResult {
+export function restore(
+  paths: Paths,
+  name: string,
+  options: { now?: Date; stopAfter?: RestoreStep; beforeSetAside?: () => void } = {},
+): RestoreResult {
+  const early: RestoreResult = { replaced: null, setAside: [] };
   const source = resolveBackup(paths, name);
   const problem = problemWith(source);
   if (problem !== null) throw new BackupError(`${name} cannot be restored: ${problem}. Nothing was changed.`);
-  if (options.stopAfter === "checked") return { setAside: [] };
+  if (options.stopAfter === "checked") return early;
 
   const dir = dirname(paths.database);
-  if (existsSync(paths.database) && inUse(paths.database)) {
-    throw new BackupError("Canary is still running. Stop it first, then try again. Nothing was changed.");
-  }
+  if (inUse(paths.database)) throw new BackupError(RUNNING);
   const staged = join(dir, `${basename(paths.database)}.restoring`);
   try {
     copyDatabase(source, staged);
@@ -191,23 +212,31 @@ export function restore(paths: Paths, name: string, options: { now?: Date; stopA
     rmSync(staged, { force: true });
     throw new BackupError(`The copy of ${name} failed its check: ${stagedProblem}. Nothing was changed.`);
   }
-  if (options.stopAfter === "staged") return { setAside: [] };
+  if (options.stopAfter === "staged") return early;
 
+  // Canary may have been started while the copy was made: check again.
+  options.beforeSetAside?.();
+  if (inUse(paths.database)) {
+    rmSync(staged, { force: true });
+    throw new BackupError(RUNNING);
+  }
+  let replaced: string | null = null;
   const live = [paths.database, `${paths.database}-wal`, `${paths.database}-shm`].filter((file) => existsSync(file));
   if (live.length > 0) {
     const aside = newFolder(join(dir, `before-restore-${stamp(options.now)}`));
+    replaced = aside;
     for (const file of live) {
       renameSync(file, join(aside, basename(file)));
-      if (options.stopAfter === "set-aside-database") return { setAside: [] };
+      if (options.stopAfter === "set-aside-database") return early;
     }
   }
-  if (options.stopAfter === "set-aside") return { setAside: [] };
+  if (options.stopAfter === "set-aside") return early;
   renameSync(staged, paths.database);
   const setAside = readdirSync(dir)
     .filter((entry) => entry.startsWith("before-restore-"))
     .sort()
     .map((entry) => join(dir, entry));
-  return { setAside };
+  return { replaced, setAside };
 }
 
 function main(argv: string[]): number {
@@ -227,10 +256,10 @@ function main(argv: string[]): number {
       return 0;
     }
     if (command === "restore" && name !== undefined) {
-      const { setAside } = restore(paths, name);
+      const { replaced, setAside } = restore(paths, name);
       console.log(`Restored ${name}. Start Canary again.`);
+      if (replaced !== null) console.log(`The database it replaced is in ${replaced}.`);
       if (setAside.length > 0) {
-        console.log(`The database it replaced is in ${setAside.at(-1)}.`);
         console.log("Delete set-aside databases only once your monitors are there again:");
         for (const folder of setAside) console.log(`  ${folder}`);
       }
@@ -241,9 +270,11 @@ function main(argv: string[]): number {
   } catch (error) {
     if (error instanceof BackupError) {
       console.error(error.message);
-      return 1;
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`Failed: ${message}. Nothing was deleted; fix the cause and run the same command again.`);
     }
-    throw error;
+    return 1;
   }
 }
 
