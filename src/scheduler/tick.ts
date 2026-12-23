@@ -16,6 +16,7 @@ import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
 import {
   activeMaintenanceByMonitor,
+  maintenanceRequests,
   parseMaintenanceWindow,
   type MaintenanceWindowRecord,
 } from "../state/maintenance.ts";
@@ -277,55 +278,22 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       monitorRows.map((row) => row.id),
       startedAt,
     );
+    // Windows first: monitors they pause or resume are written, not checked.
+    const maintenance = maintenanceRequests(monitorRows, active, startedAt);
+    const maintenanceOps = maintenance.requests;
+    const handled = new Set(maintenanceOps.map((request) => request.monitorId));
+    report.maintenanceStarted = maintenance.started;
+    report.maintenanceEnded = maintenance.ended;
     const rows = new Map<string, MonitorRecord>();
     const resuming: MonitorRecord[] = [];
     const writeRows = new Map<string, MonitorRecord>();
-    const maintenanceOps: OperationRequest[] = [];
     for (const raw of monitorRows) {
       const row = { ...raw };
-      const window = active.get(row.id) ?? null;
-      if (row.paused === 0) {
-        if (window !== null) {
-          // Paused for maintenance instead of being checked or evaluated.
-          writeRows.set(row.id, row);
-          maintenanceOps.push({
-            monitorId: row.id,
-            operation: { kind: "set_paused", paused: true, until: window.endsAt, at: startedAt, reason: "maintenance" },
-          });
-          report.maintenanceStarted += 1;
-        } else {
-          rows.set(row.id, row);
-          writeRows.set(row.id, row);
-        }
-        continue;
-      }
       writeRows.set(row.id, row);
-      if (row.pause_reason === "maintenance") {
-        if (window !== null) {
-          if (row.paused_until !== window.endsAt) {
-            maintenanceOps.push({
-              monitorId: row.id,
-              operation: { kind: "set_paused", paused: true, until: window.endsAt, at: startedAt, reason: "maintenance" },
-            });
-          }
-        } else {
-          maintenanceOps.push({
-            monitorId: row.id,
-            operation: { kind: "set_paused", paused: false, at: startedAt, onlyIfMaintenance: true },
-          });
-          report.maintenanceEnded += 1;
-        }
-      } else if (row.paused_until !== null && row.paused_until <= startedAt) {
-        // A manual timed pause that has ended: inside a window it becomes a
-        // maintenance pause until the window ends; otherwise it resumes.
-        if (window !== null) {
-          maintenanceOps.push({
-            monitorId: row.id,
-            operation: { kind: "set_paused", paused: true, until: window.endsAt, at: startedAt, reason: "maintenance" },
-          });
-        } else {
-          resuming.push(row);
-        }
+      if (handled.has(row.id)) continue;
+      if (row.paused === 0) rows.set(row.id, row);
+      else if (row.pause_reason !== "maintenance" && row.paused_until !== null && row.paused_until <= startedAt) {
+        resuming.push(row);
       }
     }
 

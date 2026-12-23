@@ -121,10 +121,13 @@ export function parseMaintenanceWindow(row: MaintenanceWindowRecord): Maintenanc
   };
 }
 
-/** Every stored window, oldest first. */
-export async function readMaintenanceWindows(db: DbAdapter): Promise<MaintenanceWindow[]> {
+/**
+ * Every stored window, oldest first. Pass `ordered` false where the order does
+ * not matter (the push route): the sort roughly doubles the rows read on D1.
+ */
+export async function readMaintenanceWindows(db: DbAdapter, ordered = true): Promise<MaintenanceWindow[]> {
   const result = await db
-    .prepare("SELECT * FROM maintenance_windows ORDER BY created_at ASC, id ASC")
+    .prepare(`SELECT * FROM maintenance_windows${ordered ? " ORDER BY created_at ASC, id ASC" : ""}`)
     .all<MaintenanceWindowRecord>();
   return result.results.map((row) => parseMaintenanceWindow({ ...row }));
 }
@@ -370,44 +373,48 @@ export function activeMaintenanceFor(
 
 // ---------------------------------------------------------------- reconcile
 
+/** The maintenance pause for a monitor under `window`, stopping the clock at the window's start. */
+export function maintenancePause(window: ActiveMaintenance, at: number, overrideManual = false) {
+  return {
+    kind: "set_paused" as const,
+    paused: true,
+    until: window.endsAt,
+    at,
+    reason: "maintenance" as const,
+    from: window.startsAt,
+    ...(overrideManual ? { overrideManual } : {}),
+  };
+}
+
 /**
- * The pause operations that bring monitors in line with the active windows:
- * an unpaused monitor under a window is paused for maintenance until the
- * latest end; a maintenance-paused monitor is extended, shortened or resumed
- * when no window covers it any more. A manual pause (open-ended or timed) is
- * never touched here.
+ * The pause operations that bring monitors in line with the active windows,
+ * for the scheduler and after a window change: an unpaused monitor under a
+ * window is paused for maintenance until the latest end; a maintenance pause
+ * is extended, shortened or resumed when no window covers it any more; a
+ * manual timed pause that has ended inside a window becomes a maintenance
+ * pause. Any other manual pause is left alone, and the engine re-checks that
+ * on the row it writes. `started` and `ended` count the monitors whose window
+ * starts or ends.
  */
 export function maintenanceRequests(
   rows: readonly MonitorRecord[],
   active: ReadonlyMap<string, ActiveMaintenance>,
   at: number,
-): OperationRequest[] {
+): { requests: OperationRequest[]; started: number; ended: number } {
   const requests: OperationRequest[] = [];
+  let started = 0;
+  let ended = 0;
   for (const row of rows) {
     const window = active.get(row.id) ?? null;
-    if (row.paused === 0) {
-      if (window !== null) {
-        requests.push({
-          monitorId: row.id,
-          operation: { kind: "set_paused", paused: true, until: window.endsAt, at, reason: "maintenance" },
-        });
-      }
-      continue;
-    }
-    if (row.pause_reason !== "maintenance") continue;
-    if (window !== null) {
-      if (row.paused_until !== window.endsAt) {
-        requests.push({
-          monitorId: row.id,
-          operation: { kind: "set_paused", paused: true, until: window.endsAt, at, reason: "maintenance" },
-        });
-      }
-    } else {
-      requests.push({
-        monitorId: row.id,
-        operation: { kind: "set_paused", paused: false, at, onlyIfMaintenance: true },
-      });
+    const maintenance = row.paused !== 0 && row.pause_reason === "maintenance";
+    const manualDue = row.paused !== 0 && !maintenance && row.paused_until !== null && row.paused_until <= at;
+    if (window !== null && (row.paused === 0 || manualDue || (maintenance && row.paused_until !== window.endsAt))) {
+      if (row.paused === 0) started += 1;
+      requests.push({ monitorId: row.id, operation: maintenancePause(window, at) });
+    } else if (window === null && maintenance) {
+      ended += 1;
+      requests.push({ monitorId: row.id, operation: { kind: "set_paused", paused: false, at, onlyIfMaintenance: true } });
     }
   }
-  return requests;
+  return { requests, started, ended };
 }

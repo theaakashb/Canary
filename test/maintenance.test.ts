@@ -162,20 +162,26 @@ both("a once window pauses through the timed pause and resumes with a fresh dead
   assert.equal(row.paused_until, H + 120 * SEC);
   assert.equal(row.pause_reason, "maintenance");
   assert.equal(row.state, null);
-  assert.equal(row.deadline_at, null);
-  assert.equal(row.up_ms, 35 * SEC);
+  assert.equal(row.deadline_at, H + 70 * SEC, "the deadline is kept: the window stops the clock");
+  assert.equal(row.evaluated_at, H + 30 * SEC, "the clock stops at the window's start");
+  assert.equal(row.up_ms, 30 * SEC);
   assert.equal((await getEvents(adapter, monitor.id)).length, eventsBefore);
   assert.equal((await getAlerts(adapter, monitor.id)).length, 0);
 
-  // A push while paused writes nothing, as for any pause.
+  // A push in the window is a sign of life: one row, no state, no alert.
   const push = await applyPush(adapter, monitor.id, { status: "down", message: "boom", at: H + 40 * SEC }, RUNNING);
-  assert.equal(push.written, false);
-  assert.equal((await getMonitor(adapter, monitor.id)).state, null);
+  assert.equal(push.written, true);
+  row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.state, null);
+  assert.equal(row.own_state, "up");
+  assert.equal(row.own_at, H + 40 * SEC);
+  const again = await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H + 45 * SEC }, RUNNING);
+  assert.equal(again.written, false, "one sign of life per window is written");
 
   // Evaluations do nothing while paused, even past the old deadline.
   await evaluateMonitor(adapter, monitor.id, H + 80 * SEC, RUNNING);
   row = await getMonitor(adapter, monitor.id);
-  assert.equal(row.up_ms, 35 * SEC);
+  assert.equal(row.up_ms, 30 * SEC);
   assert.equal((await getEvents(adapter, monitor.id)).length, eventsBefore);
 
   // Still paused in a later tick inside the window: no monitor write.
@@ -195,15 +201,15 @@ both("a once window pauses through the timed pause and resumes with a fresh dead
   assert.equal(row.pause_reason, null);
   assert.equal(row.state, "up");
   assert.equal(row.evaluated_at, H + 125 * SEC);
-  assert.equal(row.deadline_at, H + 195 * SEC);
-  assert.equal(row.up_ms, 35 * SEC, "time in the window is not credited");
+  assert.equal(row.deadline_at, H + 195 * SEC, "a full period from the end, after the sign of life");
+  assert.equal(row.up_ms, 30 * SEC, "time in the window is not credited");
   assert.equal((await getEvents(adapter, monitor.id)).length, eventsBefore);
   assert.equal((await getAlerts(adapter, monitor.id)).length, 0);
 
   // Time after the resume is credited as usual.
   await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H + 130 * SEC }, RUNNING);
   row = await getMonitor(adapter, monitor.id);
-  assert.equal(row.up_ms, 40 * SEC);
+  assert.equal(row.up_ms, 35 * SEC);
 });
 
 both("a once window can cover only chosen monitors", async (backend) => {

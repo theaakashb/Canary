@@ -58,6 +58,7 @@ import {
   activeMaintenanceByMonitor,
   activeMaintenanceFor,
   getMaintenanceWindow,
+  maintenancePause,
   readMaintenanceWindows,
 } from "../state/maintenance.ts";
 import type { ApiBindings, ApiEnv } from "./types.ts";
@@ -149,19 +150,54 @@ async function setPausedRespectingMaintenance(
   if (paused) return setMonitorPaused(db, monitorId, true, now, context);
   const active = activeMaintenanceFor(await readMaintenanceWindows(db), monitorId, now);
   if (active !== null) {
+    // An explicit resume replaces a manual pause with the window's pause.
     const [outcome] = await commitOperations(
       db,
-      [
-        {
-          monitorId,
-          operation: { kind: "set_paused", paused: true, until: active.endsAt, at: now, reason: "maintenance" },
-        },
-      ],
+      [{ monitorId, operation: maintenancePause(active, now, true) }],
       context,
     );
     return outcome;
   }
   return setMonitorPaused(db, monitorId, false, now, context);
+}
+
+type PauseChange = { ok: true } | { ok: false; status: number; code: string; message: string };
+
+/**
+ * The one path for pausing and resuming one monitor, from the pause and
+ * resume routes and from `PATCH {"paused": ...}`: the budget check, then the
+ * engine. A monitor under maintenance counts towards the budget, because it
+ * comes back by itself, so a resume inside a window is checked like any other.
+ */
+async function changePause(
+  db: NonNullable<ApiBindings["DB"]>,
+  limits: ReturnType<typeof limitsFor>,
+  row: MonitorRecord,
+  paused: boolean,
+  until: number | null,
+  now: number,
+  context: EngineContext,
+): Promise<PauseChange> {
+  const needsBudget = paused ? row.paused !== 0 && row.paused_until === null && until !== null : row.paused !== 0;
+  if (needsBudget) {
+    const budgetError = await checkMonitorBudget(db, limits, row.id, {
+      type: row.type,
+      interval_seconds: row.interval_seconds,
+      follow_redirects: row.follow_redirects,
+      paused,
+      paused_until: paused ? until : null,
+    });
+    if (budgetError !== null) return { ok: false, status: 400, code: "over_budget", message: budgetError };
+  }
+  const outcome = paused
+    ? await setMonitorPaused(db, row.id, true, now, context, until)
+    : await setPausedRespectingMaintenance(db, row.id, false, now, context);
+  if (outcome.ok) return { ok: true };
+  if (outcome.reason === "not_found") return { ok: false, status: 404, code: "not_found", message: "monitor not found" };
+  if (outcome.reason === "conflict") {
+    return { ok: false, status: 503, code: "conflict", message: "monitor was changed concurrently; try again" };
+  }
+  return { ok: false, status: 400, code: "invalid_request", message: outcome.message ?? "invalid request" };
 }
 
 // ------------------------------------------------------------------ session
@@ -338,12 +374,14 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
       if (reread === null) return errorResponse(c, 404, "not_found", "monitor not found");
       current = reread;
     }
-    if (paused !== undefined && paused !== (current.paused !== 0)) {
-      const outcome = await setPausedRespectingMaintenance(db, id, paused, Date.now(), context);
-      if (!outcome.ok) {
-        if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
-        if (outcome.reason === "conflict") continue;
-        return errorResponse(c, 400, "invalid_request", outcome.message ?? "invalid request");
+    // `paused: true` is a manual pause, also over a window's pause; `false`
+    // resumes as the resume route does.
+    const manuallyPaused = current.paused !== 0 && current.pause_reason !== "maintenance";
+    if (paused !== undefined && (paused ? !manuallyPaused : current.paused !== 0)) {
+      const change = await changePause(db, limits, current, paused, null, Date.now(), context);
+      if (!change.ok) {
+        if (change.code === "conflict") continue;
+        return errorResponse(c, change.status, change.code, change.message);
       }
     }
     const finalRow = await getMonitorRow(db, id);
@@ -432,55 +470,16 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
   const id = c.req.param("id") ?? "";
   const row = await getMonitorRow(db, id);
   if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  let until: number | null = null;
+  const now = Date.now();
   if (paused) {
     const parsed = await parsePauseRequest(c);
     if (!parsed.ok) return parsed.response;
-    const now = Date.now();
-    const until = parsed.durationSeconds === null ? null : now + parsed.durationSeconds * 1000;
-    if (row.paused !== 0 && row.paused_until === null && until !== null) {
-      // An open-ended pause frees its place in the budget; a timed pause
-      // resumes by itself, so it must fit again.
-      const limits = limitsFor(c.env.TARGET ?? "cloudflare");
-      const budgetError = await checkMonitorBudget(db, limits, id, {
-        type: row.type,
-        interval_seconds: row.interval_seconds,
-        follow_redirects: row.follow_redirects,
-        paused: true,
-        paused_until: until,
-      });
-      if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
-    }
-    const outcome = await setMonitorPaused(db, id, true, now, await engineContext(db), until);
-    if (!outcome.ok) {
-      if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
-      if (outcome.reason === "conflict") {
-        return errorResponse(c, 503, "conflict", "monitor was changed concurrently; try again");
-      }
-      return errorResponse(c, 400, "invalid_request", outcome.message ?? "invalid request");
-    }
-  } else {
-    const now = Date.now();
-    const active = activeMaintenanceFor(await readMaintenanceWindows(db), id, now);
-    if (row.paused !== 0 && active === null) {
-      const limits = limitsFor(c.env.TARGET ?? "cloudflare");
-      const budgetError = await checkMonitorBudget(db, limits, id, {
-        type: row.type,
-        interval_seconds: row.interval_seconds,
-        follow_redirects: row.follow_redirects,
-        paused: false,
-        paused_until: null,
-      });
-      if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
-    }
-    const outcome = await setPausedRespectingMaintenance(db, id, false, now, await engineContext(db));
-    if (!outcome.ok) {
-      if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
-      if (outcome.reason === "conflict") {
-        return errorResponse(c, 503, "conflict", "monitor was changed concurrently; try again");
-      }
-      return errorResponse(c, 400, "invalid_request", outcome.message ?? "invalid request");
-    }
+    until = parsed.durationSeconds === null ? null : now + parsed.durationSeconds * 1000;
   }
+  const limits = limitsFor(c.env.TARGET ?? "cloudflare");
+  const change = await changePause(db, limits, row, paused, until, now, await engineContext(db));
+  if (!change.ok) return errorResponse(c, change.status, change.code, change.message);
   const updated = await getMonitorRow(db, id);
   if (updated === null) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.json(await presentOne(db, updated), 200, { "Cache-Control": "no-store" });
@@ -544,7 +543,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
       return {
         monitorId: row.id,
         operation: window
-          ? ({ kind: "set_paused" as const, paused: true, until: window.endsAt, at: now, reason: "maintenance" as const })
+          ? maintenancePause(window, now, true)
           : ({ kind: "set_paused" as const, paused: false, at: now }),
       };
     }),
@@ -610,7 +609,9 @@ async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Respons
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
   const parsed = parseUpdateWindowBody(existing, body.value);
   if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
-  if (await missingMonitorIds(db, parsed.value.monitorIds)) {
+  // Only ids sent now are checked: a stored id of a deleted monitor is ignored.
+  const sent = (body.value as Record<string, unknown>).monitor_ids;
+  if (sent !== undefined && (await missingMonitorIds(db, parsed.value.monitorIds))) {
     return errorResponse(c, 400, "invalid_request", "monitor_ids contains an unknown monitor");
   }
   const now = Date.now();

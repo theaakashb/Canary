@@ -143,7 +143,7 @@ Changing `interval_seconds` or `grace_seconds` first credits the time so far und
 
 ## Maintenance windows
 
-A maintenance window is a planned pause for all monitors (`monitor_ids: null`) or chosen ones. A monitor under an active window is paused like a timed pause: it is not checked, pushes are accepted with `written: false`, no alert is raised, and the time shows "no data" without counting against uptime. When the window ends it resumes with a fresh deadline and no missed-push alert. If Canary was off when a window began or ended, the next tick does the right thing. Overlapping windows count as one until the last one ends.
+A maintenance window is a planned pause for all monitors (`monitor_ids: null`) or chosen ones. A monitor under an active window is paused like a timed pause: it is not checked, no alert is raised, and the time shows "no data" without counting against uptime. The window stops the clock: afterwards a push monitor, or a sub-check with a `ttl`, has the time it had left when the window began, so a dead sender is still reported, later by the windows' length. A push during the window answers `state: null` and changes nothing, but counts as a sign of life: the monitor (or that sub-check) then gets a full interval + grace (or `ttl`) from the window's end. A monitor never pushed outside a window stays "no data" until its first push outside one. If Canary was off when a window began or ended, the next tick does the right thing. Overlapping windows count as one until the last one ends.
 
 A window is `mode: "once"` or `"repeating"`:
 
@@ -170,13 +170,13 @@ curl -X POST https://canary.example.com/api/v1/maintenance-windows \
 | `duration_seconds` | Repeating only: 60 to 604,800 (one week). |
 | `timezone` | Repeating only: an IANA time zone name such as `Europe/Berlin` or `UTC`. |
 
-At most **20** windows can be stored; another create answers 400. Unknown fields, wrong mode fields and unknown monitor ids answer 400.
+At most **20** windows can be stored (a once window that has ended no longer counts); another create answers 400. Unknown fields, wrong mode fields and unknown monitor ids sent in a request answer 400; ids of monitors deleted later are ignored and do not block an edit. `timezone` is stored as given.
 
 Daylight-saving changes: a local start time that occurs twice (fall back) uses the first, earlier instant; one that does not occur (spring forward) moves forward by the gap (for example 02:30 becomes 03:30). The duration is real elapsed time, so a window can cross a daylight-saving change.
 
-A window answer has the stored fields plus `current`: `{"starts_at", "ends_at"}` of the occurrence active now, or `null`. For a once window `ends_at` is also the stored end. `POST /api/v1/maintenance-windows/:id/end` ends the occurrence active now early: for a once window `ends_at` becomes now; for a repeating window every occurrence that has already started ends now, and future occurrences are unchanged. Ending when no occurrence is active answers 409 `not_active`.
+A window answer has the stored fields plus `current`: `{"starts_at", "ends_at"}` of the occurrence active now, or `null`. For a once window `ends_at` is also the stored end. `POST /api/v1/maintenance-windows/:id/end` ends the occurrence active now early: for a once window `ends_at` becomes now; for a repeating window every occurrence that has already started ends now, and future occurrences are unchanged. The early end stays in force after any edit; after a change of schedule, an occurrence that starts later than the early end is active. Ending when no occurrence is active answers 409 `not_active`.
 
-**Manual pause and resume.** A manual pause always wins: a manual open-ended or timed pause is never changed by a window starting or ending, and a manual pause made during a window survives the window's end. A manual timed pause that ends during a window becomes a maintenance pause until the window ends. A manual resume during a window clears a manual pause but the monitor stays paused for maintenance until the window ends. Pausing, resuming, changing or deleting a window takes effect on the covered monitors at once.
+**Manual pause and resume.** A manual pause always wins: a manual open-ended or timed pause is never changed by a window starting or ending, and a manual pause made during a window survives the window's end. A manual timed pause that ends during a window becomes a maintenance pause until the window ends. A manual resume during a window clears a manual pause but the monitor stays paused for maintenance until the window ends, and it is checked against the pull budget like any resume. `PATCH {"paused": true}` and `{"paused": false}` behave exactly like the pause and resume routes. Pausing, resuming, changing or deleting a window takes effect on the covered monitors at once.
 
 ## Public visibility
 

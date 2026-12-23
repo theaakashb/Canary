@@ -1,0 +1,503 @@
+// Regression tests for the review of maintenance windows: manual pauses that
+// race with a tick, the PATCH pause path, the budget on resume, early ends
+// after an edit, deleted monitors in a window, and dead senders behind a
+// repeating window.
+
+import assert from "node:assert/strict";
+import { after, before, beforeEach, test } from "node:test";
+import { Hono } from "hono";
+import { app } from "../src/app.ts";
+import type { ApiBindings } from "../src/api/types.ts";
+import { resetPublicStatusCache } from "../src/api/public-cache.ts";
+import { resetVisibilityCache } from "../src/api/visibility.ts";
+import {
+  endMaintenanceWindowEarly,
+  insertMaintenanceWindow,
+  parseCreateWindowBody,
+  parseUpdateWindowBody,
+  reconcileMaintenance,
+  updateMaintenanceWindow,
+} from "../src/api/maintenance.ts";
+import type { DbAdapter, DbStatement } from "../src/db/types.ts";
+import { createPushRoutes } from "../src/push/routes.ts";
+import { NODE_LIMITS } from "../src/scheduler/limits.ts";
+import { runTick } from "../src/scheduler/tick.ts";
+import { applyPush, commitOperations, setMonitorPaused, type EngineContext } from "../src/state/engine.ts";
+import { activeOccurrence, getMaintenanceWindow } from "../src/state/maintenance.ts";
+import {
+  createD1Backend,
+  createSqliteBackend,
+  getEvents,
+  getMonitor,
+  insertMonitor,
+  resetBackend,
+  type TestBackend,
+} from "./helpers/backends.ts";
+
+const SEC = 1000;
+const MIN = 60_000;
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+/** 2023-11-15T00:00:00Z. */
+const H = 1_700_006_400_000;
+const RUNNING: EngineContext = { lastRunAt: null };
+const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
+const ORIGIN = "https://canary.example";
+
+let d1: TestBackend;
+let sqlite: TestBackend;
+
+before(async () => {
+  d1 = await createD1Backend();
+  sqlite = await createSqliteBackend();
+});
+
+after(async () => {
+  await d1.close();
+  await sqlite.close();
+});
+
+beforeEach(async () => {
+  resetVisibilityCache();
+  resetPublicStatusCache();
+  for (const backend of [d1, sqlite]) {
+    await resetBackend(backend.adapter);
+    await backend.adapter.prepare("DELETE FROM settings").run();
+    await backend.adapter
+      .prepare(
+        "UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1",
+      )
+      .run();
+  }
+});
+
+function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
+  test(`${name} [d1]`, async () => fn(d1));
+  test(`${name} [sqlite]`, async () => fn(sqlite));
+}
+
+function envFor(backend: TestBackend, target: "cloudflare" | "node" = "node"): ApiBindings {
+  return { DB: backend.adapter, ADMIN_TOKEN, TARGET: target };
+}
+
+async function call(env: ApiBindings, method: string, path: string, body?: unknown): Promise<Response> {
+  const headers: Record<string, string> = { authorization: `Bearer ${ADMIN_TOKEN}` };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  return app.fetch(
+    new Request(`${ORIGIN}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }),
+    env,
+  );
+}
+
+async function addWindow(adapter: DbAdapter, body: Record<string, unknown>, now = H): Promise<string> {
+  const parsed = parseCreateWindowBody(body);
+  assert.ok(parsed.ok, parsed.ok ? "" : parsed.message);
+  const inserted = await insertMaintenanceWindow(adapter, parsed.value, now);
+  assert.ok(inserted.ok);
+  return inserted.window.id;
+}
+
+/** Runs `fn` just before the `n`-th batch: the tick's write batch is the 2nd. */
+function beforeBatch(adapter: DbAdapter, n: number, fn: () => Promise<void>): DbAdapter {
+  let count = 0;
+  return {
+    prepare: (query: string) => adapter.prepare(query),
+    async batch<T = unknown>(statements: DbStatement[]) {
+      count += 1;
+      if (count === n) await fn();
+      return adapter.batch<T>(statements);
+    },
+  };
+}
+
+const tick = (adapter: DbAdapter, now: number) => runTick(adapter, { limits: NODE_LIMITS, now });
+
+// ------------------------------------------------- 1. a manual pause wins a race
+
+both("a manual pause made while a tick starts a window wins, and survives the window's end", async (backend) => {
+  const adapter = backend.adapter;
+  const monitor = await insertMonitor(adapter, { id: "race-start" });
+  await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H - 10 * SEC }, RUNNING);
+  await addWindow(adapter, { name: "W", mode: "once", starts_at: H, ends_at: H + 100 * SEC });
+  const racing = beforeBatch(adapter, 2, async () => {
+    await setMonitorPaused(adapter, monitor.id, true, H + 5 * SEC, RUNNING);
+  });
+  await tick(racing, H + 5 * SEC);
+  let row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.pause_reason, "manual");
+  assert.equal(row.paused_until, null);
+  await tick(adapter, H + 101 * SEC);
+  row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.paused, 1, "still paused after the window");
+  assert.equal(row.pause_reason, "manual");
+});
+
+both("a due manual pause made open-ended during the tick that would convert it stays manual", async (backend) => {
+  const adapter = backend.adapter;
+  const monitor = await insertMonitor(adapter, { id: "race-due" });
+  await setMonitorPaused(adapter, monitor.id, true, H - 20 * SEC, RUNNING, H + 3 * SEC);
+  await addWindow(adapter, { name: "W", mode: "once", starts_at: H, ends_at: H + 100 * SEC });
+  const racing = beforeBatch(adapter, 2, async () => {
+    await setMonitorPaused(adapter, monitor.id, true, H + 4 * SEC, RUNNING);
+  });
+  await tick(racing, H + 5 * SEC);
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.pause_reason, "manual");
+  assert.equal(row.paused_until, null);
+});
+
+both("a manual pause made while a tick ends a window is not resumed", async (backend) => {
+  const adapter = backend.adapter;
+  const monitor = await insertMonitor(adapter, { id: "race-end" });
+  await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H - 10 * SEC }, RUNNING);
+  await addWindow(adapter, { name: "W", mode: "once", starts_at: H, ends_at: H + 100 * SEC });
+  await tick(adapter, H + 5 * SEC);
+  const racing = beforeBatch(adapter, 2, async () => {
+    await setMonitorPaused(adapter, monitor.id, true, H + 101 * SEC, RUNNING);
+  });
+  await tick(racing, H + 101 * SEC);
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.paused, 1);
+  assert.equal(row.pause_reason, "manual");
+});
+
+both("the automatic resume of a due timed pause never resumes a maintenance pause", async (backend) => {
+  const adapter = backend.adapter;
+  const monitor = await insertMonitor(adapter, { id: "due-maint" });
+  await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H - 10 * SEC }, RUNNING);
+  await addWindow(adapter, { name: "W", mode: "once", starts_at: H, ends_at: H + 100 * SEC });
+  await reconcileMaintenance(adapter, H + 5 * SEC, RUNNING);
+  const [outcome] = await commitOperations(
+    adapter,
+    [{ monitorId: monitor.id, operation: { kind: "set_paused", paused: false, at: H + 200 * SEC, onlyIfDue: true } }],
+    RUNNING,
+  );
+  assert.equal(outcome.written, false);
+  assert.equal((await getMonitor(adapter, monitor.id)).pause_reason, "maintenance");
+});
+
+// ------------------------------------------ 2. PATCH paused is the pause route
+
+both("PATCH paused true during a window is a manual pause, and false resumes like the route", async (backend) => {
+  const env = envFor(backend);
+  const adapter = backend.adapter;
+  const monitor = await insertMonitor(adapter, { id: "patch-pause" });
+  const now = Date.now();
+  await addWindow(adapter, { name: "W", mode: "once", starts_at: now - MIN, ends_at: now + HOUR }, now);
+  await reconcileMaintenance(adapter, now, RUNNING);
+  assert.equal((await getMonitor(adapter, monitor.id)).pause_reason, "maintenance");
+
+  const paused = await call(env, "PATCH", `/api/v1/monitors/${monitor.id}`, { paused: true });
+  assert.equal(paused.status, 200);
+  const body = (await paused.json()) as { pause_reason: string; paused_until: number | null };
+  assert.equal(body.pause_reason, "manual");
+  assert.equal(body.paused_until, null);
+
+  const resumed = await call(env, "PATCH", `/api/v1/monitors/${monitor.id}`, { paused: false });
+  assert.equal(resumed.status, 200);
+  const after = (await resumed.json()) as { paused: boolean; pause_reason: string };
+  assert.equal(after.paused, true, "the window keeps it paused");
+  assert.equal(after.pause_reason, "maintenance");
+});
+
+// ------------------------------------------------- 3. the budget on resume
+
+both("resuming inside a window is checked against the pull budget", async (backend) => {
+  const env = envFor(backend, "cloudflare");
+  const adapter = backend.adapter;
+  for (let index = 0; index < 40; index += 1) {
+    await insertMonitor(adapter, { id: `pull-${index}`, type: "pull", url: "https://example.com/", interval_seconds: 60 });
+  }
+  const extra = await insertMonitor(adapter, {
+    id: "pull-extra",
+    type: "pull",
+    url: "https://example.com/",
+    interval_seconds: 60,
+    paused: 1,
+    pause_reason: "manual",
+  });
+  const now = Date.now();
+  await addWindow(adapter, { name: "W", monitor_ids: [extra.id], mode: "once", starts_at: now - MIN, ends_at: now + HOUR }, now);
+  const resumed = await call(env, "POST", `/api/v1/monitors/${extra.id}/resume`);
+  assert.equal(resumed.status, 400);
+  assert.equal(((await resumed.json()) as { error: string }).error, "over_budget");
+  const row = await getMonitor(adapter, extra.id);
+  assert.equal(row.pause_reason, "manual", "still an open-ended manual pause");
+  assert.equal(row.paused_until, null);
+});
+
+both("resume-all during a window keeps covered monitors paused for maintenance", async (backend) => {
+  const env = envFor(backend);
+  const adapter = backend.adapter;
+  const monitor = await insertMonitor(adapter, { id: "resume-all", paused: 1, pause_reason: "manual" });
+  const now = Date.now();
+  await addWindow(adapter, { name: "W", mode: "once", starts_at: now - MIN, ends_at: now + HOUR }, now);
+  const response = await call(env, "POST", "/api/v1/monitors/resume");
+  assert.equal(response.status, 200);
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.paused, 1);
+  assert.equal(row.pause_reason, "maintenance");
+});
+
+both("a window change marks the public snapshot for a rebuild", async (backend) => {
+  const env = envFor(backend);
+  await insertMonitor(backend.adapter, { id: "public-one" });
+  await call(env, "PATCH", "/api/v1/settings", { visibility: "status" });
+  const first = (await (await app.fetch(new Request(`${ORIGIN}/api/status`), env)).json()) as {
+    monitors: { maintenance: unknown }[];
+  };
+  assert.equal(first.monitors[0].maintenance, null);
+  const now = Date.now();
+  const created = await call(env, "POST", "/api/v1/maintenance-windows", {
+    name: "W",
+    mode: "once",
+    starts_at: now - MIN,
+    ends_at: now + HOUR,
+  });
+  assert.equal(created.status, 201);
+  const second = (await (await app.fetch(new Request(`${ORIGIN}/api/status`), env)).json()) as {
+    monitors: { maintenance: { ends_at: number } | null }[];
+  };
+  assert.equal(second.monitors[0].maintenance?.ends_at, now + HOUR);
+});
+
+// ------------------------------------------------- 4. early end and edits
+
+both("an early end stays in force after an edit that keeps the schedule", async (backend) => {
+  const adapter = backend.adapter;
+  const monitor = await insertMonitor(adapter, { id: "early-edit" });
+  await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H }, RUNNING);
+  const id = await addWindow(adapter, {
+    name: "Nightly",
+    mode: "repeating",
+    weekdays: [0, 1, 2, 3, 4, 5, 6],
+    local_start: "00:00",
+    duration_seconds: 7200,
+    timezone: "UTC",
+  });
+  await reconcileMaintenance(adapter, H + 10 * MIN, RUNNING);
+  assert.equal((await getMonitor(adapter, monitor.id)).paused, 1);
+  assert.ok((await endMaintenanceWindowEarly(adapter, id, H + 10 * MIN)).ok);
+  await reconcileMaintenance(adapter, H + 10 * MIN, RUNNING);
+  assert.equal((await getMonitor(adapter, monitor.id)).paused, 0);
+
+  const renamed = parseUpdateWindowBody((await getMaintenanceWindow(adapter, id))!, { name: "Renamed" });
+  assert.ok(renamed.ok);
+  await updateMaintenanceWindow(adapter, id, renamed.value, H + 20 * MIN);
+  await reconcileMaintenance(adapter, H + 20 * MIN, RUNNING);
+  assert.equal((await getMonitor(adapter, monitor.id)).paused, 0, "a rename does not start it again");
+  assert.equal(activeOccurrence((await getMaintenanceWindow(adapter, id))!, H + 20 * MIN), null);
+
+  // A schedule whose occurrence starts after the early end is active again.
+  const moved = parseUpdateWindowBody((await getMaintenanceWindow(adapter, id))!, { local_start: "00:15" });
+  assert.ok(moved.ok);
+  await updateMaintenanceWindow(adapter, id, moved.value, H + 20 * MIN);
+  await reconcileMaintenance(adapter, H + 20 * MIN, RUNNING);
+  assert.equal((await getMonitor(adapter, monitor.id)).paused, 1);
+});
+
+// ------------------------------------------- 5. a deleted monitor in a window
+
+both("a window naming a deleted monitor can still be edited", async (backend) => {
+  const env = envFor(backend);
+  const adapter = backend.adapter;
+  const kept = await insertMonitor(adapter, { id: "kept" });
+  const gone = await insertMonitor(adapter, { id: "gone" });
+  const now = Date.now();
+  const created = await call(env, "POST", "/api/v1/maintenance-windows", {
+    name: "W",
+    monitor_ids: [kept.id, gone.id],
+    mode: "once",
+    starts_at: now + HOUR,
+    ends_at: now + 2 * HOUR,
+  });
+  assert.equal(created.status, 201);
+  const id = ((await created.json()) as { id: string }).id;
+  assert.equal((await call(env, "DELETE", `/api/v1/monitors/${gone.id}`)).status, 204);
+  const patched = await call(env, "PATCH", `/api/v1/maintenance-windows/${id}`, { name: "Renamed" });
+  assert.equal(patched.status, 200, await patched.clone().text());
+  // Sending an unknown id is still refused.
+  const bad = await call(env, "PATCH", `/api/v1/maintenance-windows/${id}`, { monitor_ids: [gone.id] });
+  assert.equal(bad.status, 400);
+});
+
+// --------------------------------- 6. a dead sender behind a repeating window
+
+interface Sender {
+  id: string;
+  interval: number;
+  grace: number;
+  /** Push times, from `H`, as offsets within each period of `every`. */
+  every: number;
+  offset: number;
+  /** Last push before the sender dies, or null when it keeps pushing. */
+  deadAfter: number | null;
+  /** How long it is simulated. */
+  days: number;
+  check?: { name: string; ttl: number };
+}
+
+const WINDOW_START = 3 * HOUR;
+const WINDOW_LENGTH = HOUR;
+/** Canary was off across the window's start on day 3, and across its end on day 4. */
+const OFF = [
+  { from: H + 3 * DAY + 2 * HOUR + 58 * MIN, to: H + 3 * DAY + 3 * HOUR + 25 * MIN },
+  { from: H + 4 * DAY + 3 * HOUR + 50 * MIN, to: H + 4 * DAY + 4 * HOUR + 3 * MIN },
+];
+const TICK = HOUR;
+
+function senders(): Sender[] {
+  const daily = (name: string, offset: number): Sender[] =>
+    [false, true].map((dead) => ({
+      id: `${name}-${dead ? "dead" : "ok"}`,
+      interval: DAY,
+      grace: HOUR,
+      every: DAY,
+      offset,
+      deadAfter: dead ? H + 2 * DAY + offset : null,
+      days: 14,
+    }));
+  const list: Sender[] = [
+    ...daily("daily-before", 2 * HOUR + 55 * MIN),
+    ...daily("daily-inside", 3 * HOUR + 30 * MIN),
+    ...daily("daily-after", 4 * HOUR + 5 * MIN),
+  ];
+  for (const dead of [false, true]) {
+    list.push({
+      id: `hourly-${dead ? "dead" : "ok"}`,
+      interval: HOUR,
+      grace: 5 * MIN,
+      every: HOUR,
+      offset: 20 * MIN,
+      deadAfter: dead ? H + 2 * DAY + 3 * HOUR + 20 * MIN : null,
+      days: 4,
+    });
+    list.push({
+      id: `weekly-${dead ? "dead" : "ok"}`,
+      interval: 7 * DAY,
+      grace: HOUR,
+      every: 7 * DAY,
+      offset: 12 * HOUR,
+      deadAfter: dead ? H + 12 * HOUR : null,
+      days: 14,
+    });
+    // The monitor itself is healthy every day; its sub-check runs daily inside the window.
+    list.push({
+      id: `ttl-${dead ? "dead" : "ok"}`,
+      interval: DAY,
+      grace: HOUR,
+      every: DAY,
+      offset: 3 * HOUR + 30 * MIN,
+      deadAfter: dead ? H + 2 * DAY + 3 * HOUR + 30 * MIN : null,
+      days: 14,
+      check: { name: "job", ttl: 25 * HOUR },
+    });
+  }
+  return list;
+}
+
+// 14 days on node:sqlite; local D1 is slow, so it runs the first 5 days, which
+// cover every dead sender but the weekly one and both times Canary was off.
+both("a daily window does not hide dead senders, and raises nothing for healthy ones", async (backend) => {
+  const adapter = backend.adapter;
+  const horizon = backend.name === "d1" ? 5 : 14;
+  const list = senders()
+    .filter((sender) => sender.every < horizon * DAY)
+    .map((sender) => ({ ...sender, days: Math.min(sender.days, horizon) }));
+  for (const sender of list) {
+    await insertMonitor(adapter, {
+      id: sender.id,
+      type: "push",
+      interval_seconds: sender.interval / 1000,
+      grace_seconds: sender.grace / 1000,
+      push_token: `token-${sender.id}`.padEnd(12, "x"),
+    });
+    // Existing monitors: pushed before the simulation starts.
+    await applyPush(adapter, sender.id, { status: "up", message: "ok", at: H - MIN }, RUNNING);
+    if (sender.check) {
+      await applyPush(
+        adapter,
+        sender.id,
+        { status: "up", message: "ok", at: H - MIN, check: sender.check.name, ttlSeconds: sender.check.ttl / 1000 },
+        RUNNING,
+      );
+    }
+  }
+  await addWindow(adapter, {
+    name: "Nightly",
+    mode: "repeating",
+    weekdays: [0, 1, 2, 3, 4, 5, 6],
+    local_start: "03:00",
+    duration_seconds: WINDOW_LENGTH / 1000,
+    timezone: "UTC",
+  });
+
+  type Event = { at: number; push?: { token: string; query: string } };
+  const events: Event[] = [];
+  const end = H + horizon * DAY;
+  for (let at = H; at < end; at += TICK) events.push({ at });
+  for (let day = 0; day < horizon; day += 1) {
+    events.push({ at: H + day * DAY + WINDOW_START + MIN }, { at: H + day * DAY + WINDOW_START + WINDOW_LENGTH + MIN });
+  }
+  for (const off of OFF) events.push({ at: off.to });
+  for (const sender of list) {
+    const token = `token-${sender.id}`.padEnd(12, "x");
+    const last = H + sender.days * DAY;
+    if (sender.check) {
+      for (let at = H + 12 * HOUR; at < last; at += DAY) events.push({ at, push: { token, query: "status=up" } });
+    }
+    for (let at = H + sender.offset; at < last; at += sender.every) {
+      if (sender.deadAfter !== null && at > sender.deadAfter) break;
+      const query = sender.check ? `status=up&check=${sender.check.name}&ttl=${sender.check.ttl / 1000}` : "status=up";
+      events.push({ at, push: { token, query } });
+    }
+  }
+  events.sort((a, b) => a.at - b.at || (a.push ? -1 : 1));
+
+  let now = H;
+  const pushApp = new Hono().route("/api/push", createPushRoutes({ now: () => now }));
+  const isOff = (at: number) => OFF.some((off) => at >= off.from && at < off.to);
+  let gap = false;
+  for (const event of events) {
+    if (isOff(event.at)) {
+      gap = true;
+      continue;
+    }
+    now = event.at;
+    // Ticks between the simulated ones would have run: the scheduler ran a
+    // minute ago, except right after Canary was off.
+    if (!gap) {
+      await adapter.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(now - MIN).run();
+    }
+    if (event.push) {
+      const response = await pushApp.fetch(new Request(`${ORIGIN}/api/push/${event.push.token}?${event.push.query}`), {
+        DB: adapter,
+        TARGET: "node",
+      });
+      assert.equal(response.status, 200, await response.clone().text());
+    } else {
+      await tick(adapter, now);
+      gap = false;
+    }
+  }
+
+  for (const sender of list) {
+    // A healthy sender simulated for fewer days stops pushing at the end.
+    const until = H + sender.days * DAY;
+    const bad = (await getEvents(adapter, sender.id)).filter(
+      (event) => event.to_state !== "up" && (sender.deadAfter !== null || event.created_at < until),
+    );
+    if (sender.deadAfter === null) {
+      assert.deepEqual(bad, [], `${sender.id}: a healthy sender raises nothing`);
+      continue;
+    }
+    assert.ok(bad.length > 0, `${sender.id}: a dead sender is reported`);
+    const period = sender.check ? sender.check.ttl : sender.interval + sender.grace;
+    // The clock stops during each window inside the period, at most one a
+    // day, plus up to one tick to notice; Canary off adds its own length.
+    const windows = Math.ceil(period / DAY) + 1;
+    const bound = sender.deadAfter + period + windows * WINDOW_LENGTH + TICK;
+    assert.ok(bad[0].created_at > sender.deadAfter + period - WINDOW_LENGTH, `${sender.id}: not reported early`);
+    assert.ok(bad[0].created_at <= bound, `${sender.id}: reported at ${(bad[0].created_at - sender.deadAfter) / HOUR} h`);
+  }
+});

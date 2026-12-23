@@ -48,7 +48,9 @@ function canonicalTimeZone(value: unknown): string | null {
   if (trimmed.length === 0 || trimmed.length > TIMEZONE_MAX_LENGTH) return null;
   if (trimmed.startsWith("+") || trimmed.startsWith("-")) return null;
   try {
-    return new Intl.DateTimeFormat("en-US", { timeZone: trimmed }).resolvedOptions().timeZone;
+    // Validated by Intl, stored as given: Intl may answer an alias (Asia/Calcutta).
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return trimmed;
   } catch {
     return null;
   }
@@ -289,7 +291,7 @@ export async function insertMaintenanceWindow(
          duration_seconds, timezone, early_end_at, created_at, updated_at
        )
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?
-       WHERE (SELECT COUNT(*) FROM maintenance_windows) < ?`,
+       WHERE (SELECT COUNT(*) FROM maintenance_windows WHERE mode = 'repeating' OR ends_at > ?) < ?`,
     )
     .bind(
       id,
@@ -304,6 +306,7 @@ export async function insertMaintenanceWindow(
       input.timezone,
       now,
       now,
+      now,
       MAX_MAINTENANCE_WINDOWS,
     )
     .run();
@@ -315,7 +318,10 @@ export async function insertMaintenanceWindow(
   return { ok: true, window: parseMaintenanceWindow({ ...row! }) };
 }
 
-/** Write a changed window, clearing any early end of a previous occurrence. */
+/**
+ * Write a changed window. An early end stays in force: occurrences that
+ * started before it stay ended, also when the schedule changes.
+ */
 export async function updateMaintenanceWindow(
   db: DbAdapter,
   id: string,
@@ -326,8 +332,7 @@ export async function updateMaintenanceWindow(
     .prepare(
       `UPDATE maintenance_windows SET
          name = ?, monitor_ids = ?, mode = ?, starts_at = ?, ends_at = ?, weekdays = ?,
-         local_start = ?, duration_seconds = ?, timezone = ?,
-         early_end_at = NULL, updated_at = ?
+         local_start = ?, duration_seconds = ?, timezone = ?, updated_at = ?
        WHERE id = ?`,
     )
     .bind(
@@ -382,7 +387,8 @@ export async function endMaintenanceWindowEarly(
   if (window.mode === "once") {
     await db
       .prepare("UPDATE maintenance_windows SET ends_at = ?, updated_at = ? WHERE id = ?")
-      .bind(now, now, id)
+      // Never at its start, so the window stays valid for a later edit.
+      .bind(Math.max(now, occurrence.start + 1), now, id)
       .run();
   } else {
     await db
@@ -414,7 +420,7 @@ export async function reconcileMaintenance(
     rows.map((row) => row.id),
     now,
   );
-  const requests = maintenanceRequests(rows, active, now);
+  const { requests } = maintenanceRequests(rows, active, now);
   if (requests.length === 0) return 0;
   const outcomes = await commitOperations(db, requests, context);
   return outcomes.filter((outcome) => outcome.written).length;
