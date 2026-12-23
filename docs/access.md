@@ -20,7 +20,7 @@ Example: `ALLOWED_CLIENTS=home.example.com, 203.0.113.7, 198.51.100.0/24, 2001:d
 
 On Node and Docker, a set list replaces those private ranges. A direct request from loopback is always allowed, so the container's own health check keeps working.
 
-**Hostnames** are looked up for both A and AAAA records and cached for 60 seconds. A failed or empty lookup lets nobody in through that entry, and it is retried after 10 seconds. An IPv4 record matches that address only. An IPv6 record matches its whole /64. One AAAA record names one device, while the other devices at home have different addresses in the same /64. An IPv6 address you type in matches exactly; write a range such as `2001:db8:1:2::/64` to cover more.
+**Hostnames** are looked up for both A and AAAA records and cached for 60 seconds. A failed or empty lookup lets nobody in through that entry, and it is retried after 10 seconds. An IPv4 record matches that address only. An IPv6 record matches its whole /64. One AAAA record names one device, while the other devices at home have different addresses in the same /64. An IPv6 address you type in matches exactly; write a range such as `2001:db8:1:2::/64` to cover more. Use hostnames for home connections. A server in a data centre may share its /64 with other customers, so list such a server by its address instead.
 
 **Invalid entries** match nothing. Canary logs them as a warning when it reads the setting.
 
