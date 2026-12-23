@@ -355,10 +355,12 @@ export function subcheckRowsUsed(subchecks: readonly SubCheck[], windowStart: nu
   return used;
 }
 
-function chargeSubcheck(check: SubCheck, windowStart: number, rows: number): void {
+function chargeSubcheck(check: SubCheck, windowStart: number, latestHour: number, rows: number): void {
   // A write stamped before a newer hour already counted goes to that hour,
-  // so it never resets the newer hour's count.
-  const hour = Math.max(windowStart, check.rows_hour_start ?? 0);
+  // so it never resets the newer hour's count. A stored hour further ahead
+  // than the next one is left over from a clock that ran ahead: ignore it.
+  const stored = check.rows_hour_start ?? 0;
+  const hour = stored > windowStart && stored <= latestHour ? stored : windowStart;
   check.rows_hour_count = subcheckRowsInHour(check, hour) + rows;
   check.rows_hour_start = hour;
 }
@@ -694,7 +696,7 @@ function applyTransition(draft: MonitorWrite, transition: Transition, now: numbe
       ROW_COST.monitor +
       ROW_COST.event * (draft.events.length - events) +
       ROW_COST.alert * (draft.alerts.length - alerts);
-    chargeSubcheck(expired, hourStart(now), rows);
+    chargeSubcheck(expired, hourStart(now), hourStart(now) + HOUR_MS, rows);
     draft.expiryRowsCharged += rows;
   }
 }
@@ -742,11 +744,13 @@ function advance(draft: MonitorWrite, now: number, context: EngineContext): void
   const transitions: Transition[] = [];
   const overdue: Transition[] = [];
 
+  // A deadline or expiry at or before evaluated_at was recorded while the
+  // host clock was ahead: it is still pending and due. An expiry already
+  // applied keeps its "expired" state, so it is not applied again.
   if (
     row.type === "push" &&
     row.own_state !== "down" &&
     row.deadline_at !== null &&
-    row.deadline_at > start &&
     row.deadline_at <= now
   ) {
     const transition: Transition = { kind: "deadline", at: row.deadline_at };
@@ -754,7 +758,12 @@ function advance(draft: MonitorWrite, now: number, context: EngineContext): void
     else transitions.push(transition);
   }
   for (const check of draft.subchecks) {
-    if (check.expires_at !== null && check.expires_at > start && check.expires_at <= now) {
+    const alreadyExpired = check.state === "degraded" && check.message === "expired";
+    if (
+      check.expires_at !== null &&
+      check.expires_at <= now &&
+      !(check.expires_at <= start && alreadyExpired)
+    ) {
       const transition: Transition = { kind: "expiry", at: check.expires_at, name: check.name };
       if (duringOutage(transition.at)) overdue.push(transition);
       else transitions.push(transition);
@@ -768,8 +777,11 @@ function advance(draft: MonitorWrite, now: number, context: EngineContext): void
 
   let cursor = start;
   for (const transition of transitions) {
-    creditSpan(draft, cursor, transition.at, outage);
-    cursor = transition.at;
+    // A transition at or before evaluated_at was already passed when the
+    // current state was recorded: credit no earlier time twice.
+    const at = Math.max(cursor, transition.at);
+    creditSpan(draft, cursor, at, outage);
+    cursor = at;
     applyTransition(draft, transition, now);
   }
   creditSpan(draft, cursor, now, outage);
@@ -884,11 +896,17 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
   // The monitor's own pushes are counted in the monitor row; sub-checks share
   // a budget of rows kept in their entries. Neither limits the other, so
   // sub-checks can never cause the monitor's own push to be refused. A push
-  // stamped before a newer hour already counted is counted in that hour.
+  // stamped before a newer hour already counted is counted in that hour, but
+  // a stored hour more than one hour ahead of now is left over from a clock
+  // that ran ahead and is ignored, so the counters start again in the current
+  // hour instead of in the future.
+  const nowHour = hourStart(now);
+  const latestHour = nowHour + HOUR_MS;
+  const keptHour = (hour: number): number => (hour <= latestHour ? hour : 0);
   const windowStart = Math.max(
-    hourStart(now),
-    row.push_hour_start,
-    ...existing.map((entry) => entry.rows_hour_start ?? 0),
+    nowHour,
+    keptHour(row.push_hour_start),
+    ...existing.map((entry) => keptHour(entry.rows_hour_start ?? 0)),
   );
   const rateLimited = (acceptedAt = windowStart + HOUR_MS): MonitorPlan =>
     skip({
@@ -955,7 +973,7 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
     const rows = Math.max(ROW_COST.monitor, writeRowCost(draft) - draft.expiryRowsCharged);
     if (used + rows > subcheckRowsPerHour(row.interval_seconds)) return rateLimited();
     const entry = draft.subchecks.find((item) => item.name === check);
-    if (entry) chargeSubcheck(entry, windowStart, rows);
+    if (entry) chargeSubcheck(entry, windowStart, latestHour, rows);
   }
   return { kind: "write", write: draft };
 }
