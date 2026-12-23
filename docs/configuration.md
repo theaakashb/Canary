@@ -6,6 +6,7 @@ skeleton; each new feature adds its settings here.
 | Setting | Where | Default | What it does |
 |---|---|---|---|
 | `PORT` | Environment variable, Node target and Docker | `3000` | Port the Node server listens on. The `-p` mapping must match the port the server listens on. |
+| `DATABASE_PATH` | Environment variable, Node target and Docker only | `canary.db` on Node; `/data/canary.db` in the Docker image | Path of the SQLite database file. The parent directory must exist. On Docker, mount a volume at `/data` to keep the database across container replacements. |
 | Worker name | `cloudflare.config.ts`, `worker.name` | `canary` | Name of the Cloudflare Worker. |
 | Compatibility date | `cloudflare.config.ts`, `worker.compatibilityDate` | `2026-12-22` | Compatibility date the Worker runs with. |
 | Cron trigger | `cloudflare.config.ts`, `worker.triggers` | `* * * * *` | Schedule the Worker's cron trigger fires on. The trigger fires but does nothing yet. |
