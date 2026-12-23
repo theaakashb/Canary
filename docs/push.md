@@ -1,6 +1,6 @@
 # Push checks
 
-A push monitor waits for your job, cron script or device to send a heartbeat. If no heartbeat arrives within the monitor's interval plus grace, the monitor becomes `down`.
+A push monitor waits for your job, cron script or device to send a heartbeat. If no heartbeat arrives within the monitor's interval plus grace, the monitor becomes `down` once the scheduler runs. The scheduler ticks every minute on Cloudflare and every 10 seconds on Docker/Node, so the change is recorded at the first tick after the deadline. If Canary was not running when the deadline passed, the monitor shows "no data" when it returns and gets one fresh interval plus grace before a missed push is reported; see [Counting time](SPEC.md#counting-time).
 
 The push endpoint is outside the network gate, because senders can be anywhere. A push is authorised by its monitor's push token alone. Treat the token as a password: anyone with it can mark the monitor up, degraded or down. See [Access](access.md) for how the gate treats push paths.
 
@@ -10,15 +10,17 @@ The push endpoint is outside the network gate, because senders can be anywhere. 
 GET|POST https://canary.example.com/api/push/<token>?status=up&msg=OK&ping=
 ```
 
-Uptime Kuma push URLs keep working: change only the host to your Canary host. Uptime Kuma's default `status=up&msg=OK&ping=` works as it is; an empty `ping` means no latency.
+Uptime Kuma push URLs keep working: change only the host to your Canary host. Uptime Kuma's default `status=up&msg=OK&ping=` works as it is; an empty `ping` means no latency. One trailing slash after the token is accepted too (`/api/push/<token>/?status=up`), as is `POST /api/push/` with a Bearer token.
+
+Canary generates a random token for each push monitor. When creating a push monitor you can supply your own with `push_token`, for example an existing Uptime Kuma token, so your senders change only the host: 10 to 32 characters from letters, digits, `_` and `-`. A token already in use is refused with 409 `push_token_in_use`.
 
 ### Parameters
 
 | Parameter | Meaning |
 |---|---|
-| `status` | `up`, `degraded` or `down`. Missing means `up`. Anything else is rejected with 400. |
+| `status` | `up`, `degraded` or `down`. Missing or empty means `up`, as in Uptime Kuma. Anything else is rejected with 400. |
 | `msg` | Optional message. Cut to 512 Unicode characters, never in the middle of a character. |
-| `ping` | Optional latency in milliseconds, stored with the result. Must be a non-negative number; an empty value means no latency. A negative or non-numeric value is rejected with 400. |
+| `ping` | Optional latency in milliseconds, stored with the result. Must be a non-negative number; a trailing `ms` is accepted (for example `ping=12ms`), and an empty value means no latency. A negative or non-numeric value is rejected with 400. |
 | `check` | Optional sub-check name. Updates only that sub-check. Names are 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `-` and space; a monitor has at most 20 sub-checks. Anything else is rejected with 400. |
 | `ttl` | Optional lifetime in seconds for a sub-check; a positive integer. Without `ttl` the sub-check never expires. With `ttl`, when the time passes without another push the sub-check becomes `degraded` with the message `expired`. |
 
@@ -62,11 +64,15 @@ curl -X POST \
 
 The token-in-URL form stays for compatibility, including Uptime Kuma, but the URL ends up in proxy logs with `POST` as well as `GET`. Prefer the header where your sender supports it.
 
+## Paused monitors
+
+While a monitor is paused, pushes to it are still accepted with 200, but nothing is written: the response has `ok: true`, `written: false`, `changed: false` and `state: null`. No result, state, sub-check, deadline, event or alert changes, and a paused monitor stays "no data". Resuming, by hand or when a timed pause ends, starts a fresh interval plus grace from the resume time; pushes sent while paused are not replayed. A paused monitor raises no missed-push or sub-check expiry alert.
+
 ## Responses
 
 | Status | Meaning |
 |---|---|
-| 200 | The push was accepted. The JSON body has `ok: true`, `state`, `written`, `changed` and `duplicate`. A repeat inside the duplicate window returns 200 with `written: false` and `duplicate: true`. |
+| 200 | The push was accepted. The JSON body has `ok: true`, `state`, `written`, `changed` and `duplicate`. A repeat inside the duplicate window returns 200 with `written: false` and `duplicate: true`. A push to a paused monitor returns 200 with `written: false`, `changed: false` and `state: null`. |
 | 400 | Bad input: unknown `status`, invalid `check` name, invalid `ttl` or `ping`, or more than 20 sub-checks. Nothing is written. |
 | 404 | Unknown or missing push token. Nothing is written. |
 | 429 | The push is over a limit. The response has a `Retry-After` header in whole seconds; a sender that waits that long is accepted. Nothing is written. |
