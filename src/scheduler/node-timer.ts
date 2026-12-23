@@ -88,6 +88,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       now: started,
       target: "node",
       clockStep,
+      alertNow: null,
     })
       .then((report) => options.onTick?.(report.tick, report), onError)
       .finally(() => {

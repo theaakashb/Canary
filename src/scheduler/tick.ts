@@ -211,16 +211,6 @@ function finishStatement(
     );
 }
 
-/** Combine two not-running windows, or null when neither is open. */
-function mergeOutage(
-  a: { from: number; to: number } | null | undefined,
-  b: { from: number; to: number } | null,
-): { from: number; to: number } | null {
-  if (a === null || a === undefined) return b;
-  if (b === null) return a;
-  return { from: Math.min(a.from, b.from), to: Math.max(a.to, b.to) };
-}
-
 /** Order for evaluations: the oldest `evaluated_at` first, so none starves under the cap. */
 function byEvaluatedAt(a: MonitorRecord, b: MonitorRecord): number {
   return (a.evaluated_at ?? 0) - (b.evaluated_at ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -269,14 +259,23 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     clockReset: 0,
   };
 
+  const target = options.target ?? adapter.target ?? "cloudflare";
+  const leaseWhere =
+    target === "node"
+      ? "scheduler_state.lease_until <= ? OR scheduler_state.lease_until > ?"
+      : "scheduler_state.lease_until <= ?";
+  const leaseBinds =
+    target === "node"
+      ? [leaseId, startedAt + limits.leaseMs, startedAt, startedAt + limits.leaseMs + CLOCK_BACK_THRESHOLD_MS]
+      : [leaseId, startedAt + limits.leaseMs, startedAt];
   const [claim, state, monitors] = await adapter.batch<Record<string, unknown>>([
     adapter
       .prepare(
         `INSERT INTO scheduler_state (id, last_run_at, lease_id, lease_until) VALUES (1, NULL, ?, ?)
          ON CONFLICT (id) DO UPDATE SET lease_id = excluded.lease_id, lease_until = excluded.lease_until
-         WHERE scheduler_state.lease_until <= ? OR scheduler_state.lease_until > ?`,
+         WHERE ${leaseWhere}`,
       )
-      .bind(leaseId, startedAt + limits.leaseMs, startedAt, startedAt + limits.leaseMs),
+      .bind(...leaseBinds),
     adapter.prepare("SELECT last_run_at, gap_from, gap_to FROM scheduler_state WHERE id = 1"),
     // Unpaused monitors and timed pauses that have ended, in one scan.
     adapter
@@ -297,17 +296,18 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       else rows.set(row.id, { ...row });
     }
 
-    // Node only: a clock set back is repaired once, for every monitor, in the
-    // same batch that moves the last run back. Cloudflare is left untouched.
-    const target = options.target ?? adapter.target ?? "cloudflare";
+    // Node only: a clock set back, or a step forward reported by the timer,
+    // is repaired once for every monitor in the same batch that moves the
+    // last run to the tick start. Cloudflare is left untouched.
     const clockBack = target === "node" && lastRunAt !== null && lastRunAt > startedAt + CLOCK_BACK_THRESHOLD_MS;
-    if (clockBack) {
+    const clockForward = target === "node" && (options.clockStep ?? null) !== null;
+    if (clockBack || clockForward) {
       const all = await adapter.prepare("SELECT * FROM monitors ORDER BY id").all<MonitorRecord>();
       const resetRows = all.results.map((row) => ({ ...row }));
       const resetMap = new Map(resetRows.map((row) => [row.id, row]));
       const resetRequests: OperationRequest[] = resetRows.map((row) => ({
         monitorId: row.id,
-        operation: { kind: "clock_reset" as const, at: startedAt },
+        operation: { kind: "clock_reset" as const, at: startedAt, forward: clockForward },
       }));
       const resetStatements = [finishStatement(adapter, startedAt, leaseId, context.pendingOutage ?? null, true)];
       if (lastRunAt === null || hourStart(lastRunAt) !== hourStart(startedAt)) {
@@ -327,10 +327,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       }
       return report;
     }
-    const stepOutage = options.clockStep ?? null;
-    const engineContext: EngineContext = stepOutage
-      ? { ...context, pendingOutage: mergeOutage(context.pendingOutage, stepOutage) }
-      : context;
+    const engineContext = context;
 
     const plan = planChecks([...rows.values()], startedAt, limits);
     report.due = plan.checks.length + plan.deferred.length;

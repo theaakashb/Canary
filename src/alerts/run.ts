@@ -13,6 +13,8 @@ export interface ScheduledTickOptions extends TickOptions {
   heartbeatUrl?: string | undefined;
   telegramApi?: string;
   log?: (message: string) => void;
+  /** Alert delivery time; null means the wall clock at delivery, as on main. */
+  alertNow?: number | null;
 }
 
 export interface ScheduledTickReport {
@@ -55,7 +57,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       limits: options.alertLimits,
       maxSends: left,
       // A tick given a fixed start (tests) sends at that time too; otherwise now.
-      now: options.now,
+      now: options.alertNow === null ? undefined : (options.alertNow ?? options.now),
       fetch: doFetch,
       signal: options.signal,
       telegramApi: options.telegramApi,

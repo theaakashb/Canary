@@ -240,7 +240,7 @@ export type MonitorOperation =
       onlyIfDue?: boolean;
     }
   | { kind: "reschedule"; at: number; interval_seconds: number; grace_seconds: number }
-  | { kind: "clock_reset"; at: number };
+  | { kind: "clock_reset"; at: number; forward?: boolean };
 
 export interface OperationRequest {
   monitorId: string;
@@ -1115,11 +1115,15 @@ function planReschedule(
  * sub-check TTLs one full period or TTL from `at`. States, events and alerts
  * are left alone, and a paused monitor stays paused with its `paused_until`.
  */
-function planClockReset(row: MonitorRecord, at: number): MonitorPlan {
+function planClockReset(row: MonitorRecord, at: number, forward = false): MonitorPlan {
   const draft = createDraft(row);
   const next = draft.row;
   const hour = hourStart(at);
-  if (next.evaluated_at !== null && next.evaluated_at > at) next.evaluated_at = at;
+  if (forward) {
+    if (next.evaluated_at !== null) next.evaluated_at = at;
+  } else if (next.evaluated_at !== null && next.evaluated_at > at) {
+    next.evaluated_at = at;
+  }
   if (next.own_at !== null && next.own_at > at) next.own_at = at;
   if (next.open_hour > hour) {
     next.open_hour = hour;
@@ -1178,7 +1182,7 @@ export function planOperation(
   else if (operation.kind === "pull") plan = planPullResult(row, operation.input, context);
   else if (operation.kind === "set_paused") plan = planSetPaused(row, operation, context);
   else if (operation.kind === "reschedule") plan = planReschedule(row, operation, context);
-  else if (operation.kind === "clock_reset") plan = planClockReset(row, operation.at);
+  else if (operation.kind === "clock_reset") plan = planClockReset(row, operation.at, operation.forward ?? false);
   else plan = planEvaluation(row, operation.at, context);
   if (plan.kind === "write") {
     plan.write.row.rev = crypto.randomUUID();
