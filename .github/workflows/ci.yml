@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: lint
+        run: make lint
+      - name: typecheck
+        run: make typecheck
+      - name: test
+        run: make test
+      - name: build
+        run: npm run build
+      - name: smoke test Node server
+        run: |
+          PORT=3100 node dist-node/node.js > node-server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:3100/api/health >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:3100/api/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:3100/ | grep -q "<title>Canary</title>"
+      - name: smoke test cf dev
+        run: |
+          npx cf dev -- --port 5174 --strictPort --host 127.0.0.1 > cf-dev.log 2>&1 &
+          dev_pid=$!
+          kill_tree() {
+            local pid=$1
+            for child in $(pgrep -P "$pid" 2>/dev/null); do
+              kill_tree "$child"
+            done
+            kill "$pid" 2>/dev/null || true
+          }
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              cat cf-dev.log || true
+            fi
+            kill_tree "$dev_pid"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:5174/api/health >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:5174/api/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:5174/ | grep -q "<title>Canary</title>"
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build -t canary:ci .
+      - name: Start container and check health
+        run: |
+          docker run -d --name canary-ci -p 3000:3000 canary:ci
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs canary-ci || true
+            fi
+            docker rm -f canary-ci || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3000/api/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:3000/ | grep -q "<title>Canary</title>"
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks
+        run: |
+          curl -sSLo gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+      - name: Scan full history
+        run: ./gitleaks git --no-banner --redact --log-opts="--all" .

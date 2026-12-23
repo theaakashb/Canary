@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "dist-node",
+    "rootDir": "src",
+    "types": ["node"]
+  },
+  "include": ["src/app.ts", "src/node.ts"]
+}
