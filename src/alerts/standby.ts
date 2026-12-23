@@ -11,9 +11,13 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
  * last became `up` (the monitor's `up_since` column, written in the row
  * update of that change, so it costs no extra write).
  *
- * RULE 1, holding and dropping. With H = 5 minutes for a push monitor (both
- * Canaries see the same deadline) and the monitor's interval + 5 minutes for
- * a pull check (the main one may notice up to one interval later):
+ * RULE 1, holding and dropping. D is the time the main one can be gone
+ * without this backup knowing: the larger of 5 minutes and the main-watching
+ * monitor's own interval + grace, plus 30 s for the stored push lag (a
+ * repeated push is not written, so the backup's last stored push can be up to
+ * 30 s later than the last real one). With H = D for a push monitor and the
+ * monitor's interval + D for a pull check (the main one may notice up to one
+ * interval later):
  *
  * - Main not alive: send now, except rule 2.
  * - Main alive: hold until it has been alive without a break for H, counted
@@ -40,11 +44,14 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
  * "dark"). In every other case they are sent.
  */
 
-/** H for a push monitor: how long the main Canary has to report a change. */
-export const HOLD_MS = 5 * 60_000;
+/** The shortest H: how long the main Canary has to report a change. */
+export const HOLD_MIN_MS = 5 * 60_000;
 
-/** Added to a pull monitor's interval for H. */
-export const HOLD_PULL_MARGIN_MS = 5 * 60_000;
+/**
+ * Added to D for the stored push lag: repeated pushes are not written, so the
+ * main monitor's last stored push can be up to 30 s after the last real one.
+ */
+export const STORED_PUSH_LAG_MS = 30_000;
 
 /**
  * Another sender counts as still reporting when it was heard this long after
@@ -90,6 +97,12 @@ export interface StandbyView {
   dark: boolean;
   /** Another sender was heard after the main one went quiet. */
   reporting: boolean;
+  /**
+   * D: the larger of 5 minutes and the main-watching monitor's interval +
+   * grace, plus the stored push lag. A push monitor's hold is D; a web
+   * check's is its interval + D.
+   */
+  holdMs: number;
 }
 
 /**
@@ -106,8 +119,11 @@ export function standbyView(
   if (mainId === null) return null;
   const main = monitors.get(mainId);
   if (main === undefined || main.type !== "push" || main.paused) {
-    return { mainId, alive: false, heardAt: null, dark: false, reporting: false };
+    return { mainId, alive: false, heardAt: null, dark: false, reporting: false, holdMs: HOLD_MIN_MS + STORED_PUSH_LAG_MS };
   }
+  // How long the main one can be gone before this backup knows: its deadline,
+  // plus the lag its stored last push can have.
+  const holdMs = Math.max(HOLD_MIN_MS, (main.interval_seconds + main.grace_seconds) * 1000) + STORED_PUSH_LAG_MS;
   const heardAt = main.own_at;
   const deadline = deadlineOf(main);
   // The engine marks a push monitor missed at the tick where now reaches its deadline.
@@ -122,7 +138,7 @@ export function standbyView(
     if (heardAt !== null && missed(monitor) && (deadlineOf(monitor) ?? 0) > heardAt) stoppedToo = true;
   }
   const dark = silent && heardAt !== null && stoppedToo && !reporting;
-  return { mainId, alive, heardAt, dark, reporting };
+  return { mainId, alive, heardAt, dark, reporting, holdMs };
 }
 
 /**
@@ -187,7 +203,7 @@ export function holdDecision(input: HoldInput): HoldDecision {
   if (sentState !== null && sentState !== "up") return SEND;
   if (view.alive) {
     const aliveSince = input.aliveSince ?? Number.NEGATIVE_INFINITY;
-    const hold = monitor.type === "push" ? HOLD_MS : monitor.interval_seconds * 1000 + HOLD_PULL_MARGIN_MS;
+    const hold = monitor.type === "push" ? view.holdMs : monitor.interval_seconds * 1000 + view.holdMs;
     const failing = monitor.state !== "up";
     const dropIds: number[] = [];
     for (const row of rows) {

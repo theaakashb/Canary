@@ -3,6 +3,7 @@ import type { FetchLike } from "../scheduler/http-check.ts";
 import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 import { destinationOf, sendToDestination, type Destination, type SendOutcome } from "./channels.ts";
 import { alertContent, type AlertItem } from "./format.ts";
+import { pendingDegradedStatement } from "./heartbeat.ts";
 import {
   MAX_ATTEMPTS,
   MAX_RETRY_AFTER_MS,
@@ -71,6 +72,11 @@ export interface DeliveryOptions {
   telegramApi?: string;
   /** Where failures are reported. Never given a secret. */
   log?: (message: string) => void;
+  /**
+   * Whether a give-up marks the self-heartbeat's degraded state pending, in
+   * the same `batch()` as the give-up (true when a heartbeat URL is set).
+   */
+  recordDegraded?: boolean;
 }
 
 export interface DeliveryReport {
@@ -240,7 +246,7 @@ interface Finish {
   sentNote: string | null;
 }
 
-function finishStatements(adapter: DbAdapter, finish: Finish, now: number): DbStatement[] {
+function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recordDegraded: boolean): DbStatement[] {
   const { queue } = finish;
   const id = queue.monitor.id;
   const delivered = finish.end === "delivered";
@@ -298,6 +304,7 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number): DbSt
       adapter.prepare("DELETE FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?").bind(id, upTo),
     );
   }
+  if (finish.giveUp !== null && recordDegraded) statements.push(pendingDegradedStatement(adapter, now));
   return statements;
 }
 
@@ -665,7 +672,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     if (queue.open && queue.attempts > 0 && !heldQueues.has(queue) && finishes.get(queue)?.end == null) report.trouble = true;
   }
 
-  for (const entry of finishes.values()) finish.push(...finishStatements(adapter, entry, now));
+  for (const entry of finishes.values()) finish.push(...finishStatements(adapter, entry, now, options.recordDegraded === true));
   // After the skipped counts, which must not include these.
   finish.push(...heldDrops);
   if (finish.length > 0) await adapter.batch(finish);

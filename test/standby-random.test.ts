@@ -34,6 +34,9 @@ import { createD1Backend, insertMonitor, resetBackend, type TestBackend } from "
  *   settling time starts when the last cut, outage or block ends.
  * - power cuts at home: main does not tick and senders at home do not push;
  * - backup outages: the backup does not tick and receives no pushes;
+ * - the main-watching monitor's interval (1 or 5 minutes) and grace (1, 4,
+ *   7, 10 or 60 minutes): a long grace lets main be gone for longer before
+ *   the backup knows, and the hold must outlast that;
  * - alert services blocked on one side at a time, and never on the backup
  *   while main is cut off from its alert service (both down at once for
  *   longer than a few retries is the documented "both alert services down"
@@ -111,6 +114,8 @@ interface Site {
 
 interface World {
   seed: number;
+  /** Interval and grace of the main-watching monitor on the backup. */
+  main: { interval: number; grace: number };
   senders: Sender[];
   sites: Site[];
   internetCuts: Window[];
@@ -134,6 +139,7 @@ function int(r: () => number, from: number, to: number): number {
 
 function buildWorld(seed: number): World {
   const r = random(seed);
+  const main = { interval: pick(r, [60, 120, 300] as const), grace: pick(r, [60, 240, 420, 600, 3600] as const) };
   const senderSpeeds = [
     { interval: 60, grace: 60 },
     { interval: 60, grace: 60 },
@@ -205,6 +211,7 @@ function buildWorld(seed: number): World {
   const runEnd = Math.max(RUN_MINUTES, ...all.map((w) => w.to));
   return {
     seed,
+    main,
     senders,
     sites,
     internetCuts,
@@ -327,8 +334,8 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       await insertMonitor(db, {
         id: "home",
         name: "Home Canary - Example",
-        interval_seconds: 60,
-        grace_seconds: 240,
+        interval_seconds: world.main.interval,
+        grace_seconds: world.main.grace,
         push_token: token("home"),
         ...hook("backup", "home"),
       });
@@ -512,7 +519,7 @@ test("random worlds on node:sqlite: failures lasting to the end are told, and to
 });
 
 test("a small random sample on D1", async () => {
-  for (const seed of SEEDS.slice(0, 1)) {
+  for (const seed of SEEDS.slice(1, 2)) {
     const world = buildWorld(seed);
     const result = await runWorld(d1Main.adapter, d1Backup.adapter, world);
     assert.deepEqual(violations(world, result), [], JSON.stringify(world));

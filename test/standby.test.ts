@@ -5,13 +5,15 @@ import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { Hono } from "hono";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
+import { deliverAlerts } from "../src/alerts/deliver.ts";
 import { alertContent } from "../src/alerts/format.ts";
 import { DEGRADED_MESSAGE } from "../src/alerts/heartbeat.ts";
 import { CLOUDFLARE_ALERT_LIMITS, DEGRADED_WINDOW_MS, NODE_ALERT_LIMITS, type AlertLimits } from "../src/alerts/limits.ts";
 import { runScheduledTick, type ScheduledTickReport } from "../src/alerts/run.ts";
 import {
-  HOLD_MS,
+  HOLD_MIN_MS,
   STILL_REPORTING_MARGIN_MS as STILL_MARGIN,
+  STORED_PUSH_LAG_MS,
   standbyView,
   type StandbyMonitor,
 } from "../src/alerts/standby.ts";
@@ -117,6 +119,10 @@ interface SetupOptions {
   fast?: boolean;
   /** false: the main-watching monitor has no alert channel. */
   mainChannel?: boolean;
+  /** Grace of the main-watching monitor (interval is 60 s); 240 by default. */
+  mainGrace?: number;
+  /** Interval of the main-watching monitor; 60 s by default. */
+  mainInterval?: number;
   siteInterval?: number;
   /** Extra push monitors: id, interval and grace in seconds. */
   extra?: readonly { id: string; interval: number; grace: number }[];
@@ -126,8 +132,8 @@ async function setup(adapter: DbAdapter, options: SetupOptions = {}): Promise<vo
   await insertMonitor(adapter, {
     id: MAIN,
     name: "Home Canary - Example",
-    interval_seconds: 60,
-    grace_seconds: 240,
+    interval_seconds: options.mainInterval ?? 60,
+    grace_seconds: options.mainGrace ?? 240,
     push_token: "home-canary-token-01",
     ...(options.mainChannel === false ? {} : webhook("main")),
   });
@@ -224,36 +230,40 @@ both("without standby_for nothing is held and messages are unchanged", async (ad
   assert.equal(await waiting(adapter, "x"), 0);
 });
 
-both("a home server down while the main Canary is fine: held for 5 minutes (pull: interval + 5), then deleted", async (adapter) => {
+both("a home server down while the main Canary is fine: held for D, then deleted", async (adapter) => {
   await setup(adapter);
   await minutes(adapter, 0, 2, () => ALL);
   // Site fails from minute 3: down at the tick of minute 4 (created 4:00). x
   // stops after minute 2: missed at the tick of minute 4 too (created 4:00).
-  // The main Canary is alive throughout, up since 0:00 minus 20 s.
+  // The main Canary is alive throughout, up since 0:00 minus 20 s. Main's
+  // interval + grace is 60 + 240 s, so D = 5 minutes 30 s.
   await siteFails(adapter, true);
-  await minutes(adapter, 3, 8, () => ({ main: true, senders: ["y"] }));
-  // x: 4:00 + 5 min = 9:00. Site: 4:00 + 1 min interval + 5 min = 10:00.
-  assert.equal(await waiting(adapter, "x"), 1, "x still held at minute 8");
-  assert.equal(await waiting(adapter, "site"), 1, "site still held at minute 8");
+  await minutes(adapter, 3, 9, () => ({ main: true, senders: ["y"] }));
+  // x: 4:00 + 5:30 = 9:30, the tick of minute 10. Site: 4:00 + 1 min interval + 5:30 = 10:30, the tick of minute 11.
+  assert.equal(await waiting(adapter, "x"), 1, "x still held at minute 9");
+  assert.equal(await waiting(adapter, "site"), 1, "site still held at minute 9");
   assert.equal(await deliveryState(adapter, "x"), null, "never claimed while held");
-  const nine = await minute(adapter, 9, { main: true, senders: ["y"] });
-  assert.equal(nine.alerts?.heldDropped, 1);
-  assert.equal(await waiting(adapter, "x"), 0, "x deleted at 9:00");
-  assert.equal(await waiting(adapter, "site"), 1, "site still held at minute 9: under 6 minutes after 4:00");
   const ten = await minute(adapter, 10, { main: true, senders: ["y"] });
   assert.equal(ten.alerts?.heldDropped, 1);
-  assert.equal(await waiting(adapter, "site"), 0, "site deleted at 10:00");
-  // Recoveries are held and dropped the same way: site up at 11:00 (mature
-  // 17:00), x up at 12:00 minus 15 s (mature 17:00).
+  assert.equal(await waiting(adapter, "x"), 0, "x deleted at 9:30, the tick of minute 10");
+  assert.equal(await waiting(adapter, "site"), 1, "site still held at minute 10: under 6 minutes 30 s after 4:00");
+  // The site is back for the check at minute 11: its down alert is deleted at
+  // 10:30 (tick 11) and its recovery, raised at 11:00, is held (mature 17:30).
+  // x is back at 12:00 minus 15 s: its recovery is held (mature 17:15).
   await siteFails(adapter, false);
-  await minutes(adapter, 11, 17, (m) => ({ main: true, senders: [...(m >= 12 ? ["x"] : []), "y"] }));
+  const eleven = await minute(adapter, 11, { main: true, senders: ["y"] });
+  assert.equal(eleven.alerts?.heldDropped, 1);
+  assert.equal(await waiting(adapter, "site"), 1, "the site's recovery is held");
+  await minutes(adapter, 12, 17, () => ({ main: true, senders: ["x", "y"] }));
+  assert.equal(await waiting(adapter, "x") + (await waiting(adapter, "site")), 2, "still held at minute 17");
   assert.equal(fake.requests.length, 0, "the backup sent nothing");
+  await minute(adapter, 18, { main: true, senders: ["x", "y"] });
   assert.equal(await waiting(adapter, "x") + (await waiting(adapter, "site")), 0);
   assert.equal(await deliveryState(adapter, "x"), null);
 });
 
 both("a pull check's hold grows with its interval: a change is not deleted before main could check it", async (adapter) => {
-  // Site every 10 minutes: H = 10 + 5 = 15 minutes.
+  // Site every 10 minutes: H = 10 + 5:30 = 15 minutes 30 s.
   await setup(adapter, { siteInterval: 600 });
   await minute(adapter, 0, { main: true, senders: ["x", "y"] });
   // One failure already counted, so the check at minute 10 makes it down.
@@ -262,7 +272,7 @@ both("a pull check's hold grows with its interval: a change is not deleted befor
   // Main keeps reporting until minute 19, then says it cannot deliver.
   await minutes(adapter, 1, 18, () => ({ main: true, senders: ["x", "y"] }));
   assert.equal(await waiting(adapter, "site"), 1);
-  assert.equal(messages("site").length, 0, "held at minute 18, under 15 minutes after the change at 10:00");
+  assert.equal(messages("site").length, 0, "held at minute 18, under 15 minutes 30 s after the change at 10:00");
   // Main degraded at minute 19: not alive, so the backup sends at once.
   const report = await minute(adapter, 19, { main: "degraded", senders: ["x", "y"] });
   assert.equal(report.alerts?.sent, 2, "site and the main-watching monitor");
@@ -306,13 +316,14 @@ both("home internet or power out: one message saying pushes wait, and one when b
   assert.equal(messages("x").length + messages("y").length, 0, "missed pushes wait");
   assert.equal(await waiting(adapter, "x"), 1);
   // Everything is back at minute 43: main alive since 42:40, x and y up at 42:45.
-  await minutes(adapter, 43, 47, () => ALL);
+  // Held until 42:45 + 5:30 = 48:15, the tick of minute 49.
+  await minutes(adapter, 43, 48, () => ALL);
   assert.equal(messages("main").length, 2);
   assert.deepEqual(states(messages("main")[1]), ["down>up"]);
   assert.match(String(messages("main")[1].note), /reports again/);
   assert.equal(fake.requests.length, 2, "two messages from the backup in all");
-  assert.equal(await waiting(adapter, "x") + (await waiting(adapter, "y")), 4, "down and recovery still held at 47:00, under 5 minutes since 42:40");
-  await minute(adapter, 48, ALL);
+  assert.equal(await waiting(adapter, "x") + (await waiting(adapter, "y")), 4, "down and recovery still held at 48:00, under 5 minutes 30 s since 42:45");
+  await minute(adapter, 49, ALL);
   assert.equal(await waiting(adapter, "x") + (await waiting(adapter, "y")), 0, "recovered, nothing sent: deleted");
   assert.equal(fake.requests.length, 2);
 });
@@ -355,11 +366,11 @@ for (const outage of [10, 90] as const) {
     assert.equal(messages("main").length, 1);
     assert.match(String(messages("main")[0].note), /2 push monitors/);
     // Main is back at `back` (alive since back:00 minus 20 s), y pushes too, x never does.
-    await minutes(adapter, back, back + 4, () => ({ main: true, senders: ["y"] }));
-    assert.equal(messages("x").length, 0, "still held: main alive for under 5 minutes since it returned");
+    await minutes(adapter, back, back + 5, () => ({ main: true, senders: ["y"] }));
+    assert.equal(messages("x").length, 0, "still held: main alive for under 5 minutes 30 s since it returned");
     assert.equal(await waiting(adapter, "x"), 1);
-    // back:00 minus 20 s + 5 minutes is at back + 5 minutes: the tick of back + 5.
-    await minute(adapter, back + 5, { main: true, senders: ["y"] });
+    // back:00 minus 20 s + 5 minutes 30 s = back + 5 minutes 10 s: the tick of back + 6.
+    await minute(adapter, back + 6, { main: true, senders: ["y"] });
     assert.deepEqual(messages("x").map(states), [["up>down"]], "still failing: sent");
     assert.equal(messages("y").length, 0, "recovered and nothing about its failure was sent: deleted");
     assert.equal(messages("main").length, 2);
@@ -640,10 +651,10 @@ test("a restart while alerts are held [sqlite file]", async () => {
     adapter.close();
     adapter = createSqliteAdapter(path);
     await applyMigrations(adapter);
-    // After the restart main is still alive: x is deleted at minute 9 (4:00 + 5).
-    await minutes(adapter, 7, 8, () => ({ main: true, senders: ["y"] }));
+    // After the restart main is still alive: x is deleted at 9:30 (4:00 + 5:30), the tick of minute 10.
+    await minutes(adapter, 7, 9, () => ({ main: true, senders: ["y"] }));
     assert.equal(await waiting(adapter, "x"), 1);
-    await minute(adapter, 9, { main: true, senders: ["y"] });
+    await minute(adapter, 10, { main: true, senders: ["y"] });
     assert.equal(await waiting(adapter, "x"), 0);
     assert.equal(fake.requests.length, 0);
     adapter.close();
@@ -813,12 +824,23 @@ both("a batch waiting for a retry makes the heartbeat degraded until it is deliv
 
 // ------------------------------------------------------------ unit checks
 
-test("HOLD_MS is the plan's 5 minutes", () => {
-  assert.equal(HOLD_MS, 5 * MIN);
+test("D is the larger of 5 minutes and the main monitor's interval + grace, plus the 30 s stored push lag", () => {
+  assert.equal(HOLD_MIN_MS, 5 * MIN);
+  assert.equal(STORED_PUSH_LAG_MS, 30 * SEC);
+  const map = (interval: number, grace: number) =>
+    new Map<string, StandbyMonitor>([[MAIN, { ...baseMonitor(), id: MAIN, interval_seconds: interval, grace_seconds: grace }]]);
+  // The guide's 60 + 240 s: 5 minutes wins, then 30 s.
+  assert.equal(standbyView(MAIN, map(60, 240), H)?.holdMs, 5 * MIN + 30 * SEC);
+  // A longer grace wins: 420, 600 and 3600 s, plus the lag.
+  assert.equal(standbyView(MAIN, map(60, 420), H)?.holdMs, 480 * SEC + 30 * SEC);
+  assert.equal(standbyView(MAIN, map(60, 600), H)?.holdMs, 660 * SEC + 30 * SEC);
+  assert.equal(standbyView(MAIN, map(60, 3600), H)?.holdMs, 3660 * SEC + 30 * SEC);
+  // A longer interval counts too.
+  assert.equal(standbyView(MAIN, map(600, 60), H)?.holdMs, 660 * SEC + 30 * SEC);
 });
 
-test("home counts as dark only when another sender that was due stopped too", () => {
-  const base: StandbyMonitor = {
+function baseMonitor(): StandbyMonitor {
+  return {
     id: "",
     type: "push",
     paused: 0,
@@ -831,6 +853,10 @@ test("home counts as dark only when another sender that was due stopped too", ()
     notify_type: "webhook",
     up_since: H,
   };
+}
+
+test("home counts as dark only when another sender that was due stopped too", () => {
+  const base: StandbyMonitor = baseMonitor();
   const map = (...monitors: StandbyMonitor[]) => new Map(monitors.map((monitor) => [monitor.id, monitor]));
   const main: StandbyMonitor = { ...base, id: MAIN, state: "down", own_state: "down", own_message: "missed push", own_at: H };
   const now = H + 6 * MIN;
@@ -1142,9 +1168,10 @@ both("the degraded state writes nothing per heartbeat", async (adapter) => {
   assert.equal(gaveUp.alerts?.gaveUp, 1);
   assert.equal(gaveUp.degraded, true);
   const atGiveUp = recorder.rowsWritten();
-  // The give-up's delivery state and the alert deleted, plus the degraded
-  // state: 3 rows on SQLite, 4 on D1, which also counts the index entry.
-  assert.ok(atGiveUp - without >= 3 && atGiveUp - without <= 4, `give-up tick wrote ${atGiveUp - without} rows`);
+  // The give-up's delivery state and the alert deleted, the pending state in
+  // the same batch, and the hour set after the heartbeat: 4 rows on SQLite,
+  // 6 on D1, which also counts index entries.
+  assert.ok(atGiveUp - without >= 4 && atGiveUp - without <= 6, `give-up tick wrote ${atGiveUp - without} rows`);
   const stored = await adapter.prepare("SELECT value FROM settings WHERE key = 'heartbeat_degraded'").first<{ value: string }>();
   assert.deepEqual(JSON.parse(stored!.value), { pending: null, until: H + 3 * MIN + DEGRADED_WINDOW_MS });
   // During the hour of degraded, a heartbeat each minute writes nothing.
@@ -1239,4 +1266,96 @@ test("the degraded state survives a restart of the main Canary [d1, persisted]",
     await backend.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// ------------------------------------------------------------ D follows the main monitor's grace
+
+for (const grace of [240, 420, 600, 3600] as const) {
+  both(`blocker: a sender that dies with the internet and never returns is told with a main grace of ${grace} s`, async (adapter) => {
+    await setup(adapter, { mainGrace: grace });
+    // Minutes 0 to 2: all fine. At minute 3 the home internet is cut and x
+    // dies for good. Nobody reaches the backup until minute 33; from then
+    // main reports itself degraded for an hour (it gave x's alert up during
+    // the cut), then up. x never pushes again.
+    // Main was last heard in minute 2 (2:00 minus 20 s); it is missed at the
+    // tick after 1:40 + 60 s + grace.
+    const missedTick = Math.ceil((H + 2 * MIN - 20 * SEC + (60 + grace) * 1000 - H) / MIN);
+    const last = Math.max(missedTick, 34);
+    for (let m = 0; m <= last; m++) {
+      if (m <= 2) await minute(adapter, m, { main: true, senders: ["x", "y"] });
+      else if (m < 33) await minute(adapter, m, {});
+      else await minute(adapter, m, { main: m <= 92 ? "degraded" : true });
+    }
+    const told = messages("x").filter((message) => states(message).includes("up>down"));
+    assert.equal(told.length, 1, "the backup told x's failure");
+    assert.equal(await waiting(adapter, "x"), 0);
+    assert.equal((await deliveryState(adapter, "x"))?.sent_state, "down");
+  });
+}
+
+both("a give-up writes the pending degraded state in the same batch, so stopping right after cannot lose it", async (adapter) => {
+  await insertMonitor(adapter, { id: "m1", ...webhook("gone") });
+  await push(adapter, "m1", H - 2 * MIN);
+  await push(adapter, "m1", H - MIN, "down");
+  // Delivery alone, as if the process stopped before the heartbeat.
+  const report = await deliverAlerts(adapter, { limits: NODE_ALERTS, now: H, recordDegraded: true, log: () => undefined });
+  assert.equal(report.gaveUp, 1);
+  assert.equal(await waiting(adapter, "m1"), 0, "the alert is gone");
+  const row = await adapter.prepare("SELECT value FROM settings WHERE key = 'heartbeat_degraded'").first<{ value: string }>();
+  assert.deepEqual(JSON.parse(row!.value), { pending: H, until: 0 });
+  // After a restart, the first heartbeat that gets through starts the hour.
+  const beat = fake.url("/beat");
+  const run = (at: number) =>
+    runScheduledTick(adapter, {
+      limits: NODE_TICK,
+      alertLimits: NODE_ALERTS,
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      heartbeatUrl: beat,
+      now: at,
+      log: () => undefined,
+    });
+  fake.mode("beat", "ok");
+  const first = await run(H + 3 * 60 * MIN);
+  assert.equal(first.degraded, true);
+  assert.equal(first.heartbeat?.ok, true);
+  assert.equal((await run(H + 3 * 60 * MIN + DEGRADED_WINDOW_MS)).degraded, false);
+});
+
+both("an open fifth attempt found after a restart is given up, and marks the degraded state pending", async (adapter) => {
+  await insertMonitor(adapter, { id: "m1", ...webhook("ok") });
+  await push(adapter, "m1", H - 2 * MIN);
+  await push(adapter, "m1", H - MIN, "down");
+  const alert = await adapter.prepare("SELECT MAX(id) AS id FROM alerts WHERE monitor_id = 'm1'").first<{ id: number }>();
+  // A send was claimed as attempt 5 and the process stopped before its answer.
+  await adapter
+    .prepare(
+      "INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at) VALUES ('m1', 5, ?, ?, NULL, ?)",
+    )
+    .bind(H + MIN, alert!.id, H - 60 * SEC)
+    .run();
+  fake.mode("beat", "fail");
+  const beat = fake.url("/beat");
+  const run = (at: number) =>
+    runScheduledTick(adapter, {
+      limits: NODE_TICK,
+      alertLimits: NODE_ALERTS,
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      heartbeatUrl: beat,
+      now: at,
+      log: () => undefined,
+    });
+  // The next tick finds the open last attempt: no answer was recorded, so it
+  // is given up and marks the degraded state pending, the heartbeat still failing.
+  const gaveUp = await run(H + MIN);
+  assert.equal(gaveUp.alerts?.gaveUp, 1);
+  assert.equal(gaveUp.degraded, true);
+  assert.equal(await waiting(adapter, "m1"), 0);
+  const row = await adapter.prepare("SELECT value FROM settings WHERE key = 'heartbeat_degraded'").first<{ value: string }>();
+  assert.deepEqual(JSON.parse(row!.value), { pending: H + MIN, until: 0 });
+  fake.mode("beat", "ok");
+  const through = H + 5 * 60 * MIN;
+  const first = await run(through);
+  assert.equal(first.heartbeat?.ok, true);
+  assert.equal(first.degraded, true);
+  assert.equal((await run(through + DEGRADED_WINDOW_MS)).degraded, false);
 });

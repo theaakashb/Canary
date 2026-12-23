@@ -1,4 +1,4 @@
-import type { DbAdapter } from "../db/types.ts";
+import type { DbAdapter, DbStatement } from "../db/types.ts";
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { checkTarget } from "../scheduler/target.ts";
 import { DEGRADED_WINDOW_MS } from "./limits.ts";
@@ -40,6 +40,21 @@ export async function readDegradedState(adapter: DbAdapter): Promise<DegradedSta
   }
 }
 
+/**
+ * The statement that marks a give-up pending, run in the same `batch()` as
+ * the give-up itself, so a process stopped between the give-up and the
+ * heartbeat cannot lose it. It keeps `until` if an hour is already running.
+ */
+export function pendingDegradedStatement(adapter: DbAdapter, now: number): DbStatement {
+  return adapter
+    .prepare(
+      `INSERT INTO settings (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = json_set(
+         CASE WHEN json_valid(settings.value) THEN settings.value ELSE '{}' END, '$.pending', ?)`,
+    )
+    .bind(DEGRADED_STATE_KEY, JSON.stringify({ pending: now, until: 0 }), now);
+}
+
 /** Store the state: one row written, only when it changes. */
 export async function writeDegradedState(adapter: DbAdapter, state: DegradedState): Promise<void> {
   await adapter
@@ -53,21 +68,21 @@ export async function writeDegradedState(adapter: DbAdapter, state: DegradedStat
 /**
  * The next degraded state after a tick at `now`: `trouble` means alerts
  * cannot be delivered now (a send failed and its batch waits for a retry, or
- * a batch was given up this tick); `gaveUp` means a batch was given up this
- * tick; `sent` means this tick's heartbeat got a 2xx answer.
+ * a batch was given up this tick); `sent` means this tick's heartbeat got a
+ * 2xx answer. A give-up has already marked the state pending, in the same
+ * `batch()` as the give-up (`pendingDegradedStatement`).
  *
- * A give-up marks the state pending. The hour of `degraded` starts at the
- * first heartbeat that gets through after it, not at the give-up itself: an
- * internet cut can keep heartbeats from reaching the backup until long after,
- * and the backup must still hear that alerts were lost. While a give-up is
- * pending, or the hour is running, heartbeats say `degraded`.
+ * The hour of `degraded` starts at the first heartbeat that gets through
+ * after the give-up, not at the give-up itself: an internet cut can keep
+ * heartbeats from reaching the backup until long after, and the backup must
+ * still hear that alerts were lost. While a give-up is pending, or the hour
+ * is running, heartbeats say `degraded`.
  */
 export function nextDegradedState(
   stored: DegradedState,
-  change: { now: number; trouble: boolean; gaveUp: boolean; sent: boolean },
+  change: { now: number; trouble: boolean; sent: boolean },
 ): { state: DegradedState; degraded: boolean; changed: boolean } {
   const state: DegradedState = { ...stored };
-  if (change.gaveUp && state.pending === null) state.pending = change.now;
   const degraded = change.trouble || state.pending !== null || change.now < state.until;
   if (change.sent && state.pending !== null) {
     state.pending = null;

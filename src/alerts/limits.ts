@@ -81,7 +81,7 @@ export const NODE_ALERT_LIMITS: AlertLimits = {
 /**
  * After a batch is given up, the self-heartbeat reports `degraded` for this
  * long, counted from the first heartbeat that gets through after the give-up
- * (see `heartbeatDegraded` in `heartbeat.ts`): its alerts never arrived, and
+ * (see `heartbeat_degraded` in `heartbeat.ts`): its alerts never arrived, and
  * a backup Canary that hears of it must still send its own copies. A batch
  * waiting for a retry after a failed send reports `degraded` until it is
  * delivered or given up.

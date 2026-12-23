@@ -43,7 +43,7 @@ export function AlertsPage({ data }: { data: Data; actions: Actions }) {
           <h1 class="cn-title" id="main-title" tabIndex={-1}>
             Alerts
           </h1>
-          <p class="cn-lead">Canary sends a message when a monitor changes state. Each monitor has one channel, set on its own page.</p>
+          <p class="cn-lead">Canary sends a message when a monitor changes state. Each monitor has one channel, set on its own page. A backup Canary holds its alerts while the main Canary is alive.</p>
         </div>
       </div>
       <section class="cn-metrics" aria-label="Alert channels">

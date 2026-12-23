@@ -66,6 +66,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       signal: options.signal,
       telegramApi: options.telegramApi,
       log,
+      recordDegraded: heartbeatUrl !== "",
     });
     report.subrequests += report.alerts.subrequests;
     trouble = report.alerts.trouble;
@@ -82,8 +83,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
     } catch (error) {
       log(`degraded state could not be read: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const gaveUp = (report.alerts?.gaveUp ?? 0) > 0;
-    const before = nextDegradedState(stored, { now, trouble, gaveUp, sent: false });
+    const before = nextDegradedState(stored, { now, trouble, sent: false });
     report.heartbeat = await sendHeartbeat(heartbeatUrl, {
       fetch: doFetch,
       timeoutMs: options.alertLimits.timeoutMs,
@@ -94,7 +94,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
     report.degraded = before.degraded;
     if (report.heartbeat.requested) report.subrequests += 1;
     if (!report.heartbeat.ok) log(report.heartbeat.error);
-    const next = nextDegradedState(stored, { now, trouble, gaveUp, sent: report.heartbeat.ok });
+    const next = nextDegradedState(stored, { now, trouble, sent: report.heartbeat.ok });
     if (next.changed) {
       try {
         await writeDegradedState(adapter, next.state);
