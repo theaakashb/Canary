@@ -12,6 +12,14 @@ export interface AlertLimits {
   allowPrivateTargets: boolean;
 }
 
+/**
+ * D1 rows the sender writes for one monitor in one tick at most, beyond the
+ * rows charged to its alerts: the claim before its one send, and either a
+ * longer wait asked by the destination or the give-up record. A monitor is
+ * sent at most once a tick.
+ */
+export const ALERT_SEND_ROWS_PER_TICK = 2;
+
 /** Sends of one group of alerts before it is given up. */
 export const MAX_ATTEMPTS = 5;
 

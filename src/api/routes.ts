@@ -1,0 +1,488 @@
+// HTTP routes: the admin API under /api/v1 and the public status endpoint.
+
+import { Hono, type Context } from "hono";
+import { readSchedulerContext } from "../scheduler/last-run.ts";
+import { commitOperations, setMonitorPaused, type EngineContext } from "../state/engine.ts";
+import {
+  SESSION_TTL_SECONDS,
+  adminTokenProblemMessage,
+  checkAdminToken,
+  clearSessionCookieHeader,
+  constantTimeEqual,
+  createSessionValue,
+  isHttpsRequest,
+  parseBearer,
+  requireAdmin,
+  sessionCookieHeader,
+} from "./auth.ts";
+import { checkCheckBudget, limitsFor } from "./limits.ts";
+import {
+  adminMonitor,
+  checkMonitorBudget,
+  deleteMonitorRow,
+  getMonitorRow,
+  insertMonitorRow,
+  listMonitorRows,
+  parseCreateBody,
+  parseUpdateBody,
+  updateMonitorRow,
+} from "./monitors.ts";
+import {
+  PublicUnavailable,
+  markPublicSnapshotDirty,
+  publicStatusCache,
+  resetPublicStatusCache,
+} from "./public-cache.ts";
+import { getVisibility, isVisibility, setVisibilityStatement } from "./settings.ts";
+import { resetVisibilityCache } from "./visibility.ts";
+import type { ApiBindings, ApiEnv } from "./types.ts";
+
+function errorResponse(
+  c: Context<ApiEnv>,
+  status: number,
+  code: string,
+  message: string,
+): Response {
+  return c.json({ error: code, message }, status as 400, { "Cache-Control": "no-store" });
+}
+
+function databaseUnavailable(c: Context<ApiEnv>): Response | null {
+  return c.env.DB === undefined
+    ? errorResponse(c, 503, "database_unavailable", "The database binding is not configured")
+    : null;
+}
+
+async function readJsonBody(c: Context<ApiEnv>): Promise<{ ok: true; value: unknown } | { ok: false }> {
+  try {
+    return { ok: true, value: await c.req.json() };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * The engine context for an admin write: the scheduler's last run and any gap
+ * it has not closed for every monitor yet, so an edit or pause after Canary
+ * was not running credits no state across the gap and cannot raise a false
+ * `down`.
+ */
+async function engineContext(db: NonNullable<ApiBindings["DB"]>): Promise<EngineContext> {
+  return readSchedulerContext(db);
+}
+
+// ------------------------------------------------------------------ session
+
+async function signIn(c: Context<ApiEnv>): Promise<Response> {
+  c.header("Cache-Control", "no-store");
+  const configured = checkAdminToken(c.env.ADMIN_TOKEN);
+  if (!configured.ok) {
+    return errorResponse(c, 503, "admin_disabled", adminTokenProblemMessage(configured.reason));
+  }
+  let submitted = parseBearer(c.req.header("authorization"));
+  if (submitted === null) {
+    const body = await readJsonBody(c);
+    if (body.ok && typeof body.value === "object" && body.value !== null) {
+      const token = (body.value as Record<string, unknown>).token;
+      if (typeof token === "string") submitted = token;
+    }
+  }
+  if (submitted === null || !(await constantTimeEqual(submitted, configured.token))) {
+    return c.json(
+      { error: "unauthorized", message: "A valid admin token is required" },
+      401,
+      { "Cache-Control": "no-store", "WWW-Authenticate": "Bearer" },
+    );
+  }
+  const expiresAt = Date.now() + SESSION_TTL_SECONDS * 1000;
+  const value = await createSessionValue(expiresAt, configured.token);
+  return c.json(
+    { expires_at: expiresAt },
+    200,
+    {
+      "Cache-Control": "no-store",
+      "Set-Cookie": sessionCookieHeader(value, SESSION_TTL_SECONDS, isHttpsRequest(c.req.raw)),
+    },
+  );
+}
+
+function signOut(c: Context<ApiEnv>): Response {
+  return c.body(null, 204, {
+    "Cache-Control": "no-store",
+    "Set-Cookie": clearSessionCookieHeader(isHttpsRequest(c.req.raw)),
+  });
+}
+
+// ----------------------------------------------------------------- settings
+
+async function getSettings(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const visibility = await getVisibility(c.env.DB!);
+  return c.json({ visibility }, 200, { "Cache-Control": "no-store" });
+}
+
+async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const body = await readJsonBody(c);
+  if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  if (typeof body.value !== "object" || body.value === null || Array.isArray(body.value)) {
+    return errorResponse(c, 400, "invalid_request", "Request body must be a JSON object");
+  }
+  const fields = body.value as Record<string, unknown>;
+  for (const key of Object.keys(fields)) {
+    if (key !== "visibility") return errorResponse(c, 400, "invalid_request", `unknown field: ${key}`);
+  }
+  if (!isVisibility(fields.visibility)) {
+    return errorResponse(c, 400, "invalid_request", "visibility must be 'off', 'status' or 'details'");
+  }
+  // The visibility and the stored public snapshot's copy change together, so
+  // turning visibility off or down applies to the next public request.
+  await c.env.DB!.batch([
+    setVisibilityStatement(c.env.DB!, fields.visibility),
+    markPublicSnapshotDirty(c.env.DB!, fields.visibility),
+  ]);
+  resetVisibilityCache();
+  resetPublicStatusCache();
+  return c.json({ visibility: fields.visibility }, 200, { "Cache-Control": "no-store" });
+}
+
+// ----------------------------------------------------------------- monitors
+
+async function listMonitors(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const rows = await listMonitorRows(c.env.DB!);
+  return c.json({ monitors: rows.map(adminMonitor) }, 200, { "Cache-Control": "no-store" });
+}
+
+async function getMonitor(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const row = await getMonitorRow(c.env.DB!, c.req.param("id") ?? "");
+  if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  return c.json(adminMonitor(row), 200, { "Cache-Control": "no-store" });
+}
+
+async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const limits = limitsFor(c.env.TARGET ?? "cloudflare");
+  const body = await readJsonBody(c);
+  if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  const parsed = parseCreateBody(body.value, limits);
+  if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
+  const budgetError = await checkMonitorBudget(c.env.DB!, limits, null, {
+    type: parsed.value.type,
+    interval_seconds: parsed.value.interval_seconds,
+    follow_redirects: parsed.value.follow_redirects,
+    paused: false,
+  });
+  if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
+  const id = await insertMonitorRow(c.env.DB!, parsed.value, Date.now());
+  const row = await getMonitorRow(c.env.DB!, id);
+  if (row === null) return errorResponse(c, 500, "internal_error", "monitor was not created");
+  return c.json(adminMonitor(row), 201, { "Cache-Control": "no-store" });
+}
+
+async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const db = c.env.DB!;
+  const id = c.req.param("id") ?? "";
+  const limits = limitsFor(c.env.TARGET ?? "cloudflare");
+  const body = await readJsonBody(c);
+  if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+
+  const context = await engineContext(db);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const row = await getMonitorRow(db, id);
+    if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
+    const parsed = parseUpdateBody(body.value, row, limits);
+    if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
+    const { config, changed, paused } = parsed.value;
+    const effectivePaused = paused ?? row.paused !== 0;
+    // An existing timed pause keeps counting towards the budget; a new pause
+    // from this request is open-ended unless the pause route set an end time.
+    const pausedUntil =
+      paused === undefined || paused === (row.paused !== 0) ? (row.paused_until ?? null) : null;
+    const budgetError = await checkMonitorBudget(db, limits, id, {
+      type: row.type,
+      interval_seconds: config.interval_seconds,
+      follow_redirects: config.follow_redirects,
+      paused: effectivePaused,
+      paused_until: effectivePaused ? pausedUntil : null,
+    });
+    if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
+
+    let current = row;
+    if (changed) {
+      const written = await updateMonitorRow(db, row, config, Date.now(), context);
+      if (!written) continue;
+      const reread = await getMonitorRow(db, id);
+      if (reread === null) return errorResponse(c, 404, "not_found", "monitor not found");
+      current = reread;
+    }
+    if (paused !== undefined && paused !== (current.paused !== 0)) {
+      const outcome = await setMonitorPaused(db, id, paused, Date.now(), context);
+      if (!outcome.ok) {
+        if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
+        if (outcome.reason === "conflict") continue;
+        return errorResponse(c, 400, "invalid_request", outcome.message ?? "invalid request");
+      }
+    }
+    const finalRow = await getMonitorRow(db, id);
+    if (finalRow === null) return errorResponse(c, 404, "not_found", "monitor not found");
+    return c.json(adminMonitor(finalRow), 200, { "Cache-Control": "no-store" });
+  }
+  return errorResponse(c, 503, "conflict", "monitor was changed concurrently; try again");
+}
+
+async function removeMonitor(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const deleted = await deleteMonitorRow(c.env.DB!, c.req.param("id") ?? "");
+  if (!deleted) return errorResponse(c, 404, "not_found", "monitor not found");
+  return c.body(null, 204, { "Cache-Control": "no-store" });
+}
+
+const MAX_PAUSE_SECONDS = 31_536_000;
+
+type PauseRequest = { ok: true; durationSeconds: number | null } | { ok: false; response: Response };
+
+/** An optional JSON body `{ "duration_seconds": n }`; no body means open-ended. */
+async function parsePauseRequest(c: Context<ApiEnv>): Promise<PauseRequest> {
+  const text = await c.req.text();
+  if (text.trim() === "") return { ok: true, durationSeconds: null };
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { ok: false, response: errorResponse(c, 400, "invalid_json", "Request body must be JSON") };
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return {
+      ok: false,
+      response: errorResponse(c, 400, "invalid_request", "Request body must be a JSON object"),
+    };
+  }
+  const fields = value as Record<string, unknown>;
+  for (const key of Object.keys(fields)) {
+    if (key !== "duration_seconds") {
+      return { ok: false, response: errorResponse(c, 400, "invalid_request", `unknown field: ${key}`) };
+    }
+  }
+  const duration = fields.duration_seconds;
+  if (duration === undefined || duration === null) return { ok: true, durationSeconds: null };
+  if (!Number.isSafeInteger(duration) || (duration as number) < 1 || (duration as number) > MAX_PAUSE_SECONDS) {
+    return {
+      ok: false,
+      response: errorResponse(
+        c,
+        400,
+        "invalid_request",
+        `duration_seconds must be an integer between 1 and ${MAX_PAUSE_SECONDS}`,
+      ),
+    };
+  }
+  return { ok: true, durationSeconds: duration as number };
+}
+
+async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const db = c.env.DB!;
+  const id = c.req.param("id") ?? "";
+  const row = await getMonitorRow(db, id);
+  if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  if (paused) {
+    const parsed = await parsePauseRequest(c);
+    if (!parsed.ok) return parsed.response;
+    const now = Date.now();
+    const until = parsed.durationSeconds === null ? null : now + parsed.durationSeconds * 1000;
+    if (row.paused !== 0 && row.paused_until === null && until !== null) {
+      // An open-ended pause frees its place in the budget; a timed pause
+      // resumes by itself, so it must fit again.
+      const limits = limitsFor(c.env.TARGET ?? "cloudflare");
+      const budgetError = await checkMonitorBudget(db, limits, id, {
+        type: row.type,
+        interval_seconds: row.interval_seconds,
+        follow_redirects: row.follow_redirects,
+        paused: true,
+        paused_until: until,
+      });
+      if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
+    }
+    const outcome = await setMonitorPaused(db, id, true, now, await engineContext(db), until);
+    if (!outcome.ok) {
+      if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
+      if (outcome.reason === "conflict") {
+        return errorResponse(c, 503, "conflict", "monitor was changed concurrently; try again");
+      }
+      return errorResponse(c, 400, "invalid_request", outcome.message ?? "invalid request");
+    }
+  } else {
+    if (row.paused !== 0) {
+      const limits = limitsFor(c.env.TARGET ?? "cloudflare");
+      const budgetError = await checkMonitorBudget(db, limits, id, {
+        type: row.type,
+        interval_seconds: row.interval_seconds,
+        follow_redirects: row.follow_redirects,
+        paused: false,
+        paused_until: null,
+      });
+      if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
+    }
+    const outcome = await setMonitorPaused(db, id, false, Date.now(), await engineContext(db));
+    if (!outcome.ok) {
+      if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
+      if (outcome.reason === "conflict") {
+        return errorResponse(c, 503, "conflict", "monitor was changed concurrently; try again");
+      }
+      return errorResponse(c, 400, "invalid_request", outcome.message ?? "invalid request");
+    }
+  }
+  const updated = await getMonitorRow(db, id);
+  if (updated === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  return c.json(adminMonitor(updated), 200, { "Cache-Control": "no-store" });
+}
+
+async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const db = c.env.DB!;
+  const parsed = await parsePauseRequest(c);
+  if (!parsed.ok) return parsed.response;
+  const now = Date.now();
+  const until = parsed.durationSeconds === null ? null : now + parsed.durationSeconds * 1000;
+  const rows = await listMonitorRows(db);
+  const outcomes = await commitOperations(
+    db,
+    rows.map((row) => ({
+      monitorId: row.id,
+      // A timed pause-all leaves open-ended pauses as they are: they stay off
+      // until resumed, and are not put back into the budget.
+      operation: { kind: "set_paused" as const, paused: true, until, at: now, keepOpenEnded: true },
+    })),
+    await engineContext(db),
+  );
+  if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
+    return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
+  }
+  const updated = await listMonitorRows(db);
+  return c.json({ monitors: updated.map(adminMonitor) }, 200, { "Cache-Control": "no-store" });
+}
+
+async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const db = c.env.DB!;
+  const rows = await listMonitorRows(db);
+  const limits = limitsFor(c.env.TARGET ?? "cloudflare");
+  const budget = checkCheckBudget(
+    rows.map((row) => ({
+      type: row.type,
+      interval_seconds: row.interval_seconds,
+      follow_redirects: row.follow_redirects,
+      paused: false,
+      paused_until: null,
+    })),
+    limits,
+  );
+  if (!budget.ok) return errorResponse(c, 400, "over_budget", budget.message);
+  const now = Date.now();
+  const pausedRows = rows.filter((row) => row.paused !== 0);
+  const outcomes = await commitOperations(
+    db,
+    pausedRows.map((row) => ({
+      monitorId: row.id,
+      operation: { kind: "set_paused" as const, paused: false, at: now },
+    })),
+    await engineContext(db),
+  );
+  if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
+    return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
+  }
+  const updated = await listMonitorRows(db);
+  return c.json({ monitors: updated.map(adminMonitor) }, 200, { "Cache-Control": "no-store" });
+}
+
+// ------------------------------------------------------------------- public
+
+/** The Workers execution context's waitUntil(), or undefined on Node. */
+function workersWaitUntil(c: Context<ApiEnv>): ((promise: Promise<unknown>) => void) | undefined {
+  let ctx: { waitUntil(promise: Promise<unknown>): void } | undefined;
+  try {
+    ctx = c.executionCtx;
+  } catch {
+    return undefined; // Hono throws when there is no execution context (Node).
+  }
+  if (typeof ctx?.waitUntil !== "function") return undefined;
+  return (promise) => ctx!.waitUntil(promise);
+}
+
+async function publicStatus(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  try {
+    // One stored snapshot for the whole deployment, read through a short
+    // per-isolate copy; the query string is ignored. See public-cache.ts.
+    const answer = await publicStatusCache.get(c.env.DB!, {
+      sharePending: c.env.TARGET === "node",
+      waitUntil: workersWaitUntil(c),
+    });
+    const cacheControl = publicStatusCache.cacheControl(answer);
+    if (answer.kind === "off") {
+      return c.json({ error: "not_found" }, 404, { "Cache-Control": cacheControl });
+    }
+    return c.json(answer.payload, 200, { "Cache-Control": cacheControl });
+  } catch (error) {
+    // A failed or busy read is refused, never treated as visible, and not cached.
+    const retryAfter = error instanceof PublicUnavailable ? error.retryAfterSeconds : 5;
+    return c.json(
+      { error: "unavailable", message: "Public status is temporarily unavailable" },
+      503,
+      { "Cache-Control": "no-store", "Retry-After": String(retryAfter) },
+    );
+  }
+}
+
+/** Mount the API routes on the shared app. */
+export function registerApiRoutes(app: Hono<ApiEnv>): void {
+  app.get("/api/status", publicStatus);
+
+  const v1 = new Hono<ApiEnv>();
+  // Sign-in validates the token itself, so it is registered before the
+  // middleware that guards every other /api/v1 route.
+  v1.post("/session", signIn);
+  v1.use("*", requireAdmin);
+  // A change made through the admin API shows on the public endpoint at the
+  // next request: this isolate forgets its copy, and a monitor change marks
+  // the stored snapshot for a rebuild (one row written per change).
+  v1.use("*", async (c, next) => {
+    await next();
+    if (c.req.method === "GET") return;
+    resetPublicStatusCache();
+    if (c.res.status < 400 && c.req.path.startsWith("/api/v1/monitors") && c.env.DB !== undefined) {
+      try {
+        await markPublicSnapshotDirty(c.env.DB).run();
+      } catch (error) {
+        console.error("Canary: could not mark the public snapshot for a rebuild", error instanceof Error ? error.message : error);
+      }
+    }
+  });
+  v1.delete("/session", signOut);
+  v1.get("/monitors", listMonitors);
+  v1.post("/monitors", createMonitor);
+  v1.post("/monitors/pause", pauseAllMonitors);
+  v1.post("/monitors/resume", resumeAllMonitors);
+  v1.get("/monitors/:id", getMonitor);
+  v1.patch("/monitors/:id", updateMonitor);
+  v1.delete("/monitors/:id", removeMonitor);
+  v1.post("/monitors/:id/pause", (c) => setPaused(c, true));
+  v1.post("/monitors/:id/resume", (c) => setPaused(c, false));
+  v1.get("/settings", getSettings);
+  v1.patch("/settings", patchSettings);
+
+  app.route("/api/v1", v1);
+}

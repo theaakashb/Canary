@@ -2,15 +2,18 @@ import { serve, type Http2Bindings, type HttpBindings } from "@hono/node-server"
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { pathToFileURL } from "node:url";
-import { isPushPath } from "./access/gate.ts";
-import { withNodeGate } from "./access/node.ts";
+import { isPublicStatusPagePath, publicStatusPageNotFound } from "./access/gate.ts";
+import { nodeGatePolicy, withNodeGate } from "./access/node.ts";
+import { adminTokenProblemMessage, checkAdminToken } from "./api/auth.ts";
+import type { ApiBindings } from "./api/types.ts";
+import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app as apiApp } from "./app.ts";
 import { applyMigrations } from "./db/schema.ts";
-import { createSqliteAdapter } from "./db/sqlite.ts";
-import type { DbAdapter } from "./db/types.ts";
+import { createSqliteAdapter, type SqliteAdapter } from "./db/sqlite.ts";
 import { startNodeScheduler, type NodeScheduler } from "./scheduler/node-timer.ts";
 
 export const DEFAULT_STATIC_ROOT = "dist/client";
+export const DEFAULT_DATABASE_PATH = "canary.db";
 
 function isApiPath(path: string): boolean {
   return path === "/api" || path.startsWith("/api/");
@@ -19,6 +22,11 @@ function isApiPath(path: string): boolean {
 export function createNodeApp(staticRoot: string = DEFAULT_STATIC_ROOT): Hono {
   const nodeApp = new Hono();
   nodeApp.route("/", apiApp);
+  // The public page is not built yet: never fall back to the admin page here.
+  nodeApp.use("/*", async (c, next) => {
+    if (isPublicStatusPagePath(c.req.path)) return publicStatusPageNotFound();
+    await next();
+  });
   nodeApp.use("/*", serveStatic({ root: staticRoot }));
   // Deep links fall back to the SPA entry, matching the Cloudflare target's
   // single-page-application asset handling. Unknown API paths stay 404.
@@ -31,53 +39,77 @@ export function createNodeApp(staticRoot: string = DEFAULT_STATIC_ROOT): Hono {
   return nodeApp;
 }
 
-/** Opens the SQLite database on first use and applies the schema once. */
-function openNodeDatabase(path: string): () => Promise<DbAdapter> {
-  let opened: Promise<DbAdapter> | undefined;
-  return () => {
-    if (!opened) {
-      opened = (async () => {
-        const adapter = createSqliteAdapter(path);
-        await applyMigrations(adapter);
-        return adapter;
-      })();
-      opened.catch(() => {
-        opened = undefined;
-      });
-    }
-    return opened;
-  };
+export function databasePathFromEnv(): string {
+  return process.env.DATABASE_PATH ?? DEFAULT_DATABASE_PATH;
 }
 
-export function databasePathFromEnv(): string {
-  return process.env.DATABASE_PATH ?? "canary.db";
+export interface NodeDatabase {
+  /** Undefined when the file could not be opened. */
+  db: SqliteAdapter | undefined;
+  /** Settles once migrations ran; rejects (and has logged why) if the database is unusable. */
+  ready: Promise<void>;
 }
 
 /**
- * Start the HTTP server. With `database`, pushes use that adapter, already
- * migrated; otherwise the database at `databasePath` is opened on first use.
+ * The one database opener on Node: open the file and run the migrations once.
+ * A database that cannot be opened or migrated is logged.
+ */
+export function openNodeDatabase(path: string): NodeDatabase {
+  let db: SqliteAdapter | undefined;
+  let ready: Promise<void>;
+  try {
+    const opened = createSqliteAdapter(path);
+    db = opened;
+    ready = applyMigrations(opened).then(() => undefined);
+  } catch (error) {
+    ready = Promise.reject(error instanceof Error ? error : new Error(String(error)));
+  }
+  ready.catch((error: unknown) => {
+    console.error(`Canary: database ${path} is unusable:`, error instanceof Error ? error.message : error);
+  });
+  return { db, ready };
+}
+
+/**
+ * Start the HTTP server. With `database` (from `openNodeDatabase`), every
+ * route uses that connection; otherwise the database at `databasePath` is
+ * opened here, at startup. Requests wait for the migrations and answer 500
+ * while the database is unusable.
  */
 export function startServer(options: {
   port?: number;
   staticRoot?: string;
   databasePath?: string;
-  database?: DbAdapter;
+  database?: NodeDatabase;
 } = {}): ReturnType<typeof serve> {
   const port = options.port ?? Number(process.env.PORT ?? 3000);
   const nodeApp = createNodeApp(options.staticRoot);
-  const given = options.database;
-  const getDatabase = given
-    ? () => Promise.resolve(given)
-    : openNodeDatabase(options.databasePath ?? databasePathFromEnv());
-  const fetch = withNodeGate(
-    async (request: Request, bindings: HttpBindings | Http2Bindings) => {
-      const env: Record<string, unknown> = { ...bindings };
-      if (isPushPath(new URL(request.url).pathname)) {
-        env.DB = await getDatabase();
-      }
-      return nodeApp.fetch(request, env);
-    },
-  );
+  const { db, ready } = options.database ?? openNodeDatabase(options.databasePath ?? databasePathFromEnv());
+  const admin = checkAdminToken(process.env.ADMIN_TOKEN);
+  if (!admin.ok) {
+    console.error(`Canary: ${adminTokenProblemMessage(admin.reason)}`);
+  }
+  const policy = {
+    ...nodeGatePolicy(),
+    publicStatusVisible: () => isPublicStatusVisible(db),
+  };
+  const fetch = withNodeGate(async (request: Request, bindings: HttpBindings | Http2Bindings) => {
+    try {
+      await ready;
+    } catch {
+      return new Response(JSON.stringify({ error: "database_unavailable", message: "Database is unusable" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
+    const env: ApiBindings & (HttpBindings | Http2Bindings) = {
+      ...bindings,
+      DB: db,
+      ADMIN_TOKEN: process.env.ADMIN_TOKEN,
+      TARGET: "node",
+    };
+    return nodeApp.fetch(request, env);
+  }, policy);
   return serve({ fetch, port });
 }
 
@@ -124,11 +156,11 @@ function installShutdownHandlers(
  * Without its database Canary cannot work, so it stops at once.
  */
 async function main(): Promise<void> {
-  const database = createSqliteAdapter(databasePathFromEnv());
-  await applyMigrations(database);
+  const database = openNodeDatabase(databasePathFromEnv());
+  await database.ready;
   const server = startServer({ database });
-  const scheduler = startNodeScheduler(database, { heartbeatUrl: process.env.HEARTBEAT_URL });
-  installShutdownHandlers(server, scheduler, database);
+  const scheduler = startNodeScheduler(database.db!, { heartbeatUrl: process.env.HEARTBEAT_URL });
+  installShutdownHandlers(server, scheduler, database.db!);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

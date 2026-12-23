@@ -1,0 +1,184 @@
+// Target limits enforced by the API when a monitor is created, changed,
+// resumed, or when a pull configuration is checked against the budget.
+
+import { CLOUDFLARE_LIMITS, NODE_LIMITS, checkSubrequestCost } from "../scheduler/limits.ts";
+import { ALERT_SEND_ROWS_PER_TICK } from "../alerts/limits.ts";
+import { ROW_COST, SUBCHECK_LIMIT, SUBCHECK_ROWS_PER_HOUR } from "../state/engine.ts";
+import type { ApiTarget } from "./types.ts";
+
+export const CLOUDFLARE_MIN_INTERVAL_SECONDS = 60;
+export const NODE_MIN_INTERVAL_SECONDS = 10;
+/** Cloudflare's check timeout; the scheduler cuts longer ones to this. */
+export const MAX_TIMEOUT_MS = CLOUDFLARE_LIMITS.maxTimeoutMs;
+/** On Docker/Node the scheduler allows up to 30 s, so the API does too. */
+export const NODE_MAX_TIMEOUT_MS = NODE_LIMITS.maxTimeoutMs;
+export const MAX_INTERVAL_SECONDS = 31_536_000;
+export const MAX_GRACE_SECONDS = 31_536_000;
+
+/** Pull results per minute allowed on Cloudflare, across all monitors. */
+export const CLOUDFLARE_PULL_PER_MINUTE = 40;
+/** Results per minute allowed in total (pull and push) on Cloudflare. */
+export const CLOUDFLARE_TOTAL_PER_MINUTE = 50;
+
+/** Rows a day kept free on Cloudflare for every monitor but one runaway. */
+export const CLOUDFLARE_ROW_RESERVE_PER_DAY = 700;
+
+/**
+ * D1 rows written in a day on Cloudflare with one runaway push monitor at
+ * `limit`, from the cost table in docs/SPEC.md, at a 60 s interval:
+ *
+ *   own pushes:  (limit + 120) state changes an hour, each 1 + 4 + 3 rows
+ *                (monitor row, event, alert)
+ *   sub-checks:  the 1,500-row budget plus 20 expiries of 8 rows
+ *   closing:     5 rows an hour
+ *   sending:     a claim and one more write a tick for its alerts, 120 an hour
+ *   fixed:       the scheduler's 2,880 a day, retention's 1,680 and the public
+ *                status snapshot's 5,765
+ *
+ * 192 x limit + 76,205 a day. A limit below 120 does not lower it at a 60 s
+ * interval, where 2 x 60 pushes an hour are always allowed.
+ */
+export function cloudflareRunawayRowsPerDay(limit: number): number {
+  const change = ROW_COST.monitor + ROW_COST.event + ROW_COST.alert;
+  const ownPushes = (Math.max(limit, 120) + 120) * change;
+  const subchecks = SUBCHECK_ROWS_PER_HOUR + SUBCHECK_LIMIT * change;
+  const closing = ROW_COST.monitor + 2 * ROW_COST.rollup;
+  const sending = 60 * ALERT_SEND_ROWS_PER_TICK;
+  return 24 * (ownPushes + subchecks + closing + sending) + 2_880 + 1_680 + 5_765;
+}
+
+/**
+ * The largest `push_limit_per_hour` that keeps one runaway push monitor and
+ * the reserve inside Cloudflare's 100,000 D1 rows written per day: 120 gives
+ * 99,245 (755 left); 121 gives 99,437 (563 left, under the 700 reserve).
+ */
+export const CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR = 120;
+/** On Docker there is no D1 quota; cap at one written push per second. */
+export const NODE_MAX_PUSH_LIMIT_PER_HOUR = 86_400;
+
+export interface TargetLimits {
+  target: ApiTarget;
+  minIntervalSeconds: number;
+  maxPushLimitPerHour: number;
+  maxPullPerMinute: number | null;
+  maxTotalPerMinute: number | null;
+  maxTimeoutMs: number;
+}
+
+export function limitsFor(target: ApiTarget): TargetLimits {
+  if (target === "node") {
+    return {
+      target,
+      minIntervalSeconds: NODE_MIN_INTERVAL_SECONDS,
+      maxPushLimitPerHour: NODE_MAX_PUSH_LIMIT_PER_HOUR,
+      maxPullPerMinute: null,
+      maxTotalPerMinute: null,
+      maxTimeoutMs: NODE_MAX_TIMEOUT_MS,
+    };
+  }
+  return {
+    target: "cloudflare",
+    minIntervalSeconds: CLOUDFLARE_MIN_INTERVAL_SECONDS,
+    maxPushLimitPerHour: CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR,
+    maxPullPerMinute: CLOUDFLARE_PULL_PER_MINUTE,
+    maxTotalPerMinute: CLOUDFLARE_TOTAL_PER_MINUTE,
+    maxTimeoutMs: MAX_TIMEOUT_MS,
+  };
+}
+
+export interface BudgetMonitor {
+  type: "push" | "pull";
+  interval_seconds: number;
+  paused: boolean | number;
+  /**
+   * A timed pause resumes by itself, so it still counts towards the budget;
+   * only an open-ended pause (`paused_until` null) frees a place.
+   */
+  paused_until?: number | null;
+  /**
+   * A pull monitor that follows redirects may make one request per hop, so it
+   * counts as `1 + maxRedirects` checks (4).
+   */
+  follow_redirects?: boolean | number;
+}
+
+/** How many checks one run of a monitor counts as in the budget. */
+export function budgetWeight(monitor: BudgetMonitor): number {
+  return monitor.type === "pull" ? checkSubrequestCost(Boolean(monitor.follow_redirects), CLOUDFLARE_LIMITS) : 1;
+}
+
+function gcd(a: bigint, b: bigint): bigint {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) {
+    const next = x % y;
+    x = y;
+    y = next;
+  }
+  return x === 0n ? 1n : x;
+}
+
+/** Exact sum of weight x 60 / interval for each monitor, as a reduced fraction. */
+function checksPerMinute(
+  entries: readonly { interval: number; weight: number }[],
+): { numerator: bigint; denominator: bigint } {
+  let numerator = 0n;
+  let denominator = 1n;
+  for (const { interval, weight } of entries) {
+    const nextNumerator = numerator * BigInt(interval) + BigInt(60 * weight) * denominator;
+    const nextDenominator = denominator * BigInt(interval);
+    const divisor = gcd(nextNumerator, nextDenominator);
+    numerator = nextNumerator / divisor;
+    denominator = nextDenominator / divisor;
+  }
+  return { numerator, denominator };
+}
+
+function formatRate(numerator: bigint, denominator: bigint): string {
+  const value = Number(numerator) / Number(denominator);
+  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+}
+
+export type BudgetResult = { ok: true } | { ok: false; code: "over_budget"; message: string };
+
+/**
+ * Check a candidate monitor set against the Cloudflare budget: at most 40 pull
+ * checks per minute and 50 results per minute in total. Paused monitors do not
+ * run, so they are left out. Other targets have no budget.
+ */
+export function checkCheckBudget(
+  monitors: readonly BudgetMonitor[],
+  limits: TargetLimits,
+): BudgetResult {
+  if (limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null) return { ok: true };
+  const active = monitors.filter(
+    (monitor) => !monitor.paused || (monitor.paused_until !== undefined && monitor.paused_until !== null),
+  );
+  const entry = (monitor: BudgetMonitor) => ({ interval: monitor.interval_seconds, weight: budgetWeight(monitor) });
+  const pullIntervals = active.filter((monitor) => monitor.type === "pull").map(entry);
+  const allIntervals = active.map(entry);
+
+  const pull = checksPerMinute(pullIntervals);
+  if (pull.numerator > BigInt(limits.maxPullPerMinute) * pull.denominator) {
+    return {
+      ok: false,
+      code: "over_budget",
+      message:
+        `Pull configuration is over the Cloudflare budget: at most ${limits.maxPullPerMinute} pull checks ` +
+        `per minute are allowed, but this configuration would run ${formatRate(pull.numerator, pull.denominator)} ` +
+        `per minute.`,
+    };
+  }
+  const total = checksPerMinute(allIntervals);
+  if (total.numerator > BigInt(limits.maxTotalPerMinute) * total.denominator) {
+    return {
+      ok: false,
+      code: "over_budget",
+      message:
+        `Configuration is over the Cloudflare budget: at most ${limits.maxTotalPerMinute} results ` +
+        `per minute (pull and push) are allowed, but this configuration would need ` +
+        `${formatRate(total.numerator, total.denominator)} per minute.`,
+    };
+  }
+  return { ok: true };
+}

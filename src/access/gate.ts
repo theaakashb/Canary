@@ -8,6 +8,48 @@ export function isPushPath(pathname: string): boolean {
   return pathname === "/api/push" || pathname.startsWith("/api/push/");
 }
 
+/**
+ * The exact read-only paths of the public status page and its endpoint. They
+ * pass the gate only for GET requests and only while public visibility is not
+ * `off`; any other path, method, trailing slash, prefix or percent-encoding
+ * stays behind the gate.
+ *
+ * The UI task must serve the public page at `/status` with its own assets at
+ * `/status/app.js` and `/status/app.css`, separate from the admin bundle. Any
+ * further asset path must be added here as an exact path, never as a prefix.
+ */
+export const PUBLIC_STATUS_PATHS: readonly string[] = [
+  "/api/status",
+  "/status",
+  "/status/app.js",
+  "/status/app.css",
+];
+
+export function isPublicStatusPath(pathname: string): boolean {
+  return PUBLIC_STATUS_PATHS.includes(pathname);
+}
+
+/**
+ * The public page's own paths. Until the public page exists they answer 404,
+ * so the admin page is never served at a path that passes the gate.
+ */
+export function isPublicStatusPagePath(pathname: string): boolean {
+  return pathname !== "/api/status" && isPublicStatusPath(pathname);
+}
+
+export function publicStatusPageNotFound(): Response {
+  return new Response("Not Found", {
+    status: 404,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
+
+/** Whether a request is eligible for the public-status gate exemption. */
+export function isPublicStatusRequest(request: Request): boolean {
+  if (request.method !== "GET") return false;
+  return isPublicStatusPath(new URL(request.url).pathname);
+}
+
 export type Refusal =
   /** The client's address is not in `ALLOWED_CLIENTS`. */
   | { kind: "not-allowed"; address: string }

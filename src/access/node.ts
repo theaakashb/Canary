@@ -2,7 +2,7 @@
 // Unset `ALLOWED_CLIENTS` lets in loopback and private ranges only.
 
 import { lookup } from "node:dns/promises";
-import { isPushPath, refusalResponse, type Refusal } from "./gate.ts";
+import { isPublicStatusRequest, isPushPath, refusalResponse, type Refusal } from "./gate.ts";
 import { contains, formatAddress, parseAddress } from "./ip.ts";
 import {
   HostnameCache,
@@ -60,6 +60,11 @@ export interface NodeGatePolicy {
   /** `TRUSTED_PROXIES`; `undefined` means no proxy is trusted. */
   readonly trustedProxies: ClientList | undefined;
   readonly hostnames: HostnameCache;
+  /**
+   * Whether public status paths may pass the gate. Called only for the exact
+   * public-status paths with GET. Fails closed when it throws or is omitted.
+   */
+  readonly publicStatusVisible?: () => Promise<boolean>;
 }
 
 export function nodeGatePolicy(
@@ -102,6 +107,15 @@ export async function checkNodeRequest(
 ): Promise<Refusal | null> {
   const { pathname } = new URL(request.url);
   if (isPushPath(pathname)) return null;
+  if (isPublicStatusRequest(request) && policy.publicStatusVisible !== undefined) {
+    let visible: boolean;
+    try {
+      visible = (await policy.publicStatusVisible()) === true;
+    } catch {
+      visible = false;
+    }
+    if (visible) return null;
+  }
   if (policy.allowed?.everyone) return null;
   const peer = socketAddress === undefined ? null : parseAddress(socketAddress);
   if (!peer) return { kind: "unknown-address" };

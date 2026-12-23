@@ -244,6 +244,7 @@ export async function insertMonitor(
     notify_telegram_silent: 0,
     visibility: "off",
     paused: 0,
+    paused_until: null,
     state: null,
     last_state: null,
     own_state: null,

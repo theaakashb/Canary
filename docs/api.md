@@ -1,0 +1,140 @@
+# API and public status
+
+Canary's admin API lives under `/api/v1`. It is protected by one admin token and can create, read, change, pause and delete monitors, and set the public visibility setting. A read-only public endpoint, `GET /api/status`, exposes what the visibility setting allows.
+
+The design reference is [SPEC.md](SPEC.md). The network gate runs in front of the API: see [Access](access.md). By default only listed clients can reach the admin API.
+
+## Admin token
+
+Set `ADMIN_TOKEN` as a Worker secret on Cloudflare or an environment variable on Node and Docker. It must be **at least 32 characters** with no whitespace.
+
+- When the token is unset, shorter than 32 characters, or contains whitespace, every `/api/v1` route answers 503 with `admin_disabled` and the Node server logs why. `/api/health` still answers.
+- Send it as `Authorization: Bearer <token>`. Comparison is constant-time.
+- The token is never returned by any endpoint. Rotating it invalidates all session cookies.
+
+Example (use your own token):
+
+```sh
+curl -H "Authorization: Bearer $ADMIN_TOKEN" https://canary.example.com/api/v1/monitors
+```
+
+## Session cookie
+
+The UI can exchange the token for a signed cookie instead of keeping the token in the browser:
+
+```sh
+curl -i -X POST https://canary.example.com/api/v1/session \
+  -H "Content-Type: application/json" \
+  -d '{"token":"<your-admin-token>"}'
+```
+
+The response sets `canary_session` with `HttpOnly`, `SameSite=Strict`, `Path=/`, a 7-day `Max-Age`, and `Secure` when the request is HTTPS. The cookie holds an expiry and a signature, never the token.
+
+- Requests with the cookie that change data (`POST`, `PATCH`, `PUT`, `DELETE`) must also send an `Origin` header matching the request's origin. Without it, or with a different origin, the API answers 403 `forbidden_origin`.
+- Requests with `Authorization: Bearer` need no `Origin`.
+- `DELETE /api/v1/session` signs out and clears the cookie.
+- If an `Authorization` header is present, only that token is checked; the cookie is not used as a fallback.
+
+## Endpoints
+
+Every route except sign-in rejects a missing or wrong credential with 401. Admin responses carry `Cache-Control: no-store`.
+
+| Method | Path | What it does |
+|---|---|---|
+| `POST` | `/api/v1/session` | Sign in: `{"token": "..."}` in the body or as a Bearer header. Sets the session cookie. |
+| `DELETE` | `/api/v1/session` | Sign out: clears the cookie. |
+| `GET` | `/api/v1/monitors` | List monitors: `{"monitors": [...]}`. |
+| `POST` | `/api/v1/monitors` | Create a monitor. Returns 201 and the monitor. |
+| `GET` | `/api/v1/monitors/:id` | One monitor, or 404. |
+| `PATCH` | `/api/v1/monitors/:id` | Change the fields given; others are kept. |
+| `DELETE` | `/api/v1/monitors/:id` | Delete a monitor and its rollups, events and alerts. 204, or 404. |
+| `POST` | `/api/v1/monitors/:id/pause` | Pause one monitor. Optional `{"duration_seconds": n}` for a timed pause. |
+| `POST` | `/api/v1/monitors/:id/resume` | Resume one monitor. |
+| `POST` | `/api/v1/monitors/pause` | Pause every monitor, with the same optional duration body. |
+| `POST` | `/api/v1/monitors/resume` | Resume every monitor. |
+| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details"}`. |
+| `PATCH` | `/api/v1/settings` | Set `visibility`. |
+| `GET` | `/api/status` | Public, read-only status endpoint. |
+
+Errors are JSON: `{"error": "<code>", "message": "<explanation>"}`.
+
+## Monitor fields
+
+A monitor is `type: "push"` or `type: "pull"`.
+
+| Field | Default | Notes |
+|---|---|---|
+| `name` | required | 1 to 200 characters. |
+| `type` | required | `push` or `pull`. Cannot be changed later. |
+| `interval_seconds` | required | At least 60 on Cloudflare, 10 on Docker/Node; at most 31,536,000. |
+| `grace_seconds` | `0` | 0 to 31,536,000. |
+| `url` | pull only | `http` or `https` URL. Required for pull; refused for push. |
+| `method` | `GET` | Pull only: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. |
+| `expected_status` | `null` | Pull only: HTTP status 100 to 599, or `null`. |
+| `timeout_ms` | `8000` | 1 to 8000 on Cloudflare, 1 to 30000 on Docker/Node: the scheduler's limit on each target. |
+| `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
+| `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
+| `push_limit_per_hour` | `120` | 1 to 120 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
+| `notify_type` | `null` | `telegram`, `webhook` or `null`. |
+| `notify_webhook_url` | `null` | Write-only secret. Required when `notify_type` is `webhook`. |
+| `notify_telegram_bot_token` | `null` | Write-only secret. Required when `notify_type` is `telegram`. |
+| `notify_telegram_chat_id` | `null` | Required when `notify_type` is `telegram`. |
+| `notify_telegram_thread_id` | `null` | Optional. |
+| `notify_telegram_silent` | `false` | Boolean. |
+| `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
+
+Unknown fields are refused with 400. A created push monitor gets a random `push_token`, returned in the admin API so you can configure the sender; it is never public. Pull monitors have `push_token: null`.
+
+### Secrets
+
+`notify_webhook_url` and `notify_telegram_bot_token` are write-only. Responses include `notify_webhook_url_set` and `notify_telegram_bot_token_set` instead of the values, and the admin token is never returned. On `PATCH`, omitting a secret keeps it, `null` clears it, and setting `notify_type` to `null` clears the notification settings and secrets.
+
+### Limits
+
+- **Intervals:** under 60 s is refused on Cloudflare and under 10 s on Docker/Node, with a message naming the target.
+- **Push limit:** `push_limit_per_hour` above 120 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
+- **Pull budget (Cloudflare only):** at most 40 pull checks per minute and 50 results per minute in total (pull and push). A create, change, resume or resume-all that would exceed either is refused with 400 `over_budget` and the reason. Paused monitors are left out, except timed pauses, which resume by themselves and still count. Docker has no such budget.
+
+Example: create a pull monitor:
+
+```sh
+curl -X POST https://canary.example.com/api/v1/monitors \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"API - Example","type":"pull","interval_seconds":60,"url":"https://example.com/health"}'
+```
+
+## Pausing
+
+`POST /api/v1/monitors/:id/pause` with no body pauses until resumed. With `{"duration_seconds": 3600}` it sets `paused_until` (epoch milliseconds in responses) and the monitor resumes by itself on the first scheduler tick at or after that time. Pause-all and resume-all work the same way over every monitor, except that pause-all with a duration leaves a monitor that is already paused open-ended as it is. Turning one monitor's open-ended pause into a timed pause puts it back into the Cloudflare budget, so it is checked first and may be refused with `over_budget`. A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed. Pausing credits the time up to the pause to the state the monitor was in; a monitor already `down` after a missed push, or with a sub-check already expired, is credited up to the pause, less any time Canary was not running.
+
+Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`) resets its failure count, so a failure of the old target does not count against the new one. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
+
+Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied), then moves a pending deadline to one full new interval plus grace from the change, so the change itself never causes a missed push and a shorter interval takes effect at once.
+
+## Public visibility
+
+Visibility is one setting for the whole instance, `off` by default:
+
+| Value | Public response |
+|---|---|
+| `off` | 404 `{"error":"not_found"}`, no monitor data |
+| `status` | `{"visibility":"status","monitors":[{"name","state","uptime":{"up","degraded","down"}}]}` |
+| `details` | The same, plus `message` and `checks: [{"name","state","message"}]` per monitor |
+
+- `state` is `up`, `degraded`, `down` or `null` (no data, or paused).
+- `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters, each between 0 and 1; all are 0 when there is no data.
+- Target URLs, push tokens, notification settings and the last 60 results are never public. At `status` level, messages and check names are not public either.
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"visibility":"status"}'
+
+curl https://canary.example.com/api/status
+```
+
+The answer comes from one stored snapshot that is rebuilt at most every 30 seconds for the whole deployment, whatever the query string, and `Cache-Control: public, max-age=N` gives the browser what is left of 60 seconds, so an answer is never more than 60 seconds old. Changing visibility through the API, including turning it `off` or from `details` to `status`, applies to the next request on the server instance that handled the change; other instances follow within 5 seconds, and browsers within what is left of their 60 seconds, so the total stays within 60 seconds. Other monitor changes through the API behave the same. Uptime figures can lag by up to 10 minutes. While the snapshot is being rebuilt and no copy under 60 seconds old exists, or after a database failure, the endpoint answers 503 with `no-store` and `Retry-After`; nothing is cached then. The network gate's exemption for outsiders follows the same 60-second limit, and a visibility read that fails or takes more than 2 seconds refuses outsiders.
+
+When visibility is `status` or `details`, the network gate lets anyone read the public status page paths `/status`, `/status/app.js`, `/status/app.css` and the endpoint `/api/status`, as exact `GET` paths only. The public page itself is not built yet, so its three paths answer 404 for now. Everything else, including the admin UI, sign-in and every other `/api/v1` route, stays behind the gate. While visibility is `off`, the gate applies as usual and outsiders cannot tell the page exists. See [Access](access.md).

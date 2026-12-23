@@ -16,7 +16,6 @@ COPY --from=build /app/dist/client ./dist/client
 COPY --from=build /app/dist-node ./dist-node
 RUN mkdir -p /data && chown node:node /data
 ENV DATABASE_PATH=/data/canary.db
-
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

@@ -31,10 +31,20 @@ branch. Both apply the database migrations before they deploy.
    [Access](access.md). It is a required secret: while the Worker does not
    have it, the deploy stops with "The following required secrets have not
    been set".
-5. For Previews, set `ALLOWED_CLIENTS` again under **Settings** > **Variables
+5. Set `ADMIN_TOKEN` for production the same way, before the first production
+   build that includes the admin API: at least 32 characters, no whitespace.
+   It is also a required secret: `cf`'s `bindings.secret()` has no optional
+   form, so while the Worker does not have it every production deploy stops
+   with the same "required secrets have not been set" error, even though
+   Canary itself only disables the admin API without it. To run without the
+   admin API you must still set a value; a long random token you keep nowhere
+   leaves the API unusable.
+6. For Previews, set `ALLOWED_CLIENTS` again under **Settings** > **Variables
    and secrets** > **Previews Base**. Previews do not inherit production
    secrets: without it, a Preview refuses every visitor, as production does.
    A change to the Previews Base reaches only Previews created after it.
+   Set `ADMIN_TOKEN` there too, with a value different from production's: a
+   Preview upload needs every required secret.
 
 ## What the commands do
 

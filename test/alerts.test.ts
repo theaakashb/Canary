@@ -5,6 +5,7 @@ import { deliverAlerts, type DeliveryOptions } from "../src/alerts/deliver.ts";
 import { alertContent, cutUnits, formatDuration, safeLine } from "../src/alerts/format.ts";
 import { sendHeartbeat } from "../src/alerts/heartbeat.ts";
 import {
+  ALERT_SEND_ROWS_PER_TICK,
   CLOUDFLARE_ALERT_LIMITS,
   MAX_ATTEMPTS,
   NODE_ALERT_LIMITS,
@@ -566,7 +567,9 @@ both("an alert costs the rows charged for it", async (adapter, backend) => {
     // The push: monitor row 1, event 4, alert 2. The send: claim 1, delete 1.
     assert.equal(inserting.rowsWritten(), 1 + 4 + 2);
     assert.equal(sending.rowsWritten(), 2);
-    assert.equal(2 + sending.rowsWritten(), ROW_COST.alert);
+    // Charged: the insert and the delete per alert; the claim per tick.
+    assert.equal(2 + 1, ROW_COST.alert);
+    assert.ok(sending.rowsWritten() - 1 <= ALERT_SEND_ROWS_PER_TICK);
   }
 });
 

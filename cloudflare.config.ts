@@ -20,6 +20,7 @@ export default defineConfig(({ isPreview }) => ({
       // reads this name from the Build Output and migrates that database.
       DB: bindings.d1({ name: isPreview ? "canary-preview" : "canary" }),
       ALLOWED_CLIENTS: bindings.secret(),
+      ADMIN_TOKEN: bindings.secret(),
     },
   },
 }));

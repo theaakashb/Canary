@@ -504,20 +504,31 @@ test("the Node entrypoint serves push with an injected database", async () => {
   assert.equal((await getMonitor(sqlite.adapter, monitor.id)).own_state, "up");
 });
 
-test("the real Node server opens its database lazily for pushes", async () => {
+async function listening(server: ReturnType<typeof startServer>): Promise<number> {
+  await new Promise<void>((resolve) => {
+    if (server.listening) resolve();
+    else server.once("listening", () => resolve());
+  });
+  return (server.address() as AddressInfo).port;
+}
+
+test("the real Node server opens and migrates its one database at startup", async () => {
   const dir = await mkdtemp(join(tmpdir(), "canary-node-push-"));
   const databasePath = join(dir, "canary.db");
-  const setup = createSqliteAdapter(databasePath);
-  await applyMigrations(setup);
-  await insertMonitor(setup, { push_token: TOKEN });
-  setup.close();
+  // A fresh file: the server itself creates the schema before serving.
   const server = startServer({ port: 0, staticRoot, databasePath });
   try {
-    await new Promise<void>((resolve) => {
-      if (server.listening) resolve();
-      else server.once("listening", () => resolve());
-    });
-    const { port } = server.address() as AddressInfo;
+    const port = await listening(server);
+    const health = await globalThis.fetch(`http://127.0.0.1:${port}/api/health`);
+    assert.equal(health.status, 200);
+    const setup = createSqliteAdapter(databasePath);
+    try {
+      const applied = await setup.prepare("SELECT id FROM schema_migrations").all<{ id: string }>();
+      assert.ok(applied.results.length > 0, "the server ran the migrations at startup");
+      await insertMonitor(setup, { push_token: TOKEN });
+    } finally {
+      setup.close();
+    }
     const response = await globalThis.fetch(
       `http://127.0.0.1:${port}/api/push/${TOKEN}?status=up&msg=OK&ping=`,
     );
@@ -525,6 +536,32 @@ test("the real Node server opens its database lazily for pushes", async () => {
     const body = (await response.json()) as Record<string, unknown>;
     assert.equal(body.state, "up");
   } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the real Node server logs an unusable database and answers 500", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "canary-node-bad-"));
+  const databasePath = join(dir, "missing-directory", "canary.db");
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  const server = startServer({ port: 0, staticRoot, databasePath });
+  try {
+    const port = await listening(server);
+    const push = await globalThis.fetch(`http://127.0.0.1:${port}/api/push/${TOKEN}?status=up`);
+    assert.equal(push.status, 500);
+    assert.equal(((await push.json()) as { error: string }).error, "database_unavailable");
+    assert.ok(
+      logged.some((line) => line.includes("unusable") && line.includes(databasePath)),
+      logged.join("\n"),
+    );
+    assert.ok(logged.every((line) => !line.includes(TOKEN)), "the token is not logged");
+  } finally {
+    console.error = original;
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   }

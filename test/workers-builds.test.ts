@@ -296,3 +296,28 @@ test("cf's local D1 applies every file once and keeps files before a failing one
   assert.notEqual(retry.status, 0, retry.output);
   assert.match(retry.output, /About to apply 1 migration/);
 });
+
+test("production order on cf's local D1: 0001 and 0004 first, then 0002 and 0003 later", TIMEOUT, async () => {
+  const dir = join(work, "order-migrations");
+  const state = join(work, "order-state");
+  await mkdir(dir, { recursive: true });
+  for (const file of ["0001_init.sql", "0004_scheduler.sql"]) {
+    await cp(join(repoRoot, "migrations", file), join(dir, file));
+  }
+  const first = localApply(dir, state);
+  assert.equal(first.status, 0, first.output);
+  assert.match(first.output, /"name": "0004_scheduler.sql"/);
+
+  for (const file of ["0002_settings.sql", "0003_timed_pause.sql"]) {
+    await cp(join(repoRoot, "migrations", file), join(dir, file));
+  }
+  const later = localApply(dir, state);
+  assert.equal(later.status, 0, later.output);
+  assert.match(later.output, /"name": "0002_settings.sql"/);
+  assert.match(later.output, /"name": "0003_timed_pause.sql"/);
+  assert.doesNotMatch(later.output, /"name": "000[14]_/);
+
+  const again = localApply(dir, state);
+  assert.equal(again.status, 0, again.output);
+  assert.doesNotMatch(again.output, /"name":/);
+});

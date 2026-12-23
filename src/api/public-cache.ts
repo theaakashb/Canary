@@ -1,0 +1,365 @@
+// The public status snapshot: one stored row that every isolate reads, rebuilt
+// at a bounded rate for the whole deployment.
+//
+// A public request reads one row, `public_snapshot` in the `settings` table,
+// and answers from it, projected to the visibility stored with it. Only when
+// the snapshot is older than `PUBLIC_REBUILD_AFTER_MS`, or marked dirty by an
+// admin change, does one request rebuild it: it first wins a guarded UPDATE
+// (the claim, compared on the claim time it read), then reads the visibility
+// and the monitor rows, then writes the snapshot. A claim holds for
+// `PUBLIC_CLAIM_MS`, so claims are at least that far apart however many
+// isolates or concurrent requests there are. The daily rollup totals are kept
+// in the snapshot: the days before yesterday (a scan of every daily rollup)
+// are recomputed when the day changes and after `PUBLIC_HISTORY_MS`, and
+// yesterday and today (one indexed read per monitor) after
+// `PUBLIC_RECENT_MS`. The arithmetic is in docs/SPEC.md.
+//
+// Staleness: a snapshot is served while it is under 60 s old, with
+// `max-age` = what is left of 60 s, so neither states nor the visibility are
+// ever more than 60 s old in server and browser caches together. A
+// visibility change through the API is written into the snapshot at once.
+// Each isolate keeps the row in memory for `PUBLIC_MEMORY_MS`; an admin change
+// through the API forgets that copy and marks the stored snapshot dirty.
+//
+// In-flight work: on Node, concurrent requests share one pending read. On
+// Workers a pending read belongs to the request that started it, so it is
+// never awaited by another request; a read is one row, so each request does
+// its own. A request that loses the claim serves the old snapshot while it is
+// under 60 s old, else answers 503 with Retry-After. After a failed read or
+// rebuild an isolate answers 503 for `PUBLIC_FAILURE_HOLD_MS` without reading.
+// Every database step has a time limit, so a hung database refuses quickly.
+
+import type { DbAdapter, DbStatement } from "../db/types.ts";
+import { dayStart, DAY_MS, HOUR_MS } from "../state/engine.ts";
+import {
+  PUBLIC_CACHE_SECONDS,
+  loadDailyHistory,
+  loadPublicMonitors,
+  loadRecentDaily,
+  publicStatusPayload,
+  type PublicMonitor,
+  type PublicStatusResponse,
+  type RollupTotals,
+} from "./public.ts";
+import { getVisibility, type Visibility } from "./settings.ts";
+
+/** Total staleness allowed: server copy plus browser `max-age`. */
+export const PUBLIC_MAX_STALENESS_MS = PUBLIC_CACHE_SECONDS * 1000;
+/** The stored snapshot is rebuilt once it is this old. */
+export const PUBLIC_REBUILD_AFTER_MS = 30_000;
+/** A claim to rebuild holds this long; claims are at least this far apart. */
+export const PUBLIC_CLAIM_MS = 15_000;
+/** The daily totals before yesterday are recomputed at least this often. */
+export const PUBLIC_HISTORY_MS = 6 * HOUR_MS;
+/** Yesterday's and today's daily totals are re-read at least this often. */
+export const PUBLIC_RECENT_MS = 10 * 60_000;
+/** Each isolate reuses the row it read for this long. */
+export const PUBLIC_MEMORY_MS = 5_000;
+/** After a failure an isolate refuses without reading for this long. */
+export const PUBLIC_FAILURE_HOLD_MS = 5_000;
+/** Time limit for reading the snapshot row and for a claim. */
+export const PUBLIC_DB_TIMEOUT_MS = 3_000;
+/** Time limit for a rebuild; it must end inside its claim to be written. */
+export const PUBLIC_REBUILD_TIMEOUT_MS = 10_000;
+
+export const SNAPSHOT_KEY = "public_snapshot";
+
+export interface StoredSnapshot {
+  /** When the visibility and monitor rows were read; 0 before the first build. */
+  built_at: number;
+  /** When the last claim to rebuild was made. */
+  claimed_at: number;
+  /** 1 after an admin change: rebuild at the next request. */
+  dirty: number;
+  visibility: Visibility;
+  /** `history` covers days before this one; `recent` this day and later. */
+  history_day: number;
+  history_built_at: number;
+  history: Record<string, RollupTotals>;
+  recent_built_at: number;
+  recent: Record<string, RollupTotals>;
+  monitors: PublicMonitor[];
+}
+
+export type PublicAnswer =
+  | { kind: "off"; builtAt: number }
+  | { kind: "ok"; payload: PublicStatusResponse; builtAt: number };
+
+/** A public status request that is refused for now; answer 503 with Retry-After. */
+export class PublicUnavailable extends Error {
+  readonly retryAfterSeconds: number;
+  constructor(message: string, retryAfterSeconds: number) {
+    super(message);
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("database step timed out")), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function parseStored(raw: string | undefined): StoredSnapshot | null {
+  if (raw === undefined) return null;
+  try {
+    const value = JSON.parse(raw) as StoredSnapshot;
+    return typeof value === "object" && value !== null && Array.isArray(value.monitors) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+interface Read {
+  stored: StoredSnapshot | null;
+  readAt: number;
+}
+
+async function readSnapshot(db: DbAdapter, now: number): Promise<Read> {
+  const result = await db
+    .prepare("SELECT value FROM settings WHERE key = ?")
+    .bind(SNAPSHOT_KEY)
+    .all<{ value: string }>();
+  return { stored: parseStored(result.results[0]?.value), readAt: now };
+}
+
+const EMPTY_SNAPSHOT: StoredSnapshot = {
+  built_at: 0,
+  claimed_at: 0,
+  dirty: 0,
+  visibility: "off",
+  history_day: 0,
+  history_built_at: 0,
+  history: {},
+  recent_built_at: 0,
+  recent: {},
+  monitors: [],
+};
+
+/**
+ * Try to become the one request that rebuilds. Returns the claim time on
+ * success, null when another request holds or just took the claim.
+ */
+async function claim(db: DbAdapter, stored: StoredSnapshot | null, now: number): Promise<number | null> {
+  if (stored === null) {
+    const result = await db
+      .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING")
+      .bind(SNAPSHOT_KEY, JSON.stringify({ ...EMPTY_SNAPSHOT, claimed_at: now }))
+      .run();
+    return (result.meta.changes ?? 0) > 0 ? now : null;
+  }
+  // An admin change (dirty) may claim at once; otherwise a claim holds for
+  // PUBLIC_CLAIM_MS. The claim clears `dirty`, so later requests wait again.
+  // A claim dated in the future (the clock was set back) does not hold.
+  const claimAge = now - stored.claimed_at;
+  if (!stored.dirty && claimAge >= 0 && claimAge < PUBLIC_CLAIM_MS) return null;
+  const result = await db
+    .prepare(
+      `UPDATE settings SET value = json_set(value, '$.claimed_at', ?, '$.dirty', 0)
+       WHERE key = ? AND json_extract(value, '$.claimed_at') = ?`,
+    )
+    .bind(now, SNAPSHOT_KEY, stored.claimed_at)
+    .run();
+  return (result.meta.changes ?? 0) > 0 ? now : null;
+}
+
+async function rebuild(
+  db: DbAdapter,
+  stored: StoredSnapshot | null,
+  claimedAt: number,
+  now: number,
+): Promise<StoredSnapshot> {
+  const base = stored ?? EMPTY_SNAPSHOT;
+  const visibility = await getVisibility(db);
+  let next: StoredSnapshot;
+  if (visibility === "off") {
+    // Nothing is public: keep the totals, read no monitors.
+    next = { ...base, built_at: now, claimed_at: claimedAt, dirty: 0, visibility, monitors: [] };
+  } else {
+    // Days from yesterday on are read separately, so an hour closed after
+    // midnight for yesterday still counts; older days are kept for hours.
+    const fromDay = dayStart(now) - DAY_MS;
+    const historyFresh =
+      base.history_built_at > 0 &&
+      base.history_day === fromDay &&
+      now >= base.history_built_at &&
+      now - base.history_built_at < PUBLIC_HISTORY_MS;
+    let history = base.history;
+    if (!historyFresh) {
+      history = await loadDailyHistory(db, fromDay);
+      // Stored at once in its own guarded write, so a rebuild that stops
+      // later does not make the next claim scan every rollup again.
+      await db
+        .prepare(
+          `UPDATE settings SET value = json_set(value, '$.history', json(?), '$.history_day', ?, '$.history_built_at', ?)
+           WHERE key = ? AND json_extract(value, '$.claimed_at') = ?`,
+        )
+        .bind(JSON.stringify(history), fromDay, now, SNAPSHOT_KEY, claimedAt)
+        .run();
+    }
+    const recentFresh =
+      historyFresh && base.recent_built_at > 0 && now >= base.recent_built_at && now - base.recent_built_at < PUBLIC_RECENT_MS;
+    const recent = recentFresh ? base.recent : await loadRecentDaily(db, fromDay);
+    next = {
+      built_at: now,
+      claimed_at: claimedAt,
+      dirty: 0,
+      visibility,
+      history_day: fromDay,
+      history_built_at: historyFresh ? base.history_built_at : now,
+      history,
+      recent_built_at: recentFresh ? base.recent_built_at : now,
+      recent,
+      monitors: await loadPublicMonitors(db, history, recent),
+    };
+  }
+  // Written only while this request still holds its claim and no admin change
+  // came in since; otherwise the next claim rebuilds again.
+  await db
+    .prepare(
+      `UPDATE settings SET value = ?
+       WHERE key = ? AND json_extract(value, '$.claimed_at') = ? AND json_extract(value, '$.dirty') = 0`,
+    )
+    .bind(JSON.stringify(next), SNAPSHOT_KEY, claimedAt)
+    .run();
+  return next;
+}
+
+export class PublicStatusCache {
+  readonly #now: () => number;
+  readonly #dbTimeoutMs: number;
+  readonly #rebuildTimeoutMs: number;
+  #memory: Read | null = null;
+  #generation = 0;
+  #pending: { generation: number; promise: Promise<PublicAnswer> } | null = null;
+  #failedUntil = 0;
+
+  constructor(options: { now?: () => number; dbTimeoutMs?: number; rebuildTimeoutMs?: number } = {}) {
+    this.#now = options.now ?? Date.now;
+    this.#dbTimeoutMs = options.dbTimeoutMs ?? PUBLIC_DB_TIMEOUT_MS;
+    this.#rebuildTimeoutMs = options.rebuildTimeoutMs ?? PUBLIC_REBUILD_TIMEOUT_MS;
+  }
+
+  /**
+   * The answer for one request. `sharePending` shares one in-flight read
+   * between concurrent requests; use it on Node only.
+   */
+  async get(
+    db: DbAdapter,
+    options: { sharePending: boolean; waitUntil?: (promise: Promise<unknown>) => void },
+  ): Promise<PublicAnswer> {
+    const now = this.#now();
+    if (now < this.#failedUntil) {
+      throw new PublicUnavailable("recent failure", Math.max(1, Math.ceil((this.#failedUntil - now) / 1000)));
+    }
+    const memory = this.#memory;
+    if (memory !== null && now - memory.readAt >= 0 && now - memory.readAt < PUBLIC_MEMORY_MS) {
+      const answer = this.#fresh(memory.stored, now);
+      if (answer !== null) return answer;
+    }
+    if (options.sharePending && this.#pending !== null && this.#pending.generation === this.#generation) {
+      return this.#pending.promise;
+    }
+    const promise = this.#load(db, now);
+    // On Workers the read, claim and rebuild run under this request's
+    // waitUntil(), so a visitor who disconnects cannot stop a rebuild halfway
+    // and leave the claim taken. The promise is still this request's own.
+    options.waitUntil?.(promise.catch(() => undefined));
+    if (options.sharePending) {
+      const pending = { generation: this.#generation, promise };
+      this.#pending = pending;
+      const clear = (): void => {
+        if (this.#pending === pending) this.#pending = null;
+      };
+      promise.then(clear, clear);
+    }
+    return promise;
+  }
+
+  /** The answer from a snapshot that needs no rebuild, else null. */
+  #fresh(stored: StoredSnapshot | null, now: number): PublicAnswer | null {
+    if (stored === null || stored.built_at <= 0 || stored.dirty) return null;
+    // A snapshot dated in the future (the clock was set back) is stale.
+    const age = now - stored.built_at;
+    if (age < 0 || age >= PUBLIC_REBUILD_AFTER_MS) return null;
+    return this.#answer(stored);
+  }
+
+  #answer(stored: StoredSnapshot): PublicAnswer {
+    if (stored.visibility === "off") return { kind: "off", builtAt: stored.built_at };
+    return {
+      kind: "ok",
+      payload: publicStatusPayload(stored.visibility, stored.monitors),
+      builtAt: stored.built_at,
+    };
+  }
+
+  async #load(db: DbAdapter, now: number): Promise<PublicAnswer> {
+    const generation = this.#generation;
+    try {
+      const read = await withTimeout(readSnapshot(db, now), this.#dbTimeoutMs);
+      if (generation === this.#generation) this.#memory = read;
+      const fresh = this.#fresh(read.stored, now);
+      if (fresh !== null) return fresh;
+      const claimedAt = await withTimeout(claim(db, read.stored, now), this.#dbTimeoutMs);
+      if (claimedAt === null) {
+        // Another request is rebuilding: serve the old snapshot while it is
+        // still within the staleness limit.
+        const old = read.stored;
+        if (old !== null && old.built_at > 0 && now >= old.built_at && now - old.built_at < PUBLIC_MAX_STALENESS_MS) {
+          return this.#answer(old);
+        }
+        throw new PublicUnavailable("snapshot is being rebuilt", 2);
+      }
+      const built = await withTimeout(rebuild(db, read.stored, claimedAt, now), this.#rebuildTimeoutMs);
+      if (generation === this.#generation) this.#memory = { stored: built, readAt: now };
+      return this.#answer(built);
+    } catch (error) {
+      if (error instanceof PublicUnavailable) throw error;
+      this.#failedUntil = this.#now() + PUBLIC_FAILURE_HOLD_MS;
+      throw new PublicUnavailable("public status is unavailable", Math.ceil(PUBLIC_FAILURE_HOLD_MS / 1000));
+    }
+  }
+
+  /** `Cache-Control` for an answer, within the staleness limit. */
+  cacheControl(answer: PublicAnswer): string {
+    const age = Math.max(0, this.#now() - answer.builtAt);
+    const seconds = Math.max(0, Math.floor((PUBLIC_MAX_STALENESS_MS - age) / 1000));
+    return `public, max-age=${seconds}`;
+  }
+
+  /** Forget this isolate's copy, any read in flight and a failure hold. */
+  reset(): void {
+    this.#generation += 1;
+    this.#memory = null;
+    this.#pending = null;
+    this.#failedUntil = 0;
+  }
+}
+
+/**
+ * The statement that marks the stored snapshot for a rebuild at the next
+ * public request, after an admin change. Pass `visibility` when it changed,
+ * so the snapshot stops serving the old level at once.
+ */
+export function markPublicSnapshotDirty(db: DbAdapter, visibility?: Visibility): DbStatement {
+  if (visibility === undefined) {
+    return db
+      .prepare(
+        "UPDATE settings SET value = json_set(value, '$.dirty', 1) WHERE key = ? AND json_extract(value, '$.dirty') = 0",
+      )
+      .bind(SNAPSHOT_KEY);
+  }
+  return db
+    .prepare("UPDATE settings SET value = json_set(value, '$.dirty', 1, '$.visibility', ?) WHERE key = ?")
+    .bind(visibility, SNAPSHOT_KEY);
+}
+
+/** The cache used by the `/api/status` route in this process or isolate. */
+export const publicStatusCache = new PublicStatusCache();
+
+export function resetPublicStatusCache(): void {
+  publicStatusCache.reset();
+}
