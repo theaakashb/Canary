@@ -1086,12 +1086,15 @@ function writtenOutcome(write: MonitorWrite, attempts: number): MutationOutcome 
  * their race are read again and recomputed, up to `MAX_WRITE_ATTEMPTS` in all;
  * the others are not touched again. Pass `rows` already read by the caller to
  * skip the first read. One operation per monitor per call.
+ *
+ * `extraStatements` run at the end of the first `batch()`, so they apply
+ * exactly when that batch succeeds, also when no monitor has anything to write.
  */
 export async function commitOperations(
   adapter: DbAdapter,
   requests: readonly OperationRequest[],
   context: EngineContext,
-  options: { rows?: ReadonlyMap<string, MonitorRecord> } = {},
+  options: { rows?: ReadonlyMap<string, MonitorRecord>; extraStatements?: readonly DbStatement[] } = {},
 ): Promise<MutationOutcome[]> {
   const ids = new Set<string>();
   for (const request of requests) {
@@ -1104,8 +1107,9 @@ export async function commitOperations(
   const outcomes: (MutationOutcome | undefined)[] = requests.map(() => undefined);
   let pending = requests.map((_, index) => index);
   let known = options.rows;
+  let extra = options.extraStatements ?? [];
 
-  for (let attempt = 1; attempt <= MAX_WRITE_ATTEMPTS && pending.length > 0; attempt++) {
+  for (let attempt = 1; attempt <= MAX_WRITE_ATTEMPTS && (pending.length > 0 || extra.length > 0); attempt++) {
     const rows = known ?? (await readMonitors(adapter, pending.map((index) => requests[index].monitorId)));
     known = undefined;
 
@@ -1126,9 +1130,10 @@ export async function commitOperations(
       slots.push({ index, statement: statements.length, write: plan.write });
       statements.push(...writeStatements(adapter, plan.write));
     }
-    if (statements.length === 0) break;
+    if (statements.length === 0 && extra.length === 0) break;
 
-    const results = await adapter.batch(statements);
+    const results = await adapter.batch([...statements, ...extra]);
+    extra = [];
     const lost: number[] = [];
     for (const slot of slots) {
       if ((results[slot.statement]?.meta.changes ?? 0) > 0) {

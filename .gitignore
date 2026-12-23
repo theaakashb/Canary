@@ -8,4 +8,7 @@ dist-node/
 .env*
 !.env.example
 *.log
+*.db
+*.db-wal
+*.db-shm
 .DS_Store
