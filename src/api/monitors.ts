@@ -332,7 +332,11 @@ function applyFields(
 
   const crossError = validateCrossFields(config);
   if (crossError !== null) return fail(crossError);
-  if (config.ignore_tls !== 0 && limits.target === "cloudflare") return fail(IGNORE_TLS_CLOUDFLARE_MESSAGE);
+  // Only a request that turns it on is refused, so a row that already has it
+  // (moved from Docker/Node) can still be renamed, paused or switched off.
+  if (has("ignore_tls") && body.ignore_tls === true && limits.target === "cloudflare") {
+    return fail(IGNORE_TLS_CLOUDFLARE_MESSAGE);
+  }
   return { ok: true, value: config };
 }
 

@@ -56,13 +56,18 @@ What it does and does not change:
 - Alerts, other monitors and everything else always verify. Nothing
   process-wide is switched off.
 - Address checks, redirects, methods and the timeout work as for every check.
+  Two things differ: proxy settings from the environment (such as
+  `HTTPS_PROXY`) are not used, the request always connects directly, and the
+  ports `fetch` refuses to call (such as 6000) are not refused.
 - The admin API shows `ignore_tls` on the monitor. The public status endpoint
   does not reveal it.
 
 On **Cloudflare** it is not available: a Worker always verifies the
 certificates of the hosts it calls, with no per-request way to skip that, so
-the API refuses `ignore_tls: true`. Run the Docker / Node target to check such
-hosts.
+the API refuses a request that sets `ignore_tls: true`. A monitor moved from
+Docker / Node that still has it can be renamed, paused or switched off, but its
+checks fail with "this check is not supported on this target" until it is
+switched off. Run the Docker / Node target to check such hosts.
 
 ## Which URLs are checked
 

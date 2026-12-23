@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:https";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
@@ -43,6 +43,8 @@ interface TlsTarget {
   reusedRequests(): number;
   /** The connections that carried a request, closed or not. */
   openConnections(): number;
+  /** The headers of the last request. */
+  lastHeaders(): Record<string, string | string[] | undefined>;
   close(): Promise<void>;
 }
 
@@ -68,6 +70,7 @@ function makeCertificate(): { key: string; cert: string } {
 async function startTlsTarget(credentials: { key: string; cert: string }, host: string): Promise<TlsTarget> {
   let handshakes = 0;
   let reused = 0;
+  let lastHeaders: Record<string, string | string[] | undefined> = {};
   const served = new WeakMap<object, number>();
   const sockets = new Set<import("node:net").Socket>();
   const server: Server = createServer(credentials, (request, response) => {
@@ -76,7 +79,20 @@ async function startTlsTarget(credentials: { key: string; cert: string }, host: 
     served.set(socket, count);
     if (count > 1) reused += 1;
     const url = new URL(request.url ?? "/", "https://target.example");
+    lastHeaders = { ...request.headers };
     if (url.pathname === "/dead") return;
+    if (url.pathname === "/upgrade") {
+      socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+      return;
+    }
+    if (url.pathname === "/close") {
+      socket.destroy();
+      return;
+    }
+    if (url.pathname === "/status") {
+      response.writeHead(Number(url.searchParams.get("code"))).end();
+      return;
+    }
     if (url.pathname === "/redirect") {
       response.writeHead(302, { location: url.searchParams.get("to") ?? "/ok" }).end();
       return;
@@ -96,6 +112,7 @@ async function startTlsTarget(credentials: { key: string; cert: string }, host: 
     handshakes: () => handshakes,
     reusedRequests: () => reused,
     openConnections: () => sockets.size,
+    lastHeaders: () => lastHeaders,
     async close() {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -206,7 +223,7 @@ test("without an insecure fetcher (Cloudflare) an ignore_tls monitor is down wit
     },
   });
   assert.equal(outcome.result?.status, "down");
-  assert.match(outcome.result?.message ?? "", /cannot skip certificate verification/);
+  assert.equal(outcome.result?.message, "this check is not supported on this target");
   assert.equal(calls, 0);
   assert.equal(outcome.subrequests, 0);
 });
@@ -231,6 +248,91 @@ test("the Node timer uses the insecure fetcher by default", async () => {
   assert.equal(report?.results, 1);
   const result = lastResult(await getMonitor(sqlite.adapter, "timer"));
   assert.equal(result?.status, "up", result?.message);
+});
+
+test("a 101 answer or a closed connection settles the check, and the scheduler carries on", async () => {
+  await insertMonitor(sqlite.adapter, pullSeed("upgrade", `${target.base}/upgrade`, true));
+  await insertMonitor(sqlite.adapter, pullSeed("closed", `${target.base}/close`, true));
+  await insertMonitor(sqlite.adapter, pullSeed("healthy", `${target.base}/ok`, true));
+  const reports: TickReport[] = [];
+  // A slack of a whole interval makes every monitor due on every tick.
+  const scheduler = startNodeScheduler(sqlite.adapter, {
+    limits: { ...NODE, dueSlackMs: 60_000 },
+    periodMs: 200,
+    onTick: (report) => reports.push(report),
+  });
+  for (let waited = 0; reports.length < 2 && waited < 8000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+  const stopped = await Promise.race([
+    scheduler.stop().then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
+  ]);
+  assert.equal(stopped, true, "stop() resolves");
+  assert.ok(reports.length >= 2, `the next tick ran (${reports.length} ticks)`);
+  assert.equal(reports[0]?.results, 3);
+  const upgrade = lastResult(await getMonitor(sqlite.adapter, "upgrade"));
+  assert.equal(upgrade?.status, "down");
+  assert.equal(upgrade?.message, "network error: fetch failed: bad upgrade");
+  const closed = lastResult(await getMonitor(sqlite.adapter, "closed"));
+  assert.equal(closed?.status, "down");
+  assert.match(closed?.message ?? "", /^network error: fetch failed: /);
+  const healthy = lastResult(await getMonitor(sqlite.adapter, "healthy"));
+  assert.equal(healthy?.status, "up", healthy?.message);
+});
+
+test("unusual statuses and connection errors read as they do on the verified path", async () => {
+  const row = { ...(await insertMonitor(sqlite.adapter, pullSeed("odd", `${target.base}/status?code=999`, true))) };
+  for (const code of [600, 999, 404]) {
+    const outcome = await runHttpCheck({ ...row, url: `${target.base}/status?code=${code}` }, NODE, { fetch, insecureFetch });
+    assert.equal(outcome.result?.message, `HTTP ${code}, expected 2xx`);
+  }
+  // A closed port: the same message from either path.
+  const probe = createNetServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const freePort = (probe.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const refused = `https://127.0.0.1:${freePort}/`;
+  const verified = await runHttpCheck({ ...row, url: refused, ignore_tls: 0 }, NODE, { fetch, insecureFetch });
+  const unverified = await runHttpCheck({ ...row, url: refused }, NODE, { fetch, insecureFetch });
+  assert.match(verified.result?.message ?? "", /^network error: fetch failed: connect ECONNREFUSED/);
+  assert.equal(unverified.result?.message, verified.result?.message);
+});
+
+test("an unverified check asks caches not to answer it", async () => {
+  const row = { ...(await insertMonitor(sqlite.adapter, pullSeed("nocache", `${target.base}/ok`, true))) };
+  assert.equal((await runHttpCheck(row, NODE, { fetch, insecureFetch })).result?.status, "up");
+  assert.equal(target.lastHeaders()["cache-control"], "no-cache");
+  assert.equal(target.lastHeaders().pragma, "no-cache");
+});
+
+test("on Cloudflare a row with ignore_tls stores a message that does not reveal it, even at details", async () => {
+  const env = envFor(d1);
+  await insertMonitor(d1.adapter, { ...pullSeed("moved", "https://self-signed.example/", true), name: "Moved - Example" });
+  const limits: TickLimits = { ...CLOUDFLARE_LIMITS, allowPrivateTargets: true };
+  await runTick(d1.adapter, { limits, now: H });
+  await runTick(d1.adapter, { limits, now: H + 60_000 });
+  const row = await getMonitor(d1.adapter, "moved");
+  assert.equal(row.state, "down");
+  assert.equal((await call(env, "PATCH", "/api/v1/settings", { visibility: "details" })).status, 200);
+  const response = await app.fetch(new Request("https://canary.example/api/status"), env);
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  assert.match(text, /Moved - Example/);
+  assert.match(text, /this check is not supported on this target/);
+  assert.doesNotMatch(text, /ignore_tls|certificate|tls|verif/i);
+});
+
+test("on Cloudflare a moved row with ignore_tls can still be renamed, paused and switched off", async () => {
+  const env = envFor(d1);
+  await insertMonitor(d1.adapter, pullSeed("moved", "https://self-signed.example/", true));
+  const renamed = await call(env, "PATCH", "/api/v1/monitors/moved", { name: "Renamed - Example" });
+  assert.equal(renamed.status, 200, await renamed.clone().text());
+  assert.equal(((await renamed.json()) as { ignore_tls: boolean }).ignore_tls, true);
+  assert.equal((await call(env, "PATCH", "/api/v1/monitors/moved", { paused: true })).status, 200);
+  const again = await call(env, "PATCH", "/api/v1/monitors/moved", { ignore_tls: true });
+  assert.equal(again.status, 400, "a request that sets it is still refused");
+  const off = await call(env, "PATCH", "/api/v1/monitors/moved", { ignore_tls: false });
+  assert.equal(off.status, 200);
+  assert.equal(((await off.json()) as { ignore_tls: boolean }).ignore_tls, false);
 });
 
 // ---------------------------------------------------------------------- API

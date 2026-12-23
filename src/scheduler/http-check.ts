@@ -83,7 +83,8 @@ export async function runHttpCheck(
   if (!CHECKED_METHODS.has(method)) return fail(`method ${row.method} is not supported; use GET or HEAD`);
   const ignoreTls = Boolean(row.ignore_tls);
   if (ignoreTls && options.insecureFetch === undefined) {
-    return fail("ignore_tls is set, but this target cannot skip certificate verification");
+    // Neutral on purpose: this message can be public at `details` visibility.
+    return fail("this check is not supported on this target");
   }
   if (options.signal?.aborted) return { result: null, subrequests };
 

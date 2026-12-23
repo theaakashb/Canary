@@ -29,10 +29,15 @@ export const insecureFetch: FetchLike = (input, init) =>
       reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
       return;
     }
+    // Failures read like fetch's, so a stored message does not tell which path ran.
+    const failed = (cause: Error): void => reject(new TypeError("fetch failed", { cause }));
     const headers: Record<string, string> = {};
     new Headers(init.headers).forEach((value, key) => {
       headers[key] = value;
     });
+    // As fetch does for `cache: "no-store"`: no cache on the way may answer.
+    headers["cache-control"] ??= "no-cache";
+    headers.pragma ??= "no-cache";
     const req = request(
       url.href,
       { method: init.method ?? "GET", headers, agent: false, rejectUnauthorized: false, signal },
@@ -48,13 +53,22 @@ export const insecureFetch: FetchLike = (input, init) =>
         const status = res.statusCode ?? 0;
         // Close the connection without reading the body.
         res.destroy();
-        try {
-          resolve(new Response(null, { status, headers: responseHeaders }));
-        } catch (error) {
-          reject(error instanceof Error ? error : new Error(String(error)));
-        }
+        // Response refuses statuses outside 200-599, which fetch still reports
+        // (Node's parser allows 100-999); keep the real one for the message.
+        const inRange = status >= 200 && status <= 599;
+        const response = new Response(null, { status: inRange ? status : 200, headers: responseHeaders });
+        if (!inRange) Object.defineProperty(response, "status", { value: status });
+        resolve(response);
       },
     );
-    req.on("error", reject);
+    // A 101 answer: Node would destroy the request without an error.
+    req.on("upgrade", (_res, socket) => {
+      socket.destroy();
+      failed(new Error("bad upgrade"));
+    });
+    req.on("error", (error) => failed(error));
+    // Anything else that ends the request without a response or an error
+    // must still settle it; after a response this does nothing.
+    req.on("close", () => failed(new Error("other side closed")));
     req.end();
   });

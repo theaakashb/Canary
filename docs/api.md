@@ -74,7 +74,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `timeout_ms` | `8000` | 1 to 8000 on Cloudflare, 1 to 30000 on Docker/Node: the scheduler's limit on each target. |
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
-| `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; refused with 400 on Cloudflare. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
+| `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
 | `push_limit_per_hour` | `120` | 1 to 138 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
