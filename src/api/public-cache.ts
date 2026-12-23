@@ -62,7 +62,26 @@ export const PUBLIC_DB_TIMEOUT_MS = 3_000;
 /** Time limit for a rebuild; it must end inside its claim to be written. */
 export const PUBLIC_REBUILD_TIMEOUT_MS = 10_000;
 
+/**
+ * How far ahead of a request's start a stored date may be and still be an
+ * overlap rather than a clock change: a request takes `now` before its read,
+ * and the read is limited to `PUBLIC_DB_TIMEOUT_MS`, so another request's
+ * claim or build it can see is at most that far ahead, plus a margin.
+ */
+export const PUBLIC_CLOCK_TOLERANCE_MS = PUBLIC_DB_TIMEOUT_MS + 2_000;
+
 export const SNAPSHOT_KEY = "public_snapshot";
+
+/**
+ * Time since `at`. A date up to `PUBLIC_CLOCK_TOLERANCE_MS` ahead counts as
+ * just now (overlapping requests); one further ahead gives null, because the
+ * clock was set back and the date must not be trusted.
+ */
+export function elapsedSince(now: number, at: number): number | null {
+  const age = now - at;
+  if (age >= 0) return age;
+  return -age <= PUBLIC_CLOCK_TOLERANCE_MS ? 0 : null;
+}
 
 export interface StoredSnapshot {
   /** When the visibility and monitor rows were read; 0 before the first build. */
@@ -152,9 +171,11 @@ async function claim(db: DbAdapter, stored: StoredSnapshot | null, now: number):
   }
   // An admin change (dirty) may claim at once; otherwise a claim holds for
   // PUBLIC_CLAIM_MS. The claim clears `dirty`, so later requests wait again.
-  // A claim dated in the future (the clock was set back) does not hold.
-  const claimAge = now - stored.claimed_at;
-  if (!stored.dirty && claimAge >= 0 && claimAge < PUBLIC_CLAIM_MS) return null;
+  // A claim dated slightly ahead is an overlapping request and holds; one far
+  // ahead (the clock was set back) does not. The UPDATE below compares the
+  // exact claim time read, so it agrees with whatever this decided.
+  const claimAge = elapsedSince(now, stored.claimed_at);
+  if (!stored.dirty && claimAge !== null && claimAge < PUBLIC_CLAIM_MS) return null;
   const result = await db
     .prepare(
       `UPDATE settings SET value = json_set(value, '$.claimed_at', ?, '$.dirty', 0)
@@ -181,11 +202,9 @@ async function rebuild(
     // Days from yesterday on are read separately, so an hour closed after
     // midnight for yesterday still counts; older days are kept for hours.
     const fromDay = dayStart(now) - DAY_MS;
+    const historyAge = elapsedSince(now, base.history_built_at);
     const historyFresh =
-      base.history_built_at > 0 &&
-      base.history_day === fromDay &&
-      now >= base.history_built_at &&
-      now - base.history_built_at < PUBLIC_HISTORY_MS;
+      base.history_built_at > 0 && base.history_day === fromDay && historyAge !== null && historyAge < PUBLIC_HISTORY_MS;
     let history = base.history;
     if (!historyFresh) {
       history = await loadDailyHistory(db, fromDay);
@@ -193,14 +212,18 @@ async function rebuild(
       // later does not make the next claim scan every rollup again.
       await db
         .prepare(
-          `UPDATE settings SET value = json_set(value, '$.history', json(?), '$.history_day', ?, '$.history_built_at', ?)
+          // The kept recent totals still include the day that just moved into
+          // the history, so they are marked for a re-read in the same write.
+          `UPDATE settings SET value = json_set(value, '$.history', json(?), '$.history_day', ?, '$.history_built_at', ?,
+                                                '$.recent_built_at', 0)
            WHERE key = ? AND json_extract(value, '$.claimed_at') = ?`,
         )
         .bind(JSON.stringify(history), fromDay, now, SNAPSHOT_KEY, claimedAt)
         .run();
     }
+    const recentAge = elapsedSince(now, base.recent_built_at);
     const recentFresh =
-      historyFresh && base.recent_built_at > 0 && now >= base.recent_built_at && now - base.recent_built_at < PUBLIC_RECENT_MS;
+      historyFresh && base.recent_built_at > 0 && recentAge !== null && recentAge < PUBLIC_RECENT_MS;
     const recent = recentFresh ? base.recent : await loadRecentDaily(db, fromDay);
     next = {
       built_at: now,
@@ -281,9 +304,9 @@ export class PublicStatusCache {
   /** The answer from a snapshot that needs no rebuild, else null. */
   #fresh(stored: StoredSnapshot | null, now: number): PublicAnswer | null {
     if (stored === null || stored.built_at <= 0 || stored.dirty) return null;
-    // A snapshot dated in the future (the clock was set back) is stale.
-    const age = now - stored.built_at;
-    if (age < 0 || age >= PUBLIC_REBUILD_AFTER_MS) return null;
+    // A snapshot dated far in the future (the clock was set back) is stale.
+    const age = elapsedSince(now, stored.built_at);
+    if (age === null || age >= PUBLIC_REBUILD_AFTER_MS) return null;
     return this.#answer(stored);
   }
 
@@ -308,7 +331,8 @@ export class PublicStatusCache {
         // Another request is rebuilding: serve the old snapshot while it is
         // still within the staleness limit.
         const old = read.stored;
-        if (old !== null && old.built_at > 0 && now >= old.built_at && now - old.built_at < PUBLIC_MAX_STALENESS_MS) {
+        const oldAge = old === null || old.built_at <= 0 ? null : elapsedSince(now, old.built_at);
+        if (old !== null && oldAge !== null && oldAge < PUBLIC_MAX_STALENESS_MS) {
           return this.#answer(old);
         }
         throw new PublicUnavailable("snapshot is being rebuilt", 2);

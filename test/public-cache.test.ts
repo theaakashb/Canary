@@ -3,6 +3,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import {
   PUBLIC_CLAIM_MS,
+  PUBLIC_CLOCK_TOLERANCE_MS,
   PUBLIC_FAILURE_HOLD_MS,
   PUBLIC_MAX_STALENESS_MS,
   PUBLIC_MEMORY_MS,
@@ -638,4 +639,127 @@ both("a snapshot or claim dated in the future, after the clock was set back, is 
   assert.equal(meter.queries(CURRENT_QUERY), 1, "rebuilt at once");
   assert.equal(answer.kind === "ok" && (answer.payload.monitors[0] as { state: string }).state, "down");
   assert.equal(answer.builtAt, MIDNIGHT);
+});
+
+// ------------------------------------------------- overlapping requests
+
+/** An adapter whose next snapshot read waits for `release()`, like a request far from the database. */
+function slowReadAdapter(adapter: DbAdapter): { adapter: DbAdapter; release(): void; reading: Promise<void> } {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let started: () => void = () => {};
+  const reading = new Promise<void>((resolve) => (started = resolve));
+  let held = false;
+  return {
+    adapter: {
+      prepare(query: string): DbStatement {
+        const statement = adapter.prepare(query);
+        if (held || !/^SELECT value FROM settings WHERE key = \?$/.test(query)) return statement;
+        held = true;
+        const wrap = (inner: DbStatement): DbStatement => ({
+          bind: (...values: unknown[]) => wrap(inner.bind(...values)),
+          first: inner.first.bind(inner) as DbStatement["first"],
+          run: inner.run.bind(inner) as DbStatement["run"],
+          all: (async () => {
+            started();
+            await gate;
+            return inner.all();
+          }) as DbStatement["all"],
+        });
+        return wrap(statement);
+      },
+      batch: (statements) => adapter.batch(statements),
+    },
+    release: () => release(),
+    reading,
+  };
+}
+
+for (const withSnapshot of [false, true]) {
+  both(`a request that started earlier and reads after another's claim does not claim again (${withSnapshot ? "stale snapshot" : "no snapshot"})`, async (backend) => {
+    await seedLarge(backend, 3, 30);
+    await setVisibility(backend.adapter, "status");
+    const T = MIDNIGHT + 12 * 3_600_000;
+    if (withSnapshot) {
+      await new PublicStatusCache({ now: () => T - PUBLIC_REBUILD_AFTER_MS - 5_000 }).get(backend.adapter, {
+        sharePending: false,
+      });
+    }
+    const meter = meteredAdapter(backend.adapter);
+    // X starts 50 ms before Y, but its read is slow and only returns after Y
+    // has claimed (and, in the second step, finished).
+    const slow = slowReadAdapter(meter.adapter);
+    const x = new PublicStatusCache({ now: () => T - 50 }).get(slow.adapter, { sharePending: false });
+    await slow.reading;
+    // Y claims, and is held right after its claim: the claim is 50 ms ahead of X.
+    const yHeld = stoppingAdapter(meter.adapter, CURRENT_QUERY);
+    const y = new PublicStatusCache({ now: () => T, rebuildTimeoutMs: 50 }).get(yHeld, { sharePending: false });
+    await assert.rejects(y, PublicUnavailable);
+    slow.release();
+    const xResult = await x.then(
+      (answer) => answer.kind,
+      (error: unknown) => (error instanceof PublicUnavailable ? "refused" : String(error)),
+    );
+    assert.equal(xResult, withSnapshot ? "ok" : "refused", "X served the old snapshot or was refused, without claiming");
+    assert.equal(meter.queries(CLAIM_QUERY), 1, "one claim");
+    assert.ok(meter.queries(HISTORY_QUERY) <= 1, "at most one history scan");
+
+    // A finished snapshot 50 ms ahead of an earlier request is fresh for it.
+    const finished = new PublicStatusCache({ now: () => T + PUBLIC_CLAIM_MS }).get(meter.adapter, { sharePending: false });
+    assert.equal((await finished).kind, "ok");
+    meter.reset();
+    const earlier = await new PublicStatusCache({ now: () => T + PUBLIC_CLAIM_MS - 50 }).get(meter.adapter, {
+      sharePending: false,
+    });
+    assert.equal(earlier.kind, "ok");
+    assert.equal(meter.queries(CLAIM_QUERY), 0, "no claim for a snapshot built just after the request started");
+    assert.equal(meter.queries(HISTORY_QUERY), 0);
+  });
+}
+
+both("a clock set back by more than the tolerance recovers at the next request", async (backend) => {
+  await seedLarge(backend, 1, 1);
+  await setVisibility(backend.adapter, "status");
+  const ahead = MIDNIGHT + 3_600_000;
+  await new PublicStatusCache({ now: () => ahead }).get(backend.adapter, { sharePending: false });
+  // Within the tolerance the dates count as now; just past it they are not trusted.
+  const meter = meteredAdapter(backend.adapter);
+  await new PublicStatusCache({ now: () => ahead - PUBLIC_CLOCK_TOLERANCE_MS }).get(meter.adapter, { sharePending: false });
+  assert.equal(meter.queries(CLAIM_QUERY), 0);
+  const back = await new PublicStatusCache({ now: () => ahead - PUBLIC_CLOCK_TOLERANCE_MS - 1 }).get(meter.adapter, {
+    sharePending: false,
+  });
+  assert.equal(meter.queries(CLAIM_QUERY), 1, "the snapshot and its claim are not trusted and are rebuilt at once");
+  assert.equal(back.builtAt, ahead - PUBLIC_CLOCK_TOLERANCE_MS - 1);
+});
+
+both("after midnight a stopped rebuild does not count yesterday twice", async (backend) => {
+  // One hour down two days ago, one hour up yesterday (relative to the second day).
+  const monitor = await insertMonitor(backend.adapter, { name: "Midnight - Example", state: "up" });
+  const dayN = MIDNIGHT;
+  await backend.adapter
+    .prepare("INSERT INTO rollup_daily (monitor_id, day, up_ms, degraded_ms, down_ms) VALUES (?, ?, 0, 0, 3600000), (?, ?, 3600000, 0, 0)")
+    .bind(monitor.id, dayN - DAY_MS, monitor.id, dayN)
+    .run();
+  await setVisibility(backend.adapter, "status");
+  const up = (answer: PublicAnswer): number =>
+    answer.kind === "ok" ? (answer.payload.monitors[0] as { uptime: { up: number } }).uptime.up : -1;
+
+  // 23:55 on day N: both days are recent.
+  const before = MIDNIGHT + DAY_MS - 5 * 60_000;
+  assert.equal(up(await new PublicStatusCache({ now: () => before }).get(backend.adapter, { sharePending: false })), 0.5);
+  // 00:01 on day N+1: the day N-1 moves into the history, and that rebuild stops
+  // before its snapshot write.
+  const after = MIDNIGHT + DAY_MS + 60_000;
+  await assert.rejects(
+    new PublicStatusCache({ now: () => after, rebuildTimeoutMs: 50 }).get(
+      stoppingAdapter(backend.adapter, CURRENT_QUERY),
+      { sharePending: false },
+    ),
+    PublicUnavailable,
+  );
+  const next = await new PublicStatusCache({ now: () => after + PUBLIC_CLAIM_MS }).get(backend.adapter, {
+    sharePending: false,
+  });
+  assert.equal(up(next), 0.5, "day N-1 is counted once");
 });
