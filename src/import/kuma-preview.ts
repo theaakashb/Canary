@@ -290,6 +290,7 @@ function applyNotifications(
   draft: CreateMonitorRequest,
   gaps: string[],
   secrets: SecretReport,
+  warnings: string[],
 ): void {
   const seen = new Set<string>();
   for (const notificationId of raw.notificationIds) {
@@ -335,11 +336,12 @@ function applyNotifications(
       const templateField = configText(config, "telegramTemplate");
       const serverField = configText(config, "telegramServerUrl");
       const useTemplateField = configBoolean(config, "telegramUseTemplate");
+      const protectField = configBoolean(config, "telegramProtectContent");
       if (
         !tokenField.ok || !chatField.ok || !threadField.ok || !silentField.ok ||
-        !templateField.ok || !serverField.ok || !useTemplateField.ok
+        !templateField.ok || !serverField.ok || !useTemplateField.ok || !protectField.ok
       ) {
-        const bad = [tokenField, chatField, threadField, silentField, templateField, serverField, useTemplateField].find(
+        const bad = [tokenField, chatField, threadField, silentField, templateField, serverField, useTemplateField, protectField].find(
           (field) => !field.ok,
         );
         gaps.push(`Notification "${label}" could not be read: ${bad !== undefined && !bad.ok ? bad.reason : "a setting could not be read"}; it was not imported.`);
@@ -358,6 +360,9 @@ function applyNotifications(
         if (includeSecrets && secrets.values?.telegramBotToken === undefined) {
           secretValues(secrets).telegramBotToken = botToken;
         }
+      }
+      if (protectField.value) {
+        gaps.push(`Telegram protected content (telegramProtectContent) not imported for notification "${label}"; Canary's messages can be forwarded and saved.`);
       }
       if (useTemplate || (template !== null && template.trim().length > 0)) {
         gaps.push(`Telegram custom template not imported for notification "${label}"; Canary sends its default message.`);
@@ -457,8 +462,16 @@ function applyNotifications(
       gaps.push(`Webhook notification "${label}" was not included because its URL is a secret and secrets were not opted in.`);
       continue;
     }
-    if (parseHttpUrl(webhookUrl) === null) {
+    const parsedWebhook = parseHttpUrl(webhookUrl);
+    if (parsedWebhook === null) {
       gaps.push(`Webhook notification "${label}" has an invalid URL and was not imported.`);
+      continue;
+    }
+    if (parsedWebhook.username !== "" || parsedWebhook.password !== "") {
+      warnings.push(
+        `Webhook URL for notification "${label}" contains a username and password; fetch rejects such URLs, so Canary could not deliver alerts to it.`,
+      );
+      gaps.push(`Webhook notification "${label}" was not imported because its URL contains credentials.`);
       continue;
     }
     if (draft.notify_type !== undefined) {
@@ -471,6 +484,13 @@ function applyNotifications(
 }
 
 function reportCommonDroppedSettings(raw: RawMonitor, gaps: string[]): void {
+  if (raw.maintenanceTitles.length > 0) {
+    gaps.push(
+      `Maintenance windows are not imported (${raw.maintenanceTitles.join(", ")}); Canary has none, so alerts will fire during them.`,
+    );
+  } else if (raw.underMaintenance) {
+    gaps.push("This monitor was under maintenance when the backup was made; maintenance windows are not imported, so alerts will fire during them.");
+  }
   if (raw.groupNames.length > 0) {
     gaps.push(`Status-page groups not imported: ${raw.groupNames.join(", ")}.`);
   }
@@ -479,7 +499,7 @@ function reportCommonDroppedSettings(raw: RawMonitor, gaps: string[]): void {
   }
   const resend = raw.resendInterval;
   if (typeof resend === "number" && Number.isFinite(resend) && resend > 0) {
-    gaps.push(`Repeat alerts every ${resend} s (resend_interval) are not imported.`);
+    gaps.push(`Repeat alerts after every ${resend} consecutive down checks (resend_interval) are not imported.`);
   } else if (resend !== null && resend !== undefined && typeof resend !== "number") {
     gaps.push("resend_interval could not be read and was not imported.");
   }
@@ -573,6 +593,45 @@ function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[]): void {
   }
 }
 
+function sourceTypeIsHttp(sourceType: string): boolean {
+  return sourceType.trim().toLowerCase() === "http";
+}
+
+/**
+ * Uptime Kuma retries a missed push before it alerts: after `interval` with no
+ * push the monitor goes pending, is checked again every `retry_interval`
+ * (or `interval` when 0), and is marked down after `maxretries` pending checks
+ * (server/model/monitor.js at 1.23.16 and 2.2.0). Canary's grace period is the
+ * same allowance, added to the interval before a missed push counts.
+ */
+function pushGraceSeconds(raw: RawMonitor, changes: MonitorChange[], gaps: string[]): number {
+  const retries = raw.maxretries;
+  if (retries === null || retries === undefined || retries === 0) return 0;
+  if (typeof retries !== "number" || !Number.isInteger(retries) || retries < 0) {
+    gaps.push("maxretries could not be read; no grace period was set.");
+    return 0;
+  }
+  const retryInterval = raw.retryInterval;
+  let every = raw.interval as number;
+  if (typeof retryInterval === "number" && Number.isInteger(retryInterval) && retryInterval > 0) {
+    every = retryInterval;
+  } else if (retryInterval !== null && retryInterval !== undefined && typeof retryInterval !== "number") {
+    gaps.push("retry_interval could not be read; the interval was used for the grace period.");
+  }
+  const grace = Math.min(retries * every, MAX_GRACE_SECONDS);
+  changes.push({
+    field: "grace_seconds",
+    from: { maxretries: retries, retry_interval: typeof retryInterval === "number" ? retryInterval : 0 },
+    to: grace,
+    reason:
+      `Uptime Kuma waits for ${retries} retr${retries === 1 ? "y" : "ies"} every ${every} s after a missed push before it alerts; ` +
+      `Canary's grace period of ${grace} s gives the same allowance.`,
+  });
+  return grace;
+}
+
+const MAX_GRACE_SECONDS = 31_536_000;
+
 function buildMonitorPreview(
   raw: RawMonitor,
   snapshot: RawSnapshot,
@@ -598,6 +657,7 @@ function buildMonitorPreview(
     sourceType,
     action,
     paused,
+    ignoreTls: lenientBoolean(raw.ignoreTls) === true && action === "create" && sourceTypeIsHttp(sourceType),
     skipReason,
     draft,
     changes,
@@ -662,9 +722,9 @@ function buildMonitorPreview(
       name,
       type: "push",
       interval_seconds: interval,
-      grace_seconds: 0,
+      grace_seconds: pushGraceSeconds(raw, changes, gaps),
     };
-    applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets);
+    applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);
     return finish("create", name, sourceType, null, draft);
   }
 
@@ -688,6 +748,16 @@ function buildMonitorPreview(
   const requestUrl = new URL(parsedUrl.href);
   requestUrl.username = "";
   requestUrl.password = "";
+  // A fragment is never sent to the server, so it is always dropped.
+  if (requestUrl.hash !== "") {
+    requestUrl.hash = "";
+    changes.push({
+      field: "url",
+      from: "URL with a fragment",
+      to: "URL without the fragment",
+      reason: "The URL fragment (#...) is never sent to the server, so it was dropped.",
+    });
+  }
   if (hasCredentials) {
     secrets.urlCredentials = true;
     warnings.push(
@@ -712,6 +782,11 @@ function buildMonitorPreview(
       });
       requestUrl.search = "";
     }
+  }
+
+  // The API checks the length of the URL it receives, which is percent-encoded.
+  if (requestUrl.href.length > MAX_URL_LENGTH) {
+    return skip(`URL is longer than Canary's ${MAX_URL_LENGTH}-character limit once percent-encoded.`, name);
   }
 
   if (typeof raw.method !== "string" || raw.method.trim().length === 0) {
@@ -739,8 +814,13 @@ function buildMonitorPreview(
     typeof raw.acceptedStatusCodesRaw === "string" ? raw.acceptedStatusCodesRaw : JSON.stringify(statusCodes.list);
   const expectedStatus = mapExpectedStatus(statusCodes.list, rawStatusText, changes);
 
-  if (typeof raw.timeout !== "number" || !Number.isFinite(raw.timeout) || raw.timeout < 0) {
-    return skip("Timeout could not be read.", name);
+  // Backups from before 1.23 have no timeout; like Uptime Kuma, use 80% of the interval.
+  let timeout = 0;
+  if (raw.timeout !== null && raw.timeout !== undefined) {
+    if (typeof raw.timeout !== "number" || !Number.isFinite(raw.timeout) || raw.timeout < 0) {
+      return skip("Timeout could not be read.", name);
+    }
+    timeout = raw.timeout;
   }
   // Uptime Kuma's default is 10 redirects; a v1 backup can omit the field.
   let maxRedirects = 10;
@@ -757,7 +837,7 @@ function buildMonitorPreview(
   const ignoreTls = lenientBoolean(raw.ignoreTls);
   if (ignoreTls === true) {
     warnings.push(
-      "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary does not support that, so a self-signed or invalid certificate will show as down.",
+      "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary does not support that yet, so a self-signed or invalid certificate will show as down. The plan marks it with ignoreTls.",
     );
   } else if (ignoreTls === null && raw.ignoreTls !== null && raw.ignoreTls !== undefined) {
     return skip("ignore_tls could not be read.", name);
@@ -803,7 +883,7 @@ function buildMonitorPreview(
     }
   }
   reportHttpDroppedSettings(raw, gaps);
-  gaps.push(`maxretries ${typeof raw.maxretries === "number" ? raw.maxretries : "unknown"} is not imported; Canary marks a monitor down after 2 consecutive failures.`);
+  gaps.push(`maxretries ${typeof raw.maxretries === "number" ? raw.maxretries : "unknown"} is not imported; Canary marks a pull monitor down after 2 consecutive failures.`);
 
   const draft: CreateMonitorRequest = {
     name,
@@ -813,10 +893,10 @@ function buildMonitorPreview(
     url: requestUrl.href,
     method,
     expected_status: expectedStatus,
-    timeout_ms: effectiveTimeoutMs(raw.timeout, raw.interval, limits, changes),
+    timeout_ms: effectiveTimeoutMs(timeout, raw.interval, limits, changes),
     follow_redirects: followRedirects,
   };
-  applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets);
+  applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);
   return finish("create", name, sourceType, null, draft);
 }
 
@@ -860,10 +940,14 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
         ? intervalChange.from
         : (health.draft?.interval_seconds ?? 60);
     const ttl = healthInterval * 2;
-    const senderChange =
-      `Sender for "${health.name}" (Uptime Kuma monitor ${health.sourceId}) must push to the token of "${main.name}" ` +
-      `with check=${DEFAULT_SUBCHECK_NAME}&ttl=${ttl} (a sub-check without a ttl never expires; ${ttl} s is twice ` +
-      `this monitor's Uptime Kuma interval of ${healthInterval} s), or status=degraded, instead of pushing status=down to its old token.`;
+    const howToPush =
+      `push to the token of "${main.name}" with check=${DEFAULT_SUBCHECK_NAME}&ttl=${ttl} (a sub-check without a ttl ` +
+      `never expires; ${ttl} s is twice this monitor's Uptime Kuma interval of ${healthInterval} s), or status=degraded, ` +
+      `instead of pushing status=down to its old token`;
+    const senderChange = health.paused
+      ? `"${health.name}" (Uptime Kuma monitor ${health.sourceId}) is paused in Uptime Kuma, so no active sub-check is ` +
+        `suggested for it. If you resume its sender later, it must ${howToPush}.`
+      : `Sender for "${health.name}" (Uptime Kuma monitor ${health.sourceId}) must ${howToPush}.`;
     suggestions.push({
       id,
       mainSourceId: main.sourceId,
@@ -872,6 +956,7 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
       healthName: health.name,
       subCheckName: DEFAULT_SUBCHECK_NAME,
       subCheckTtlSeconds: ttl,
+      healthPaused: health.paused,
       senderChange,
     });
     main.pairId = id;
@@ -882,29 +967,68 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
   return suggestions;
 }
 
-function formatRate(rate: number): string {
-  return Number.isInteger(rate) ? String(rate) : rate.toFixed(2).replace(/\.?0+$/, "");
+function gcd(a: bigint, b: bigint): bigint {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) {
+    const next = x % y;
+    x = y;
+    y = next;
+  }
+  return x === 0n ? 1n : x;
 }
 
-function budgetWarnings(monitors: MonitorPreview[], limits: TargetImportLimits): string[] {
+/** Exact sum of 60 / interval, as the API's own budget check computes it. */
+function checksPerMinute(intervals: readonly number[]): { numerator: bigint; denominator: bigint } {
+  let numerator = 0n;
+  let denominator = 1n;
+  for (const interval of intervals) {
+    const nextNumerator = numerator * BigInt(interval) + 60n * denominator;
+    const nextDenominator = denominator * BigInt(interval);
+    const divisor = gcd(nextNumerator, nextDenominator);
+    numerator = nextNumerator / divisor;
+    denominator = nextDenominator / divisor;
+  }
+  return { numerator, denominator };
+}
+
+function formatRate(numerator: bigint, denominator: bigint): string {
+  const value = Number(numerator) / Number(denominator);
+  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+}
+
+/**
+ * Warn when the monitors that will run exceed the Cloudflare budget. Paused
+ * monitors do not run (the plan pauses them right after creating them), and
+ * the Health half of a joined pair is not created.
+ */
+function budgetWarnings(
+  running: readonly CreateMonitorRequest[],
+  limits: TargetImportLimits,
+  scope: string,
+): string[] {
   if (limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null) return [];
-  const created = monitors.filter((monitor) => monitor.action === "create" && monitor.draft !== null);
-  const pullRate = created
-    .filter((monitor) => monitor.draft?.type === "pull")
-    .reduce((sum, monitor) => sum + 60 / (monitor.draft?.interval_seconds ?? 60), 0);
-  const totalRate = created.reduce((sum, monitor) => sum + 60 / (monitor.draft?.interval_seconds ?? 60), 0);
+  const pull = checksPerMinute(running.filter((body) => body.type === "pull").map((body) => body.interval_seconds));
+  const total = checksPerMinute(running.map((body) => body.interval_seconds));
   const warnings: string[] = [];
-  if (pullRate > limits.maxPullPerMinute) {
+  if (pull.numerator > BigInt(limits.maxPullPerMinute) * pull.denominator) {
     warnings.push(
-      `This import would run about ${formatRate(pullRate)} pull checks a minute on Cloudflare; the budget is ${limits.maxPullPerMinute} and the API refuses configurations over it.`,
+      `${scope} would run ${formatRate(pull.numerator, pull.denominator)} pull checks a minute on Cloudflare; the budget is ${limits.maxPullPerMinute} and the API refuses configurations over it.`,
     );
   }
-  if (totalRate > limits.maxTotalPerMinute) {
+  if (total.numerator > BigInt(limits.maxTotalPerMinute) * total.denominator) {
     warnings.push(
-      `This import would need about ${formatRate(totalRate)} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
+      `${scope} would need ${formatRate(total.numerator, total.denominator)} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
     );
   }
   return warnings;
+}
+
+function runningInPreview(monitors: readonly MonitorPreview[]): CreateMonitorRequest[] {
+  return monitors
+    .filter((monitor) => monitor.action === "create" && monitor.draft !== null && !monitor.paused)
+    .filter((monitor) => monitor.pairRole !== "health")
+    .map((monitor) => monitor.draft as CreateMonitorRequest);
 }
 
 export function buildPreview(snapshot: RawSnapshot, options: KumaImportOptions): KumaPreview {
@@ -917,7 +1041,12 @@ export function buildPreview(snapshot: RawSnapshot, options: KumaImportOptions):
   }
   const monitors = snapshot.monitors.map((raw) => buildMonitorPreview(raw, snapshot, options, limits));
   const pairSuggestions = suggestPairs(monitors, warnings);
-  warnings.push(...budgetWarnings(monitors, limits));
+  // Assumes the suggested pairs are joined; buildCreateRequests checks the
+  // confirmed plan exactly.
+  warnings.push(...budgetWarnings(runningInPreview(monitors), limits, "This import, with the suggested pairs joined,"));
+  if (monitors.some((monitor) => monitor.action === "create" && monitor.draft?.type === "pull")) {
+    warnings.push("URL paths are imported as written; if a path contains a token, it is sent with the monitor.");
+  }
   const create = monitors.filter((monitor) => monitor.action === "create").length;
   return {
     sourceFormat: snapshot.sourceFormat,
@@ -974,12 +1103,18 @@ export function buildCreateRequests(preview: KumaPreview, options: BuildRequestO
     }
     const pausedFrom: JoinedPairSummary["pausedFrom"] =
       main.paused && health.paused ? "both" : main.paused ? "main" : health.paused ? "health" : null;
+    const droppedFromHealth = [...health.gaps];
+    if (health.paused) {
+      droppedFromHealth.unshift(
+        `"${health.name}" is paused in Uptime Kuma; the joined monitor follows "${main.name}" and is ${main.paused ? "paused" : "not paused"}.`,
+      );
+    }
     const summary: JoinedPairSummary = {
       ...pair,
       senderAction: pair.senderChange,
       notificationAction,
       pausedFrom,
-      droppedFromHealth: [...health.gaps],
+      droppedFromHealth,
     };
     joinedPairs.push(summary);
     joinedSummary.set(pair.id, summary);
@@ -1014,18 +1149,30 @@ export function buildCreateRequests(preview: KumaPreview, options: BuildRequestO
         sourceIds: [monitor.sourceId, health.sourceId],
         body: { ...joinedBody },
         joinedPair: summary,
-        paused: monitor.paused || health.paused,
+        paused: monitor.paused,
+        ignoreTls: monitor.ignoreTls,
       });
       continue;
     }
-    requests.push({ sourceIds: [monitor.sourceId], body, joinedPair: null, paused: monitor.paused });
+    requests.push({
+      sourceIds: [monitor.sourceId],
+      body,
+      joinedPair: null,
+      paused: monitor.paused,
+      ignoreTls: monitor.ignoreTls,
+    });
   }
 
+  const limits = importLimitsFor(preview.target);
+  const running = requests.filter((request) => !request.paused).map((request) => request.body);
   return {
     requests,
     joinedPairs,
     skipped,
-    warnings: preview.warnings,
+    warnings: [
+      ...preview.warnings.filter((warning) => !warning.startsWith("This import, with the suggested pairs joined,")),
+      ...budgetWarnings(running, limits, "This plan"),
+    ],
     gaps: preview.gaps,
   };
 }

@@ -69,6 +69,10 @@ export interface RawMonitor {
   optional: Record<string, unknown>;
   groupNames: string[];
   notificationIds: string[];
+  /** Maintenance windows linked to this monitor (database), by title. */
+  maintenanceTitles: string[];
+  /** A backup's `maintenance` flag: under maintenance when it was exported. */
+  underMaintenance: boolean;
 }
 
 export interface RawNotification {
@@ -220,7 +224,11 @@ function tableColumns(db: SqlJsDatabase, table: string): string[] {
   return columns;
 }
 
-function validateSchema(db: SqlJsDatabase): { format: KumaSourceFormat; monitorColumns: Set<string> } {
+function validateSchema(db: SqlJsDatabase): {
+  format: KumaSourceFormat;
+  monitorColumns: Set<string>;
+  hasMaintenance: boolean;
+} {
   const tables = new Set(tableNames(db));
   const missingTables = REQUIRED_TABLES.filter((table) => !tables.has(table));
   if (missingTables.length > 0) {
@@ -241,7 +249,11 @@ function validateSchema(db: SqlJsDatabase): { format: KumaSourceFormat; monitorC
   }
   // Knex's migration table is present in Uptime Kuma 2 and absent in v1.
   const format: KumaSourceFormat = tables.has("knex_migrations") ? "kuma-db-v2" : "kuma-db-v1";
-  return { format, monitorColumns: new Set(tableColumns(db, "monitor")) };
+  return {
+    format,
+    monitorColumns: new Set(tableColumns(db, "monitor")),
+    hasMaintenance: tables.has("monitor_maintenance") && tables.has("maintenance"),
+  };
 }
 
 function parseDbLinks(
@@ -338,6 +350,7 @@ function dbMonitorRow(
   monitorColumns: Set<string>,
   groupsByMonitor: Map<string, string[]>,
   notificationsByMonitor: Map<string, string[]>,
+  maintenanceByMonitor: Map<string, string[]>,
 ): RawMonitor {
   const rawId = lenientId(row.id);
   const rowError = rawId === null ? `Monitor row ${index + 1} has no readable id.` : null;
@@ -381,6 +394,8 @@ function dbMonitorRow(
     optional,
     groupNames: groupsByMonitor.get(id) ?? [],
     notificationIds: notificationsByMonitor.get(id) ?? [],
+    maintenanceTitles: maintenanceByMonitor.get(id) ?? [],
+    underMaintenance: false,
   };
   return monitor;
 }
@@ -429,10 +444,12 @@ export async function readDatabase(
   try {
     let format: KumaSourceFormat;
     let monitorColumns: Set<string>;
+    let hasMaintenance: boolean;
     try {
       const schema = validateSchema(db);
       format = schema.format;
       monitorColumns = schema.monitorColumns;
+      hasMaintenance = schema.hasMaintenance;
     } catch (error) {
       if (error instanceof KumaImportError) throw error;
       throw new KumaImportError("invalid_database", `Could not read the database schema: ${messageOf(error)}`);
@@ -461,10 +478,29 @@ export async function readDatabase(
       "notification_id",
     );
 
+    // Maintenance windows (1.23.16: patch-maintenance-table2.sql; 2.2.0:
+    // knex_init_db.js). Optional: an older or partial database just has none.
+    const maintenanceByMonitor = new Map<string, string[]>();
+    if (hasMaintenance) {
+      const rows = queryRows(
+        db,
+        "SELECT mm.monitor_id AS monitor_id, m.title AS title FROM monitor_maintenance mm " +
+          "JOIN maintenance m ON m.id = mm.maintenance_id ORDER BY m.id ASC",
+      );
+      for (const row of rows) {
+        const monitorId = lenientId(row.monitor_id);
+        if (monitorId === null) continue;
+        const title = typeof row.title === "string" && row.title.trim().length > 0 ? row.title.trim() : "untitled";
+        const list = maintenanceByMonitor.get(monitorId);
+        if (list === undefined) maintenanceByMonitor.set(monitorId, [title]);
+        else if (!list.includes(title)) list.push(title);
+      }
+    }
+
     const selected = [...REQUIRED_MONITOR_COLUMNS, ...OPTIONAL_MONITOR_COLUMNS.filter((column) => monitorColumns.has(column))];
     const monitorRows = queryRows(db, `SELECT ${selected.join(", ")} FROM monitor ORDER BY id ASC`);
     const monitors = monitorRows.map((row, index) =>
-      dbMonitorRow(row, index, monitorColumns, groupsByMonitor, notificationsByMonitor),
+      dbMonitorRow(row, index, monitorColumns, groupsByMonitor, notificationsByMonitor, maintenanceByMonitor),
     );
 
     // Fold paused group parents into each monitor's effective active flag, the
@@ -526,6 +562,8 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
       optional: {},
       groupNames: [],
       notificationIds: [],
+      maintenanceTitles: [],
+      underMaintenance: false,
     };
   }
   const row = entry as Record<string, unknown>;
@@ -584,6 +622,8 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
     optional: {},
     groupNames: [],
     notificationIds,
+    maintenanceTitles: [],
+    underMaintenance: lenientBoolean(row.maintenance) === true,
   };
 }
 
