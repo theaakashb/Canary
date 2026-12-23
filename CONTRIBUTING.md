@@ -72,4 +72,4 @@ npm run build
 - `npm run build:cloudflare` runs `cf build` and writes the Cloudflare build output under `.cloudflare/output`.
 - `npm run build:node` builds the SPA to `dist/client` and compiles the Node server to `dist-node`.
 
-No build or check deploys anything or needs credentials.
+No build or check deploys anything or needs credentials. `npm run deploy:production` and `npm run deploy:preview` do; they are for Cloudflare Workers Builds, see [docs/deploy.md](docs/deploy.md).
