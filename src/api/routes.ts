@@ -55,6 +55,7 @@ import {
 } from "./maintenance.ts";
 import {
   MAX_MAINTENANCE_WINDOWS,
+  MAX_STORED_MAINTENANCE_WINDOWS,
   activeMaintenanceByMonitor,
   activeMaintenanceFor,
   getMaintenanceWindow,
@@ -592,7 +593,7 @@ async function createMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
   const now = Date.now();
   const inserted = await insertMaintenanceWindow(db, parsed.value, now);
   if (!inserted.ok) {
-    return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} maintenance windows`);
+    return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} active or upcoming maintenance windows, and ${MAX_STORED_MAINTENANCE_WINDOWS} stored in all (ended once windows are deleted a day after they end)`);
   }
   await reconcileMaintenance(db, now, await engineContext(db));
   return c.json(maintenanceWindowView(inserted.window, now), 201, { "Cache-Control": "no-store" });

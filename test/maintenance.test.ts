@@ -168,15 +168,18 @@ both("a once window pauses through the timed pause and resumes with a fresh dead
   assert.equal((await getEvents(adapter, monitor.id)).length, eventsBefore);
   assert.equal((await getAlerts(adapter, monitor.id)).length, 0);
 
-  // A push in the window is a sign of life: one row, no state, no alert.
+  // A push in the window is remembered for its end: no state, no alert yet.
   const push = await applyPush(adapter, monitor.id, { status: "down", message: "boom", at: H + 40 * SEC }, RUNNING);
   assert.equal(push.written, true);
   row = await getMonitor(adapter, monitor.id);
   assert.equal(row.state, null);
-  assert.equal(row.own_state, "up");
+  assert.equal(row.own_state, "down");
   assert.equal(row.own_at, H + 40 * SEC);
   const again = await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H + 45 * SEC }, RUNNING);
-  assert.equal(again.written, false, "one sign of life per window is written");
+  assert.equal(again.written, true, "a changed status is written");
+  const same = await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H + 50 * SEC }, RUNNING);
+  assert.equal(same.written, false, "the same status again is not");
+  assert.equal((await getMonitor(adapter, monitor.id)).own_state, "up");
 
   // Evaluations do nothing while paused, even past the old deadline.
   await evaluateMonitor(adapter, monitor.id, H + 80 * SEC, RUNNING);
@@ -656,10 +659,13 @@ both("a push during a window before the next tick is accepted as paused", async 
   assert.equal(response.status, 200);
   const body = (await response.json()) as Record<string, unknown>;
   assert.equal(body.ok, true);
-  assert.equal(body.written, false);
+  assert.equal(body.written, true, "the first push ever is remembered for the window's end");
   assert.equal(body.state, null);
   const row = await getMonitor(adapter, monitor.id);
-  assert.equal(row.own_at, null, "the push wrote nothing");
+  assert.equal(row.paused, 1);
+  assert.equal(row.pause_reason, "maintenance");
+  assert.equal(row.own_state, "up");
+  assert.equal(row.own_at, at);
 
   // Outside the window the same push is accepted normally.
   const later = H + 300 * SEC;
@@ -897,7 +903,7 @@ both("at most 20 maintenance windows can be stored", async (backend) => {
   for (let index = 0; index < 20; index += 1) {
     await addWindow(
       adapter,
-      { name: `Window ${index}`, mode: "once", starts_at: now + index * HOUR, ends_at: now + index * HOUR + 1000 },
+      { name: `Window ${index}`, mode: "once", starts_at: now + index * HOUR, ends_at: now + (index + 1) * HOUR },
       now,
     );
   }

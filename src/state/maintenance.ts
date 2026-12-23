@@ -23,6 +23,8 @@ const HOUR_MS = 3_600_000;
 
 /** The most maintenance windows a deployment may store. */
 export const MAX_MAINTENANCE_WINDOWS = 20;
+/** The most rows `maintenance_windows` holds, ended once windows included (deleted a day after their end). */
+export const MAX_STORED_MAINTENANCE_WINDOWS = 40;
 /** Longest repeating window length: one week. */
 export const MAX_MAINTENANCE_DURATION_SECONDS = 7 * 86_400;
 /** Shortest repeating window length. */
@@ -82,6 +84,8 @@ export interface ActiveMaintenance {
   name: string;
   startsAt: number;
   endsAt: number;
+  /** The earliest start of the active windows covering the monitor: where its clock stops. */
+  stopsAt?: number;
 }
 
 function parseJsonArray(raw: string | null): unknown[] | null {
@@ -340,8 +344,10 @@ export function activeMaintenanceByMonitor(
   }
   for (const monitorId of monitorIds) {
     let best: ActiveMaintenance | null = null;
+    let earliest = Number.POSITIVE_INFINITY;
     for (const { window, occurrence } of candidates) {
       if (window.monitorIds !== null && !window.monitorIds.includes(monitorId)) continue;
+      earliest = Math.min(earliest, occurrence.start);
       if (
         best === null ||
         occurrence.end > best.endsAt ||
@@ -357,7 +363,7 @@ export function activeMaintenanceByMonitor(
         };
       }
     }
-    if (best !== null) active.set(monitorId, best);
+    if (best !== null) active.set(monitorId, { ...best, stopsAt: earliest });
   }
   return active;
 }
@@ -381,7 +387,7 @@ export function maintenancePause(window: ActiveMaintenance, at: number, override
     until: window.endsAt,
     at,
     reason: "maintenance" as const,
-    from: window.startsAt,
+    from: window.stopsAt ?? window.startsAt,
     ...(overrideManual ? { overrideManual } : {}),
   };
 }

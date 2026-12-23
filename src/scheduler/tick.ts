@@ -1,5 +1,6 @@
 import type { DbAdapter, DbStatement } from "../db/types.ts";
 import {
+  DAY_MS,
   RETENTION,
   commitOperations,
   contextOutage,
@@ -165,6 +166,8 @@ export function retentionStatements(adapter: DbAdapter, now: number, monitors: n
            SELECT id FROM events WHERE created_at < ? ORDER BY created_at LIMIT ?)`,
       )
       .bind(now - RETENTION.eventsMs, batch.events),
+    // Once windows a day after they ended; at most 40 are stored.
+    adapter.prepare("DELETE FROM maintenance_windows WHERE mode = 'once' AND ends_at < ?").bind(now - DAY_MS),
   ];
 }
 

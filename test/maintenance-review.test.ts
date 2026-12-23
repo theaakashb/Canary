@@ -18,6 +18,8 @@ import {
   reconcileMaintenance,
   updateMaintenanceWindow,
 } from "../src/api/maintenance.ts";
+import { limitsFor } from "../src/api/limits.ts";
+import { parseUpdateBody, updateMonitorRow } from "../src/api/monitors.ts";
 import type { DbAdapter, DbStatement } from "../src/db/types.ts";
 import { createPushRoutes } from "../src/push/routes.ts";
 import { NODE_LIMITS } from "../src/scheduler/limits.ts";
@@ -396,11 +398,11 @@ function senders(): Sender[] {
   return list;
 }
 
-// 14 days on node:sqlite; local D1 is slow, so it runs the first 5 days, which
+// 14 days on node:sqlite; local D1 is slow, so it runs the first 4 days, which
 // cover every dead sender but the weekly one and both times Canary was off.
 both("a daily window does not hide dead senders, and raises nothing for healthy ones", async (backend) => {
   const adapter = backend.adapter;
-  const horizon = backend.name === "d1" ? 5 : 14;
+  const horizon = backend.name === "d1" ? 4 : 14;
   const list = senders()
     .filter((sender) => sender.every < horizon * DAY)
     .map((sender) => ({ ...sender, days: Math.min(sender.days, horizon) }));
@@ -500,4 +502,196 @@ both("a daily window does not hide dead senders, and raises nothing for healthy 
     assert.ok(bad[0].created_at > sender.deadAfter + period - WINDOW_LENGTH, `${sender.id}: not reported early`);
     assert.ok(bad[0].created_at <= bound, `${sender.id}: reported at ${(bad[0].created_at - sender.deadAfter) / HOUR} h`);
   }
+});
+
+// ------------------------- second review: a window's end, rule A and rule B
+
+/**
+ * Ticks every `step` from `from` to `to` (the scheduler ran a minute
+ * earlier, except right after Canary was off), with pushes through the push
+ * route. Pushes and ticks while Canary is off are lost.
+ */
+async function drive(
+  adapter: DbAdapter,
+  from: number,
+  to: number,
+  pushes: { at: number; token: string; query?: string }[],
+  off: { from: number; to: number }[] = [],
+  step = HOUR,
+): Promise<void> {
+  type Step = { at: number; push?: { token: string; query?: string } };
+  const steps: Step[] = pushes.map((push) => ({ at: push.at, push }));
+  for (let at = from; at <= to; at += step) steps.push({ at });
+  for (const span of off) if (span.to <= to) steps.push({ at: span.to });
+  steps.sort((a, b) => a.at - b.at || (a.push ? -1 : 1));
+  let now = from;
+  const routes = new Hono().route("/api/push", createPushRoutes({ now: () => now }));
+  let gap = false;
+  for (const step of steps) {
+    if (off.some((span) => step.at >= span.from && step.at < span.to)) {
+      gap = true;
+      continue;
+    }
+    now = step.at;
+    if (!gap) await adapter.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(now - MIN).run();
+    if (step.push) {
+      const response = await routes.fetch(
+        new Request(`${ORIGIN}/api/push/${step.push.token}?${step.push.query ?? "status=up"}`),
+        { DB: adapter, TARGET: "node" },
+      );
+      assert.equal(response.status, 200);
+    } else {
+      await tick(adapter, now);
+      gap = false;
+    }
+  }
+}
+
+const NIGHTLY = {
+  name: "Nightly",
+  mode: "repeating",
+  weekdays: [0, 1, 2, 3, 4, 5, 6],
+  local_start: "03:00",
+  duration_seconds: 3600,
+  timezone: "UTC",
+};
+
+function daily(at: number, days: number, token: string, until = days, query?: string) {
+  return Array.from({ length: Math.min(days, until) }, (_, day) => ({ at: H + day * DAY + at, token, query }));
+}
+
+both("a dead sender is reported after Canary was off over its deadline, before a window", async (backend) => {
+  const adapter = backend.adapter;
+  const token = "token-outage-hourly";
+  await insertMonitor(adapter, { id: "outage-hourly", interval_seconds: 3600, grace_seconds: 300, push_token: token });
+  await addWindow(adapter, NIGHTLY);
+  // Last push 01:20; Canary and the sender lose power from 01:30 to 02:50,
+  // and only Canary comes back.
+  const pushes = [0, 1].map((hour) => ({ at: H + hour * HOUR + 20 * MIN, token }));
+  await drive(adapter, H, H + 6 * HOUR, pushes, [{ from: H + 90 * MIN, to: H + 170 * MIN }], 15 * MIN);
+  const down = (await getEvents(adapter, "outage-hourly")).find((event) => event.to_state === "down");
+  assert.ok(down, "the dead sender is reported");
+  // 65 min from 02:50, with the hour of the window left out: 04:55.
+  assert.equal(down.created_at, H + 4 * HOUR + 55 * MIN);
+});
+
+both("a job inside the window stays monitored after Canary was off over a night", async (backend) => {
+  const adapter = backend.adapter;
+  const token = "token-outage-daily";
+  await insertMonitor(adapter, { id: "outage-daily", interval_seconds: 86_400, grace_seconds: 1800, push_token: token });
+  await addWindow(adapter, NIGHTLY);
+  // Every night at 03:30, inside the window; Canary off from 02:00 to 09:00
+  // on day 1; the job dies after day 6.
+  const pushes = daily(3 * HOUR + 30 * MIN, 9, token, 7);
+  await drive(adapter, H, H + 9 * DAY, pushes, [{ from: H + DAY + 2 * HOUR, to: H + DAY + 9 * HOUR }]);
+  const downs = (await getEvents(adapter, "outage-daily")).filter((event) => event.to_state === "down");
+  assert.equal(downs.length, 1, "reported once, after it died");
+  assert.ok(downs[0].created_at > H + 7 * DAY && downs[0].created_at <= H + 7 * DAY + 6 * HOUR);
+});
+
+both("a job inside the window recovers at the window's end after one missed run", async (backend) => {
+  const adapter = backend.adapter;
+  const token = "token-missed-daily";
+  await insertMonitor(adapter, {
+    id: "missed-daily",
+    interval_seconds: 86_400,
+    grace_seconds: 1800,
+    push_token: token,
+    notify_type: "webhook",
+    notify_webhook_url: "https://hooks.example.invalid/hook",
+  });
+  await addWindow(adapter, NIGHTLY);
+  const pushes = daily(3 * HOUR + 30 * MIN, 6, token).filter((push) => push.at !== H + 2 * DAY + 3 * HOUR + 30 * MIN);
+  await drive(adapter, H, H + 6 * DAY, pushes);
+  const history = await getEvents(adapter, "missed-daily");
+  assert.deepEqual(
+    history.map((event) => event.to_state),
+    ["up", "down", "up"],
+    "reported once, recovered once",
+  );
+  assert.equal(history[2].created_at, H + 3 * DAY + 4 * HOUR, "at the end of the window it pushed in");
+  const row = await getMonitor(adapter, "missed-daily");
+  assert.equal(row.state, "up");
+});
+
+both("a sub-check pushed inside the window recovers after one missed run", async (backend) => {
+  const adapter = backend.adapter;
+  const token = "token-missed-check";
+  await insertMonitor(adapter, { id: "missed-check", interval_seconds: 86_400, grace_seconds: 1800, push_token: token });
+  await addWindow(adapter, NIGHTLY);
+  const main = daily(12 * HOUR, 6, token);
+  const checks = daily(3 * HOUR + 30 * MIN, 6, token, 6, "status=up&check=job&ttl=90000").filter(
+    (push) => push.at !== H + 2 * DAY + 3 * HOUR + 30 * MIN,
+  );
+  await drive(adapter, H, H + 6 * DAY, [...main, ...checks]);
+  const history = await getEvents(adapter, "missed-check");
+  assert.deepEqual(history.map((event) => event.to_state), ["up", "degraded", "up"]);
+  assert.equal((await getMonitor(adapter, "missed-check")).state, "up");
+});
+
+both("a down pushed inside the window is reported once at its end", async (backend) => {
+  const adapter = backend.adapter;
+  const token = "token-down-inside";
+  await insertMonitor(adapter, { id: "down-inside", interval_seconds: 86_400, grace_seconds: 1800, push_token: token });
+  await addWindow(adapter, NIGHTLY);
+  const pushes = [
+    { at: H + 2 * HOUR, token },
+    { at: H + 3 * HOUR + 10 * MIN, token, query: "status=down&msg=failed" },
+    { at: H + 3 * HOUR + 20 * MIN, token, query: "status=down&msg=failed" },
+  ];
+  await drive(adapter, H, H + 5 * HOUR, pushes, [], 10 * MIN);
+  const history = await getEvents(adapter, "down-inside");
+  assert.deepEqual(history.map((event) => [event.to_state, event.created_at - H]), [
+    ["up", 2 * HOUR],
+    ["down", 4 * HOUR],
+  ]);
+});
+
+both("an interval change inside a window starts one new period from the stopped clock", async (backend) => {
+  const adapter = backend.adapter;
+  const token = "token-resched";
+  await insertMonitor(adapter, { id: "resched", interval_seconds: 600, grace_seconds: 60, push_token: token });
+  await addWindow(adapter, NIGHTLY);
+  await drive(adapter, H + 2 * HOUR, H + 3 * HOUR + 5 * MIN, [{ at: H + 2 * HOUR + 58 * MIN, token }], [], 5 * MIN);
+  const row = await getMonitor(adapter, "resched");
+  assert.equal(row.pause_reason, "maintenance");
+  const parsed = parseUpdateBody({ interval_seconds: 86_400 }, row, limitsFor("node"));
+  assert.ok(parsed.ok);
+  assert.ok(await updateMonitorRow(adapter, row, parsed.value.config, H + 3 * HOUR + 5 * MIN, RUNNING));
+  await drive(adapter, H + 3 * HOUR + 10 * MIN, H + 8 * HOUR, [], [], 10 * MIN);
+  assert.deepEqual((await getEvents(adapter, "resched")).map((event) => event.to_state), ["up"]);
+  assert.equal((await getMonitor(adapter, "resched")).deadline_at, H + 4 * HOUR + 86_460 * SEC);
+});
+
+both("overlapping windows stop the clock at the earliest start", async (backend) => {
+  const adapter = backend.adapter;
+  const monitor = await insertMonitor(adapter, { id: "overlap-start", interval_seconds: 3600, grace_seconds: 300 });
+  // The deadline is at 03:05, between the two starts; no tick runs until 03:20.
+  await applyPush(adapter, monitor.id, { status: "up", at: H + 2 * HOUR, message: "ok" }, RUNNING);
+  await addWindow(adapter, { name: "A", mode: "once", starts_at: H + 3 * HOUR, ends_at: H + 4 * HOUR });
+  await addWindow(adapter, { name: "B", mode: "once", starts_at: H + 3 * HOUR + 10 * MIN, ends_at: H + 5 * HOUR });
+  await reconcileMaintenance(adapter, H + 3 * HOUR + 20 * MIN, RUNNING);
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.evaluated_at, H + 3 * HOUR);
+  assert.deepEqual((await getEvents(adapter, monitor.id)).map((event) => event.to_state), ["up"]);
+});
+
+both("ended once windows are deleted a day later, and at most 40 are stored", async (backend) => {
+  const adapter = backend.adapter;
+  const now = H + 10 * DAY;
+  for (let index = 0; index < 21; index += 1) {
+    await addWindow(adapter, { name: `Ended ${index}`, mode: "once", starts_at: now - 3 * HOUR, ends_at: now - 2 * HOUR }, now);
+  }
+  for (let index = 0; index < 19; index += 1) {
+    await addWindow(adapter, { name: `Later ${index}`, mode: "once", starts_at: now + HOUR, ends_at: now + 2 * HOUR }, now);
+  }
+  const parsed = parseCreateWindowBody({ name: "One more", mode: "once", starts_at: now + HOUR, ends_at: now + 2 * HOUR });
+  assert.ok(parsed.ok);
+  assert.equal((await insertMaintenanceWindow(adapter, parsed.value, now)).ok, false, "40 stored");
+  // The first tick of an hour a day later deletes the ended ones.
+  await adapter.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(now + DAY - 2 * MIN).run();
+  await tick(adapter, now + DAY);
+  const left = await adapter.prepare("SELECT COUNT(*) AS n FROM maintenance_windows").first<{ n: number }>();
+  assert.equal(left?.n, 19);
+  assert.equal((await insertMaintenanceWindow(adapter, parsed.value, now + DAY)).ok, true);
 });

@@ -5,6 +5,7 @@ import { commitOperations, type EngineContext, type MonitorRecord } from "../sta
 import {
   MAX_MAINTENANCE_DURATION_SECONDS,
   MAX_MAINTENANCE_WINDOWS,
+  MAX_STORED_MAINTENANCE_WINDOWS,
   MAX_ONCE_MAINTENANCE_MS,
   MIN_MAINTENANCE_DURATION_SECONDS,
   activeMaintenanceByMonitor,
@@ -291,7 +292,8 @@ export async function insertMaintenanceWindow(
          duration_seconds, timezone, early_end_at, created_at, updated_at
        )
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?
-       WHERE (SELECT COUNT(*) FROM maintenance_windows WHERE mode = 'repeating' OR ends_at > ?) < ?`,
+       WHERE (SELECT COUNT(*) FROM maintenance_windows WHERE mode = 'repeating' OR ends_at > ?) < ?
+         AND (SELECT COUNT(*) FROM maintenance_windows) < ?`,
     )
     .bind(
       id,
@@ -308,6 +310,7 @@ export async function insertMaintenanceWindow(
       now,
       now,
       MAX_MAINTENANCE_WINDOWS,
+      MAX_STORED_MAINTENANCE_WINDOWS,
     )
     .run();
   if ((result.meta.changes ?? 0) === 0) return { ok: false, reason: "limit" };

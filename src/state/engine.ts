@@ -879,7 +879,7 @@ function isDuplicatePush(
 function planPush(row: MonitorRecord, input: PushInput, context: EngineContext): MonitorPlan {
   const invalid = validatePush(input);
   if (invalid !== null) return skip(invalidOutcome(invalid));
-  if (row.paused) return planPushDuringWindow(row, input);
+  if (row.paused) return planPushDuringWindow(row, input, context);
 
   const now = input.at;
   const message = truncateMessage(input.message);
@@ -975,22 +975,50 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
 }
 
 /**
- * A push during a maintenance window is a sign of life: it changes no state
- * and raises no alert, but the monitor (or that sub-check) gets a full period
- * from the window's end. The first one per window is written (one row); the
- * rest, and pushes to other pauses, write nothing.
+ * A push during a maintenance window is remembered and takes effect when the
+ * window ends: it stores what the sender said, as a normal push does, while
+ * the monitor stays paused (`state` null), with no event, alert or uptime.
+ * Only the first push in a window and any that changes the stored status are
+ * written, within the usual hourly limits.
  */
-function planPushDuringWindow(row: MonitorRecord, input: PushInput): MonitorPlan {
+function planPushDuringWindow(row: MonitorRecord, input: PushInput, context: EngineContext): MonitorPlan {
   const stopped = row.evaluated_at;
-  if (row.pause_reason !== "maintenance" || stopped === null || input.at <= stopped) return skip(baseOutcome(row));
+  if (row.pause_reason !== "maintenance" || stopped === null || input.at < stopped) return skip(baseOutcome(row));
   const draft = createDraft(row);
+  const message = truncateMessage(input.message);
+  const now = input.at;
+  const windowStart = Math.max(hourStart(now), row.push_hour_start);
   if (input.check === undefined) {
-    if (row.own_state === null || (row.own_at !== null && row.own_at > stopped)) return skip(baseOutcome(row));
-    draft.row.own_at = input.at;
+    if (row.own_at !== null && row.own_at >= stopped && row.own_state === input.status) return skip(baseOutcome(row));
+    const count = row.push_hour_start === windowStart ? row.push_hour_count : 0;
+    const limit = Math.min(row.push_limit_per_hour, context.pushLimitCap ?? Number.POSITIVE_INFINITY);
+    if (count >= pushAllowancePerHour(limit, row.interval_seconds)) return skip(baseOutcome(row));
+    Object.assign(draft.row, { own_state: input.status, own_message: message, own_at: now, fail_count: 0 });
+    Object.assign(draft.row, { push_hour_start: windowStart, push_hour_count: count + 1 });
+    draft.results.push({ at: now, status: input.status, message, latency_ms: input.latencyMs ?? null });
+    trimResults(draft.results);
   } else {
-    const entry = draft.subchecks.find((item) => item.name === input.check);
-    if (entry === undefined || entry.ttl_seconds === null || entry.updated_at > stopped) return skip(baseOutcome(row));
-    entry.updated_at = input.at;
+    const index = draft.subchecks.findIndex((item) => item.name === input.check);
+    const entry = draft.subchecks[index];
+    if (entry !== undefined && entry.updated_at >= stopped && entry.state === input.status) return skip(baseOutcome(row));
+    if (entry === undefined && draft.subchecks.length >= SUBCHECK_LIMIT) return skip(invalidOutcome("too many sub-checks"));
+    if (subcheckRowsUsed(draft.subchecks, windowStart) + ROW_COST.monitor > subcheckRowsPerHour(row.interval_seconds)) {
+      return skip(baseOutcome(row));
+    }
+    const ttl = input.ttlSeconds ?? null;
+    const next: SubCheck = {
+      name: input.check,
+      state: input.status,
+      message,
+      updated_at: now,
+      ttl_seconds: ttl,
+      expires_at: ttl === null ? null : now + ttl * 1000,
+      rows_hour_start: entry?.rows_hour_start,
+      rows_hour_count: entry?.rows_hour_count,
+    };
+    chargeSubcheck(next, windowStart, ROW_COST.monitor);
+    if (entry === undefined) draft.subchecks.push(next);
+    else draft.subchecks[index] = next;
   }
   return { kind: "write", write: draft };
 }
@@ -1144,34 +1172,31 @@ function planSetPaused(
     draft.row.state = null;
     draft.row.deadline_at = null;
   } else {
-    const stopped = draft.row.evaluated_at;
-    const window = currentReason === "maintenance" && draft.row.type === "push" && stopped !== null;
+    const stopped = draft.row.evaluated_at ?? at;
+    const window = currentReason === "maintenance";
+    const shift = at - stopped;
     draft.row.paused = 0;
     draft.row.paused_until = null;
     draft.row.pause_reason = null;
     draft.row.evaluated_at = at;
-    if (window) {
-      // After a window a push monitor has the time it had left when the
-      // window began; a push during the window gives it a full period.
-      const shift = at - stopped;
-      const lived = draft.row.own_at !== null && draft.row.own_at > stopped;
-      const deadline = draft.row.deadline_at;
-      if (draft.row.own_state === null) draft.row.deadline_at = null;
-      else if (lived || deadline === null) draft.row.deadline_at = at + periodMs(draft.row);
-      else if (deadline > stopped || draft.row.own_state !== "down") draft.row.deadline_at = Math.max(deadline + shift, at + 1);
-      for (const check of draft.subchecks) {
-        if (check.ttl_seconds === null || check.expires_at === null) continue;
-        if (check.updated_at > stopped) check.expires_at = at + check.ttl_seconds * 1000;
-        else if (check.expires_at > stopped) check.expires_at += shift;
-      }
-    } else {
-      draft.row.deadline_at = draft.row.own_state === null ? null : at + periodMs(draft.row);
-      for (const check of draft.subchecks) {
-        if (check.ttl_seconds !== null && check.expires_at !== null && check.expires_at <= at) {
-          check.expires_at = at + check.ttl_seconds * 1000;
-        }
-      }
+    // A push monitor that was ever pushed has a deadline (rule B), decided by
+    // `own_at`: after an outage `own_state` is null with a deadline pending.
+    // A window stops the clock: a pending deadline moves by the window's
+    // length, unless the sender pushed in it, which starts a full period.
+    const lived = draft.row.own_at !== null && draft.row.own_at >= stopped;
+    const deadline = draft.row.deadline_at;
+    if ((draft.row.type === "push" ? draft.row.own_at : draft.row.own_state) === null) draft.row.deadline_at = null;
+    else if (!window || lived || deadline === null || draft.row.type === "pull") draft.row.deadline_at = at + periodMs(draft.row);
+    else if (deadline > stopped) draft.row.deadline_at = deadline + shift;
+    for (const check of draft.subchecks) {
+      if (check.ttl_seconds === null || check.expires_at === null) continue;
+      if (window && check.updated_at >= stopped) check.expires_at = at + check.ttl_seconds * 1000;
+      else if (window && check.expires_at > stopped) check.expires_at += shift;
+      else if (!window && check.expires_at <= at) check.expires_at = at + check.ttl_seconds * 1000;
     }
+    const next = effectiveState(draft.row.own_state, draft.subchecks);
+    // What the sender said in the window takes effect now, once.
+    if (window) recordStateChange(draft, null, next, draft.row.own_message || (next ?? ""), at, at);
     draft.row.state = effectiveState(draft.row.own_state, draft.subchecks);
   }
   return { kind: "write", write: draft };
@@ -1196,6 +1221,9 @@ function planReschedule(
   draft.row.grace_seconds = operation.grace_seconds;
   if (!row.paused && draft.row.deadline_at !== null && draft.row.deadline_at > operation.at) {
     draft.row.deadline_at = operation.at + periodMs(draft.row);
+  } else if (row.pause_reason === "maintenance" && row.evaluated_at !== null && (row.deadline_at ?? 0) > row.evaluated_at) {
+    // In a window the clock stopped at `evaluated_at`: one new period from there.
+    draft.row.deadline_at = row.evaluated_at + periodMs(draft.row);
   }
   return { kind: "write", write: draft };
 }

@@ -143,7 +143,7 @@ Changing `interval_seconds` or `grace_seconds` first credits the time so far und
 
 ## Maintenance windows
 
-A maintenance window is a planned pause for all monitors (`monitor_ids: null`) or chosen ones. A monitor under an active window is paused like a timed pause: it is not checked, no alert is raised, and the time shows "no data" without counting against uptime. The window stops the clock: afterwards a push monitor, or a sub-check with a `ttl`, has the time it had left when the window began, so a dead sender is still reported, later by the windows' length. A push during the window answers `state: null` and changes nothing, but counts as a sign of life: the monitor (or that sub-check) then gets a full interval + grace (or `ttl`) from the window's end. A monitor never pushed outside a window stays "no data" until its first push outside one. If Canary was off when a window began or ended, the next tick does the right thing. Overlapping windows count as one until the last one ends.
+A maintenance window is a planned pause for all monitors (`monitor_ids: null`) or chosen ones. A monitor under an active window is paused like a timed pause: it is not checked, no alert is raised, and the time shows "no data" without counting against uptime. The window stops the clock: afterwards a push monitor, or a sub-check with a `ttl`, has the time it had left when the window began, so a dead sender is still reported, later by the windows' length. What a sender pushes during the window is remembered (the push answers `state: null`) and takes effect at the window's end: the monitor's state is what it last said, with a full interval + grace (or `ttl`) from the end, and a recovery or a `down` alert is raised then, once, if that differs from the state before the window. This also holds for a monitor first pushed inside a window. If Canary was off when a window began or ended, the next tick does the right thing. Overlapping windows count as one until the last one ends.
 
 A window is `mode: "once"` or `"repeating"`:
 
@@ -170,7 +170,7 @@ curl -X POST https://canary.example.com/api/v1/maintenance-windows \
 | `duration_seconds` | Repeating only: 60 to 604,800 (one week). |
 | `timezone` | Repeating only: an IANA time zone name such as `Europe/Berlin` or `UTC`. |
 
-At most **20** windows can be stored (a once window that has ended no longer counts); another create answers 400. Unknown fields, wrong mode fields and unknown monitor ids sent in a request answer 400; ids of monitors deleted later are ignored and do not block an edit. `timezone` is stored as given.
+At most **20** windows that have not ended can be stored, and 40 in all; a once window is deleted a day after it ended. Another create answers 400. Unknown fields, wrong mode fields and unknown monitor ids sent in a request answer 400; ids of monitors deleted later are ignored and do not block an edit. `timezone` is stored as given.
 
 Daylight-saving changes: a local start time that occurs twice (fall back) uses the first, earlier instant; one that does not occur (spring forward) moves forward by the gap (for example 02:30 becomes 03:30). The duration is real elapsed time, so a window can cross a daylight-saving change.
 
