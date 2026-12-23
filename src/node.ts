@@ -8,6 +8,7 @@ import { app as apiApp } from "./app.ts";
 import { applyMigrations } from "./db/schema.ts";
 import { createSqliteAdapter } from "./db/sqlite.ts";
 import type { DbAdapter } from "./db/types.ts";
+import { startNodeScheduler, type NodeScheduler } from "./scheduler/node-timer.ts";
 
 export const DEFAULT_STATIC_ROOT = "dist/client";
 
@@ -48,16 +49,26 @@ function openNodeDatabase(path: string): () => Promise<DbAdapter> {
   };
 }
 
+export function databasePathFromEnv(): string {
+  return process.env.DATABASE_PATH ?? "canary.db";
+}
+
+/**
+ * Start the HTTP server. With `database`, pushes use that adapter, already
+ * migrated; otherwise the database at `databasePath` is opened on first use.
+ */
 export function startServer(options: {
   port?: number;
   staticRoot?: string;
   databasePath?: string;
+  database?: DbAdapter;
 } = {}): ReturnType<typeof serve> {
   const port = options.port ?? Number(process.env.PORT ?? 3000);
   const nodeApp = createNodeApp(options.staticRoot);
-  const getDatabase = openNodeDatabase(
-    options.databasePath ?? process.env.DATABASE_PATH ?? "canary.db",
-  );
+  const given = options.database;
+  const getDatabase = given
+    ? () => Promise.resolve(given)
+    : openNodeDatabase(options.databasePath ?? databasePathFromEnv());
   const fetch = withNodeGate(
     async (request: Request, bindings: HttpBindings | Http2Bindings) => {
       const env: Record<string, unknown> = { ...bindings };
@@ -70,9 +81,28 @@ export function startServer(options: {
   return serve({ fetch, port });
 }
 
-function installShutdownHandlers(server: ReturnType<typeof serve>): void {
+/**
+ * On SIGTERM or SIGINT: stop the scheduler (its running tick writes what
+ * finished) and close the HTTP server, then close the database, which both
+ * use, and exit.
+ */
+function installShutdownHandlers(
+  server: ReturnType<typeof serve>,
+  scheduler: NodeScheduler,
+  database: { close(): void },
+): void {
+  let stopping = false;
   const stop = (): void => {
-    server.close(() => process.exit(0));
+    if (stopping) return;
+    stopping = true;
+    const schedulerStopped = scheduler.stop().catch((error: unknown) => {
+      console.error("scheduler did not stop cleanly:", error);
+    });
+    const serverClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+    void Promise.all([schedulerStopped, serverClosed]).finally(() => {
+      database.close();
+      process.exit(0);
+    });
     if ("closeIdleConnections" in server) {
       server.closeIdleConnections();
     }
@@ -88,6 +118,22 @@ function installShutdownHandlers(server: ReturnType<typeof serve>): void {
   process.on("SIGINT", stop);
 }
 
+/**
+ * The Node entrypoint: one database connection, migrated before the HTTP
+ * server and the scheduler's timer start, and closed after both have stopped.
+ * Without its database Canary cannot work, so it stops at once.
+ */
+async function main(): Promise<void> {
+  const database = createSqliteAdapter(databasePathFromEnv());
+  await applyMigrations(database);
+  const server = startServer({ database });
+  const scheduler = startNodeScheduler(database);
+  installShutdownHandlers(server, scheduler, database);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  installShutdownHandlers(startServer());
+  main().catch((error: unknown) => {
+    console.error("Canary did not start:", error);
+    process.exit(1);
+  });
 }

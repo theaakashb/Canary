@@ -1,0 +1,58 @@
+import type { DbAdapter } from "../db/types.ts";
+import type { FetchLike } from "./http-check.ts";
+import { NODE_LIMITS, NODE_TICK_MS, type TickLimits } from "./limits.ts";
+import { runTick, type TickReport } from "./tick.ts";
+
+export interface NodeScheduler {
+  /**
+   * Stop the timer. A running tick starts no new checks, drops the ones in
+   * flight, writes what finished and releases its lease; resolves after that.
+   */
+  stop(): Promise<void>;
+}
+
+export interface NodeSchedulerOptions {
+  periodMs?: number;
+  limits?: TickLimits;
+  fetch?: FetchLike;
+  onTick?: (report: TickReport) => void;
+  onError?: (error: unknown) => void;
+}
+
+/**
+ * The in-process timer for the Node target. A tick starts every `periodMs`
+ * (10 s), measured from the previous tick's start; a tick that runs longer
+ * delays the next one, so two never overlap in one process. The lease in the
+ * database also keeps a second process on the same file from overlapping.
+ */
+export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOptions = {}): NodeScheduler {
+  const periodMs = options.periodMs ?? NODE_TICK_MS;
+  const limits = options.limits ?? NODE_LIMITS;
+  const onError = options.onError ?? ((error: unknown) => console.error("scheduler tick failed:", error));
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running: Promise<void> | undefined;
+
+  const tick = (): void => {
+    timer = undefined;
+    if (controller.signal.aborted) return;
+    const started = Date.now();
+    running = runTick(adapter, { limits, fetch: options.fetch, signal: controller.signal })
+      .then((report) => options.onTick?.(report), onError)
+      .finally(() => {
+        running = undefined;
+        if (controller.signal.aborted) return;
+        timer = setTimeout(tick, Math.max(0, started + periodMs - Date.now()));
+      });
+  };
+  timer = setTimeout(tick, 0);
+
+  return {
+    async stop() {
+      controller.abort();
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      await running;
+    },
+  };
+}

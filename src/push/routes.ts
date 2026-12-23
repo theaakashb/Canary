@@ -4,7 +4,7 @@
 
 import { Hono, type Context } from "hono";
 import type { DbAdapter } from "../db/types.ts";
-import { readSchedulerLastRunAt } from "../scheduler/last-run.ts";
+import { readSchedulerContext } from "../scheduler/last-run.ts";
 import {
   applyPush,
   isValidSubCheckName,
@@ -143,13 +143,8 @@ export function createPushRoutes(options: PushRouteOptions = {}): Hono<{ Binding
     const parsed = parsePushQuery(new URL(c.req.url).searchParams);
     if ("error" in parsed) return errorResponse(c, 400, parsed.error);
 
-    const lastRunAt = await readSchedulerLastRunAt(adapter);
-    const outcome = await applyPush(
-      adapter,
-      monitor.id,
-      { ...parsed.input, at: now() },
-      { lastRunAt },
-    );
+    const context = await readSchedulerContext(adapter);
+    const outcome = await applyPush(adapter, monitor.id, { ...parsed.input, at: now() }, context);
 
     if (!outcome.ok) {
       switch (outcome.reason) {

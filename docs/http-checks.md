@@ -1,0 +1,87 @@
+# HTTP checks
+
+How Canary checks HTTP(S) endpoints ("pull" monitors) and when. Creating
+monitors through the API is not available yet; this guide describes how a
+monitor's settings are used once it exists.
+
+## What a check does
+
+Each check sends one request to the monitor's URL and records a result:
+
+| Result | When |
+|---|---|
+| `up` | The response has a 2xx status, or exactly the expected status if the monitor sets one. |
+| `degraded` | As `up`, but slower than the monitor's latency threshold. |
+| failure | Any other status, a timeout, a network error, or a target Canary refuses to check. |
+
+- One failure does not change the monitor's state, raises no event and sends
+  no alert; it shows as a failed result. A second failure in a row makes the
+  monitor `down`.
+- The latency is the time until the response headers arrive. Canary never reads
+  the response body, so a large or endless body costs nothing.
+- Checks are never answered from a cache: on Cloudflare each request bypasses
+  Cloudflare's cache, so a dead target cannot look `up` from a cached copy.
+- If a monitor's URL or check settings change while it is being checked, that
+  result is dropped and the new settings are checked on the next tick.
+- Only `GET` and `HEAD` are sent.
+- Redirects are not followed unless the monitor enables them. Without that, a
+  `301` or `302` is a failure unless it is the expected status. With it, Canary
+  follows at most 3 redirects; a fourth is a failure.
+- The timeout covers the whole check, redirects included, and starts when the
+  check itself starts, not when it was queued.
+
+## Which URLs are checked
+
+URLs are `http://` or `https://` only, without a user name or password in the
+URL.
+
+On **Cloudflare**, Canary refuses private-network and local targets and makes no
+request to them: private, loopback, link-local and CGNAT addresses (such as
+`10.0.0.1`, `192.168.1.10`, `127.0.0.1`, `169.254.169.254`, `[::1]`,
+`[fd00::1]`), `localhost`, names without a dot (such as `nas`) and local
+suffixes such as `.local`, `.lan`, `.internal` and `.home.arpa`. A redirect to
+such a target is refused too. A public name that resolves to a private address
+is not detected, but Cloudflare cannot reach it either. To check hosts on your
+own network, run the Docker / Node target.
+
+On **Docker / Node**, private and local targets are allowed.
+
+## When checks run
+
+| | Cloudflare | Docker / Node |
+|---|---|---|
+| Scheduler | Cron trigger, every minute | Timer, every 10 seconds |
+| Checks per tick | At most 40 | No fixed limit |
+| Checks at once | 6 | 16 |
+| Longest timeout | 8 seconds | 30 seconds |
+| A check must finish within | 58 s of the tick's start | 45 s of the tick's start |
+
+A monitor is checked when its interval has passed since its last result. When
+more monitors are due than a tick can take, the ones whose last result is
+oldest go first and the rest run on the next ticks, so a burst of due monitors
+spreads out by itself. On Cloudflare, a monitor that follows redirects counts
+as 4 of the 40, because each redirect is another outbound request; 10 of
+Cloudflare's 50 outbound requests per run are kept for alerts.
+
+Results are written once per tick, after all of its checks finish, so a slow
+target delays when the tick's other results appear by up to its timeout.
+
+Two ticks never run at the same time: a tick holds a lease in the database, and
+a tick that starts while another still runs does nothing. On Docker / Node,
+stopping the container ends the running tick at once: checks still running are
+dropped without a result and the others are saved.
+
+## Data kept
+
+Each tick also deletes old data, once an hour and a little at a time: hourly
+uptime after 7 days, daily uptime after 1 year, and state changes after 90
+days. The amount grows with the number of monitors, so it keeps up however
+many there are.
+
+## When Canary itself was not running
+
+If no tick has finished for more than 4 minutes, Canary treats that time as
+not running: a push deadline that passed then is not reported as missed, and
+the sender gets a full interval and grace from when Canary is back. One failed
+tick is not enough. On Cloudflare a tick evaluates at most 60 monitors, oldest
+first, so with many monitors this catching up can take a few ticks.
