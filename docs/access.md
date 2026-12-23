@@ -4,6 +4,8 @@ Canary can refuse every request that does not come from an address you list. Thi
 
 The push endpoint (`/api/push` and everything under it) is always outside this gate, because push senders can be anywhere. Pushes are authorised by their token alone.
 
+The public status page and its read-only endpoint are outside this gate only while public visibility is `status` or `details`; see [Public status page](#public-status-page) below. Everything else, including the admin UI, sign-in and every `/api/v1` route, stays behind the gate.
+
 ## Settings
 
 | Setting | Targets | Meaning |
@@ -31,6 +33,18 @@ On Node and Docker, a set list replaces those private ranges. A direct request f
 - **Cloudflare:** `ALLOWED_CLIENTS` is a Worker secret, so it survives deploys: `cf workers secrets update ALLOWED_CLIENTS --text "home.example.com"`. A Worker's first deploy needs the value in a secrets file (`--secrets-file`). For `npm run dev`, set it in the environment (`ALLOWED_CLIENTS=127.0.0.1 npm run dev`) or in an untracked `.dev.vars` file.
 - **Node:** environment variables, read once at startup: `ALLOWED_CLIENTS=192.168.1.0/24 npm start`.
 - **Docker:** `docker run -e ALLOWED_CLIENTS=... -e TRUSTED_PROXIES=...`, or `environment:` in Compose. Restart the container after a change.
+
+## Public status page
+
+Public visibility is `off` by default. Once you set it to `status` or `details` through the API (see [API and public status](api.md)), anyone with the link can read the public status page and `GET /api/status`, without being in `ALLOWED_CLIENTS`.
+
+- Only these exact paths, and only for `GET`, pass the gate: `/api/status`, `/status`, `/status/app.js` and `/status/app.css`. A trailing slash, a prefix, a different case, percent-encoding or a `..` path is refused.
+- Everything else stays gated for outsiders: the admin page and its assets, sign-in, every other `/api/v1` route, and the rest of the site.
+- While visibility is `off`, the gate applies as today. An outsider sees the same 403 page as for any other path, and nothing reveals that a public page exists.
+- Turning visibility `off` closes the exemption for outsiders within 60 seconds, the documented public cache time. Public responses themselves carry `Cache-Control: public, max-age=60`.
+- If Canary cannot read the visibility setting, it refuses: outsiders get the 403 page and allowed clients get a 503 from the endpoint. The gate caches the visibility answer (60 seconds for a success, 10 seconds for a failure), so a flood of requests to the public paths cannot cause unbounded database reads.
+
+On Cloudflare Access, if you use it (see below), add the public paths to the Access application's public path overrides as well, or visitors will see the Access sign-in page before Canary's gate runs.
 
 ## Read this first
 

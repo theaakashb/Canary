@@ -84,7 +84,7 @@ async function assertServerExitsOnSigterm(
   const port = await freePort();
   const entry = join(import.meta.dirname, "..", "src", "node.ts");
   const child = spawn(process.execPath, [entry], {
-    env: { ...process.env, PORT: String(port) },
+    env: { ...process.env, PORT: String(port), DATABASE_PATH: ":memory:" },
     stdio: "ignore",
   });
   let connection: { destroy(): void } | undefined;

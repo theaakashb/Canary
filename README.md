@@ -5,9 +5,10 @@ HTTP endpoints and accept push heartbeats, record each monitor as `up`,
 `degraded` or `down`, and keep uptime as three separate shares instead of one
 score.
 
-**Status: early. Canary is not usable yet.** The repository holds the project
-skeleton. The API answers a health check and serves a placeholder page. There
-are no monitors, checks, alerts or user interface yet.
+**Status: early. Canary is not usable yet.** The admin API can create and
+manage monitors, pause them, and set public visibility, and a read-only public
+status endpoint exists. Checks, alerts and the user interface are not built
+yet.
 
 ## Two targets (planned)
 
@@ -72,6 +73,7 @@ Docker commands are in [CONTRIBUTING.md](CONTRIBUTING.md#running-locally).
 - [Documentation index](docs/README.md) — guides, and which ones are planned
 - [Configuration](docs/configuration.md) — every setting that exists today
 - [Access](docs/access.md) — who can reach Canary, by network
+- [API and public status](docs/api.md) — admin token, endpoints, limits and public visibility
 - [Specification](docs/SPEC.md) — the v1 design reference
 
 ## Contributing

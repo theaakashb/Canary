@@ -2,10 +2,16 @@ import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { pathToFileURL } from "node:url";
-import { withNodeGate } from "./access/node.ts";
+import { nodeGatePolicy, withNodeGate } from "./access/node.ts";
+import { adminTokenProblemMessage, checkAdminToken } from "./api/auth.ts";
+import type { ApiBindings } from "./api/types.ts";
+import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app as apiApp } from "./app.ts";
+import { applyMigrations } from "./db/schema.ts";
+import { createSqliteAdapter } from "./db/sqlite.ts";
 
 export const DEFAULT_STATIC_ROOT = "dist/client";
+export const DEFAULT_DATABASE_PATH = "canary.db";
 
 function isApiPath(path: string): boolean {
   return path === "/api" || path.startsWith("/api/");
@@ -32,7 +38,36 @@ export function startServer(options: {
 } = {}): ReturnType<typeof serve> {
   const port = options.port ?? Number(process.env.PORT ?? 3000);
   const nodeApp = createNodeApp(options.staticRoot);
-  return serve({ fetch: withNodeGate(nodeApp.fetch), port });
+  const db = createSqliteAdapter(process.env.DATABASE_PATH ?? DEFAULT_DATABASE_PATH);
+  const ready = applyMigrations(db);
+  ready.catch((error: unknown) => {
+    console.error("Canary: database migration failed", error);
+  });
+  const admin = checkAdminToken(process.env.ADMIN_TOKEN);
+  if (!admin.ok) {
+    console.error(`Canary: ${adminTokenProblemMessage(admin.reason)}`);
+  }
+  const env: ApiBindings = {
+    DB: db,
+    ADMIN_TOKEN: process.env.ADMIN_TOKEN,
+    TARGET: "node",
+  };
+  const policy = {
+    ...nodeGatePolicy(),
+    publicStatusVisible: () => isPublicStatusVisible(db),
+  };
+  const fetch = withNodeGate(async (request: Request) => {
+    try {
+      await ready;
+    } catch {
+      return new Response(JSON.stringify({ error: "database_unavailable", message: "Database migration failed" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
+    return nodeApp.fetch(request, env);
+  }, policy);
+  return serve({ fetch, port });
 }
 
 function installShutdownHandlers(server: ReturnType<typeof serve>): void {

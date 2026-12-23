@@ -16,6 +16,7 @@ export default defineConfig({
       ASSETS: bindings.assets(),
       DB: bindings.d1({ name: "canary" }),
       ALLOWED_CLIENTS: bindings.secret(),
+      ADMIN_TOKEN: bindings.secret(),
     },
   },
 });

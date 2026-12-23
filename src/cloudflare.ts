@@ -1,9 +1,12 @@
 import { cloudflareGate } from "./access/cloudflare.ts";
+import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app } from "./app.ts";
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
-    const refused = await cloudflareGate(request, env.ALLOWED_CLIENTS);
+    const refused = await cloudflareGate(request, env.ALLOWED_CLIENTS, {
+      publicStatusVisible: () => isPublicStatusVisible(env.DB),
+    });
     if (refused) return refused;
     const { pathname } = new URL(request.url);
     if (pathname === "/api" || pathname.startsWith("/api/")) {

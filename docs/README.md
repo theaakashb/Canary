@@ -6,6 +6,7 @@ Guides for people who run Canary themselves.
 
 - [Configuration](configuration.md) — every setting that exists today.
 - [Access](access.md) — restrict who can reach Canary by network.
+- [API and public status](api.md) — admin token, session cookie, monitor endpoints, limits, pausing and public visibility.
 - [Specification](SPEC.md) — the v1 design reference, not a user guide.
 
 ## Planned guides
@@ -16,7 +17,6 @@ Each guide is written with the feature it covers. None of these exist yet.
 |---|---|---|
 | Push checks | Push heartbeats and sub-checks | Planned |
 | HTTP checks | Pull monitors, thresholds and redirects | Planned |
-| API | Endpoints, admin token, push tokens, session cookie, request formats and public visibility | Planned |
 | Alerts | Telegram and JSON webhook notifications | Planned |
 | Uptime Kuma import | Importing monitors from `kuma.db` | Planned |
 | Deploying | Deploying to Cloudflare and to Docker | Planned |
