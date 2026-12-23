@@ -1,5 +1,10 @@
 // Turns raw Uptime Kuma records into a preview and a preview into Canary API
 // request bodies. Pure: no I/O, no sql.js, no Node-only APIs.
+//
+// One monitor's unreadable field skips that monitor; only the parse layer's
+// file-level errors stop the import. Fields are validated against only what
+// the monitor's own type uses. Every known setting that changes the result and
+// is not carried over is reported by name, so a new omission cannot be silent.
 
 import {
   DEFAULT_SUBCHECK_NAME,
@@ -25,6 +30,16 @@ import {
 } from "./kuma-types.ts";
 import type { RawMonitor, RawNotification, RawSnapshot } from "./kuma-parse.ts";
 
+/** Copy a draft's notification settings onto another draft (pair joining). */
+function copyNotificationFields(target: CreateMonitorRequest, source: CreateMonitorRequest): void {
+  if (source.notify_type !== undefined) target.notify_type = source.notify_type;
+  if (source.notify_webhook_url !== undefined) target.notify_webhook_url = source.notify_webhook_url;
+  if (source.notify_telegram_bot_token !== undefined) target.notify_telegram_bot_token = source.notify_telegram_bot_token;
+  if (source.notify_telegram_chat_id !== undefined) target.notify_telegram_chat_id = source.notify_telegram_chat_id;
+  if (source.notify_telegram_thread_id !== undefined) target.notify_telegram_thread_id = source.notify_telegram_thread_id;
+  if (source.notify_telegram_silent !== undefined) target.notify_telegram_silent = source.notify_telegram_silent;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -36,6 +51,10 @@ function emptySecrets(): SecretReport {
     webhookUrl: false,
     basicAuth: false,
     headers: false,
+    urlCredentials: false,
+    urlQuery: false,
+    oauthClientSecret: false,
+    clientCertificate: false,
   };
 }
 
@@ -44,41 +63,38 @@ function secretValues(secrets: SecretReport): NonNullable<SecretReport["values"]
   return secrets.values;
 }
 
-function configString(config: Record<string, unknown>, key: string, context: string): string | null {
-  const value = config[key];
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "string") {
-    throw new KumaImportError(
-      "unexpected_type",
-      `${context}: config.${key} has an unexpected type (${Array.isArray(value) ? "array" : typeof value}); expected text.`,
-    );
-  }
-  return value;
-}
-
-function configId(config: Record<string, unknown>, key: string, context: string): string | null {
-  const value = config[key];
-  if (value === undefined || value === null) return null;
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  throw new KumaImportError(
-    "unexpected_type",
-    `${context}: config.${key} has an unexpected type (${Array.isArray(value) ? "array" : typeof value}); expected text, number or null.`,
-  );
-}
-
-function configBoolean(config: Record<string, unknown>, key: string, context: string): boolean {
-  const value = config[key];
-  if (value === undefined || value === null) return false;
+function lenientBoolean(value: unknown): boolean | null {
   if (typeof value === "boolean") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value !== 0;
-  throw new KumaImportError(
-    "unexpected_type",
-    `${context}: config.${key} has an unexpected type (${Array.isArray(value) ? "array" : typeof value}); expected boolean or number.`,
-  );
+  return null;
+}
+
+type ConfigField<T> = { ok: true; value: T } | { ok: false; reason: string };
+
+function configText(config: Record<string, unknown>, key: string): ConfigField<string | null> {
+  const value = config[key];
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== "string") return { ok: false, reason: `config.${key} is not text` };
+  return { ok: true, value };
+}
+
+function configIdLike(config: Record<string, unknown>, key: string): ConfigField<string | null> {
+  const value = config[key];
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return { ok: true, value: trimmed.length > 0 ? trimmed : null };
+  }
+  if (typeof value === "number" && Number.isFinite(value)) return { ok: true, value: String(value) };
+  return { ok: false, reason: `config.${key} is not text or a number` };
+}
+
+function configBoolean(config: Record<string, unknown>, key: string): ConfigField<boolean> {
+  const value = config[key];
+  if (value === undefined || value === null) return { ok: true, value: false };
+  const flag = lenientBoolean(value);
+  if (flag === null) return { ok: false, reason: `config.${key} is not a boolean or number` };
+  return { ok: true, value: flag };
 }
 
 function parseHttpUrl(raw: string | null): URL | null {
@@ -116,6 +132,16 @@ function isPrivateIpv4(host: string): boolean {
   return false;
 }
 
+/** IPv4-mapped IPv6 in hex form, as `URL` normalizes `[::ffff:10.0.0.1]`. */
+function isPrivateMappedIpv6(mapped: string): boolean {
+  if (isPrivateIpv4(mapped)) return true;
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped);
+  if (hex === null) return false;
+  const high = Number.parseInt(hex[1] as string, 16);
+  const low = Number.parseInt(hex[2] as string, 16);
+  return isPrivateIpv4(`${high >>> 8}.${high & 0xff}.${low >>> 8}.${low & 0xff}`);
+}
+
 function isPrivateHost(hostname: string): boolean {
   let host = hostname.trim().toLowerCase();
   if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
@@ -128,6 +154,7 @@ function isPrivateHost(hostname: string): boolean {
     host.endsWith(".localdomain") ||
     host.endsWith(".internal") ||
     host.endsWith(".lan") ||
+    host.endsWith(".home") ||
     host.endsWith(".home.arpa")
   ) {
     return true;
@@ -135,12 +162,12 @@ function isPrivateHost(hostname: string): boolean {
   if (host.includes(":")) {
     if (host === "::" || host === "::1") return true;
     if (host.startsWith("::ffff:")) {
-      const mapped = host.slice("::ffff:".length);
-      if (isPrivateIpv4(mapped)) return true;
-    }
-    if (host.startsWith("fc") || host.startsWith("fd")) return true;
-    if (host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
-      return true;
+      if (isPrivateMappedIpv6(host.slice("::ffff:".length))) return true;
+    } else {
+      if (host.startsWith("fc") || host.startsWith("fd")) return true;
+      if (host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
+        return true;
+      }
     }
     return false;
   }
@@ -172,8 +199,8 @@ function adjustInterval(rawInterval: number, limits: TargetImportLimits, changes
   return interval;
 }
 
-function effectiveTimeoutMs(raw: RawMonitor, limits: TargetImportLimits, changes: MonitorChange[]): number {
-  const seconds = raw.timeout > 0 ? raw.timeout : raw.interval * 0.8;
+function effectiveTimeoutMs(timeout: number, interval: number, limits: TargetImportLimits, changes: MonitorChange[]): number {
+  const seconds = timeout > 0 ? timeout : interval * 0.8;
   const rawMs = seconds * 1000;
   if (!Number.isFinite(rawMs) || rawMs > limits.maxTimeoutMs) {
     const from = Number.isFinite(rawMs) ? Math.round(rawMs) : seconds;
@@ -189,13 +216,61 @@ function effectiveTimeoutMs(raw: RawMonitor, limits: TargetImportLimits, changes
   return ms < 1 ? 1 : ms;
 }
 
-function mapExpectedStatus(raw: RawMonitor, changes: MonitorChange[]): number | null {
-  const list = raw.acceptedStatusCodes;
+type StatusCodes = { ok: true; list: string[] } | { ok: false; reason: string };
+
+/** Read accepted status codes leniently; a bad value skips only this monitor. */
+function readAcceptedStatusCodes(raw: unknown): StatusCodes {
+  let value: unknown = raw;
+  if (value === null || value === undefined) {
+    return { ok: true, list: ["200-299"] };
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return { ok: true, list: ["200-299"] };
+    try {
+      value = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, reason: "accepted status codes are not valid JSON" };
+    }
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    return { ok: false, reason: "accepted status codes could not be read" };
+  }
+  const list: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") {
+      return { ok: false, reason: "accepted status codes could not be read" };
+    }
+    const trimmed = entry.trim();
+    const single = /^(\d+)$/.exec(trimmed);
+    const range = /^(\d+)-(\d+)$/.exec(trimmed);
+    if (single === null && range === null) {
+      return { ok: false, reason: "accepted status codes include a value that is not a status code or range" };
+    }
+    const shown = /^\d{1,4}(-\d{1,4})?$/.test(trimmed) ? ` "${trimmed}"` : "";
+    if (single !== null) {
+      const code = Number(single[1]);
+      if (code < 100 || code > 599) {
+        return { ok: false, reason: `accepted status codes include${shown}, which Canary cannot check (its status codes are 100-599)` };
+      }
+    } else if (range !== null) {
+      const start = Number(range[1]);
+      const end = Number(range[2]);
+      if (start < 100 || end > 599 || start > end) {
+        return { ok: false, reason: `accepted status codes include${shown}, which Canary cannot check (its status codes are 100-599)` };
+      }
+    }
+    list.push(trimmed);
+  }
+  return { ok: true, list };
+}
+
+function mapExpectedStatus(list: string[], rawText: string, changes: MonitorChange[]): number | null {
   if (list.length === 1 && list[0] === "200-299") return null;
-  if (list.length === 1 && /^\d{3}$/.test(list[0])) return Number(list[0]);
+  if (list.length === 1 && /^\d{3}$/.test(list[0] as string)) return Number(list[0]);
   changes.push({
     field: "expected_status",
-    from: raw.acceptedStatusCodesRaw,
+    from: rawText,
     to: null,
     reason: `Accepted status codes ${list.join(", ")} cannot be expressed in Canary (one status code or 2xx only); this monitor will accept any 2xx response.`,
   });
@@ -203,7 +278,9 @@ function mapExpectedStatus(raw: RawMonitor, changes: MonitorChange[]): number | 
 }
 
 function notificationLabel(notification: RawNotification): string {
-  return notification.name.trim().length > 0 ? notification.name.trim() : `id ${notification.id}`;
+  return typeof notification.name === "string" && notification.name.trim().length > 0
+    ? notification.name.trim()
+    : `id ${notification.id}`;
 }
 
 function applyNotifications(
@@ -224,13 +301,26 @@ function applyNotifications(
       continue;
     }
     const label = notificationLabel(notification);
-    const context = `notification "${label}"`;
-    if (!notification.active) {
+    if (notification.config === null || notification.configError !== null) {
+      const reason = notification.configError ?? "config could not be read";
+      gaps.push(`Notification "${label}" could not be read (${reason}) and was not imported.`);
+      continue;
+    }
+    const activeFlag = lenientBoolean(notification.active);
+    if (activeFlag === false) {
       gaps.push(`Notification "${label}" is inactive and was not imported.`);
       continue;
     }
+    if (activeFlag === null) {
+      gaps.push(`Notification "${label}" has an unreadable active flag and was treated as active.`);
+    }
     const config = notification.config;
-    const provider = (configString(config, "type", context) ?? "").trim().toLowerCase();
+    const typeField = configText(config, "type");
+    if (!typeField.ok) {
+      gaps.push(`Notification "${label}" could not be read: ${typeField.reason}; it was not imported.`);
+      continue;
+    }
+    const provider = (typeField.value ?? "").trim().toLowerCase();
     if (provider !== "telegram" && provider !== "webhook") {
       const shown = provider.length > 0 ? `provider "${provider}"` : "an unknown provider";
       gaps.push(`Notification "${label}" uses ${shown}, which Canary does not support.`);
@@ -238,13 +328,30 @@ function applyNotifications(
     }
 
     if (provider === "telegram") {
-      const botToken = (configString(config, "telegramBotToken", context) ?? "").trim();
-      const chatId = configId(config, "telegramChatID", context);
-      const threadId = configId(config, "telegramMessageThreadID", context);
-      const silent = configBoolean(config, "telegramSendSilently", context);
-      const useTemplate = configBoolean(config, "telegramUseTemplate", context);
-      const template = configString(config, "telegramTemplate", context);
-      const serverUrl = configString(config, "telegramServerUrl", context);
+      const tokenField = configText(config, "telegramBotToken");
+      const chatField = configIdLike(config, "telegramChatID");
+      const threadField = configIdLike(config, "telegramMessageThreadID");
+      const silentField = configBoolean(config, "telegramSendSilently");
+      const templateField = configText(config, "telegramTemplate");
+      const serverField = configText(config, "telegramServerUrl");
+      const useTemplateField = configBoolean(config, "telegramUseTemplate");
+      if (
+        !tokenField.ok || !chatField.ok || !threadField.ok || !silentField.ok ||
+        !templateField.ok || !serverField.ok || !useTemplateField.ok
+      ) {
+        const bad = [tokenField, chatField, threadField, silentField, templateField, serverField, useTemplateField].find(
+          (field) => !field.ok,
+        );
+        gaps.push(`Notification "${label}" could not be read: ${bad !== undefined && !bad.ok ? bad.reason : "a setting could not be read"}; it was not imported.`);
+        continue;
+      }
+      const botToken = (tokenField.value ?? "").trim();
+      const chatId = chatField.value;
+      const threadId = threadField.value;
+      const silent = silentField.value;
+      const template = templateField.value;
+      const serverUrl = serverField.value;
+      const useTemplate = useTemplateField.value;
       const tokenPresent = botToken.length > 0;
       if (tokenPresent) {
         secrets.telegramBotToken = true;
@@ -308,11 +415,21 @@ function applyNotifications(
       continue;
     }
 
-    const webhookUrl = (configString(config, "webhookURL", context) ?? "").trim();
-    const httpMethod = configString(config, "httpMethod", context);
-    const contentType = configString(config, "webhookContentType", context);
-    const customBody = configString(config, "webhookCustomBody", context);
-    const additionalHeaders = configString(config, "webhookAdditionalHeaders", context);
+    const urlField = configText(config, "webhookURL");
+    const methodField = configText(config, "httpMethod");
+    const contentTypeField = configText(config, "webhookContentType");
+    const customBodyField = configText(config, "webhookCustomBody");
+    const headersField = configText(config, "webhookAdditionalHeaders");
+    if (!urlField.ok || !methodField.ok || !contentTypeField.ok || !customBodyField.ok || !headersField.ok) {
+      const bad = [urlField, methodField, contentTypeField, customBodyField, headersField].find((field) => !field.ok);
+      gaps.push(`Notification "${label}" could not be read: ${bad !== undefined && !bad.ok ? bad.reason : "a setting could not be read"}; it was not imported.`);
+      continue;
+    }
+    const webhookUrl = (urlField.value ?? "").trim();
+    const methodText = methodField.value === null ? "" : methodField.value.trim();
+    const contentTypeText = contentTypeField.value === null ? "" : contentTypeField.value.trim();
+    const customBodyText = customBodyField.value === null ? "" : customBodyField.value.trim();
+    const headerText = headersField.value === null ? "" : headersField.value.trim();
     const urlPresent = webhookUrl.length > 0;
     if (urlPresent) {
       secrets.webhookUrl = true;
@@ -320,23 +437,15 @@ function applyNotifications(
         secretValues(secrets).webhookUrl = webhookUrl;
       }
     }
-    const methodText = httpMethod === null ? "" : httpMethod.trim();
     if (methodText.length > 0 && methodText.toLowerCase() !== "post") {
-      gaps.push(
-        `Webhook HTTP method "${methodText.toUpperCase()}" not imported for notification "${label}"; Canary sends POST.`,
-      );
+      gaps.push(`Webhook HTTP method "${methodText.toUpperCase()}" not imported for notification "${label}"; Canary sends POST.`);
     }
-    const contentTypeText = contentType === null ? "" : contentType.trim();
     if (contentTypeText.length > 0 && contentTypeText.toLowerCase() !== "json") {
-      gaps.push(
-        `Webhook content type "${contentTypeText}" not imported for notification "${label}"; Canary sends JSON.`,
-      );
+      gaps.push(`Webhook content type "${contentTypeText}" not imported for notification "${label}"; Canary sends JSON.`);
     }
-    const customBodyText = customBody === null ? "" : customBody.trim();
     if (customBodyText.length > 0) {
       gaps.push(`Custom webhook body not imported for notification "${label}"; Canary sends its default JSON body.`);
     }
-    const headerText = additionalHeaders === null ? "" : additionalHeaders.trim();
     if (headerText.length > 0 && headerText !== "{}" && headerText !== "null") {
       gaps.push(`Webhook additional headers not imported for notification "${label}".`);
     }
@@ -345,9 +454,7 @@ function applyNotifications(
       continue;
     }
     if (!includeSecrets) {
-      gaps.push(
-        `Webhook notification "${label}" was not included because its URL is a secret and secrets were not opted in.`,
-      );
+      gaps.push(`Webhook notification "${label}" was not included because its URL is a secret and secrets were not opted in.`);
       continue;
     }
     if (parseHttpUrl(webhookUrl) === null) {
@@ -363,6 +470,109 @@ function applyNotifications(
   }
 }
 
+function reportCommonDroppedSettings(raw: RawMonitor, gaps: string[]): void {
+  if (raw.groupNames.length > 0) {
+    gaps.push(`Status-page groups not imported: ${raw.groupNames.join(", ")}.`);
+  }
+  if (raw.parent !== null && raw.parent !== undefined) {
+    gaps.push("Monitor group membership (parent) is not imported.");
+  }
+  const resend = raw.resendInterval;
+  if (typeof resend === "number" && Number.isFinite(resend) && resend > 0) {
+    gaps.push(`Repeat alerts every ${resend} s (resend_interval) are not imported.`);
+  } else if (resend !== null && resend !== undefined && typeof resend !== "number") {
+    gaps.push("resend_interval could not be read and was not imported.");
+  }
+}
+
+function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[]): void {
+  const authMethod =
+    typeof raw.authMethod === "string"
+      ? raw.authMethod.trim().toLowerCase()
+      : raw.authMethod === null || raw.authMethod === undefined
+        ? ""
+        : null;
+  if (authMethod === null) {
+    gaps.push("auth_method could not be read and was not imported.");
+  }
+  const basicUser = typeof raw.basicAuthUser === "string" ? raw.basicAuthUser : null;
+  const basicPass = typeof raw.basicAuthPass === "string" ? raw.basicAuthPass : null;
+  const basicUnreadable =
+    (raw.basicAuthUser !== null && raw.basicAuthUser !== undefined && typeof raw.basicAuthUser !== "string") ||
+    (raw.basicAuthPass !== null && raw.basicAuthPass !== undefined && typeof raw.basicAuthPass !== "string");
+  const basicPresent = (basicUser !== null && basicUser.length > 0) || (basicPass !== null && basicPass.length > 0);
+  if (basicUnreadable) {
+    gaps.push("Basic-auth credentials (basic_auth_*) could not be read and were not imported.");
+  } else if (basicPresent) {
+    if (authMethod === "ntlm") {
+      gaps.push('NTLM authentication (auth_method "ntlm") is not supported by Canary and was not imported.');
+    } else if (authMethod === "" || authMethod === "none" || authMethod === "basic" || authMethod === null) {
+      gaps.push("HTTP basic auth is not supported by Canary and was not imported.");
+    }
+  }
+  if (authMethod === "oauth2-cc") {
+    gaps.push('OAuth2 client-credentials authentication (auth_method "oauth2-cc") is not supported by Canary and was not imported.');
+  } else if (authMethod === "mtls") {
+    gaps.push('Mutual TLS authentication (auth_method "mtls") is not supported by Canary and was not imported.');
+  } else if (authMethod !== null && authMethod !== "" && authMethod !== "none" && authMethod !== "basic" && authMethod !== "ntlm") {
+    const known = /^[a-z0-9_-]{1,32}$/.test(authMethod) ? ` "${authMethod}"` : "";
+    gaps.push(`Authentication method${known} (auth_method) is not supported by Canary and was not imported.`);
+  }
+  if (typeof raw.oauthClientSecret === "string" && raw.oauthClientSecret.length > 0) {
+    gaps.push("The OAuth2 client secret is not imported.");
+  }
+  if (typeof raw.tlsCa === "string" && raw.tlsCa.trim().length > 0) {
+    gaps.push("Custom certificate authority (tls_ca) is not imported; a certificate it signed may show as down.");
+  }
+  if (raw.proxyId === null || raw.proxyId === undefined) {
+    // No proxy configured.
+  } else if (typeof raw.proxyId === "number" || typeof raw.proxyId === "string") {
+    gaps.push("Proxy (proxy_id) is not imported; the target may be reachable only through the proxy.");
+  } else {
+    gaps.push("Proxy (proxy_id) could not be read and was not imported.");
+  }
+  // Uptime Kuma enables certificate expiry alerts by default.
+  if (lenientBoolean(raw.expiryNotification) ?? true) {
+    gaps.push("Certificate expiry alerts (expiry_notification) are not imported; Canary does not watch certificate expiry.");
+  }
+  const retry = raw.retryInterval;
+  if (typeof retry === "number" && Number.isFinite(retry) && retry > 0) {
+    gaps.push(`Retry interval ${retry} s (retry_interval) is not imported.`);
+  } else if (retry !== null && retry !== undefined && typeof retry !== "number") {
+    gaps.push("retry_interval could not be read and was not imported.");
+  }
+  if (raw.body !== null && raw.body !== undefined) {
+    if (typeof raw.body === "string" && raw.body.trim().length > 0) {
+      gaps.push("Request body is not imported; Canary does not send request bodies.");
+    } else if (typeof raw.body !== "string") {
+      gaps.push("Request body could not be read and was not imported.");
+    }
+  }
+  // v2-only columns: any non-default value is reported by name.
+  const conditions = raw.optional.conditions;
+  if (conditions !== null && conditions !== undefined && conditions !== "[]" && conditions !== "{}" && conditions !== "") {
+    gaps.push("Result conditions (conditions) are not imported.");
+  }
+  if (lenientBoolean(raw.optional.cache_bust) === true) {
+    gaps.push("Cache busting (cache_bust) is not imported; the URL is checked without it.");
+  }
+  if (typeof raw.optional.ip_family === "string" && raw.optional.ip_family.trim().length > 0) {
+    gaps.push("IP family preference (ip_family) is not imported.");
+  }
+  if (lenientBoolean(raw.optional.retry_only_on_status_code_failure) === true) {
+    gaps.push("retry_only_on_status_code_failure is not imported.");
+  }
+  if (raw.optional.remote_browser !== null && raw.optional.remote_browser !== undefined) {
+    gaps.push("Remote browser (remote_browser) is not imported; the check runs as a plain HTTP request.");
+  }
+  if (typeof raw.optional.oauth_audience === "string" && raw.optional.oauth_audience.trim().length > 0) {
+    gaps.push("OAuth2 audience (oauth_audience) is not imported.");
+  }
+  if (lenientBoolean(raw.optional.domain_expiry_notification) === true) {
+    gaps.push("Domain expiry alerts (domain_expiry_notification) are not imported.");
+  }
+}
+
 function buildMonitorPreview(
   raw: RawMonitor,
   snapshot: RawSnapshot,
@@ -374,16 +584,22 @@ function buildMonitorPreview(
   const warnings: string[] = [];
   const gaps: string[] = [];
   const secrets = emptySecrets();
-  const rawName = raw.name.trim();
-  const sourceType = raw.type.trim().length > 0 ? raw.type.trim() : "unknown";
+  const paused = !raw.effectiveActive;
 
-  const skip = (reason: string, name = rawName || `Monitor ${raw.id}`): MonitorPreview => ({
+  const finish = (
+    action: "create" | "skip",
+    name: string,
+    sourceType: string,
+    skipReason: string | null,
+    draft: CreateMonitorRequest | null,
+  ): MonitorPreview => ({
     sourceId: raw.id,
     name,
     sourceType,
-    action: "skip",
-    skipReason: reason,
-    draft: null,
+    action,
+    paused,
+    skipReason,
+    draft,
     changes,
     warnings,
     gaps,
@@ -392,42 +608,55 @@ function buildMonitorPreview(
     pairRole: null,
   });
 
-  if (raw.groupNames.length > 0) {
-    gaps.push(`Status-page groups not imported: ${raw.groupNames.join(", ")}.`);
-  }
+  const skip = (reason: string, name = typeof raw.name === "string" && raw.name.trim().length > 0 ? raw.name.trim() : `Monitor ${raw.id}`): MonitorPreview =>
+    finish("skip", name, typeof raw.type === "string" && raw.type.trim().length > 0 ? raw.type.trim() : "unknown", reason, null);
 
+  if (raw.rowError !== null) return skip(raw.rowError);
+  if (typeof raw.type !== "string" || raw.type.trim().length === 0) {
+    return skip("Monitor type could not be read.");
+  }
+  const sourceType = raw.type.trim();
   const type = sourceType.toLowerCase();
   if (type !== "http" && type !== "push") {
     return skip(`Monitor type "${sourceType}" is not supported; Canary supports only HTTP(S) pull and push monitors.`);
   }
-  if (rawName.length === 0) {
-    return skip("Monitor has no name.");
+  if (lenientBoolean(raw.upsideDown) === true) {
+    return skip("This monitor is inverted (upside_down): up and down are swapped in Uptime Kuma, and Canary cannot express that.");
   }
-  let name = rawName;
+  if (typeof raw.name !== "string" || raw.name.trim().length === 0) {
+    return skip("Monitor has no readable name.");
+  }
+  let name = raw.name.trim();
   if (name.length > MAX_NAME_LENGTH) {
-    name = name.slice(0, MAX_NAME_LENGTH);
+    const truncated = name.slice(0, MAX_NAME_LENGTH);
     changes.push({
       field: "name",
-      from: rawName,
-      to: name,
-      reason: `Name is longer than Canary's ${MAX_NAME_LENGTH}-character limit.`,
+      from: name.length,
+      to: MAX_NAME_LENGTH,
+      reason: `Name is longer than Canary's ${MAX_NAME_LENGTH}-character limit and was cut to ${MAX_NAME_LENGTH} characters.`,
     });
+    name = truncated;
   }
-  if (!raw.active) {
+  if (paused) {
     gaps.push(
-      "This monitor is paused in Uptime Kuma; Canary's create API cannot create paused monitors, so it will be created active.",
+      "This monitor is paused in Uptime Kuma; Canary's create API cannot create paused monitors, so it will be created active and the plan marks it to pause right after.",
     );
   }
+  if (typeof raw.interval !== "number" || !Number.isInteger(raw.interval) || raw.interval <= 0) {
+    return skip("Interval is not a positive whole number of seconds.");
+  }
   const interval = adjustInterval(raw.interval, limits, changes);
+  reportCommonDroppedSettings(raw, gaps);
 
   if (type === "push") {
-    const token = (raw.pushToken ?? "").trim();
-    if (token.length > 0) {
+    if (typeof raw.pushToken === "string" && raw.pushToken.trim().length > 0) {
       secrets.pushToken = true;
-      if (includeSecrets) secretValues(secrets).pushToken = token;
+      if (includeSecrets) secretValues(secrets).pushToken = raw.pushToken.trim();
       gaps.push(
         "The Uptime Kuma push token cannot be kept: Canary's create API has no field for it, so a new token will be issued and senders must be updated.",
       );
+    } else if (raw.pushToken !== null && raw.pushToken !== undefined && typeof raw.pushToken !== "string") {
+      gaps.push("The Uptime Kuma push token could not be read; Canary issues a new token anyway.");
     }
     const draft: CreateMonitorRequest = {
       name,
@@ -436,32 +665,61 @@ function buildMonitorPreview(
       grace_seconds: 0,
     };
     applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets);
-    return {
-      sourceId: raw.id,
-      name,
-      sourceType,
-      action: "create",
-      skipReason: null,
-      draft,
-      changes,
-      warnings,
-      gaps,
-      secrets,
-      pairId: null,
-      pairRole: null,
-    };
+    return finish("create", name, sourceType, null, draft);
   }
 
+  // HTTP pull monitor.
+  if (typeof raw.url !== "string" || raw.url.trim().length === 0) {
+    return skip("URL is missing or could not be read.", name);
+  }
+  if (raw.url.trim().length > MAX_URL_LENGTH) {
+    return skip(`URL is longer than Canary's ${MAX_URL_LENGTH}-character limit.`, name);
+  }
   const parsedUrl = parseHttpUrl(raw.url);
   if (parsedUrl === null) {
-    const rawUrl = raw.url?.trim() ?? "";
-    if (rawUrl.length > MAX_URL_LENGTH) {
-      return skip(`URL is longer than Canary's ${MAX_URL_LENGTH}-character limit.`, name);
-    }
-    return skip("URL is missing or not a valid http(s) URL.", name);
+    return skip("URL is not a valid http(s) URL.", name);
   }
 
-  let method = raw.method.trim().toUpperCase();
+  // URL secrets: credentials are always left out (Canary's fetch-based checks
+  // cannot send them); query values are secrets and are kept only on opt-in.
+  const originalUrl = parsedUrl.href;
+  const hasCredentials = parsedUrl.username !== "" || parsedUrl.password !== "";
+  const hasQuery = parsedUrl.search !== "" && parsedUrl.search !== "?";
+  const requestUrl = new URL(parsedUrl.href);
+  requestUrl.username = "";
+  requestUrl.password = "";
+  if (hasCredentials) {
+    secrets.urlCredentials = true;
+    warnings.push(
+      "The URL contains a username and password; Canary's checks cannot send URL credentials, so this monitor may show as down.",
+    );
+    gaps.push("URL credentials are not imported.");
+    if (includeSecrets) secretValues(secrets).url = originalUrl;
+  }
+  if (hasQuery) {
+    secrets.urlQuery = true;
+    if (includeSecrets) {
+      if (secrets.values?.url === undefined) secretValues(secrets).url = originalUrl;
+    } else {
+      const stripped = new URL(requestUrl.href);
+      stripped.search = "";
+      changes.push({
+        field: "url",
+        from: "URL with query parameters",
+        to: stripped.href,
+        reason:
+          "Query parameter values are treated as secrets and were left out because secrets were not opted in; the monitor will check the URL without them.",
+      });
+      requestUrl.search = "";
+    }
+  }
+
+  if (typeof raw.method !== "string" || raw.method.trim().length === 0) {
+    if (raw.method !== null && raw.method !== undefined) {
+      return skip("HTTP method could not be read.", name);
+    }
+  }
+  let method = typeof raw.method === "string" ? raw.method.trim().toUpperCase() : "GET";
   if (method.length === 0) method = "GET";
   if (method !== "GET" && method !== "HEAD") {
     changes.push({
@@ -472,81 +730,94 @@ function buildMonitorPreview(
     });
     method = "GET";
   }
-  if (raw.body !== null && raw.body.trim().length > 0) {
-    gaps.push("Request body is not imported; Canary does not send request bodies.");
+
+  const statusCodes = readAcceptedStatusCodes(raw.acceptedStatusCodesRaw);
+  if (!statusCodes.ok) {
+    return skip(`Monitor was skipped because its ${statusCodes.reason}.`, name);
   }
-  const expectedStatus = mapExpectedStatus(raw, changes);
-  const timeoutMs = effectiveTimeoutMs(raw, limits, changes);
-  const followRedirects = raw.maxRedirects > 0;
-  if (raw.maxRedirects > 0 && raw.maxRedirects !== limits.maxRedirects) {
-    gaps.push(
-      `maxredirects ${raw.maxRedirects} is not imported; Canary follows at most ${limits.maxRedirects} redirect hops.`,
-    );
+  const rawStatusText =
+    typeof raw.acceptedStatusCodesRaw === "string" ? raw.acceptedStatusCodesRaw : JSON.stringify(statusCodes.list);
+  const expectedStatus = mapExpectedStatus(statusCodes.list, rawStatusText, changes);
+
+  if (typeof raw.timeout !== "number" || !Number.isFinite(raw.timeout) || raw.timeout < 0) {
+    return skip("Timeout could not be read.", name);
   }
-  gaps.push(
-    `maxretries ${raw.maxRetries} is not imported; Canary marks a monitor down after 2 consecutive failures.`,
-  );
-  if (raw.retryInterval > 0) {
-    gaps.push(`Retry interval ${raw.retryInterval} s is not imported.`);
+  // Uptime Kuma's default is 10 redirects; a v1 backup can omit the field.
+  let maxRedirects = 10;
+  if (raw.maxRedirects !== null && raw.maxRedirects !== undefined) {
+    if (typeof raw.maxRedirects !== "number" || !Number.isInteger(raw.maxRedirects) || raw.maxRedirects < 0) {
+      return skip("maxredirects could not be read.", name);
+    }
+    maxRedirects = raw.maxRedirects;
   }
-  if (raw.ignoreTls) {
+  const followRedirects = maxRedirects > 0;
+  if (maxRedirects > 0 && maxRedirects !== limits.maxRedirects) {
+    gaps.push(`maxredirects ${maxRedirects} is not imported; Canary follows at most ${limits.maxRedirects} redirect hops.`);
+  }
+  const ignoreTls = lenientBoolean(raw.ignoreTls);
+  if (ignoreTls === true) {
     warnings.push(
       "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary does not support that, so a self-signed or invalid certificate will show as down.",
     );
+  } else if (ignoreTls === null && raw.ignoreTls !== null && raw.ignoreTls !== undefined) {
+    return skip("ignore_tls could not be read.", name);
   }
   if (!limits.allowPrivateTargets && isPrivateHost(parsedUrl.hostname)) {
-    warnings.push(
-      `Target host "${parsedUrl.hostname}" is a private or local address; Cloudflare cannot reach it.`,
-    );
+    warnings.push(`Target host "${parsedUrl.hostname}" is a private or local address; Cloudflare cannot reach it.`);
   }
-  const basicUser = raw.basicAuthUser ?? "";
-  const basicPass = raw.basicAuthPass ?? "";
-  if (basicUser.length > 0 || basicPass.length > 0) {
+
+  if (typeof raw.basicAuthUser === "string" && raw.basicAuthUser.length > 0) {
     secrets.basicAuth = true;
-    if (includeSecrets) secretValues(secrets).basicAuth = { user: basicUser, password: basicPass };
-    gaps.push("HTTP basic auth is not supported by Canary and was not imported.");
+    if (includeSecrets) secretValues(secrets).basicAuth = { user: raw.basicAuthUser, password: typeof raw.basicAuthPass === "string" ? raw.basicAuthPass : "" };
+  } else if (typeof raw.basicAuthPass === "string" && raw.basicAuthPass.length > 0) {
+    secrets.basicAuth = true;
+    if (includeSecrets) secretValues(secrets).basicAuth = { user: "", password: raw.basicAuthPass };
   }
-  if (raw.headers !== null) {
-    let hasHeader: boolean;
-    try {
-      const parsedHeaders: unknown = JSON.parse(raw.headers);
-      hasHeader = isRecord(parsedHeaders) && Object.keys(parsedHeaders).length > 0;
-    } catch {
-      hasHeader = true;
+  if (typeof raw.oauthClientSecret === "string" && raw.oauthClientSecret.length > 0) {
+    secrets.oauthClientSecret = true;
+    if (includeSecrets) secretValues(secrets).oauthClientSecret = raw.oauthClientSecret;
+  }
+  const tlsCert = typeof raw.tlsCert === "string" ? raw.tlsCert : "";
+  const tlsKey = typeof raw.tlsKey === "string" ? raw.tlsKey : "";
+  if (tlsCert.length > 0 || tlsKey.length > 0) {
+    secrets.clientCertificate = true;
+    if (includeSecrets) secretValues(secrets).clientCertificate = { cert: tlsCert, key: tlsKey };
+  }
+  if (raw.headers !== null && raw.headers !== undefined) {
+    if (typeof raw.headers !== "string") {
+      return skip("Request headers could not be read.", name);
     }
-    if (hasHeader) {
-      secrets.headers = true;
-      if (includeSecrets) secretValues(secrets).headers = raw.headers;
-      gaps.push("Custom HTTP request headers are not supported by Canary and were not imported.");
+    const trimmed = raw.headers.trim();
+    if (trimmed.length > 0) {
+      let parsedHeaders: unknown;
+      try {
+        parsedHeaders = JSON.parse(trimmed);
+      } catch {
+        return skip("Request headers are not valid JSON.", name);
+      }
+      if (isRecord(parsedHeaders) && Object.keys(parsedHeaders).length > 0) {
+        secrets.headers = true;
+        if (includeSecrets) secretValues(secrets).headers = raw.headers;
+        gaps.push("Custom HTTP request headers are not supported by Canary and were not imported.");
+      }
     }
   }
+  reportHttpDroppedSettings(raw, gaps);
+  gaps.push(`maxretries ${typeof raw.maxretries === "number" ? raw.maxretries : "unknown"} is not imported; Canary marks a monitor down after 2 consecutive failures.`);
 
   const draft: CreateMonitorRequest = {
     name,
     type: "pull",
     interval_seconds: interval,
     grace_seconds: 0,
-    url: raw.url?.trim() ?? parsedUrl.href,
+    url: requestUrl.href,
     method,
     expected_status: expectedStatus,
-    timeout_ms: timeoutMs,
+    timeout_ms: effectiveTimeoutMs(raw.timeout, raw.interval, limits, changes),
     follow_redirects: followRedirects,
   };
   applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets);
-  return {
-    sourceId: raw.id,
-    name,
-    sourceType,
-    action: "create",
-    skipReason: null,
-    draft,
-    changes,
-    warnings,
-    gaps,
-    secrets,
-    pairId: null,
-    pairRole: null,
-  };
+  return finish("create", name, sourceType, null, draft);
 }
 
 function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSuggestion[] {
@@ -581,7 +852,18 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
     const main = mainList[0] as MonitorPreview;
     const health = healthList[0] as MonitorPreview;
     const id = `pair-${main.sourceId}-${health.sourceId}`;
-    const senderChange = `Sender for "${health.name}" (Uptime Kuma monitor ${health.sourceId}) must push to the token of "${main.name}" with check=${DEFAULT_SUBCHECK_NAME} (or status=degraded) instead of pushing status=down to its old token.`;
+    // The suggested TTL follows the cadence the sender actually keeps: the
+    // Uptime Kuma interval, even when Canary's minimum raised the imported one.
+    const intervalChange = health.changes.find((change) => change.field === "interval_seconds");
+    const healthInterval =
+      intervalChange !== undefined && typeof intervalChange.from === "number"
+        ? intervalChange.from
+        : (health.draft?.interval_seconds ?? 60);
+    const ttl = healthInterval * 2;
+    const senderChange =
+      `Sender for "${health.name}" (Uptime Kuma monitor ${health.sourceId}) must push to the token of "${main.name}" ` +
+      `with check=${DEFAULT_SUBCHECK_NAME}&ttl=${ttl} (a sub-check without a ttl never expires; ${ttl} s is twice ` +
+      `this monitor's Uptime Kuma interval of ${healthInterval} s), or status=degraded, instead of pushing status=down to its old token.`;
     suggestions.push({
       id,
       mainSourceId: main.sourceId,
@@ -589,6 +871,7 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
       healthSourceId: health.sourceId,
       healthName: health.name,
       subCheckName: DEFAULT_SUBCHECK_NAME,
+      subCheckTtlSeconds: ttl,
       senderChange,
     });
     main.pairId = id;
@@ -597,6 +880,31 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
     health.pairRole = "health";
   }
   return suggestions;
+}
+
+function formatRate(rate: number): string {
+  return Number.isInteger(rate) ? String(rate) : rate.toFixed(2).replace(/\.?0+$/, "");
+}
+
+function budgetWarnings(monitors: MonitorPreview[], limits: TargetImportLimits): string[] {
+  if (limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null) return [];
+  const created = monitors.filter((monitor) => monitor.action === "create" && monitor.draft !== null);
+  const pullRate = created
+    .filter((monitor) => monitor.draft?.type === "pull")
+    .reduce((sum, monitor) => sum + 60 / (monitor.draft?.interval_seconds ?? 60), 0);
+  const totalRate = created.reduce((sum, monitor) => sum + 60 / (monitor.draft?.interval_seconds ?? 60), 0);
+  const warnings: string[] = [];
+  if (pullRate > limits.maxPullPerMinute) {
+    warnings.push(
+      `This import would run about ${formatRate(pullRate)} pull checks a minute on Cloudflare; the budget is ${limits.maxPullPerMinute} and the API refuses configurations over it.`,
+    );
+  }
+  if (totalRate > limits.maxTotalPerMinute) {
+    warnings.push(
+      `This import would need about ${formatRate(totalRate)} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
+    );
+  }
+  return warnings;
 }
 
 export function buildPreview(snapshot: RawSnapshot, options: KumaImportOptions): KumaPreview {
@@ -609,6 +917,7 @@ export function buildPreview(snapshot: RawSnapshot, options: KumaImportOptions):
   }
   const monitors = snapshot.monitors.map((raw) => buildMonitorPreview(raw, snapshot, options, limits));
   const pairSuggestions = suggestPairs(monitors, warnings);
+  warnings.push(...budgetWarnings(monitors, limits));
   const create = monitors.filter((monitor) => monitor.action === "create").length;
   return {
     sourceFormat: snapshot.sourceFormat,
@@ -644,9 +953,38 @@ export function buildCreateRequests(preview: KumaPreview, options: BuildRequestO
   const requests: PlannedRequest[] = [];
   const skipped: ImportPlan["skipped"] = [];
   const monitorsBySourceId = new Map(preview.monitors.map((monitor) => [monitor.sourceId, monitor]));
-  const joinedPairs: JoinedPairSummary[] = preview.pairSuggestions
-    .filter((pair) => confirmed.has(pair.id))
-    .map((pair) => ({ ...pair, senderAction: pair.senderChange }));
+  const joinedPairs: JoinedPairSummary[] = [];
+  const joinedSummary = new Map<string, JoinedPairSummary>();
+  const joinedBodies = new Map<string, CreateMonitorRequest>();
+
+  for (const pair of preview.pairSuggestions) {
+    if (!confirmed.has(pair.id)) continue;
+    const main = monitorsBySourceId.get(pair.mainSourceId);
+    const health = monitorsBySourceId.get(pair.healthSourceId);
+    if (main === undefined || health === undefined || main.draft === null || health.draft === null) {
+      throw new KumaImportError("invalid_value", `Pair "${pair.id}" is incomplete in the preview.`);
+    }
+    const body: CreateMonitorRequest = { ...main.draft };
+    let notificationAction: string | null = null;
+    if (body.notify_type === undefined && health.draft.notify_type !== undefined) {
+      copyNotificationFields(body, health.draft);
+      notificationAction = `Notification kept from "${health.name}".`;
+    } else if (body.notify_type !== undefined && health.draft.notify_type !== undefined) {
+      notificationAction = `Notification from "${health.name}" was dropped; Canary supports one notification per monitor.`;
+    }
+    const pausedFrom: JoinedPairSummary["pausedFrom"] =
+      main.paused && health.paused ? "both" : main.paused ? "main" : health.paused ? "health" : null;
+    const summary: JoinedPairSummary = {
+      ...pair,
+      senderAction: pair.senderChange,
+      notificationAction,
+      pausedFrom,
+      droppedFromHealth: [...health.gaps],
+    };
+    joinedPairs.push(summary);
+    joinedSummary.set(pair.id, summary);
+    joinedBodies.set(pair.id, body);
+  }
 
   for (const monitor of preview.monitors) {
     if (monitor.action === "skip") {
@@ -665,19 +1003,22 @@ export function buildCreateRequests(preview: KumaPreview, options: BuildRequestO
     }
     const body: CreateMonitorRequest = { ...monitor.draft };
     if (monitor.pairId !== null && monitor.pairRole === "main" && confirmed.has(monitor.pairId)) {
+      const summary = joinedSummary.get(monitor.pairId);
       const suggestion = suggestions.get(monitor.pairId);
       const health = suggestion === undefined ? undefined : monitorsBySourceId.get(suggestion.healthSourceId);
-      if (suggestion === undefined || health === undefined) {
+      if (summary === undefined || health === undefined) {
         throw new KumaImportError("invalid_value", `Pair "${monitor.pairId}" is incomplete in the preview.`);
       }
+      const joinedBody = joinedBodies.get(monitor.pairId) ?? body;
       requests.push({
         sourceIds: [monitor.sourceId, health.sourceId],
-        body,
-        joinedPair: { ...suggestion, senderAction: suggestion.senderChange },
+        body: { ...joinedBody },
+        joinedPair: summary,
+        paused: monitor.paused || health.paused,
       });
       continue;
     }
-    requests.push({ sourceIds: [monitor.sourceId], body, joinedPair: null });
+    requests.push({ sourceIds: [monitor.sourceId], body, joinedPair: null, paused: monitor.paused });
   }
 
   return {

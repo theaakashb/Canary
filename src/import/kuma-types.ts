@@ -47,12 +47,22 @@ export interface SecretReport {
   webhookUrl: boolean;
   basicAuth: boolean;
   headers: boolean;
+  /** The monitor URL contains a username/password. */
+  urlCredentials: boolean;
+  /** The monitor URL contains query parameters, whose values are secrets. */
+  urlQuery: boolean;
+  oauthClientSecret: boolean;
+  clientCertificate: boolean;
   values?: {
     pushToken?: string;
     telegramBotToken?: string;
     webhookUrl?: string;
     basicAuth?: BasicAuthSecret;
     headers?: string;
+    /** The full original URL, credentials and query included. */
+    url?: string;
+    oauthClientSecret?: string;
+    clientCertificate?: { cert: string; key: string };
   };
 }
 
@@ -63,6 +73,8 @@ export interface MonitorPreview {
   name: string;
   sourceType: string;
   action: "create" | "skip";
+  /** Whether the monitor was paused in Uptime Kuma (itself or through a group). */
+  paused: boolean;
   skipReason: string | null;
   /** The request body for this monitor, with secrets only if opted in. */
   draft: CreateMonitorRequest | null;
@@ -82,6 +94,8 @@ export interface PairSuggestion {
   healthSourceId: string;
   healthName: string;
   subCheckName: string;
+  /** Suggested sub-check TTL for the health sender: twice the health monitor's interval. */
+  subCheckTtlSeconds: number;
   senderChange: string;
 }
 
@@ -104,12 +118,20 @@ export interface KumaPreview {
 export interface JoinedPairSummary extends PairSuggestion {
   /** How the health sender has to change after the two monitors are joined. */
   senderAction: string;
+  /** What happened to the health half's notification: kept, dropped, or absent. */
+  notificationAction: string | null;
+  /** Which half was paused in Uptime Kuma. */
+  pausedFrom: "main" | "health" | "both" | null;
+  /** Settings of the health half that the joined monitor does not carry. */
+  droppedFromHealth: string[];
 }
 
 export interface PlannedRequest {
   sourceIds: string[];
   body: CreateMonitorRequest;
   joinedPair: JoinedPairSummary | null;
+  /** The monitor was paused in Uptime Kuma; the page can pause it after creating it. */
+  paused: boolean;
 }
 
 export interface ImportPlan {
@@ -195,9 +217,20 @@ export interface TargetImportLimits {
   maxTimeoutMs: number;
   maxRedirects: number;
   allowPrivateTargets: boolean;
+  maxPullPerMinute: number | null;
+  maxTotalPerMinute: number | null;
 }
 
-export const MAX_DATABASE_BYTES = 128 * 1024 * 1024;
+/**
+ * sql.js loads the whole file into WASM memory, so the limit keeps a browser
+ * tab's memory use reasonable. Larger databases can be shrunk losslessly for
+ * the import (history is not imported) with KUMA_SHRINK_GUIDANCE.
+ */
+export const MAX_DATABASE_BYTES = 192 * 1024 * 1024;
+export const KUMA_SHRINK_GUIDANCE =
+  "History is not imported, so a large database can be shrunk first: " +
+  "sqlite3 kuma.db \"DELETE FROM heartbeat WHERE time < datetime('now', '-30 days'); VACUUM;\" " +
+  "and import that copy.";
 export const MAX_JSON_BYTES = 32 * 1024 * 1024;
 export const MAX_NAME_LENGTH = 200;
 export const MAX_URL_LENGTH = 2048;
@@ -215,6 +248,8 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
       maxTimeoutMs: 8_000,
       maxRedirects: 3,
       allowPrivateTargets: true,
+      maxPullPerMinute: null,
+      maxTotalPerMinute: null,
     };
   }
   return {
@@ -225,6 +260,8 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
     maxTimeoutMs: 8_000,
     maxRedirects: 3,
     allowPrivateTargets: false,
+    maxPullPerMinute: 40,
+    maxTotalPerMinute: 50,
   };
 }
 
@@ -238,7 +275,10 @@ export const KUMA_EXPORT_GUIDANCE =
   'Uptime Kuma runs SQLite in WAL mode, so a plain copy of kuma.db can miss recent changes. ' +
   'Export a consistent copy from the running instance with: ' +
   'sqlite3 /app/data/kuma.db ".backup \'/tmp/kuma-copy.db\'" ' +
-  '(then copy /tmp/kuma-copy.db out of the container), or stop Uptime Kuma first and copy kuma.db.';
+  '(then copy /tmp/kuma-copy.db out of the container), or stop Uptime Kuma first and copy kuma.db. ' +
+  'If the copy is too large to import, shrink it losslessly first: ' +
+  'sqlite3 kuma-copy.db "DELETE FROM heartbeat WHERE time < datetime(\'now\', \'-30 days\'); VACUUM;"; ' +
+  'monitor history is not imported, so this loses nothing for the import.';
 
 export const SUPPORTED_PUSH_SUFFIX = " health";
 export const DEFAULT_SUBCHECK_NAME = "health";

@@ -37,6 +37,128 @@ const CREATE_FIELDS = new Set([
   "notify_telegram_silent",
 ]);
 
+/**
+ * The full `monitor` table layout of Uptime Kuma 1.23.16 (the consolidated
+ * schema v2's knex_init_db.js also starts from), with invented data only.
+ */
+const V1_MONITOR_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["id", "INTEGER PRIMARY KEY AUTOINCREMENT"],
+  ["name", "VARCHAR(150)"],
+  ["active", "BOOLEAN NOT NULL DEFAULT 1"],
+  ["user_id", "INTEGER"],
+  ["interval", "INTEGER NOT NULL DEFAULT 20"],
+  ["url", "TEXT"],
+  ["type", "VARCHAR(20)"],
+  ["weight", "INTEGER DEFAULT 2000"],
+  ["hostname", "VARCHAR(255)"],
+  ["port", "INTEGER"],
+  ["created_date", "TIMESTAMP"],
+  ["keyword", "VARCHAR(255)"],
+  ["maxretries", "INTEGER NOT NULL DEFAULT 0"],
+  ["ignore_tls", "BOOLEAN default 0 not null"],
+  ["upside_down", "BOOLEAN default 0 not null"],
+  ["maxredirects", "INTEGER default 10 not null"],
+  ["accepted_statuscodes_json", "TEXT default '[\"200-299\"]' not null"],
+  ["dns_resolve_type", "VARCHAR(5)"],
+  ["dns_resolve_server", "VARCHAR(255)"],
+  ["dns_last_result", "VARCHAR(255)"],
+  ["retry_interval", "INTEGER default 0 not null"],
+  ["push_token", "VARCHAR(32) DEFAULT NULL"],
+  ["method", "TEXT default 'GET' not null"],
+  ["body", "TEXT default null"],
+  ["headers", "TEXT default null"],
+  ["basic_auth_user", "TEXT default null"],
+  ["basic_auth_pass", "TEXT default null"],
+  ["docker_host", "INTEGER"],
+  ["docker_container", "VARCHAR(255)"],
+  ["proxy_id", "INTEGER"],
+  ["expiry_notification", "BOOLEAN default 1"],
+  ["mqtt_topic", "TEXT"],
+  ["mqtt_success_message", "VARCHAR(255)"],
+  ["mqtt_username", "VARCHAR(255)"],
+  ["mqtt_password", "VARCHAR(255)"],
+  ["database_connection_string", "VARCHAR(2000)"],
+  ["database_query", "TEXT"],
+  ["auth_method", "VARCHAR(250)"],
+  ["auth_domain", "TEXT"],
+  ["auth_workstation", "TEXT"],
+  ["grpc_url", "VARCHAR(255)"],
+  ["grpc_protobuf", "TEXT"],
+  ["grpc_body", "TEXT"],
+  ["grpc_metadata", "TEXT"],
+  ["grpc_method", "VARCHAR(255)"],
+  ["grpc_service_name", "VARCHAR(255)"],
+  ["grpc_enable_tls", "BOOLEAN default 0 not null"],
+  ["radius_username", "VARCHAR(255)"],
+  ["radius_password", "VARCHAR(255)"],
+  ["radius_calling_station_id", "VARCHAR(50)"],
+  ["radius_called_station_id", "VARCHAR(50)"],
+  ["radius_secret", "VARCHAR(255)"],
+  ["resend_interval", "INTEGER default 0 not null"],
+  ["packet_size", "INTEGER default 56 not null"],
+  ["game", "VARCHAR(255)"],
+  ["http_body_encoding", "VARCHAR(25)"],
+  ["description", "TEXT"],
+  ["tls_ca", "TEXT default null"],
+  ["tls_cert", "TEXT default null"],
+  ["tls_key", "TEXT default null"],
+  ["parent", "INTEGER default null"],
+  ["invert_keyword", "BOOLEAN default 0 not null"],
+  ["json_path", "TEXT"],
+  ["expected_value", "TEXT"],
+  ["kafka_producer_topic", "VARCHAR(255)"],
+  ["kafka_producer_brokers", "TEXT"],
+  ["kafka_producer_ssl", "BOOLEAN default 0 not null"],
+  ["kafka_producer_allow_auto_topic_creation", "BOOLEAN default 0 not null"],
+  ["kafka_producer_sasl_options", "TEXT"],
+  ["kafka_producer_message", "TEXT"],
+  ["oauth_client_id", "TEXT default null"],
+  ["oauth_client_secret", "TEXT default null"],
+  ["oauth_token_url", "TEXT default null"],
+  ["oauth_scopes", "TEXT default null"],
+  ["oauth_auth_method", "TEXT default null"],
+  ["timeout", "DOUBLE default 0 not null"],
+  ["gamedig_given_port_only", "BOOLEAN default 1 not null"],
+];
+
+/** Columns Uptime Kuma 2.2.0's knex migrations add to `monitor`. */
+const V2_MONITOR_EXTRA_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["mqtt_check_type", "VARCHAR(255)"],
+  ["remote_browser", "INTEGER"],
+  ["snmp_oid", "TEXT"],
+  ["snmp_version", "VARCHAR(20)"],
+  ["json_path_operator", "VARCHAR(20)"],
+  ["cache_bust", "BOOLEAN default 0 not null"],
+  ["conditions", "TEXT"],
+  ["rabbitmq_nodes", "TEXT"],
+  ["rabbitmq_username", "VARCHAR(255)"],
+  ["rabbitmq_password", "VARCHAR(255)"],
+  ["smtp_security", "VARCHAR(10)"],
+  ["ws_ignore_sec_websocket_accept_header", "BOOLEAN default 0 not null"],
+  ["ws_subprotocol", "VARCHAR(255)"],
+  ["ping_count", "INTEGER default 3 not null"],
+  ["ping_numeric", "BOOLEAN default 0 not null"],
+  ["ping_per_request_timeout", "INTEGER default 5000 not null"],
+  ["ip_family", "VARCHAR(10)"],
+  ["manual_status", "VARCHAR(10)"],
+  ["oauth_audience", "TEXT default null"],
+  ["mqtt_websocket_path", "VARCHAR(255)"],
+  ["domain_expiry_notification", "BOOLEAN default 0"],
+  ["save_response", "BOOLEAN default 0 not null"],
+  ["save_error_response", "BOOLEAN default 0 not null"],
+  ["response_max_length", "INTEGER default 5000 not null"],
+  ["system_service_name", "VARCHAR(255)"],
+  ["subtype", "VARCHAR(255)"],
+  ["location", "VARCHAR(255)"],
+  ["protocol", "VARCHAR(255)"],
+  ["snmp_v3_username", "VARCHAR(255)"],
+  ["expected_tls_alert", "VARCHAR(255)"],
+  ["retry_only_on_status_code_failure", "BOOLEAN default 0 not null"],
+  ["screenshot_delay", "INTEGER default 0 not null"],
+];
+
+type ExecDb = { exec: (sql: string, params?: unknown[]) => unknown };
+
 before(async () => {
   const wasm = await readFile("node_modules/sql.js/dist/sql-wasm.wasm");
   wasmBinary = new Uint8Array(wasm);
@@ -51,36 +173,12 @@ function options(overrides: Partial<KumaImportOptions> = {}): KumaImportOptions 
   };
 }
 
-function monitorSchema(v2: boolean): string {
+function schemaSql(v2: boolean): string {
+  const columns = [...V1_MONITOR_COLUMNS, ...(v2 ? V2_MONITOR_EXTRA_COLUMNS : [])]
+    .map(([name, type]) => `  ${name} ${type}`)
+    .join(",\n");
   return `
-    CREATE TABLE monitor (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name VARCHAR(150),
-      active BOOLEAN NOT NULL DEFAULT 1,
-      user_id INTEGER,
-      interval INTEGER NOT NULL DEFAULT 20,
-      url TEXT,
-      type VARCHAR(20),
-      weight INTEGER DEFAULT 2000,
-      hostname VARCHAR(255),
-      port INTEGER,
-      created_date TIMESTAMP,
-      keyword VARCHAR(255),
-      maxretries INTEGER NOT NULL DEFAULT 0,
-      ignore_tls BOOLEAN default 0 not null,
-      upside_down BOOLEAN default 0 not null,
-      maxredirects INTEGER default 10 not null,
-      accepted_statuscodes_json TEXT default '["200-299"]' not null,
-      retry_interval INTEGER default 0 not null,
-      push_token VARCHAR(32) DEFAULT NULL,
-      method TEXT default 'GET' not null,
-      body TEXT default null,
-      headers TEXT default null,
-      basic_auth_user TEXT default null,
-      basic_auth_pass TEXT default null,
-      timeout DOUBLE default 0 not null,
-      parent INTEGER default null${v2 ? ",\n      mqtt_websocket_path TEXT default null" : ""}
-    );
+    CREATE TABLE monitor (${columns});
     CREATE TABLE notification (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name VARCHAR(255),
@@ -112,7 +210,7 @@ function monitorSchema(v2: boolean): string {
   `;
 }
 
-function insertRow(db: { exec: (sql: string, params?: unknown[]) => unknown }, table: string, values: Record<string, unknown>): void {
+function insertRow(db: ExecDb, table: string, values: Record<string, unknown>): void {
   const columns = Object.keys(values);
   const placeholders = columns.map(() => "?").join(", ");
   const quotedTable = table === "group" ? '"group"' : table;
@@ -122,40 +220,48 @@ function insertRow(db: { exec: (sql: string, params?: unknown[]) => unknown }, t
   );
 }
 
-function buildDatabase(v2: boolean, populate: (db: { exec: (sql: string, params?: unknown[]) => unknown }) => void): Uint8Array {
+function buildDatabase(v2: boolean, populate: (db: ExecDb) => void): Uint8Array {
   const db = new SQL.Database();
-  db.exec(monitorSchema(v2));
-  populate(db as unknown as { exec: (sql: string, params?: unknown[]) => unknown });
+  db.exec(schemaSql(v2));
+  populate(db as unknown as ExecDb);
   const bytes = (db as unknown as { export(): Uint8Array }).export();
   db.close();
   return bytes;
 }
 
+/** A push or http monitor row with only the columns the test cares about. */
+function monitorRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    name: "Example Monitor",
+    type: "push",
+    interval: 60,
+    expiry_notification: 0,
+    ...overrides,
+  };
+}
+
+function telegramNotification(id: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id,
+    name: `Telegram ${id}`,
+    config: JSON.stringify({
+      type: "telegram",
+      telegramBotToken: `telegram-secret-token-${id}`,
+      telegramChatID: "100200300",
+      telegramSendSilently: true,
+      ...overrides,
+    }),
+    active: 1,
+  };
+}
+
 function createV1Database(): Uint8Array {
   return buildDatabase(false, (db) => {
-    insertRow(db, "notification", {
-      id: 1,
-      name: "Team Telegram",
-      config: JSON.stringify({
-        type: "telegram",
-        telegramBotToken: "telegram-secret-token",
-        telegramChatID: "100200300",
-        telegramMessageThreadID: "42",
-        telegramSendSilently: true,
-        telegramUseTemplate: true,
-        telegramTemplate: "{{ msg }}",
-        telegramTemplateParseMode: "MarkdownV2",
-      }),
-      active: 1,
-    });
+    insertRow(db, "notification", telegramNotification(1, { telegramMessageThreadID: "42", telegramUseTemplate: true, telegramTemplate: "{{ msg }}" }));
     insertRow(db, "notification", {
       id: 2,
       name: "Hook",
-      config: JSON.stringify({
-        type: "webhook",
-        webhookURL: "https://hooks.example.test/secret",
-        httpMethod: "post",
-      }),
+      config: JSON.stringify({ type: "webhook", webhookURL: "https://hooks.example.test/secret", httpMethod: "post" }),
       active: 1,
     });
     insertRow(db, "notification", {
@@ -165,90 +271,46 @@ function createV1Database(): Uint8Array {
       active: 1,
     });
     insertRow(db, "group", { id: 1, name: "Home Lab" });
-    insertRow(db, "monitor", {
+    insertRow(db, "monitor", monitorRow({
       id: 1,
       name: "Example API",
-      active: 1,
+      type: "http",
       interval: 20,
       url: "https://api.example.test/health",
-      type: "http",
       maxretries: 1,
       ignore_tls: 1,
-      maxredirects: 10,
-      accepted_statuscodes_json: '["200-299"]',
       timeout: 16,
-      retry_interval: 0,
       push_token: "leftover-token-must-be-ignored",
-      method: "GET",
       headers: '{"Authorization":"Bearer secret-header-value"}',
       basic_auth_user: "alice",
       basic_auth_pass: "secret-pass",
-    });
-    insertRow(db, "monitor", {
+    }));
+    insertRow(db, "monitor", monitorRow({
       id: 2,
       name: "Watchdog - Example",
-      active: 1,
-      interval: 60,
-      url: null,
-      type: "push",
-      maxretries: 0,
-      ignore_tls: 0,
-      maxredirects: 10,
-      accepted_statuscodes_json: '["200-299"]',
-      timeout: 0,
-      retry_interval: 0,
       push_token: "push-token-secret-one",
-      method: "GET",
-    });
-    insertRow(db, "monitor", {
+    }));
+    insertRow(db, "monitor", monitorRow({
       id: 3,
       name: "watchdog - example Health",
-      active: 1,
       interval: 30,
-      url: null,
-      type: "push",
-      maxretries: 0,
-      ignore_tls: 0,
-      maxredirects: 10,
-      accepted_statuscodes_json: '["200-299"]',
-      timeout: 0,
-      retry_interval: 0,
       push_token: "push-token-secret-two",
-      method: "GET",
-    });
-    insertRow(db, "monitor", {
+    }));
+    insertRow(db, "monitor", monitorRow({
       id: 4,
       name: "Private Router",
-      active: 0,
-      interval: 60,
-      url: "http://192.168.1.10/status",
       type: "http",
+      active: 0,
+      url: "http://192.168.1.10/status",
       maxretries: 2,
-      ignore_tls: 0,
       maxredirects: 0,
       accepted_statuscodes_json: '["200","204"]',
       timeout: 48,
       retry_interval: 30,
-      push_token: null,
       method: "POST",
       body: '{"ping":true}',
-    });
-    insertRow(db, "monitor", {
-      id: 5,
-      name: "TCP Example",
-      active: 1,
-      interval: 60,
-      url: null,
-      type: "tcp",
-      maxretries: 0,
-      ignore_tls: 0,
-      maxredirects: 10,
-      accepted_statuscodes_json: '["200-299"]',
-      timeout: 0,
-      retry_interval: 0,
-      push_token: null,
-      method: "GET",
-    });
+    }));
+    insertRow(db, "monitor", monitorRow({ id: 5, name: "TCP Example", type: "tcp" }));
     insertRow(db, "monitor_notification", { id: 1, monitor_id: 1, notification_id: 1 });
     insertRow(db, "monitor_notification", { id: 2, monitor_id: 2, notification_id: 2 });
     insertRow(db, "monitor_notification", { id: 3, monitor_id: 4, notification_id: 3 });
@@ -258,49 +320,19 @@ function createV1Database(): Uint8Array {
 
 function createV2Database(): Uint8Array {
   return buildDatabase(true, (db) => {
-    insertRow(db, "notification", {
-      id: 1,
-      name: "Team Telegram",
-      config: JSON.stringify({
-        type: "telegram",
-        telegramBotToken: "v2-telegram-token",
-        telegramChatID: "-100999",
-        telegramSendSilently: false,
-      }),
-      active: 1,
-    });
-    insertRow(db, "monitor", {
+    insertRow(db, "notification", telegramNotification(1, { telegramBotToken: "v2-telegram-token", telegramChatID: "-100999", telegramSendSilently: false }));
+    insertRow(db, "monitor", monitorRow({
       id: 10,
       name: "Example Status",
-      active: 1,
+      type: "http",
       interval: 20,
       url: "http://10.0.0.5/status",
-      type: "http",
-      maxretries: 0,
-      ignore_tls: 0,
       maxredirects: 0,
       accepted_statuscodes_json: '["201"]',
       timeout: 5,
-      retry_interval: 0,
-      push_token: null,
       method: "head",
-    });
-    insertRow(db, "monitor", {
-      id: 11,
-      name: "Watchdog - Example",
-      active: 1,
-      interval: 60,
-      url: null,
-      type: "push",
-      maxretries: 0,
-      ignore_tls: 0,
-      maxredirects: 10,
-      accepted_statuscodes_json: '["200-299"]',
-      timeout: 0,
-      retry_interval: 0,
-      push_token: "v2-push-token",
-      method: "GET",
-    });
+    }));
+    insertRow(db, "monitor", monitorRow({ id: 11, name: "Watchdog - Example", push_token: "v2-push-token" }));
     insertRow(db, "monitor_notification", { id: 1, monitor_id: 10, notification_id: 1 });
   });
 }
@@ -326,10 +358,7 @@ function createBackupJson(): string {
       {
         id: 2,
         name: "Backup Hook",
-        config: JSON.stringify({
-          type: "webhook",
-          webhookURL: "https://backup-hook.example.test/secret",
-        }),
+        config: JSON.stringify({ type: "webhook", webhookURL: "https://backup-hook.example.test/secret" }),
         active: true,
       },
     ],
@@ -345,7 +374,6 @@ function createBackupJson(): string {
         maxretries: 2,
         retryInterval: 5,
         ignoreTls: true,
-        maxredirects: 10,
         accepted_statuscodes: ["200"],
         pushToken: "backup-leftover-token",
         headers: '{"X-Secret":"backup-header-secret"}',
@@ -399,11 +427,8 @@ function assertAllowedCreateFields(body: CreateMonitorRequest): void {
 }
 
 test("v1 database preview: changes, warnings, gaps and secret opt-in", async () => {
-  const bytes = createV1Database();
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaDatabase(createV1Database(), options());
   assert.equal(preview.sourceFormat, "kuma-db-v1");
-  assert.equal(preview.target, "cloudflare");
-  assert.equal(preview.includeSecrets, false);
   assert.equal(preview.summary.total, 5);
   assert.equal(preview.summary.create, 4);
   assert.equal(preview.summary.skip, 1);
@@ -413,7 +438,6 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
 
   const api = monitorByName(preview, "Example API");
   assert.equal(api.action, "create");
-  assert.equal(api.sourceType, "http");
   assert.ok(api.draft);
   assert.equal(api.draft.type, "pull");
   assert.equal(api.draft.interval_seconds, 60, "interval raised to Cloudflare minimum");
@@ -455,8 +479,10 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
   assert.equal(pair.mainSourceId, "2");
   assert.equal(pair.healthSourceId, "3");
   assert.equal(pair.subCheckName, "health");
+  assert.equal(pair.subCheckTtlSeconds, 60, "twice the health monitor's 30 s interval");
   assert.ok(pair.senderChange.includes("watchdog - example Health"));
-  assert.ok(pair.senderChange.includes("check=health"));
+  assert.ok(pair.senderChange.includes("check=health&ttl=60"));
+  assert.ok(pair.senderChange.includes("never expires"));
   assert.ok(pair.senderChange.includes("status=degraded"));
   assert.ok(pair.senderChange.includes("Watchdog - Example"));
 
@@ -468,6 +494,7 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
   assert.ok(router.changes.some((change) => change.field === "expected_status"));
   assert.ok(router.changes.some((change) => change.field === "timeout_ms" && change.from === 48000 && change.to === 8000));
   assert.ok(router.warnings.some((warning) => warning.includes("192.168.1.10") && warning.includes("Cloudflare")));
+  assert.equal(router.paused, true, "own active flag is 0");
   assert.ok(router.gaps.some((gap) => gap.includes("paused")));
   assert.ok(router.gaps.some((gap) => gap.includes("Request body")));
   assert.ok(router.gaps.some((gap) => gap.includes("maxretries 2")));
@@ -481,9 +508,14 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
   assert.ok(tcp.skipReason?.includes("tcp"));
   assert.equal(tcp.draft, null);
 
+  const plan = buildCreateRequests(preview);
+  assert.equal(plan.requests.length, 4);
+  assert.equal(plan.requests.find((request) => request.body.name === "Private Router")?.paused, true);
+  assert.equal(plan.requests.find((request) => request.body.name === "Example API")?.paused, false);
+
   const serialized = JSON.stringify(preview);
   for (const secret of [
-    "telegram-secret-token",
+    "telegram-secret-token-1",
     "secret-header-value",
     "secret-pass",
     "push-token-secret-one",
@@ -499,13 +531,13 @@ test("v1 database with secrets opted in includes supported secrets only", async 
   const preview = await parseKumaDatabase(createV1Database(), options({ includeSecrets: true }));
   const api = monitorByName(preview, "Example API");
   assert.equal(api.draft?.notify_type, "telegram");
-  assert.equal(api.draft?.notify_telegram_bot_token, "telegram-secret-token");
+  assert.equal(api.draft?.notify_telegram_bot_token, "telegram-secret-token-1");
   assert.equal(api.draft?.notify_telegram_chat_id, "100200300");
   assert.equal(api.draft?.notify_telegram_thread_id, "42");
   assert.equal(api.draft?.notify_telegram_silent, true);
   assertAllowedCreateFields(api.draft!);
   assert.ok(api.gaps.some((gap) => gap.includes("Telegram custom template")));
-  assert.equal(api.secrets.values?.telegramBotToken, "telegram-secret-token");
+  assert.equal(api.secrets.values?.telegramBotToken, "telegram-secret-token-1");
   assert.deepEqual(api.secrets.values?.basicAuth, { user: "alice", password: "secret-pass" });
   assert.equal(api.secrets.values?.headers, '{"Authorization":"Bearer secret-header-value"}');
   assert.ok(!JSON.stringify(api.draft).includes("secret-header-value"));
@@ -544,6 +576,366 @@ test("v2 database detected, Node target allows private targets and short interva
   assert.equal(statusNode.draft?.notify_telegram_silent, false);
 });
 
+test("one unreadable monitor skips only that monitor (finding 1)", async () => {
+  const bytes = buildDatabase(true, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Good Http", type: "http", url: "https://good.example.test/", interval: 60 }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Good Push", push_token: "token-two" }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Socket Watch", type: "websocket-upgrade", accepted_statuscodes_json: '["1000"]' }));
+    insertRow(db, "monitor", monitorRow({ id: 4, name: "High Code", type: "http", url: "https://high.example.test/", accepted_statuscodes_json: '["999"]' }));
+    insertRow(db, "monitor", monitorRow({ id: 5, name: "Dns Watch", type: "dns", headers: "not json at all" }));
+    insertRow(db, "monitor", monitorRow({ id: 6, name: "Broken Interval", type: "push", interval: "soon" }));
+    insertRow(db, "notification", { id: 9, name: "Unused Broken", config: "{bad", active: 1 });
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  assert.equal(preview.summary.create, 2);
+  assert.equal(preview.summary.skip, 4);
+  const socket = monitorByName(preview, "Socket Watch");
+  assert.equal(socket.action, "skip");
+  assert.ok(socket.skipReason?.includes("websocket-upgrade"), "type is checked before its fields");
+  const high = monitorByName(preview, "High Code");
+  assert.equal(high.action, "skip");
+  assert.ok(high.skipReason?.includes("accepted status codes"));
+  const dns = monitorByName(preview, "Dns Watch");
+  assert.ok(dns.skipReason?.includes("dns"), "bad headers on a DNS monitor do not stop the import");
+  const broken = monitorByName(preview, "Broken Interval");
+  assert.ok(broken.skipReason?.includes("Interval"));
+  assert.equal(monitorByName(preview, "Good Http").action, "create");
+  assert.equal(monitorByName(preview, "Good Push").action, "create");
+});
+
+test("URL credentials and query values are secrets (finding 2)", async () => {
+  const url = "https://alice:hunter2@example.test/path?api_key=sekrit&x=1";
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Cred Url", type: "http", url, interval: 60 }));
+  });
+
+  const plain = await parseKumaDatabase(bytes, options());
+  const monitor = monitorByName(plain, "Cred Url");
+  assert.equal(monitor.secrets.urlCredentials, true);
+  assert.equal(monitor.secrets.urlQuery, true);
+  assert.equal(monitor.draft?.url, "https://example.test/path", "credentials and query stripped by default");
+  assert.ok(monitor.changes.some((change) => change.field === "url" && change.to === "https://example.test/path"));
+  assert.ok(monitor.warnings.some((warning) => warning.includes("username and password")));
+  assert.ok(monitor.gaps.some((gap) => gap.includes("URL credentials")));
+  const serialized = JSON.stringify(plain) + JSON.stringify(buildCreateRequests(plain));
+  assert.ok(!serialized.includes("hunter2"), "URL password leaked");
+  assert.ok(!serialized.includes("sekrit"), "query value leaked");
+
+  const optedIn = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  const monitorIn = monitorByName(optedIn, "Cred Url");
+  assert.equal(monitorIn.draft?.url, "https://example.test/path?api_key=sekrit&x=1", "query kept on opt-in");
+  assert.ok(!monitorIn.draft?.url.includes("alice:"), "credentials are never sent: fetch rejects them");
+  assert.ok(monitorIn.warnings.some((warning) => warning.includes("username and password")));
+  assert.equal(monitorIn.secrets.values?.url, url);
+  const requestText = JSON.stringify(buildCreateRequests(optedIn));
+  assert.ok(requestText.includes("sekrit"));
+  assert.ok(!requestText.includes("hunter2"));
+});
+
+test("error messages never quote file content (finding 2)", async () => {
+  let message = "";
+  try {
+    parseKumaBackupJson('{"monitorList": [{"th_pass": hunter2pw', options());
+  } catch (error) {
+    message = error instanceof KumaImportError ? error.message : String(error);
+  }
+  assert.ok(message.length > 0);
+  assert.ok(!message.includes("hunter2pw"), `error quotes file content: ${message}`);
+
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Linked", push_token: "tok" }));
+    insertRow(db, "notification", { id: 1, name: "Broken", config: '{"password": oops', active: 1 });
+    insertRow(db, "monitor_notification", { id: 1, monitor_id: 1, notification_id: 1 });
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const monitor = monitorByName(preview, "Linked");
+  assert.ok(monitor.gaps.some((gap) => gap.includes("could not be read") && gap.includes("not valid JSON")));
+  assert.ok(!JSON.stringify(preview).includes("oops"));
+});
+
+test("settings that change the result are listed or skipped (finding 3)", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Inverted Http", type: "http", url: "https://flip.example.test/", upside_down: 1 }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Inverted Push", upside_down: 1 }));
+    insertRow(db, "monitor", monitorRow({
+      id: 3,
+      name: "Ntlm Watch",
+      type: "http",
+      url: "https://ntlm.example.test/",
+      auth_method: "ntlm",
+      basic_auth_user: "alice",
+      basic_auth_pass: "ntlm-pass",
+    }));
+    insertRow(db, "monitor", monitorRow({
+      id: 4,
+      name: "Oauth Watch",
+      type: "http",
+      url: "https://oauth.example.test/",
+      auth_method: "oauth2-cc",
+      oauth_client_secret: "oauth-secret-value",
+    }));
+    insertRow(db, "monitor", monitorRow({
+      id: 5,
+      name: "Mtls Watch",
+      type: "http",
+      url: "https://mtls.example.test/",
+      auth_method: "mtls",
+      tls_cert: "client-cert-data",
+      tls_key: "client-key-data",
+    }));
+    insertRow(db, "monitor", monitorRow({
+      id: 6,
+      name: "Proxied Watch",
+      type: "http",
+      url: "https://proxied.example.test/",
+      proxy_id: 3,
+      expiry_notification: 1,
+      resend_interval: 300,
+      tls_ca: "ca-data",
+    }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  assert.equal(monitorByName(preview, "Inverted Http").skipReason?.includes("upside_down"), true);
+  assert.equal(monitorByName(preview, "Inverted Push").skipReason?.includes("upside_down"), true);
+
+  const ntlm = monitorByName(preview, "Ntlm Watch");
+  assert.ok(ntlm.gaps.some((gap) => gap.includes("NTLM")), "NTLM is named, not reported as basic auth");
+  assert.ok(!ntlm.gaps.some((gap) => gap.includes("HTTP basic auth")));
+  assert.equal(ntlm.secrets.basicAuth, true);
+  assert.ok(!JSON.stringify(preview).includes("ntlm-pass"));
+
+  const oauth = monitorByName(preview, "Oauth Watch");
+  assert.ok(oauth.gaps.some((gap) => gap.includes("OAuth2 client-credentials")));
+  assert.equal(oauth.secrets.oauthClientSecret, true);
+  assert.ok(!JSON.stringify(preview).includes("oauth-secret-value"));
+  const oauthIn = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  assert.equal(monitorByName(oauthIn, "Oauth Watch").secrets.values?.oauthClientSecret, "oauth-secret-value");
+  assert.ok(!JSON.stringify(buildCreateRequests(oauthIn)).includes("oauth-secret-value"));
+
+  const mtls = monitorByName(preview, "Mtls Watch");
+  assert.ok(mtls.gaps.some((gap) => gap.includes("Mutual TLS")));
+  assert.equal(mtls.secrets.clientCertificate, true);
+  assert.ok(!JSON.stringify(preview).includes("client-key-data"));
+
+  const proxied = monitorByName(preview, "Proxied Watch");
+  assert.ok(proxied.gaps.some((gap) => gap.includes("Proxy (proxy_id)")));
+  assert.ok(proxied.gaps.some((gap) => gap.includes("Certificate expiry alerts")));
+  assert.ok(proxied.gaps.some((gap) => gap.includes("Repeat alerts every 300 s")));
+  assert.ok(proxied.gaps.some((gap) => gap.includes("tls_ca")));
+});
+
+test("v2-only result-changing columns are listed by name (finding 3)", async () => {
+  const bytes = buildDatabase(true, (db) => {
+    insertRow(db, "monitor", monitorRow({
+      id: 1,
+      name: "V2 Extras",
+      type: "http",
+      url: "https://extras.example.test/",
+      conditions: "[{\"type\":\"jsonata\"}]",
+      cache_bust: 1,
+      ip_family: "ipv4",
+      retry_only_on_status_code_failure: 1,
+      remote_browser: 2,
+      domain_expiry_notification: 1,
+    }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Plain V2", type: "http", url: "https://plain.example.test/" }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const extras = monitorByName(preview, "V2 Extras");
+  for (const column of ["conditions", "cache_bust", "ip_family", "retry_only_on_status_code_failure", "remote_browser", "domain_expiry_notification"]) {
+    assert.ok(extras.gaps.some((gap) => gap.includes(column)), `missing gap for ${column}`);
+  }
+  const plain = monitorByName(preview, "Plain V2");
+  for (const column of ["conditions", "cache_bust", "ip_family", "remote_browser"]) {
+    assert.ok(!plain.gaps.some((gap) => gap.includes(column)), `unexpected gap for ${column}`);
+  }
+});
+
+test("joining a pair keeps or lists the Health half's settings (finding 4)", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "notification", telegramNotification(1, { telegramBotToken: "health-telegram-token" }));
+    insertRow(db, "notification", {
+      id: 2,
+      name: "Main Hook",
+      config: JSON.stringify({ type: "webhook", webhookURL: "https://main-hook.example.test/secret" }),
+      active: 1,
+    });
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Solo", push_token: "solo-token" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Solo Health", interval: 30, push_token: "solo-health-token" }));
+    insertRow(db, "monitor_notification", { id: 1, monitor_id: 2, notification_id: 1 });
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Watchdog - Pair", push_token: "pair-token" }));
+    insertRow(db, "monitor", monitorRow({ id: 4, name: "Watchdog - Pair Health", interval: 45, push_token: "pair-health-token" }));
+    insertRow(db, "monitor_notification", { id: 2, monitor_id: 3, notification_id: 2 });
+    insertRow(db, "monitor_notification", { id: 3, monitor_id: 4, notification_id: 1 });
+  });
+
+  const solo = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  const soloPlan = buildCreateRequests(solo, { joinPairs: true });
+  const soloJoined = soloPlan.requests.find((request) => request.joinedPair !== null);
+  assert.ok(soloJoined, "solo pair joined");
+  assert.equal(soloJoined.body.notify_type, "telegram", "notification kept from the Health half");
+  assert.equal(soloJoined.body.notify_telegram_bot_token, "health-telegram-token");
+  assert.ok(soloJoined.joinedPair?.notificationAction?.includes("kept from"));
+  assert.equal(soloJoined.joinedPair?.subCheckTtlSeconds, 60);
+  assert.ok(soloJoined.joinedPair?.senderAction.includes("ttl=60"));
+  assert.ok(soloJoined.joinedPair?.senderAction.includes("never expires"));
+  assert.ok(soloJoined.joinedPair?.droppedFromHealth.some((gap) => gap.includes("push token cannot be kept")));
+  assert.equal(soloJoined.paused, false);
+  assert.equal(soloJoined.joinedPair?.pausedFrom, null);
+
+  const pair = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  const pairPlan = buildCreateRequests(pair, { joinPairs: true });
+  const pairJoined = pairPlan.requests.find((request) => request.joinedPair?.mainName === "Watchdog - Pair");
+  assert.ok(pairJoined);
+  assert.equal(pairJoined.body.notify_type, "webhook", "the main half's notification wins");
+  assert.equal(pairJoined.body.notify_webhook_url, "https://main-hook.example.test/secret");
+  assert.ok(pairJoined.joinedPair?.notificationAction?.includes("dropped"));
+  assert.ok(pairJoined.joinedPair?.droppedFromHealth.some((gap) => gap.includes("push token cannot be kept")));
+  assert.equal(pairJoined.joinedPair?.subCheckTtlSeconds, 90, "twice the health half's 45 s interval");
+
+  const pausedBytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Napping" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Napping Health", active: 0 }));
+  });
+  const pausedPreview = await parseKumaDatabase(pausedBytes, options());
+  const pausedPlan = buildCreateRequests(pausedPreview, { joinPairs: true });
+  const pausedJoined = pausedPlan.requests.find((request) => request.joinedPair !== null);
+  assert.ok(pausedJoined);
+  assert.equal(pausedJoined.paused, true);
+  assert.equal(pausedJoined.joinedPair?.pausedFrom, "health");
+});
+
+test("a paused group pauses its children in a database, like a backup", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Sleeping Group", type: "group", active: 0 }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Child In Group", type: "http", url: "https://child.example.test/", parent: 1 }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Awake Group", type: "group", active: 1 }));
+    insertRow(db, "monitor", monitorRow({ id: 4, name: "Child Awake", type: "http", url: "https://awake.example.test/", parent: 3 }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  assert.equal(monitorByName(preview, "Child In Group").paused, true);
+  assert.equal(monitorByName(preview, "Child Awake").paused, false);
+  assert.ok(monitorByName(preview, "Child In Group").gaps.some((gap) => gap.includes("parent")));
+  const plan = buildCreateRequests(preview);
+  assert.equal(plan.requests.find((request) => request.body.name === "Child In Group")?.paused, true);
+
+  const backup = parseKumaBackupJson(
+    JSON.stringify({
+      version: "1.23.16",
+      monitorList: [
+        { id: 1, name: "Backup Child", type: "http", url: "https://backup.example.test/", interval: 60, active: false, parent: 7 },
+      ],
+    }),
+    options(),
+  );
+  assert.equal(monitorByName(backup, "Backup Child").paused, true);
+});
+
+test("Cloudflare check budget warns above 40 pull checks a minute", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    for (let i = 0; i < 45; i++) {
+      insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Budget ${i}`, type: "http", url: `https://budget-${i}.example.test/`, interval: 60 }));
+    }
+  });
+  const cloudflare = await parseKumaDatabase(bytes, options());
+  assert.ok(cloudflare.warnings.some((warning) => warning.includes("45 pull checks a minute")));
+  const node = await parseKumaDatabase(bytes, options({ target: "node" }));
+  assert.ok(!node.warnings.some((warning) => warning.includes("pull checks a minute")));
+});
+
+test("private and local target detection covers ranges, IPv6 and local names", async () => {
+  const hosts = [
+    ["http://172.20.0.1/", true, "172.16/12 range"],
+    ["http://172.32.0.1/", false, "outside 172.16/12"],
+    ["http://[::ffff:192.168.1.5]/", true, "IPv4-mapped IPv6"],
+    ["http://[fd00::1]/", true, "unique-local IPv6"],
+    ["http://[fe80::1]/", true, "link-local IPv6"],
+    ["http://[2001:db8::1]/", false, "public IPv6"],
+    ["http://nas.home/", true, ".home name"],
+    ["http://router/", true, "single-label name"],
+    ["http://example.test/", false, "public domain"],
+  ];
+  const rows: Record<string, unknown>[] = [];
+  hosts.forEach(([url], index) => {
+    rows.push(monitorRow({ id: index + 1, name: `Host ${index}`, type: "http", url: url as string, interval: 60 }));
+  });
+  const bytes = buildDatabase(false, (db) => {
+    for (const row of rows) insertRow(db, "monitor", row);
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  hosts.forEach(([url, expected, label], index) => {
+    const monitor = monitorByName(preview, `Host ${index}`);
+    const warned = monitor.warnings.some((warning) => warning.includes("private or local address"));
+    assert.equal(warned, expected, `${label} (${url})`);
+  });
+});
+
+test("name truncation, default timeout, maximum interval and Node minimum", async () => {
+  const longName = "N".repeat(250);
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: longName, type: "http", url: "https://long.example.test/" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Default Timeout Cf", type: "http", url: "https://dtc.example.test/", interval: 60, timeout: 0 }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Default Timeout Node", type: "http", url: "https://dtn.example.test/", interval: 10, timeout: 0 }));
+    insertRow(db, "monitor", monitorRow({ id: 4, name: "Huge Interval", interval: 40_000_000 }));
+    insertRow(db, "monitor", monitorRow({ id: 5, name: "Tiny Interval", interval: 5 }));
+    insertRow(db, "monitor", monitorRow({ id: 6, name: "Node Ten", interval: 10 }));
+  });
+  const cloudflare = await parseKumaDatabase(bytes, options());
+  const long = monitorByName(cloudflare, "N".repeat(200));
+  assert.equal(long.draft?.name.length, 200);
+  assert.ok(long.changes.some((change) => change.field === "name" && change.from === 250 && change.to === 200));
+  const dtc = monitorByName(cloudflare, "Default Timeout Cf");
+  assert.equal(dtc.draft?.timeout_ms, 8000);
+  assert.ok(dtc.changes.some((change) => change.field === "timeout_ms" && change.from === 48000 && change.to === 8000), "0 means 80% of the interval");
+  const huge = monitorByName(cloudflare, "Huge Interval");
+  assert.equal(huge.draft?.interval_seconds, 31_536_000);
+  assert.ok(huge.changes.some((change) => change.field === "interval_seconds" && change.to === 31_536_000));
+
+  const node = await parseKumaDatabase(bytes, options({ target: "node" }));
+  const dtn = monitorByName(node, "Default Timeout Node");
+  assert.equal(dtn.draft?.timeout_ms, 8000);
+  assert.ok(!dtn.changes.some((change) => change.field === "timeout_ms"), "80% of a 10 s interval fits the limit");
+  const tiny = monitorByName(node, "Tiny Interval");
+  assert.equal(tiny.draft?.interval_seconds, 10);
+  assert.ok(tiny.changes.some((change) => change.field === "interval_seconds" && change.from === 5 && change.to === 10));
+  const ten = monitorByName(node, "Node Ten");
+  assert.equal(ten.draft?.interval_seconds, 10);
+  assert.ok(!ten.changes.some((change) => change.field === "interval_seconds"));
+});
+
+test("pairing requires both halves to be push monitors", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Http", type: "http", url: "https://watchdog.example.test/" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Http Health" }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Watchdog - Push" }));
+    insertRow(db, "monitor", monitorRow({ id: 4, name: "Watchdog - Push Health", type: "http", url: "https://health.example.test/" }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  assert.equal(preview.pairSuggestions.length, 0);
+});
+
+test("second and inactive notifications are handled per monitor", async () => {
+  const db2 = buildDatabase(false, (db) => {
+    insertRow(db, "notification", telegramNotification(1, { telegramBotToken: "first-token" }));
+    insertRow(db, "notification", telegramNotification(2, { telegramBotToken: "second-token" }));
+    insertRow(db, "notification", telegramNotification(3, { telegramBotToken: "inactive-token" }));
+    insertRow(db, "notification", { id: 4, name: "Gone", active: 0, config: JSON.stringify({ type: "telegram", telegramBotToken: "gone-token", telegramChatID: "9" }) });
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Two Notes" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Inactive Note" }));
+    insertRow(db, "monitor_notification", { id: 1, monitor_id: 1, notification_id: 2 });
+    insertRow(db, "monitor_notification", { id: 2, monitor_id: 1, notification_id: 1 });
+    insertRow(db, "monitor_notification", { id: 3, monitor_id: 2, notification_id: 4 });
+  });
+  const preview = await parseKumaDatabase(db2, options({ includeSecrets: true }));
+  const two = monitorByName(preview, "Two Notes");
+  assert.equal(two.draft?.notify_telegram_bot_token, "first-token", "the lower notification id is mapped first");
+  assert.ok(two.gaps.some((gap) => gap.includes("Additional notification")));
+  const inactive = monitorByName(preview, "Inactive Note");
+  assert.equal(inactive.draft?.notify_type, undefined);
+  assert.ok(inactive.gaps.some((gap) => gap.includes("inactive")));
+  assert.ok(!JSON.stringify(preview).includes("gone-token"));
+});
+
 test("v1 JSON backup parses, pairs and plans requests", async () => {
   const json = createBackupJson();
   const preview = parseKumaBackupJson(json, options({ target: "node" }));
@@ -557,7 +949,8 @@ test("v1 JSON backup parses, pairs and plans requests", async () => {
   assert.equal(site.draft?.type, "pull");
   assert.equal(site.draft?.expected_status, 200);
   assert.equal(site.draft?.timeout_ms, 8000);
-  assert.equal(site.draft?.follow_redirects, true);
+  assert.equal(site.draft?.follow_redirects, true, "backups default to following redirects");
+  assert.ok(site.gaps.some((gap) => gap.includes("maxredirects 10")), "the redirect hop count is still listed");
   assert.ok(site.changes.some((change) => change.field === "timeout_ms" && change.from === 48000));
   assert.ok(site.warnings.some((warning) => warning.includes("ignore_tls")));
   assert.ok(site.gaps.some((gap) => gap.includes("maxretries 2")));
@@ -641,7 +1034,9 @@ test("untrusted input gives clear errors instead of crashing or hanging", async 
   );
   await assert.rejects(
     () => parseKumaDatabase(createV1Database(), options({ maxDatabaseBytes: 10 })),
-    (error: unknown) => error instanceof KumaImportError && error.code === "file_too_large",
+    (error: unknown) =>
+      error instanceof KumaImportError && error.code === "file_too_large" && error.message.includes("VACUUM"),
+    "the size error says how to shrink a copy",
   );
   await assert.rejects(
     () => parseKumaImport(new TextEncoder().encode("not a database"), options()),
@@ -680,23 +1075,13 @@ test("untrusted input gives clear errors instead of crashing or hanging", async 
     (error: unknown) => error instanceof KumaImportError && error.code === "missing_column" && error.message.includes("ignore_tls"),
   );
 
-  const wrongType = buildDatabase(false, (db) => {
-    insertRow(db, "monitor", { id: 1, name: "Bad Interval", type: "push", interval: "soon" });
+  const viewInsteadOfTable = buildDatabase(false, (db) => {
+    db.exec("DROP TABLE monitor");
+    db.exec("CREATE VIEW monitor AS SELECT 1 AS id");
   });
   await assert.rejects(
-    () => parseKumaDatabase(wrongType, options()),
-    (error: unknown) =>
-      error instanceof KumaImportError && error.code === "unexpected_type" && error.message.includes("interval"),
-  );
-
-  const badConfig = buildDatabase(false, (db) => {
-    insertRow(db, "monitor", { id: 1, name: "Bad Config", type: "push", interval: 60 });
-    insertRow(db, "notification", { id: 1, name: "Broken", config: "{bad", active: 1 });
-    insertRow(db, "monitor_notification", { id: 1, monitor_id: 1, notification_id: 1 });
-  });
-  await assert.rejects(
-    () => parseKumaDatabase(badConfig, options()),
-    (error: unknown) => error instanceof KumaImportError && error.code === "invalid_json" && error.message.includes("config"),
+    () => parseKumaDatabase(viewInsteadOfTable, options()),
+    (error: unknown) => error instanceof KumaImportError && error.code === "missing_table",
   );
 
   const corruptSqlite = new Uint8Array(100);
@@ -710,11 +1095,20 @@ test("untrusted input gives clear errors instead of crashing or hanging", async 
 
 test("ambiguous health pairs are not suggested", async () => {
   const db = buildDatabase(false, (db) => {
-    insertRow(db, "monitor", { id: 1, name: "Watchdog - Example", type: "push", interval: 60 });
-    insertRow(db, "monitor", { id: 2, name: "watchdog - example", type: "push", interval: 60 });
-    insertRow(db, "monitor", { id: 3, name: "Watchdog - Example Health", type: "push", interval: 60 });
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Example" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "watchdog - example" }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Watchdog - Example Health" }));
   });
   const preview = await parseKumaDatabase(db, options());
   assert.equal(preview.pairSuggestions.length, 0);
   assert.ok(preview.warnings.some((warning) => warning.includes("no pair was suggested")));
+});
+
+test("sql.js stays a dev dependency: only the page bundle uses it", async () => {
+  const manifest = JSON.parse(await readFile("package.json", "utf8")) as {
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+  };
+  assert.equal(manifest.dependencies["sql.js"], undefined, "the server runtime must not install sql.js");
+  assert.equal(manifest.devDependencies["sql.js"], "1.17.0");
 });
