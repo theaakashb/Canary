@@ -64,7 +64,8 @@ export const insecureFetch: FetchLike = (input, init) =>
         // fetch fails on a 407 when no proxy is configured; do the same, so
         // both paths store the same message.
         if (status === 407) {
-          // fetch's error for it has no message and no code.
+          // fetch's error for it has no message and no code; failure.ts
+          // stores that shape as "HTTP 407".
           failed(new Error(""));
           return;
         }

@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
-import { createServer as createNetServer, type AddressInfo, type Server, type Socket } from "node:net";
+import { connect, createServer as createNetServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { after, before, test } from "node:test";
 import tls from "node:tls";
 import { FAILURE, failureMessage } from "../src/scheduler/failure.ts";
@@ -135,7 +135,7 @@ const CASES: { name: string; expected: string; timeoutMs?: number; url: () => Pr
   },
   {
     name: "407",
-    expected: "network error (Error)",
+    expected: FAILURE.proxyAuth,
     url: () => tlsServer((socket) => socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")),
   },
   {
@@ -185,6 +185,44 @@ test("a good answer is up on both paths", async () => {
   }
 });
 
+test("a certificate failure names which one: a trusted certificate for another name is not 'self-signed'", async () => {
+  // The test certificate is trusted here, and names 127.0.0.1 and 127.0.0.2 only.
+  const server = track(tls.createServer(credentials, (socket) => socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.3", resolve));
+  const url = `https://127.0.0.3:${(server.address() as AddressInfo).port}/`;
+  const verified = await runHttpCheck(row(url, false, 3000), NODE, { fetch, insecureFetch });
+  assert.equal(verified.result?.message, `${FAILURE.certificate} (ERR_TLS_CERT_ALTNAME_INVALID)`);
+  const unverified = await runHttpCheck(row(url, true, 3000), NODE, { fetch, insecureFetch });
+  assert.equal(unverified.result?.message, "HTTP 200");
+});
+
+test("of several addresses tried for one name, a real error keeps the most useful failure", async () => {
+  // A name that resolves to an IPv6 address without a route, then to an IPv4
+  // port that refuses: Node's AggregateError carries the first one's code.
+  const probe = createNetServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const error = await new Promise<Error>((resolve) => {
+    const socket = connect({
+      host: "two-addresses.example.test",
+      port,
+      autoSelectFamily: true,
+      lookup: (_name, _options, callback) =>
+        (callback as (error: null, addresses: { address: string; family: number }[]) => void)(null, [
+          { address: "100::1", family: 6 },
+          { address: "127.0.0.1", family: 4 },
+        ]),
+    });
+    socket.once("error", resolve);
+  });
+  assert.ok(error instanceof AggregateError, String(error));
+  const codes = error.errors.map((item: { code?: string }) => item.code);
+  assert.equal(codes.at(-1), "ECONNREFUSED");
+  assert.notEqual((error as { code?: string }).code, "ECONNREFUSED", `codes ${codes.join(",")}`);
+  assert.equal(failureMessage(new TypeError("fetch failed", { cause: error })), FAILURE.refused);
+});
+
 test("failures map by code or class to fixed messages, never the raw text", () => {
   const wrapped = (cause: unknown) => new TypeError("fetch failed", { cause });
   const coded = (code: string) => Object.assign(new Error(`${code} 10.0.0.5:443 secret detail`), { code });
@@ -192,12 +230,22 @@ test("failures map by code or class to fixed messages, never the raw text", () =
   assert.equal(failureMessage(wrapped(coded("EAI_AGAIN"))), FAILURE.dns);
   assert.equal(failureMessage(wrapped(coded("EHOSTUNREACH"))), FAILURE.unreachable);
   assert.equal(failureMessage(wrapped(coded("ENETUNREACH"))), FAILURE.unreachable);
-  assert.equal(failureMessage(wrapped(new AggregateError([coded("ECONNREFUSED"), coded("ECONNREFUSED")]))), FAILURE.refused);
+  // Node gives an AggregateError the code of its first failure, as here.
+  const aggregate = (codes: string[]) => Object.assign(new AggregateError(codes.map(coded)), { code: codes[0] });
+  assert.equal(failureMessage(wrapped(aggregate(["ECONNREFUSED", "ECONNREFUSED"]))), FAILURE.refused);
   // An unreachable IPv6 address and an IPv4 address that refuses: the refusal says more.
-  assert.equal(failureMessage(wrapped(new AggregateError([coded("ENETUNREACH"), coded("ECONNREFUSED")]))), FAILURE.refused);
+  assert.equal(failureMessage(wrapped(aggregate(["ENETUNREACH", "ECONNREFUSED"]))), FAILURE.refused);
+  assert.equal(failureMessage(wrapped(aggregate(["ETIMEDOUT", "CERT_HAS_EXPIRED"]))), `${FAILURE.certificate} (CERT_HAS_EXPIRED)`);
+  assert.equal(failureMessage(wrapped(aggregate(["ENETUNREACH", "EUNKNOWN_NEW"]))), FAILURE.unreachable);
+  // A certificate failure names which one, so an expired certificate does not read as self-signed.
   for (const code of ["DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNSPECIFIED", "CRL_HAS_EXPIRED", "ERROR_IN_CERT_NOT_AFTER_FIELD"]) {
-    assert.equal(failureMessage(wrapped(coded(code))), FAILURE.certificate, code);
+    assert.equal(failureMessage(wrapped(coded(code))), `${FAILURE.certificate} (${code})`, code);
   }
+  // Only fetch's bare 407 error reads as a 407.
+  assert.equal(failureMessage(wrapped(new Error(""))), FAILURE.proxyAuth);
+  assert.equal(failureMessage(new TypeError("fetch failed", { cause: new TypeError("") })), "network error (TypeError)");
+  assert.equal(failureMessage(wrapped(wrapped(new Error("")))), "network error (Error)");
+  assert.equal(failureMessage(new TypeError("other", { cause: new Error("") })), "network error (Error)");
   assert.equal(failureMessage(wrapped(coded("ERR_SSL_WRONG_VERSION_NUMBER"))), FAILURE.tls);
   assert.equal(failureMessage(wrapped(coded("HPE_INVALID_CONSTANT"))), FAILURE.invalidResponse);
   assert.equal(failureMessage(wrapped(coded("UND_ERR_RES_CONTENT_LENGTH_MISMATCH"))), FAILURE.invalidResponse);

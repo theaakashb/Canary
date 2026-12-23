@@ -35,7 +35,12 @@ Each check sends one request to the monitor's URL and records a result:
   "certificate error", "invalid HTTP response" or "could not resolve the
   name", the same whether or not the monitor verifies certificates; a rarer
   cause shows as "network error" with its error code, such as
-  `network error (ERR_SOMETHING)`, without addresses. On **Cloudflare** the
+  `network error (ERR_SOMETHING)`, without addresses. A certificate failure
+  names which one, as `certificate error (CERT_HAS_EXPIRED)`,
+  `certificate error (DEPTH_ZERO_SELF_SIGNED_CERT)` or
+  `certificate error (ERR_TLS_CERT_ALTNAME_INVALID)` (a wrong name); a key or
+  signature that is too weak reads `certificate error (UNSPECIFIED)`. A `407`
+  answer stores "HTTP 407". On **Cloudflare** the
   runtime's own error text is stored, cut to 200 characters.
 - Certificates are verified. A self-signed, expired or wrongly named
   certificate is a failure, unless the monitor sets `ignore_tls` (Docker /
