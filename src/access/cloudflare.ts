@@ -98,7 +98,9 @@ export async function checkCloudflareRequest(
   options: CloudflareGateOptions = {},
 ): Promise<Refusal | null> {
   if (isPushPath(new URL(request.url).pathname)) return null;
-  if (await publicStatusExempt(request, options)) return null;
+  // Only the exact public paths wait for the visibility check, so every other
+  // request starts its hostname lookups without an extra await.
+  if (isPublicStatusRequest(request) && (await publicStatusExempt(request, options))) return null;
   const list = clientList(allowedClients);
   if (list?.everyone) return null;
   const header = request.headers.get("CF-Connecting-IP");
