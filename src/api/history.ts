@@ -7,7 +7,15 @@
 // data, `null` when there is none.
 
 import type { DbAdapter } from "../db/types.ts";
-import { DAY_MS, HOUR_MS, dayStart, hourStart, type MonitorRecord, type MonitorState } from "../state/engine.ts";
+import {
+  DAYS_SNAPSHOT_KEY,
+  DAY_MS,
+  HOUR_MS,
+  dayStart,
+  hourStart,
+  type MonitorRecord,
+  type MonitorState,
+} from "../state/engine.ts";
 import type { PublicUptime } from "./public.ts";
 
 /** Time credited to each state in one day or hour, in ms. Never all zero. */
@@ -35,7 +43,7 @@ export const CHANGES_SHOWN = 20;
 const CHANGES_READ = 40;
 
 /** The `settings` row holding the settled days of every monitor. */
-export const DAYS_SNAPSHOT_KEY = "days_snapshot";
+export { DAYS_SNAPSHOT_KEY };
 /**
  * A day counts as settled once it ended this long ago. Its last hour is
  * written to the rollups by the first evaluation after midnight, so a day
@@ -44,9 +52,9 @@ export const DAYS_SNAPSHOT_KEY = "days_snapshot";
  */
 export const DAYS_SETTLE_MS = HOUR_MS;
 /**
- * Settled days can still change when Canary closes a gap late (hours that
- * ended while it was not running are written when it is back), so the copy
- * is rebuilt at least this often as well as when the day changes.
+ * The copy is rebuilt at least this often, as well as when the day changes
+ * and when the state engine marks it stale. A safety net only: every write
+ * of a settled day's rollup marks it.
  */
 export const DAYS_SNAPSHOT_MAX_AGE_MS = 6 * HOUR_MS;
 /** A copy built up to this far ahead of the clock counts as just built. */
@@ -138,16 +146,30 @@ interface DaysSnapshot {
   /** Days before this one are in the copy, from 29 days before it. */
   cutoff: number;
   built_at: number;
+  /**
+   * Set by the state engine when it writes a rollup for a day the copy
+   * already holds (an hour closed late: a pause across midnight, a gap of
+   * Canary itself), so the next list reads the settled days again.
+   */
+  stale?: 1;
   /** Per monitor: [day, up_ms, degraded_ms, down_ms]. */
   monitors: Record<string, [number, number, number, number][]>;
+}
+
+function isDayEntry(entry: unknown): entry is [number, number, number, number] {
+  return Array.isArray(entry) && entry.length === 4 && entry.every((part) => typeof part === "number");
 }
 
 function parseSnapshot(raw: string | undefined | null): DaysSnapshot | null {
   if (typeof raw !== "string") return null;
   try {
-    const value = JSON.parse(raw) as Partial<DaysSnapshot>;
+    const value = JSON.parse(raw) as Partial<DaysSnapshot> | null;
+    if (value === null || typeof value !== "object") return null;
     if (value.v !== 1 || typeof value.cutoff !== "number" || typeof value.built_at !== "number") return null;
-    if (typeof value.monitors !== "object" || value.monitors === null) return null;
+    if (typeof value.monitors !== "object" || value.monitors === null || Array.isArray(value.monitors)) return null;
+    for (const entries of Object.values(value.monitors)) {
+      if (!Array.isArray(entries) || !entries.every(isDayEntry)) return null;
+    }
     return value as DaysSnapshot;
   } catch {
     return null;
@@ -157,6 +179,7 @@ function parseSnapshot(raw: string | undefined | null): DaysSnapshot | null {
 function snapshotUsable(snapshot: DaysSnapshot | null, cutoff: number, now: number): snapshot is DaysSnapshot {
   return (
     snapshot !== null &&
+    snapshot.stale === undefined &&
     snapshot.cutoff === cutoff &&
     snapshot.built_at <= now + CLOCK_SKEW_MS &&
     now - snapshot.built_at < DAYS_SNAPSHOT_MAX_AGE_MS
@@ -164,26 +187,28 @@ function snapshotUsable(snapshot: DaysSnapshot | null, cutoff: number, now: numb
 }
 
 /**
- * Read the settled days of every monitor again and store them. One row
- * written; the read is every monitor's daily rollups of up to 29 days.
+ * Store a rebuilt copy, unless the stored row changed since it was read in
+ * the rebuild's batch: a rollup written for a settled day meanwhile marked
+ * it stale, and that mark must not be lost. One row written (2 the first
+ * time). A failed write is logged, not fatal: the answer is already right.
  */
-async function rebuildSnapshot(db: DbAdapter, cutoff: number, now: number): Promise<DaysSnapshot> {
-  const result = await db.prepare(DAILY_RANGE_SQL).bind(cutoff - (DAYS_SHOWN - 1) * DAY_MS, cutoff).all<RollupRow>();
-  const monitors: DaysSnapshot["monitors"] = {};
-  for (const row of result.results) {
-    (monitors[row.monitor_id] ??= []).push([
-      Number(row.bucket),
-      Number(row.up_ms),
-      Number(row.degraded_ms),
-      Number(row.down_ms),
-    ]);
+async function storeSnapshot(db: DbAdapter, snapshot: DaysSnapshot, previous: string | null): Promise<void> {
+  const value = JSON.stringify(snapshot);
+  try {
+    if (previous === null) {
+      await db
+        .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING")
+        .bind(DAYS_SNAPSHOT_KEY, value)
+        .run();
+    } else {
+      await db
+        .prepare("UPDATE settings SET value = ? WHERE key = ? AND value = ?")
+        .bind(value, DAYS_SNAPSHOT_KEY, previous)
+        .run();
+    }
+  } catch (error) {
+    console.error("Canary: could not store the 30-day copy", error instanceof Error ? error.message : error);
   }
-  const snapshot: DaysSnapshot = { v: 1, cutoff, built_at: now, monitors };
-  await db
-    .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-    .bind(DAYS_SNAPSHOT_KEY, JSON.stringify(snapshot))
-    .run();
-  return snapshot;
 }
 
 // The monitor rows with today's daily rollup, and yesterday's while it is not
@@ -203,11 +228,13 @@ type MonitorWithRecent = MonitorRecord & Record<RecentColumns, number | null>;
 
 /**
  * Every monitor, as `listMonitorRows` orders them, with its 30 days. Days
- * that are settled come from one stored row, rebuilt when the day changes
- * and at least every 6 hours; the rest (today, and yesterday during the
- * first hour after midnight) are read with the monitor rows in one query,
- * so the open hour's counters and the rollups are read at one moment and no
- * hour is counted twice or missed.
+ * that are settled come from one stored row; the rest (today, and yesterday
+ * during the first hour after midnight) are read with the monitor rows in
+ * one query. The copy is rebuilt when the day changes, when the state engine
+ * marks it stale (it wrote a rollup for a day the copy holds), and at least
+ * every 6 hours. A rebuild reads the monitor rows again in the same batch as
+ * the settled days, so the open hour's counters, the recent rollups and the
+ * copy are always read at one moment and no hour is counted twice or missed.
  */
 export async function listMonitorsWithDays(
   db: DbAdapter,
@@ -215,13 +242,31 @@ export async function listMonitorsWithDays(
 ): Promise<{ rows: MonitorRecord[]; days: Map<string, MonitorDays> }> {
   const { start, cutoff } = daysWindow(now);
   const today = dayStart(now);
-  const [monitorsResult, snapshotResult] = await db.batch<unknown>([
-    // No day is -1, so yesterday is not looked up once it is settled.
-    db.prepare(MONITORS_WITH_RECENT_SQL).bind(today, cutoff < today ? cutoff : -1),
-    db.prepare("SELECT value FROM settings WHERE key = ?").bind(DAYS_SNAPSHOT_KEY),
-  ]);
+  const read = (withSettled: boolean) =>
+    db.batch<unknown>([
+      // No day is -1, so yesterday is not looked up once it is settled.
+      db.prepare(MONITORS_WITH_RECENT_SQL).bind(today, cutoff < today ? cutoff : -1),
+      db.prepare("SELECT value FROM settings WHERE key = ?").bind(DAYS_SNAPSHOT_KEY),
+      ...(withSettled ? [db.prepare(DAILY_RANGE_SQL).bind(cutoff - (DAYS_SHOWN - 1) * DAY_MS, cutoff)] : []),
+    ]);
+  let [monitorsResult, snapshotResult] = await read(false);
   let snapshot = parseSnapshot((snapshotResult.results[0] as { value?: string } | undefined)?.value);
-  if (!snapshotUsable(snapshot, cutoff, now)) snapshot = await rebuildSnapshot(db, cutoff, now);
+  if (!snapshotUsable(snapshot, cutoff, now)) {
+    const results = await read(true);
+    [monitorsResult, snapshotResult] = results;
+    const monitors: DaysSnapshot["monitors"] = {};
+    for (const rollup of results[2].results as RollupRow[]) {
+      (monitors[rollup.monitor_id] ??= []).push([
+        Number(rollup.bucket),
+        Number(rollup.up_ms),
+        Number(rollup.degraded_ms),
+        Number(rollup.down_ms),
+      ]);
+    }
+    snapshot = { v: 1, cutoff, built_at: now, monitors };
+    const previous = (snapshotResult.results[0] as { value?: string } | undefined)?.value ?? null;
+    await storeSnapshot(db, snapshot, previous);
+  }
   const rows: MonitorRecord[] = [];
   const days = new Map<string, MonitorDays>();
   for (const joined of monitorsResult.results as MonitorWithRecent[]) {

@@ -155,13 +155,12 @@ function budgetEntry(monitor: BudgetMonitor): { interval: number; weight: number
  * together. May be fractional (a 120 s monitor is 0.5).
  */
 export function budgetUsage(monitors: readonly BudgetMonitor[]): { pull: number; total: number } {
+  // Summed as floating point: the exact fraction can overflow with many
+  // unrelated intervals, and a figure for display needs no exactness.
+  const rate = (list: readonly BudgetMonitor[]) =>
+    list.reduce((sum, monitor) => sum + (60 * budgetWeight(monitor)) / monitor.interval_seconds, 0);
   const active = activeMonitors(monitors);
-  const pull = checksPerMinute(active.filter((monitor) => monitor.type === "pull").map(budgetEntry));
-  const total = checksPerMinute(active.map(budgetEntry));
-  return {
-    pull: Number(pull.numerator) / Number(pull.denominator),
-    total: Number(total.numerator) / Number(total.denominator),
-  };
+  return { pull: rate(active.filter((monitor) => monitor.type === "pull")), total: rate(active) };
 }
 
 export type BudgetResult = { ok: true } | { ok: false; code: "over_budget"; message: string };

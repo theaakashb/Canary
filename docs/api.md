@@ -141,7 +141,7 @@ Every admin monitor answer (list, one monitor, and the answers of create, update
 | `days` | 30 figures or `null`, oldest first; the last is today so far, the open hour included. |
 | `uptime_30d` | Shares over those 30 days. |
 
-The list is cheap to poll: the settled days of every monitor come from one stored copy, rebuilt when the day changes and at least every 6 hours, and only today (and yesterday, in the hour after midnight) is read live. See *Admin page reads* in [SPEC.md](SPEC.md).
+The list is cheap to poll: the settled days of every monitor come from one stored copy, rebuilt when the day changes, when a late write changes a day it holds, and at least every 6 hours, and only today (and yesterday, in the hour after midnight) is read live. See *Admin page reads* in [SPEC.md](SPEC.md).
 
 `GET /api/v1/monitors/:id/uptime`:
 
@@ -152,7 +152,7 @@ The list is cheap to poll: the settled days of every monitor come from one store
 }
 ```
 
-`24h` and `7d` cover the last 24 and 168 clock hours, the open hour included; `30d` the same 30 days as `uptime_30d`. `changes` holds the 20 newest state changes, newest first, from the 90 days Canary keeps; `from` is `null` for a monitor's first known state, and `message` is the check's message at the change. Pausing, resuming and "no data" are not state changes and are not listed. On a change to `up`, `since_change_ms` is the time on the clock since the monitor stopped being up, as in the recovery alert, or `null` when that change is no longer stored.
+`24h` covers the current hour plus the 23 before it, so 23 to 24 hours, and `7d` the current hour plus the 167 before it; `30d` the same 30 days as `uptime_30d`. `changes` holds the 20 newest state changes, newest first, from the 90 days Canary keeps; `from` is `null` for a monitor's first known state, and `message` is the check's message at the change. Pausing, resuming and "no data" are not state changes and are not listed. On a change to `up`, `since_change_ms` is the time on the clock since the monitor stopped being up, as in the recovery alert, or `null` when that change is no longer stored or is more than 40 changes back.
 
 `GET /api/v1/monitors/:id/history`:
 

@@ -7,6 +7,7 @@ import {
   listMonitorsWithDays,
   monitorHistory,
   monitorUptime,
+  type MonitorDays,
 } from "../src/api/history.ts";
 import { listMonitorRows } from "../src/api/monitors.ts";
 import { resetPublicStatusCache } from "../src/api/public-cache.ts";
@@ -14,7 +15,15 @@ import { readAlertFailures } from "../src/alerts/test-alert.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
 import type { DbAdapter, DbResult, DbStatement } from "../src/db/types.ts";
-import { DAY_MS, HOUR_MS, dayStart, hourStart } from "../src/state/engine.ts";
+import {
+  DAY_MS,
+  HOUR_MS,
+  applyPush,
+  dayStart,
+  evaluateMonitor,
+  hourStart,
+  setMonitorPaused,
+} from "../src/state/engine.ts";
 import { createD1Backend, createSqliteBackend, insertMonitor, resetBackend, type TestBackend } from "./helpers/backends.ts";
 
 const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
@@ -165,11 +174,14 @@ both("a group name is tidied, joins an existing group ignoring case, and is neve
   const blank = await json(await call(env, "POST", "/api/v1/monitors", { ...base, name: "Watchdog - Four", group: "   " }));
   assert.equal(blank.group, null);
 
-  for (const group of ["x".repeat(65), "bad\u0000name", "bidi\u202Ename", 5]) {
+  for (const group of ["x".repeat(65), "bad\u0000name", "bidi\u202Ename", "half\uD800", 5]) {
     const refused = await call(env, "POST", "/api/v1/monitors", { ...base, name: "Watchdog - Bad", group });
     assert.equal(refused.status, 400, JSON.stringify(group));
   }
   assert.equal((await call(env, "POST", "/api/v1/monitors", { ...base, name: "Watchdog - Long", group: "é".repeat(64) })).status, 201);
+  const emoji = await call(env, "POST", "/api/v1/monitors", { ...base, name: "Watchdog - Emoji", group: "Team \u{1F469}\u200D\u{1F4BB}" });
+  assert.equal(emoji.status, 201);
+  assert.equal((await json(emoji)).group, "Team \u{1F469}\u200D\u{1F4BB}");
 
   // Omitted on update keeps it; null clears it; the only member may change its case.
   const renamed = await json(await call(env, "PATCH", `/api/v1/monitors/${String(one.id)}`, { name: "Watchdog - Uno" }));
@@ -190,6 +202,7 @@ both("a group name is tidied, joins an existing group ignoring case, and is neve
       ["Watchdog - Three", "WEB servers"],
       ["Watchdog - Four", null],
       ["Watchdog - Long", "é".repeat(64)],
+      ["Watchdog - Emoji", "Team \u{1F469}\u200D\u{1F4BB}"],
     ],
   );
 
@@ -310,6 +323,121 @@ both("days settle an hour after midnight and the copy is rebuilt when the day ch
   assert.equal((await stored()).built_at, builtAt + 6 * HOUR_MS + 60_000);
 });
 
+// -------------------------------------------- a settled day written late
+
+/** Running scheduler at `at`, so no time counts as Canary not running. */
+const running = (at: number) => ({ lastRunAt: at });
+
+async function assertListMatchesOne(adapter: DbAdapter, now: number, id: string): Promise<MonitorDays> {
+  const list = (await listMonitorsWithDays(adapter, now)).days.get(id)!;
+  const one = (await getMonitorWithDays(adapter, id, now))!.days;
+  assert.deepEqual(list, one);
+  return list;
+}
+
+both("a pause across midnight that ends the next morning shows its outage in the list at once", async (backend) => {
+  const midnight = Date.UTC(2026, 11, 21);
+  const id = "m-pause";
+  const MIN = 60_000;
+  await insertMonitor(backend.adapter, { id, created_at: 1, interval_seconds: 7_200, grace_seconds: 7_200 });
+  await applyPush(backend.adapter, id, { status: "up", at: midnight - 120 * MIN }, running(midnight - 120 * MIN));
+  await applyPush(backend.adapter, id, { status: "down", message: "HTTP 503", at: midnight - 60 * MIN }, running(midnight - 60 * MIN));
+  assert.ok((await setMonitorPaused(backend.adapter, id, true, midnight - 20 * MIN, running(midnight - 20 * MIN))).ok);
+
+  // 08:00, still paused: the 23:00 hour is in the monitor row, and counts.
+  const paused = await assertListMatchesOne(backend.adapter, midnight + 8 * HOUR_MS, id);
+  assert.deepEqual(paused.days[28], { up_ms: 60 * MIN, degraded_ms: 0, down_ms: 40 * MIN });
+
+  // 08:01, resumed: the hour moves into yesterday's rollup, which the stored copy did not have.
+  assert.ok((await setMonitorPaused(backend.adapter, id, false, midnight + 8 * HOUR_MS + MIN, running(midnight + 8 * HOUR_MS + MIN))).ok);
+  // A push or tick after the resume closes the hour that was open since 23:00.
+  assert.ok((await applyPush(backend.adapter, id, { status: "up", at: midnight + 8 * HOUR_MS + 2 * MIN }, running(midnight + 8 * HOUR_MS + 2 * MIN))).ok);
+  assert.equal((await backend.adapter.prepare("SELECT open_hour FROM monitors WHERE id = ?").bind(id).first<{ open_hour: number }>())?.open_hour, midnight + 8 * HOUR_MS);
+  const resumed = await assertListMatchesOne(backend.adapter, midnight + 8 * HOUR_MS + 6 * MIN, id);
+  assert.deepEqual(resumed.days[28], { up_ms: 60 * MIN, degraded_ms: 0, down_ms: 40 * MIN });
+  assert.ok(resumed.uptime_30d !== null && resumed.uptime_30d.down > 0);
+});
+
+both("an hour closed after Canary was not running past midnight reaches the list at once", async (backend) => {
+  const midnight = Date.UTC(2026, 11, 21);
+  const id = "m-gap";
+  const MIN = 60_000;
+  await insertMonitor(backend.adapter, { id, created_at: 1, interval_seconds: 7_200, grace_seconds: 7_200 });
+  await applyPush(backend.adapter, id, { status: "down", at: midnight - 30 * MIN }, running(midnight - 30 * MIN));
+  // 03:00: a list builds the copy; nothing of the 23:00 hour is credited yet.
+  const before = await assertListMatchesOne(backend.adapter, midnight + 3 * HOUR_MS, id);
+  assert.equal(before.days[28], null);
+  // 03:05: Canary is back; its first evaluation closes the hours since 23:30.
+  assert.ok((await evaluateMonitor(backend.adapter, id, midnight + 3 * HOUR_MS + 5 * MIN, running(midnight - 29 * MIN))).ok);
+  const after = await assertListMatchesOne(backend.adapter, midnight + 3 * HOUR_MS + 6 * MIN, id);
+  assert.deepEqual(after.days[28], { up_ms: 0, degraded_ms: 0, down_ms: 30 * MIN });
+});
+
+both("a copy rebuilt while a late write marks it stale does not hide the mark", async (backend) => {
+  const now = NOON;
+  const id = "m-race";
+  await insertMonitor(backend.adapter, { id, created_at: 1 });
+  await insertRollups(backend.adapter, "rollup_daily", [[id, dayStart(now) - 2 * DAY_MS, 1_000, 0, 0]]);
+  await listMonitorsWithDays(backend.adapter, now); // stores the first copy
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.stale', 1) WHERE key = ?")
+    .bind(DAYS_SNAPSHOT_KEY)
+    .run();
+  // A rollup and its mark land between the rebuild's read and its write.
+  const racing: DbAdapter = {
+    prepare: (sql) => backend.adapter.prepare(sql),
+    async batch<T = unknown>(statements: DbStatement[]) {
+      const results = await backend.adapter.batch<T>(statements);
+      if (statements.length === 3) {
+        await backend.adapter.batch([
+          backend.adapter.prepare("UPDATE rollup_daily SET down_ms = 500 WHERE monitor_id = ?").bind(id),
+          backend.adapter.prepare("UPDATE settings SET value = json_set(value, '$.built_at', 0) WHERE key = ?").bind(DAYS_SNAPSHOT_KEY),
+        ]);
+      }
+      return results;
+    },
+  };
+  await listMonitorsWithDays(racing, now + 60_000);
+  const next = await listMonitorsWithDays(backend.adapter, now + 120_000);
+  assert.deepEqual(next.days.get(id)!.days[27], { up_ms: 1_000, degraded_ms: 0, down_ms: 500 });
+});
+
+both("the list answers when the copy cannot be stored, and ignores a damaged copy", async (backend) => {
+  const now = NOON;
+  const id = "m-store";
+  await insertMonitor(backend.adapter, { id, created_at: 1 });
+  await insertRollups(backend.adapter, "rollup_daily", [[id, dayStart(now) - 2 * DAY_MS, 1_000, 0, 0]]);
+  const readOnly: DbAdapter = {
+    prepare: (sql) => {
+      if (/^\s*(INSERT INTO|UPDATE) settings/.test(sql)) throw new Error("attempt to write a readonly database");
+      return backend.adapter.prepare(sql);
+    },
+    batch: (statements) => backend.adapter.batch(statements),
+  };
+  const errors: unknown[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => errors.push(args);
+  try {
+    const answer = await listMonitorsWithDays(readOnly, now);
+    assert.deepEqual(answer.days.get(id)!.days[27], { up_ms: 1_000, degraded_ms: 0, down_ms: 0 });
+    const viaApi = await call(envFor(backend, { DB: readOnly }), "GET", "/api/v1/monitors");
+    assert.equal(viaApi.status, 200);
+  } finally {
+    console.error = original;
+  }
+  assert.ok(errors.length >= 1);
+
+  const cutoff = dayStart(now);
+  for (const damaged of [{ [id]: 5 }, { [id]: [null] }, { [id]: null }, { [id]: [[1, 2, "3", 4]] }, []]) {
+    await backend.adapter
+      .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+      .bind(DAYS_SNAPSHOT_KEY, JSON.stringify({ v: 1, cutoff, built_at: now, monitors: damaged }))
+      .run();
+    const answer = await listMonitorsWithDays(backend.adapter, now + 1_000);
+    assert.deepEqual(answer.days.get(id)!.days[27], { up_ms: 1_000, degraded_ms: 0, down_ms: 0 }, JSON.stringify(damaged));
+  }
+});
+
 // --------------------------------------------------- one monitor: uptime
 
 both("uptime over 24 hours, 7 and 30 days, and the latest changes with the recovery's spell", async (backend) => {
@@ -319,6 +447,8 @@ both("uptime over 24 hours, 7 and 30 days, and the latest changes with the recov
   await insertMonitor(backend.adapter, { id, open_hour: hour, up_ms: 1_000, degraded_ms: 0, down_ms: 0 });
   await insertRollups(backend.adapter, "rollup_hourly", [
     [id, hour - HOUR_MS, 3_000, 0, 1_000], // in 24 h
+    [id, hour - 23 * HOUR_MS, 0, 500, 0], // the oldest hour in 24 h: the open hour plus the 23 before it
+    [id, hour - 24 * HOUR_MS, 0, 0, 2_000], // a 25th hour: in 7 d only
     [id, hour - 30 * HOUR_MS, 0, 0, 4_000], // in 7 d only
     [id, hour - 200 * HOUR_MS, 0, 0, 99_000], // too old
   ]);
@@ -331,8 +461,8 @@ both("uptime over 24 hours, 7 and 30 days, and the latest changes with the recov
 
   const answer = await monitorUptime(backend.adapter, id, now);
   assert.ok(answer !== null);
-  assert.deepEqual(answer.uptime["24h"], { up: 4_000 / 5_000, degraded: 0, down: 1_000 / 5_000 });
-  assert.deepEqual(answer.uptime["7d"], { up: 4_000 / 9_000, degraded: 0, down: 5_000 / 9_000 });
+  assert.deepEqual(answer.uptime["24h"], { up: 4_000 / 5_500, degraded: 500 / 5_500, down: 1_000 / 5_500 });
+  assert.deepEqual(answer.uptime["7d"], { up: 4_000 / 11_500, degraded: 500 / 11_500, down: 7_000 / 11_500 });
   assert.deepEqual(answer.uptime["30d"], { up: 7_000 / 9_000, degraded: 2_000 / 9_000, down: 0 });
   assert.deepEqual(answer.changes, [
     { at: t0 + 3_960_000, from: "degraded", to: "up", message: "", since_change_ms: 3_900_000 },
@@ -419,6 +549,22 @@ both("the installation's facts and limits, without the heartbeat's URL", async (
     unverified_certificates: false,
     heartbeat_configured: true,
   });
+  // Many unrelated intervals: the figure stays a number.
+  const primes: number[] = [];
+  for (let candidate = 10_000_001; primes.length < 45; candidate += 2) {
+    let prime = true;
+    for (let divisor = 3; divisor * divisor <= candidate; divisor += 2) {
+      if (candidate % divisor === 0) {
+        prime = false;
+        break;
+      }
+    }
+    if (prime) primes.push(candidate);
+  }
+  for (const interval of primes) await insertMonitor(backend.adapter, { type: "push", interval_seconds: interval });
+  const many = await json(await call(envFor(backend, { TARGET: "node" }), "GET", "/api/v1/installation"));
+  assert.ok(Number.isFinite((many.results_per_minute as { used: number }).used));
+  await backend.adapter.prepare("DELETE FROM monitors WHERE interval_seconds > 7000000").run();
   const node = await json(await call(envFor(backend, { TARGET: "node", HEARTBEAT_URL: "  " }), "GET", "/api/v1/installation"));
   assert.deepEqual(node, {
     platform: "node",
@@ -435,9 +581,11 @@ both("the installation's facts and limits, without the heartbeat's URL", async (
 // -------------------------------------------------------------- rows read
 
 test("rows read on D1 with 50 monitors and 400 days of history", async () => {
-  const now = NOON;
+  // History up to the clock the API calls use, so today's rollups exist and are read.
+  const now = Date.now();
   const today = dayStart(now);
   const hour = hourStart(now);
+  const firstHour = now - today < HOUR_MS;
   const ids: string[] = [];
   for (let index = 0; index < 50; index += 1) {
     const id = `m-${String(index).padStart(2, "0")}`;
@@ -468,26 +616,35 @@ test("rows read on D1 with 50 monitors and 400 days of history", async () => {
     await listMonitorRows(meter.adapter);
     await readAlertFailures(meter.adapter, ids);
   });
-  const rebuild = await measure(() => call(env, "GET", "/api/v1/monitors"));
+  let answer: Record<string, unknown> = {};
+  const rebuild = await measure(async () => {
+    answer = await json(await call(env, "GET", "/api/v1/monitors"));
+  });
   const refresh = await measure(() => call(env, "GET", "/api/v1/monitors"));
-  const afterMidnight = await measure(() => listMonitorsWithDays(meter.adapter, today + DAY_MS + 30 * 60_000));
-  const afterMidnightWarm = await measure(() => listMonitorsWithDays(meter.adapter, today + DAY_MS + 31 * 60_000));
   const one = await measure(() => call(env, "GET", `/api/v1/monitors/${ids[0]}`));
   const uptime = await measure(() => call(env, "GET", `/api/v1/monitors/${ids[0]}/uptime`));
   const history = await measure(() => call(env, "GET", `/api/v1/monitors/${ids[0]}/history`));
   const installation = await measure(() => call(env, "GET", "/api/v1/installation"));
+  // The hour after midnight, when yesterday is read live too.
+  const afterMidnight = await measure(() => listMonitorsWithDays(meter.adapter, today + 30 * 60_000));
+  const afterMidnightWarm = await measure(() => listMonitorsWithDays(meter.adapter, today + 31 * 60_000));
   console.log(
     JSON.stringify({ without, rebuild, refresh, afterMidnight, afterMidnightWarm, one, uptime, history, installation }),
   );
 
-  // A refresh reads the monitors, today's rollups, the stored copy and the alert status, never 30 days.
+  // The data was really there: every monitor has all 30 days, today included.
+  for (const monitor of answer.monitors as { days: unknown[] }[]) {
+    assert.ok(monitor.days.every((day) => day !== null));
+  }
   assert.equal(refresh.written, 0);
-  assert.ok(refresh.read <= 160, `a refresh read ${refresh.read} rows`);
-  assert.ok(afterMidnightWarm.read <= 210, `a refresh after midnight read ${afterMidnightWarm.read} rows`);
-  assert.ok(rebuild.read <= refresh.read + 29 * 50 + 100, `a rebuild read ${rebuild.read} rows`);
+  // A refresh reads the monitors with today's rollup each, the stored copy and the alert status, never 30 days.
+  assert.ok(refresh.read >= 100 && refresh.read <= (firstHour ? 220 : 170), `a refresh read ${refresh.read} rows`);
+  assert.ok(afterMidnightWarm.read >= 150 && afterMidnightWarm.read <= 220, `after midnight ${afterMidnightWarm.read} rows`);
+  // A rebuild reads 29 settled days of every monitor and the monitor rows twice.
+  assert.ok(rebuild.read >= 29 * 50 && rebuild.read <= 1_950, `a rebuild read ${rebuild.read} rows`);
   assert.equal(rebuild.written, 2); // the stored copy's first write: the row and its key
-  assert.ok(one.read <= 40, `one monitor read ${one.read} rows`);
-  assert.ok(uptime.read <= 260, `uptime read ${uptime.read} rows`);
-  assert.ok(history.read <= 560, `history read ${history.read} rows`);
+  assert.ok(one.read >= 30 && one.read <= 40, `one monitor read ${one.read} rows`);
+  assert.ok(uptime.read >= 200 && uptime.read <= 260, `uptime read ${uptime.read} rows`);
+  assert.ok(history.read >= 500 && history.read <= 560, `history read ${history.read} rows`);
   assert.ok(installation.read <= 60, `installation read ${installation.read} rows`);
 });

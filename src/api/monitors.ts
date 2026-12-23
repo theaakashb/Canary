@@ -252,8 +252,10 @@ function parsePushToken(value: unknown): ParseResult<string> {
 export function parseGroup(value: unknown): ParseResult<string | null> {
   if (value === null) return { ok: true, value: null };
   if (typeof value !== "string") return fail("group must be a string or null");
+  if (!value.isWellFormed()) return fail("group must be valid Unicode text");
   const tidy = value.normalize("NFC").replace(/\s+/gu, " ").trim();
-  if (/[\p{Cc}\p{Cf}]/u.test(tidy)) return fail("group must not contain control or format characters");
+  // The zero-width joiner is allowed, so emoji sequences that use it work.
+  if (/\p{Cc}|(?!\u200D)\p{Cf}/u.test(tidy)) return fail("group must not contain control or format characters");
   if (tidy.length === 0) return { ok: true, value: null };
   if (Array.from(tidy).length > GROUP_MAX_LENGTH) {
     return fail(`group must be at most ${GROUP_MAX_LENGTH} characters`);
