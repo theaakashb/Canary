@@ -132,7 +132,7 @@ function monitorDays(start: number, rows: readonly Omit<RollupRow, "monitor_id">
   return { days_start: start, days, uptime_30d: sharesOf(days) };
 }
 
-// Every monitor's daily rollups in a range, for the stored copy. `CROSS JOIN` keeps `monitors` as
+// Every monitor's daily rollups in a range, when the copy cannot be stored. `CROSS JOIN` keeps `monitors` as
 // the outer loop, so each monitor's rows are read through the
 // (monitor_id, day) key; a plain join may be planned as a scan of every
 // daily rollup.
@@ -186,29 +186,33 @@ function snapshotUsable(snapshot: DaysSnapshot | null, cutoff: number, now: numb
   );
 }
 
-/**
- * Store a rebuilt copy, unless the stored row changed since it was read in
- * the rebuild's batch: a rollup written for a settled day meanwhile marked
- * it stale, and that mark must not be lost. One row written (2 the first
- * time). A failed write is logged, not fatal: the answer is already right.
- */
-async function storeSnapshot(db: DbAdapter, snapshot: DaysSnapshot, previous: string | null): Promise<void> {
-  const value = JSON.stringify(snapshot);
-  try {
-    if (previous === null) {
-      await db
-        .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING")
-        .bind(DAYS_SNAPSHOT_KEY, value)
-        .run();
-    } else {
-      await db
-        .prepare("UPDATE settings SET value = ? WHERE key = ? AND value = ?")
-        .bind(value, DAYS_SNAPSHOT_KEY, previous)
-        .run();
-    }
-  } catch (error) {
-    console.error("Canary: could not store the 30-day copy", error instanceof Error ? error.message : error);
+// Rebuild the stored copy from the daily rollups inside the database, so the
+// read and the write are one statement in the same batch as the monitor rows:
+// no rollup can be written between them and be lost. 1 row written (2 the
+// first time); the read is every monitor's rollups of up to 29 days, grouped
+// in the order of the monitors' key, so without a sort.
+const BUILD_SNAPSHOT_SQL = `INSERT INTO settings (key, value)
+  SELECT ?1, json_object('v', 1, 'cutoff', ?2, 'built_at', ?3, 'monitors', json(
+    (SELECT COALESCE(json_group_object(monitor_id, json(days)), '{}') FROM (
+      SELECT m.id AS monitor_id,
+             json_group_array(json_array(d.day, d.up_ms, d.degraded_ms, d.down_ms)) AS days
+      FROM monitors m CROSS JOIN rollup_daily d
+      WHERE d.monitor_id = m.id AND d.day >= ?4 AND d.day < ?2
+      GROUP BY m.id))))
+  WHERE true
+  ON CONFLICT (key) DO UPDATE SET value = excluded.value`;
+
+function snapshotFromRows(cutoff: number, now: number, rollups: readonly RollupRow[]): DaysSnapshot {
+  const monitors: DaysSnapshot["monitors"] = {};
+  for (const rollup of rollups) {
+    (monitors[rollup.monitor_id] ??= []).push([
+      Number(rollup.bucket),
+      Number(rollup.up_ms),
+      Number(rollup.degraded_ms),
+      Number(rollup.down_ms),
+    ]);
   }
+  return { v: 1, cutoff, built_at: now, monitors };
 }
 
 // The monitor rows with today's daily rollup, and yesterday's while it is not
@@ -232,9 +236,10 @@ type MonitorWithRecent = MonitorRecord & Record<RecentColumns, number | null>;
  * during the first hour after midnight) are read with the monitor rows in
  * one query. The copy is rebuilt when the day changes, when the state engine
  * marks it stale (it wrote a rollup for a day the copy holds), and at least
- * every 6 hours. A rebuild reads the monitor rows again in the same batch as
- * the settled days, so the open hour's counters, the recent rollups and the
- * copy are always read at one moment and no hour is counted twice or missed.
+ * every 6 hours. A rebuild builds and stores the copy in one statement, in
+ * the same batch as a new read of the monitor rows, so the open hour's
+ * counters, the recent rollups and the copy are always read at one moment,
+ * no hour is counted twice or missed, and no late write is lost.
  */
 export async function listMonitorsWithDays(
   db: DbAdapter,
@@ -242,30 +247,35 @@ export async function listMonitorsWithDays(
 ): Promise<{ rows: MonitorRecord[]; days: Map<string, MonitorDays> }> {
   const { start, cutoff } = daysWindow(now);
   const today = dayStart(now);
-  const read = (withSettled: boolean) =>
-    db.batch<unknown>([
-      // No day is -1, so yesterday is not looked up once it is settled.
-      db.prepare(MONITORS_WITH_RECENT_SQL).bind(today, cutoff < today ? cutoff : -1),
-      db.prepare("SELECT value FROM settings WHERE key = ?").bind(DAYS_SNAPSHOT_KEY),
-      ...(withSettled ? [db.prepare(DAILY_RANGE_SQL).bind(cutoff - (DAYS_SHOWN - 1) * DAY_MS, cutoff)] : []),
-    ]);
-  let [monitorsResult, snapshotResult] = await read(false);
+  const monitorsStatement = () =>
+    // No day is -1, so yesterday is not looked up once it is settled.
+    db.prepare(MONITORS_WITH_RECENT_SQL).bind(today, cutoff < today ? cutoff : -1);
+  const settledFrom = cutoff - (DAYS_SHOWN - 1) * DAY_MS;
+  let [monitorsResult, snapshotResult] = await db.batch<unknown>([
+    monitorsStatement(),
+    db.prepare("SELECT value FROM settings WHERE key = ?").bind(DAYS_SNAPSHOT_KEY),
+  ]);
   let snapshot = parseSnapshot((snapshotResult.results[0] as { value?: string } | undefined)?.value);
   if (!snapshotUsable(snapshot, cutoff, now)) {
-    const results = await read(true);
-    [monitorsResult, snapshotResult] = results;
-    const monitors: DaysSnapshot["monitors"] = {};
-    for (const rollup of results[2].results as RollupRow[]) {
-      (monitors[rollup.monitor_id] ??= []).push([
-        Number(rollup.bucket),
-        Number(rollup.up_ms),
-        Number(rollup.degraded_ms),
-        Number(rollup.down_ms),
+    try {
+      [monitorsResult, , snapshotResult] = await db.batch<unknown>([
+        monitorsStatement(),
+        db.prepare(BUILD_SNAPSHOT_SQL).bind(DAYS_SNAPSHOT_KEY, cutoff, now, settledFrom),
+        db.prepare("SELECT value FROM settings WHERE key = ?").bind(DAYS_SNAPSHOT_KEY),
       ]);
+      snapshot = parseSnapshot((snapshotResult.results[0] as { value?: string } | undefined)?.value);
+      if (snapshot === null) throw new Error("the rebuilt copy could not be read back");
+    } catch (error) {
+      // The copy cannot be stored (a read-only or full database): answer from
+      // the rollups read here, which is right, and try again next time.
+      console.error("Canary: could not store the 30-day copy", error instanceof Error ? error.message : error);
+      const results = await db.batch<unknown>([
+        monitorsStatement(),
+        db.prepare(DAILY_RANGE_SQL).bind(settledFrom, cutoff),
+      ]);
+      monitorsResult = results[0];
+      snapshot = snapshotFromRows(cutoff, now, results[1].results as RollupRow[]);
     }
-    snapshot = { v: 1, cutoff, built_at: now, monitors };
-    const previous = (snapshotResult.results[0] as { value?: string } | undefined)?.value ?? null;
-    await storeSnapshot(db, snapshot, previous);
   }
   const rows: MonitorRecord[] = [];
   const days = new Map<string, MonitorDays>();

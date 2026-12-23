@@ -88,7 +88,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `notify_telegram_thread_id` | `null` | Optional. |
 | `notify_telegram_silent` | `false` | Boolean. |
 | `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
-| `group` | `null` | Optional group name for the admin list; `null` or empty is no group. White space is trimmed and each run of it becomes one space; at most 64 characters; control and format characters are refused. If another monitor's group matches ignoring case, its spelling is used (`"web"` joins `"Web"`), so the answer shows the stored spelling. Omitted on `PATCH` keeps it. Never public. |
+| `group` | `null` | Optional group name for the admin list; `null` or empty is no group. White space is trimmed and each run of it becomes one space; at most 64 characters; control and format characters are refused, except the zero-width joiner that emoji use; text that is not valid Unicode, or has no visible character, is refused too. If another monitor's group matches ignoring case, its spelling is used (`"web"` joins `"Web"`), so the answer shows the stored spelling. Omitted on `PATCH` keeps it. Never public. |
 
 Unknown fields are refused with 400. A created push monitor gets a random `push_token` unless you supply one (which must be random too), returned in the admin API so you can configure the sender; it is never public and never logged. A `push_token` already in use is refused with 409 `push_token_in_use`, without naming the monitor that has it. `push_token` cannot be changed on `PATCH`. Pull monitors have `push_token: null`.
 

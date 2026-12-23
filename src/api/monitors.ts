@@ -257,6 +257,7 @@ export function parseGroup(value: unknown): ParseResult<string | null> {
   // The zero-width joiner is allowed, so emoji sequences that use it work.
   if (/\p{Cc}|(?!\u200D)\p{Cf}/u.test(tidy)) return fail("group must not contain control or format characters");
   if (tidy.length === 0) return { ok: true, value: null };
+  if (tidy.replace(/[\s\u200D]/gu, "").length === 0) return fail("group must contain a visible character");
   if (Array.from(tidy).length > GROUP_MAX_LENGTH) {
     return fail(`group must be at most ${GROUP_MAX_LENGTH} characters`);
   }
