@@ -118,6 +118,8 @@ export interface MonitorRecord {
   follow_redirects: number;
   /** 1 when the check skips TLS certificate verification for its own host (Docker/Node only). */
   ignore_tls: number;
+  /** The admin list's group, or null for none (migration 0009). Never public. */
+  group_name: string | null;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url: string | null;

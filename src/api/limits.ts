@@ -139,6 +139,31 @@ function formatRate(numerator: bigint, denominator: bigint): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(2);
 }
 
+/** Monitors that run: open-ended pauses free their place, timed pauses do not. */
+function activeMonitors(monitors: readonly BudgetMonitor[]): BudgetMonitor[] {
+  return monitors.filter(
+    (monitor) => !monitor.paused || (monitor.paused_until !== undefined && monitor.paused_until !== null),
+  );
+}
+
+function budgetEntry(monitor: BudgetMonitor): { interval: number; weight: number } {
+  return { interval: monitor.interval_seconds, weight: budgetWeight(monitor) };
+}
+
+/**
+ * Checks a minute as the budget counts them: pull alone, and pull and push
+ * together. May be fractional (a 120 s monitor is 0.5).
+ */
+export function budgetUsage(monitors: readonly BudgetMonitor[]): { pull: number; total: number } {
+  const active = activeMonitors(monitors);
+  const pull = checksPerMinute(active.filter((monitor) => monitor.type === "pull").map(budgetEntry));
+  const total = checksPerMinute(active.map(budgetEntry));
+  return {
+    pull: Number(pull.numerator) / Number(pull.denominator),
+    total: Number(total.numerator) / Number(total.denominator),
+  };
+}
+
 export type BudgetResult = { ok: true } | { ok: false; code: "over_budget"; message: string };
 
 /**
@@ -151,12 +176,9 @@ export function checkCheckBudget(
   limits: TargetLimits,
 ): BudgetResult {
   if (limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null) return { ok: true };
-  const active = monitors.filter(
-    (monitor) => !monitor.paused || (monitor.paused_until !== undefined && monitor.paused_until !== null),
-  );
-  const entry = (monitor: BudgetMonitor) => ({ interval: monitor.interval_seconds, weight: budgetWeight(monitor) });
-  const pullIntervals = active.filter((monitor) => monitor.type === "pull").map(entry);
-  const allIntervals = active.map(entry);
+  const active = activeMonitors(monitors);
+  const pullIntervals = active.filter((monitor) => monitor.type === "pull").map(budgetEntry);
+  const allIntervals = active.map(budgetEntry);
 
   const pull = checksPerMinute(pullIntervals);
   if (pull.numerator > BigInt(limits.maxPullPerMinute) * pull.denominator) {

@@ -228,6 +228,16 @@ export const IGNORE_TLS_SCHEMA_SQL = `-- Migration number: 0006
 ALTER TABLE monitors ADD COLUMN ignore_tls INTEGER NOT NULL DEFAULT 0;
 `;
 
+/** `migrations/0009_monitor_group.sql`; a test asserts the two stay identical. */
+export const MONITOR_GROUP_SCHEMA_SQL = `-- Migration number: 0009
+-- An optional group name per monitor, for the admin list. NULL means no
+-- group. There is no groups table: a group exists while a monitor has it.
+-- Admin only: the public status endpoint never returns it. Not indexed and
+-- written only when a monitor is created or changed, never per check.
+
+ALTER TABLE monitors ADD COLUMN group_name TEXT;
+`;
+
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -247,6 +257,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0004_scheduler", sql: SCHEDULER_SCHEMA_SQL },
   { id: "0005_alerts", sql: ALERTS_SCHEMA_SQL },
   { id: "0006_ignore_tls", sql: IGNORE_TLS_SCHEMA_SQL },
+  { id: "0009_monitor_group", sql: MONITOR_GROUP_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */
