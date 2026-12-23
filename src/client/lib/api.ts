@@ -1,7 +1,7 @@
 // Calls to Canary's admin API. The session cookie does the signing in; the
 // admin token is sent once, to sign in, and never kept.
 
-import type { ApiInstallation, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
+import type { ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
 
 export class ApiError extends Error {
   /** 0 when Canary could not be reached at all. */
@@ -65,6 +65,11 @@ export const api = {
   settings: () => call<{ visibility: Visibility }>("GET", "/settings"),
   saveSettings: (visibility: Visibility) => call<{ visibility: Visibility }>("PATCH", "/settings", { visibility }),
   installation: () => call<ApiInstallation>("GET", "/installation"),
+  windows: () => call<{ windows: ApiMaintenanceWindow[] }>("GET", "/maintenance-windows").then((r) => r.windows),
+  createWindow: (body: Record<string, unknown>) => call<ApiMaintenanceWindow>("POST", "/maintenance-windows", body),
+  updateWindow: (id: string, body: Record<string, unknown>) => call<ApiMaintenanceWindow>("PATCH", `/maintenance-windows/${encodeURIComponent(id)}`, body),
+  removeWindow: (id: string) => call<void>("DELETE", `/maintenance-windows/${encodeURIComponent(id)}`),
+  endWindow: (id: string) => call<ApiMaintenanceWindow>("POST", `/maintenance-windows/${encodeURIComponent(id)}/end`),
 };
 
 /** A failed call in the page's words: what went wrong, then what to do. */

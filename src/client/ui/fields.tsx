@@ -35,7 +35,7 @@ export function TextField({ id, label, hint, problem, value, onInput, mono, type
   value: string;
   onInput(v: string): void;
   mono?: boolean;
-  type?: "text" | "url" | "password";
+  type?: "text" | "url" | "password" | "datetime-local" | "time";
   placeholder?: string;
   list?: string;
   inputMode?: "numeric" | "url" | "text";
@@ -98,20 +98,24 @@ export function UnitField({ id, label, hint, problem, value, units, onInput, max
   );
 }
 
-export function Seg<T extends string>({ id, label, value, options, onChange, hint }: {
+export function Seg<T extends string>({ id, label, value, options, onChange, hint, ariaLabel }: {
   id: string;
   label: string;
   value: T;
   options: readonly (readonly [T, string])[];
   onChange(v: T): void;
   hint?: ComponentChildren;
+  /** A name for the group when no visible label is shown (the fieldset legend already names it). */
+  ariaLabel?: string;
 }) {
   return (
     <div class="cn-field">
-      <span class="cn-field-name" id={`${id}-name`}>
-        {label}
-      </span>
-      <div class="cn-seg" role="radiogroup" aria-labelledby={`${id}-name`}>
+      {label ? (
+        <span class="cn-field-name" id={`${id}-name`}>
+          {label}
+        </span>
+      ) : null}
+      <div class="cn-seg" role="radiogroup" aria-labelledby={label ? `${id}-name` : undefined} aria-label={label ? undefined : ariaLabel}>
         {options.map(([v, word]) => (
           <label key={v}>
             <input type="radio" name={id} value={v} checked={value === v} onChange={() => onChange(v)} />

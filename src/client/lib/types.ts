@@ -80,6 +80,23 @@ export interface ApiMonitor {
   maintenance?: { id: string; name: string; ends_at: number } | null;
 }
 
+export interface ApiMaintenanceWindow {
+  id: string;
+  name: string;
+  monitor_ids: string[] | null;
+  mode: "once" | "repeating";
+  starts_at: number | null;
+  ends_at: number | null;
+  weekdays: number[] | null;
+  local_start: string | null;
+  duration_seconds: number | null;
+  timezone: string | null;
+  /** The occurrence active now, or null. */
+  current: { starts_at: number; ends_at: number } | null;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface ApiChange {
   at: number;
   from: ApiState | null;

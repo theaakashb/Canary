@@ -1,0 +1,424 @@
+// Maintenance windows: the list with each window's status and "End now",
+// and the form for a new or changed window.
+
+import { useEffect, useRef, useState } from "preact/hooks";
+import { api, ApiError, problemText } from "../lib/api.ts";
+import {
+  LENGTH_UNITS,
+  WINDOW_FIELD_ORDER,
+  buildWindowBody,
+  describePlan,
+  describeStatus,
+  deviceTimeZone,
+  emptyWindowForm,
+  timeZoneChoices,
+  windowFormFrom,
+  windowProblem,
+  type WindowField,
+  type WindowForm,
+  type WindowProblems,
+} from "../lib/maintenance.ts";
+import type { ApiMaintenanceWindow } from "../lib/types.ts";
+import type { Actions, Data } from "./app.tsx";
+import { DeleteDialog } from "./dialogs.tsx";
+import { Seg, TextField, UnitField } from "./fields.tsx";
+import { Bird, Notice } from "./parts.tsx";
+
+const DAYS: [number, string][] = [[1, "Mon"], [2, "Tue"], [3, "Wed"], [4, "Thu"], [5, "Fri"], [6, "Sat"], [0, "Sun"]];
+
+export function MaintenancePage({ data, actions, kind, id }: { data: Data; actions: Actions; kind?: "new" | "edit"; id?: string }) {
+  const [windows, setWindows] = useState<ApiMaintenanceWindow[]>();
+  const [loadProblem, setLoadProblem] = useState<string>();
+  const [problem, setProblem] = useState<string>();
+  const [busy, setBusy] = useState<string>();
+  const tick = data.signInTick;
+  const updatedAt = data.updatedAt;
+
+  // Read the windows now, with each refresh of the monitors, and again after signing in.
+  useEffect(() => {
+    let live = true;
+    api.windows().then(
+      (list) => {
+        if (!live) return;
+        setWindows(list);
+        setLoadProblem(undefined);
+      },
+      (error: unknown) => {
+        if (!live) return;
+        if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+        else setLoadProblem(problemText(error));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [tick, updatedAt]);
+
+  if (kind) return <WindowFormPage data={data} actions={actions} kind={kind} id={id} windows={windows} loadProblem={loadProblem} />;
+
+  // The clock is read at render time, not from the 15-second tick, so a window that just ended reads "Ended".
+  const now = Math.max(data.now, Date.now());
+  async function end(w: ApiMaintenanceWindow) {
+    setBusy(w.id);
+    setProblem(undefined);
+    try {
+      const ended = await api.endWindow(w.id);
+      setWindows((list) => list?.map((x) => (x.id === ended.id ? ended : x)));
+      actions.say(`Ended ${ended.name}.`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else if (error instanceof ApiError) setProblem(windowProblem(error.code, error.message).text);
+      else setProblem(problemText(error));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  return (
+    <>
+      <div class="cn-pagehead">
+        <div>
+          <h1 class="cn-title" id="main-title" tabIndex={-1}>
+            Maintenance
+          </h1>
+          <p class="cn-lead">Plan quiet time ahead. During a window the chosen monitors show Maintenance, send no alerts, and the time does not count for uptime.</p>
+        </div>
+        <a class="cn-btn cn-btn-primary" href="/maintenance/new">
+          New window
+        </a>
+      </div>
+      {problem ? (
+        <Notice lead="Not done." problem alert>
+          {problem}
+        </Notice>
+      ) : null}
+      {loadProblem ? (
+        <Notice lead="Not loaded." problem>
+          {loadProblem}
+        </Notice>
+      ) : !windows ? (
+        <p class="cn-soft">Loading windows…</p>
+      ) : windows.length === 0 ? (
+        <p class="cn-card cn-soft">No windows planned. To pause something right now, open the monitor and press Pause.</p>
+      ) : (
+        <ul class="cn-card-list">
+          {windows.map((w) => {
+            const status = describeStatus(w, now);
+            const edit = `/maintenance/${encodeURIComponent(w.id)}/edit`;
+            return (
+              <li key={w.id}>
+                <div class="cn-row-actions cn-window-row">
+                  <div class="cn-window-who">
+                    <h2 class="cn-h2">{w.name}</h2>
+                    <p class="cn-data cn-soft">{describePlan(w, data.monitors ?? [], now)}</p>
+                  </div>
+                  <div class="cn-row-actions">
+                    {status.kind === "running" ? (
+                      <>
+                        <span class="cn-tag">
+                          <Bird mood="resting" mini label={false} />
+                          {status.text}
+                        </span>
+                        <button type="button" class="cn-btn cn-btn-outline" disabled={busy === w.id} onClick={() => void end(w)}>
+                          End now
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span class={`cn-tag${status.kind === "ended" ? " cn-is-quiet" : ""}`}>{status.text}</span>
+                        <a class="cn-btn cn-btn-outline" href={edit}>
+                          Edit<span class="cn-sr"> {w.name}</span>
+                        </a>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </>
+  );
+}
+
+function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
+  data: Data;
+  actions: Actions;
+  kind: "new" | "edit";
+  id?: string;
+  windows?: ApiMaintenanceWindow[];
+  loadProblem?: string;
+}) {
+  const device = useRef(deviceTimeZone()).current;
+  const existing = kind === "edit" ? windows?.find((w) => w.id === id) : undefined;
+  const [initial, setInitial] = useState<WindowForm | null>(kind === "new" ? emptyWindowForm(Date.now(), device) : null);
+  const [v, setV] = useState<WindowForm | null>(initial);
+  const [problems, setProblems] = useState<WindowProblems>({});
+  const [formProblem, setFormProblem] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteProblem, setDeleteProblem] = useState<string>();
+  const notice = useRef<HTMLDivElement>(null);
+  const monitors = data.monitors ?? [];
+
+  useEffect(() => {
+    if (kind === "edit" && existing && !initial) {
+      const form = windowFormFrom(existing, device);
+      setInitial(form);
+      setV(form);
+    }
+  }, [kind, existing, initial, device]);
+
+  const set = <K extends keyof WindowForm>(key: K, value: WindowForm[K]) => setV((old) => (old ? { ...old, [key]: value } : old));
+  const focusField = (field: WindowField) => {
+    const ids: Partial<Record<WindowField, string>> = {
+      name: "w-name",
+      repeat: "w-repeat-once",
+      starts: "w-starts",
+      ends: "w-ends",
+      weekdays: "w-day-1",
+      at: "w-at",
+      length: "w-length",
+      timezone: "w-timezone",
+      monitors: "w-scope-all",
+    };
+    const el = document.getElementById(ids[field] ?? "");
+    el?.focus();
+  };
+
+  if (kind === "edit" && !v) {
+    return (
+      <>
+        <div class="cn-pagehead">
+          <div>
+            <h1 class="cn-title" id="main-title" tabIndex={-1}>
+              Edit window
+            </h1>
+          </div>
+        </div>
+        {loadProblem ? (
+          <Notice lead="Not loaded." problem>{loadProblem}</Notice>
+        ) : windows && !existing ? (
+          <p class="cn-card cn-soft">
+            This window does not exist, or it was deleted. <a href="/maintenance">Back to maintenance</a>
+          </p>
+        ) : (
+          <p class="cn-soft">Loading the window…</p>
+        )}
+      </>
+    );
+  }
+  if (!v) return null;
+
+  async function save(e: Event) {
+    e.preventDefault();
+    const built = buildWindowBody(v!);
+    if ("problems" in built) {
+      setProblems(built.problems);
+      setFormProblem(undefined);
+      const first = WINDOW_FIELD_ORDER.find((f) => built.problems[f]);
+      if (first) focusField(first);
+      return;
+    }
+    setProblems({});
+    setFormProblem(undefined);
+    setBusy(true);
+    try {
+      if (existing) await api.updateWindow(existing.id, built.body);
+      else await api.createWindow(built.body);
+      actions.navigate("/maintenance");
+      actions.say(existing ? "Saved." : `Added ${String(built.body.name)}.`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        actions.sessionExpired();
+      } else if (error instanceof ApiError && error.status !== 0) {
+        const found = windowProblem(error.code, error.message);
+        if (found.field) {
+          setProblems({ [found.field]: found.text });
+          setFormProblem(undefined);
+          focusField(found.field);
+        } else {
+          setFormProblem(found.text);
+          requestAnimationFrame(() => notice.current?.focus());
+        }
+      } else {
+        setFormProblem(problemText(error));
+        requestAnimationFrame(() => notice.current?.focus());
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    if (!existing) return;
+    setBusy(true);
+    try {
+      await api.removeWindow(existing.id);
+      actions.navigate("/maintenance");
+      actions.say(`Deleted ${existing.name}.`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else setDeleteProblem(problemText(error));
+      setBusy(false);
+    }
+  }
+
+  const p = problems;
+  const repeating = v.repeat !== "once";
+  return (
+    <>
+      <form class="cn-form" onSubmit={(e) => void save(e)} noValidate>
+        <div class="cn-pagehead">
+          <div>
+            <h1 class="cn-title" id="main-title" tabIndex={-1}>
+              {existing ? "Edit window" : "New window"}
+            </h1>
+          </div>
+        </div>
+        {formProblem ? (
+          <div ref={notice} tabIndex={-1}>
+            <Notice lead="Not saved." problem alert>
+              {formProblem}
+            </Notice>
+          </div>
+        ) : null}
+        <fieldset class="cn-fieldset">
+          <legend>When it runs</legend>
+          <TextField id="w-name" label="Name" value={v.name} onInput={(x) => set("name", x)} problem={p.name} />
+          <Seg
+            id="w-repeat"
+            label="Repeats"
+            value={v.repeat}
+            options={[["once", "Once"], ["daily", "Every day"], ["weekly", "Every week"]]}
+            onChange={(x) => set("repeat", x)}
+          />
+          {v.repeat === "once" ? (
+            <div class="cn-field-row">
+              <TextField id="w-starts" label="Starts" type="datetime-local" value={v.starts} onInput={(x) => set("starts", x)} problem={p.starts} />
+              <TextField id="w-ends" label="Ends" type="datetime-local" value={v.ends} onInput={(x) => set("ends", x)} problem={p.ends} />
+            </div>
+          ) : null}
+          {v.repeat === "weekly" ? (
+            <fieldset class="cn-field">
+              <legend class="cn-field-name">On</legend>
+              <div class="cn-seg cn-seg-days">
+                {DAYS.map(([day, word]) => (
+                  <label key={day}>
+                    <input
+                      id={`w-day-${day}`}
+                      type="checkbox"
+                      checked={v.weekdays.includes(day)}
+                      onChange={(e) => {
+                        const next = e.currentTarget.checked ? [...v.weekdays, day] : v.weekdays.filter((d) => d !== day);
+                        set("weekdays", next);
+                      }}
+                    />
+                    {word}
+                  </label>
+                ))}
+              </div>
+              {p.weekdays ? <p class="cn-error" id="w-weekdays-e">{p.weekdays}</p> : null}
+            </fieldset>
+          ) : null}
+          {repeating ? (
+            <div class="cn-field-row">
+              <TextField id="w-at" label="Starts at" type="time" value={v.at} onInput={(x) => set("at", x)} problem={p.at} />
+              <UnitField id="w-length" label="Lasts" value={v.length} units={LENGTH_UNITS} onInput={(x) => set("length", x)} problem={p.length} hint="1 minute or more, up to 7 days." />
+            </div>
+          ) : null}
+          {repeating ? (
+            <div class="cn-field">
+              <label for="w-timezone">Time zone</label>
+              <select
+                class="cn-select"
+                id="w-timezone"
+                value={v.timezone}
+                aria-invalid={p.timezone ? true : undefined}
+                aria-describedby={p.timezone ? "w-timezone-e w-timezone-h" : "w-timezone-h"}
+                onChange={(e) => set("timezone", e.currentTarget.value)}
+              >
+                {timeZoneChoices(device).map((z) => (
+                  <option key={z.value} value={z.value}>
+                    {z.label}
+                  </option>
+                ))}
+              </select>
+              {p.timezone ? <p class="cn-error" id="w-timezone-e">{p.timezone}</p> : null}
+              <p class="cn-hint" id="w-timezone-h">The window starts at this clock time on each chosen day, also across daylight-saving changes.</p>
+            </div>
+          ) : null}
+        </fieldset>
+
+        <fieldset class="cn-fieldset">
+          <legend>Which monitors</legend>
+          <Seg
+            id="w-scope"
+            label=""
+            ariaLabel="Which monitors"
+            value={v.scope}
+            options={[["all", "All monitors"], ["some", "Chosen monitors"]]}
+            onChange={(x) => set("scope", x)}
+            hint={v.scope === "all" ? "Monitors you add later are included." : undefined}
+          />
+          {p.monitors ? <p class="cn-error" id="w-monitors-e">{p.monitors}</p> : null}
+          {v.scope === "some" ? (
+            monitors.length ? (
+              <div class="cn-checks" role="group" aria-label="Monitors in this window">
+                {monitors.map((m) => (
+                  <label class="cn-choice" key={m.id}>
+                    <input
+                      type="checkbox"
+                      checked={v.monitorIds.includes(m.id)}
+                      onChange={(e) => {
+                        const next = e.currentTarget.checked ? [...v.monitorIds, m.id] : v.monitorIds.filter((x) => x !== m.id);
+                        set("monitorIds", next);
+                      }}
+                    />
+                    <span>
+                      {m.name}
+                      <small>{m.group ?? "No group"}</small>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            ) : (
+              <p class="cn-hint">There are no monitors yet. Choose All monitors, or add a monitor first.</p>
+            )
+          ) : null}
+        </fieldset>
+
+        <div class="cn-row-actions cn-form-actions">
+          <div class="cn-row-actions">
+            <button class="cn-btn cn-btn-primary" disabled={busy}>
+              {busy ? "Saving…" : "Save"}
+            </button>
+            <a class="cn-btn cn-btn-text" href="/maintenance">
+              Cancel
+            </a>
+          </div>
+          {existing ? (
+            <button type="button" class="cn-btn cn-btn-danger" onClick={() => setDeleting(true)}>
+              Delete window
+            </button>
+          ) : null}
+        </div>
+      </form>
+      {deleting ? (
+        <DeleteDialog
+          title="Delete this window?"
+          body="Its planned time is removed. Monitors it covers stop being in maintenance. This cannot be undone."
+          confirm="Delete window"
+          busy={busy}
+          problem={deleteProblem}
+          onClose={() => {
+            setDeleting(false);
+            setDeleteProblem(undefined);
+          }}
+          onDelete={() => void remove()}
+        />
+      ) : null}
+    </>
+  );
+}
