@@ -515,6 +515,26 @@ export async function readDatabase(
     );
     for (const monitor of monitors) monitor.effectiveActive = computeEffectiveActive(monitor, byId, flags);
 
+    // A monitor is also under maintenance when a group it sits in is
+    // (Monitor.isUnderMaintenance walks the parents at 1.23.16 and 2.2.0).
+    for (const monitor of monitors) {
+      const titles = [...(maintenanceByMonitor.get(monitor.id) ?? [])];
+      const seen = new Set<string>();
+      let parentId = lenientId(monitor.parent);
+      while (parentId !== null && !seen.has(parentId) && seen.size < 100) {
+        seen.add(parentId);
+        const parent = byId.get(parentId);
+        if (parent === undefined) break;
+        const groupName = typeof parent.name === "string" && parent.name.trim().length > 0 ? parent.name.trim() : `id ${parentId}`;
+        for (const title of maintenanceByMonitor.get(parentId) ?? []) {
+          const label = `${title} (on group "${groupName}")`;
+          if (!titles.includes(label)) titles.push(label);
+        }
+        parentId = lenientId(parent.parent);
+      }
+      monitor.maintenanceTitles = titles;
+    }
+
     return { sourceFormat: format, monitors, notifications, groupNames };
   } finally {
     try {

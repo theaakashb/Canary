@@ -80,6 +80,11 @@ export interface MonitorPreview {
    * has no such field yet, so it is carried here and never sent.
    */
   ignoreTls: boolean;
+  /**
+   * Push monitors: seconds from the last push until Uptime Kuma alerted
+   * (interval plus its retries), or null for other monitors.
+   */
+  kumaAlertAfterSeconds: number | null;
   skipReason: string | null;
   /** The request body for this monitor, with secrets only if opted in. */
   draft: CreateMonitorRequest | null;
@@ -99,8 +104,14 @@ export interface PairSuggestion {
   healthSourceId: string;
   healthName: string;
   subCheckName: string;
-  /** Suggested sub-check TTL for the health sender: twice the health monitor's interval. */
+  /**
+   * Suggested sub-check TTL for the health sender: the longer of twice the
+   * health monitor's Uptime Kuma interval and the time until Uptime Kuma
+   * alerted (interval plus retries), so Canary never alerts sooner.
+   */
   subCheckTtlSeconds: number;
+  /** Seconds from the last health push until Uptime Kuma alerted. */
+  healthKumaAlertAfterSeconds: number;
   /** The Health half was paused in Uptime Kuma; no active sub-check is suggested. */
   healthPaused: boolean;
   senderChange: string;
@@ -138,8 +149,10 @@ export interface PlannedRequest {
   body: CreateMonitorRequest;
   joinedPair: JoinedPairSummary | null;
   /**
-   * Pause the monitor right after creating it. For a joined pair this follows
-   * the main half only; a paused Health half is listed in `joinedPair`.
+   * Pause the monitor right after creating it, before the next create. For a
+   * joined pair this follows the main half only; a paused Health half is
+   * listed in `joinedPair`. Paused monitors come first in `requests`, so each
+   * is paused before the active ones fill the Cloudflare check budget.
    */
   paused: boolean;
   /** Uptime Kuma ignored TLS errors (ignore_tls); not sent, the API has no field yet. */
@@ -241,7 +254,7 @@ export interface TargetImportLimits {
 export const MAX_DATABASE_BYTES = 192 * 1024 * 1024;
 
 /** Read-only on the live database: SQLite's online backup writes only the copy. */
-export const KUMA_SAFE_COPY_COMMAND = "sqlite3 /app/data/kuma.db \".backup '/tmp/kuma-copy.db'\"";
+export const KUMA_SAFE_COPY_COMMAND = "sqlite3 -readonly /app/data/kuma.db \".backup '/tmp/kuma-copy.db'\"";
 /** Runs on the copy only. History is not imported, so all of it can go. */
 export const KUMA_SHRINK_COPY_COMMAND = 'sqlite3 /tmp/kuma-copy.db "DELETE FROM heartbeat; VACUUM;"';
 
@@ -296,7 +309,8 @@ export const KUMA_EXPORT_GUIDANCE =
   "Export a consistent copy from the running instance with " +
   KUMA_SAFE_COPY_COMMAND +
   " (it only reads kuma.db and writes the copy), then copy /tmp/kuma-copy.db out of the container. " +
-  "Alternatively stop Uptime Kuma first and copy kuma.db together with any kuma.db-wal file. " +
+  "If Uptime Kuma is stopped, run the same command on its kuma.db: it reads any kuma.db-wal file left after an unclean stop, " +
+  "so the single copy holds every change. " +
   "If the copy is too large to import, shrink the copy, never the live kuma.db, with " +
   KUMA_SHRINK_COPY_COMMAND +
   "; monitor history is not imported, so this loses nothing for the import.";

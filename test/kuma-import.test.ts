@@ -807,7 +807,15 @@ test("joining a pair keeps or lists the Health half's settings (finding 4)", asy
   assert.equal(pausedJoined.paused, false, "a paused Health half must not pause the live main monitor");
   assert.equal(pausedJoined.joinedPair?.pausedFrom, "health");
   assert.equal(pausedJoined.joinedPair?.healthPaused, true);
-  assert.ok(pausedJoined.joinedPair?.droppedFromHealth.some((gap) => gap.includes("is paused in Uptime Kuma")));
+  assert.ok(
+    pausedJoined.joinedPair?.droppedFromHealth.includes(
+      'Health half paused: the joined monitor follows "Watchdog - Napping" and is not paused.',
+    ),
+  );
+  assert.ok(
+    !pausedJoined.joinedPair?.droppedFromHealth.some((gap) => gap.includes("creates it and pauses it")),
+    "the Health half is not created, so its own pause line does not apply",
+  );
   assert.ok(pausedJoined.joinedPair?.senderAction.includes("no active sub-check is suggested"));
   assert.ok(!pausedJoined.joinedPair?.senderAction.startsWith("Sender for"));
 });
@@ -1183,6 +1191,9 @@ test("no message tells the user to change the live kuma.db (re-review 3)", async
     assert.ok(!writes.test(message), `message writes to kuma.db: ${message}`);
   }
   assert.ok(KUMA_SHRINK_GUIDANCE.includes(".backup '/tmp/kuma-copy.db'"), "the copy is made first");
+  assert.ok(KUMA_SHRINK_GUIDANCE.includes("sqlite3 -readonly /app/data/kuma.db"), "the live file is opened read-only");
+  assert.ok(!KUMA_EXPORT_GUIDANCE.includes("together with any kuma.db-wal"), "the importer takes one file");
+  assert.ok(KUMA_EXPORT_GUIDANCE.includes("If Uptime Kuma is stopped, run the same command"));
   assert.ok(KUMA_SHRINK_GUIDANCE.indexOf(".backup") < KUMA_SHRINK_GUIDANCE.indexOf("DELETE"));
   assert.ok(KUMA_SHRINK_GUIDANCE.includes('sqlite3 /tmp/kuma-copy.db "DELETE FROM heartbeat; VACUUM;"'));
   assert.ok(!KUMA_SHRINK_GUIDANCE.includes("-30 days"), "all of heartbeat can go in the copy");
@@ -1327,4 +1338,117 @@ test("oauth_audience is listed and ignore_tls is carried as a flag only", async 
   assert.ok(!Object.keys(request?.body ?? {}).some((key) => /tls/i.test(key)), "no field the API lacks is sent");
   assertAllowedCreateFields(request!.body);
   assert.equal(buildCreateRequests(preview).requests.find((entry) => entry.body.name === "Audience")?.ignoreTls, false);
+});
+
+test("a joined Health half's retries extend the suggested ttl (third review, case A)", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Slow", interval: 60 }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Slow Health", interval: 300, maxretries: 5, retry_interval: 300 }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Watchdog - Quick", interval: 60 }));
+    insertRow(db, "monitor", monitorRow({ id: 4, name: "Watchdog - Quick Health", interval: 300, maxretries: 0 }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const slow = preview.pairSuggestions.find((pair) => pair.mainName === "Watchdog - Slow");
+  assert.ok(slow);
+  assert.equal(slow.healthKumaAlertAfterSeconds, 1800, "300 s interval plus 5 retries of 300 s");
+  assert.equal(slow.subCheckTtlSeconds, 1800, "interval plus retries is longer than twice the interval");
+  assert.ok(slow.senderChange.includes("ttl=1800"));
+  assert.ok(slow.senderChange.includes("about when Uptime Kuma alerts"));
+  const quick = preview.pairSuggestions.find((pair) => pair.mainName === "Watchdog - Quick");
+  assert.ok(quick);
+  assert.equal(quick.subCheckTtlSeconds, 600);
+  assert.ok(quick.senderChange.includes("Uptime Kuma alerts after about 300 s, so Canary is 300 s later"));
+  const plan = buildCreateRequests(preview, { joinPairs: true });
+  const joined = plan.joinedPairs.find((pair) => pair.mainName === "Watchdog - Slow");
+  assert.ok(joined?.droppedFromHealth.some((gap) => gap.includes("grace period of 1500 s") && gap.includes("ttl=1800")));
+  const health = monitorByName(preview, "Watchdog - Slow Health");
+  assert.ok(health.changes.some((change) => change.field === "grace_seconds" && String(change.reason).includes("both alert about 1800 s after the last push")));
+});
+
+test("explicit status=down pushes are not retried in Canary (third review, case B)", async () => {
+  const bytes = buildDatabase(true, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Down", maxretries: 3 }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Down Health", maxretries: 1 }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "No Retries", maxretries: 0 }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const main = monitorByName(preview, "Watchdog - Down");
+  assert.ok(main.warnings.some((warning) => warning.includes("first 3 status=down pushes") && warning.includes("alerts on the first status=down push")));
+  const health = monitorByName(preview, "Watchdog - Down Health");
+  assert.ok(health.warnings.some((warning) => warning.includes("first 1 status=down push in a row")));
+  assert.ok(!monitorByName(preview, "No Retries").warnings.some((warning) => warning.includes("status=down")));
+});
+
+test("a capped grace period does not claim the same allowance", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Yearly", interval: 31_536_000, maxretries: 2 }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const yearly = monitorByName(preview, "Yearly");
+  assert.equal(yearly.draft?.grace_seconds, 31_536_000);
+  const change = yearly.changes.find((entry) => entry.field === "grace_seconds");
+  assert.ok(change?.reason.includes("capped at one year"));
+  assert.ok(!change?.reason.includes("the same allowance"));
+  assert.ok(change?.reason.includes("sooner than Uptime Kuma"));
+});
+
+test("maintenance on a group is listed for its children", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    db.exec("CREATE TABLE maintenance (id INTEGER PRIMARY KEY AUTOINCREMENT, title VARCHAR(150) NOT NULL, description TEXT NOT NULL, active BOOLEAN NOT NULL DEFAULT 1)");
+    db.exec("CREATE TABLE monitor_maintenance (id INTEGER PRIMARY KEY AUTOINCREMENT, monitor_id INTEGER NOT NULL, maintenance_id INTEGER NOT NULL)");
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Edge Group", type: "group" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Edge Child", type: "http", url: "https://edge.example.test/", parent: 1 }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Lone Push" }));
+    insertRow(db, "maintenance", { id: 1, title: "Edge Upgrade", description: "" });
+    insertRow(db, "monitor_maintenance", { id: 1, monitor_id: 1, maintenance_id: 1 });
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  assert.ok(monitorByName(preview, "Edge Child").gaps.some((gap) => gap.includes('Edge Upgrade (on group "Edge Group")')));
+  assert.ok(!monitorByName(preview, "Lone Push").gaps.some((gap) => gap.includes("Maintenance")));
+});
+
+test("paused monitors come first in the plan and say they are paused right away", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    for (let i = 0; i < 40; i++) {
+      insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Active ${i}`, type: "http", url: `https://a-${i}.example.test/` }));
+    }
+    insertRow(db, "monitor", monitorRow({ id: 41, name: "Paused Last", type: "http", url: "https://p.example.test/", active: 0 }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const plan = buildCreateRequests(preview);
+  assert.equal(plan.requests[0]?.body.name, "Paused Last");
+  assert.equal(plan.requests[0]?.paused, true);
+  assert.ok(plan.requests.slice(1).every((request) => !request.paused));
+  assert.ok(!plan.warnings.some((warning) => warning.includes("pull checks a minute")));
+  const pausedGap = monitorByName(preview, "Paused Last").gaps.find((gap) => gap.startsWith("This monitor is paused"));
+  assert.ok(pausedGap?.includes("creates it and pauses it right away"));
+  assert.ok(!pausedGap?.includes("created active"));
+});
+
+test("the URL path note appears only when a pull monitor is created", async () => {
+  const withPull = await parseKumaDatabase(
+    buildDatabase(false, (db) => insertRow(db, "monitor", monitorRow({ id: 1, name: "Pull", type: "http", url: "https://p.example.test/x" }))),
+    options(),
+  );
+  assert.ok(withPull.warnings.some((warning) => warning.startsWith("URL paths are imported as written")));
+  assert.ok(buildCreateRequests(withPull).warnings.some((warning) => warning.startsWith("URL paths are imported as written")));
+  const pushOnly = await parseKumaDatabase(
+    buildDatabase(false, (db) => insertRow(db, "monitor", monitorRow({ id: 1, name: "Only Push" }))),
+    options(),
+  );
+  assert.ok(!pushOnly.warnings.some((warning) => warning.startsWith("URL paths are imported as written")));
+});
+
+test("read-through wording: retries count, default timeout and a paused main half", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "No Retry Site", type: "http", url: "https://n.example.test/", maxretries: 0, timeout: 0 }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Sleepy", active: 0 }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Watchdog - Sleepy Health" }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const site = monitorByName(preview, "No Retry Site");
+  assert.ok(site.gaps.some((gap) => gap.includes("Uptime Kuma alerted after 1 failed check in a row")));
+  assert.ok(site.changes.some((change) => change.field === "timeout_ms" && change.reason.includes("default timeout (80% of the 60 s interval)")));
+  const pair = preview.pairSuggestions[0];
+  assert.ok(pair?.senderChange.includes("the joined monitor is paused too and nothing is checked until you resume it"));
 });

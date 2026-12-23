@@ -208,7 +208,10 @@ function effectiveTimeoutMs(timeout: number, interval: number, limits: TargetImp
       field: "timeout_ms",
       from,
       to: limits.maxTimeoutMs,
-      reason: `Timeout ${from} ms is above Canary's ${limits.maxTimeoutMs} ms limit; cut to ${limits.maxTimeoutMs} ms.`,
+      reason:
+        timeout > 0
+          ? `Timeout ${from} ms is above Canary's ${limits.maxTimeoutMs} ms limit; cut to ${limits.maxTimeoutMs} ms.`
+          : `Uptime Kuma's default timeout (80% of the ${interval} s interval) is ${from} ms, above Canary's ${limits.maxTimeoutMs} ms limit; cut to ${limits.maxTimeoutMs} ms.`,
     });
     return limits.maxTimeoutMs;
   }
@@ -604,12 +607,27 @@ function sourceTypeIsHttp(sourceType: string): boolean {
  * (server/model/monitor.js at 1.23.16 and 2.2.0). Canary's grace period is the
  * same allowance, added to the interval before a missed push counts.
  */
-function pushGraceSeconds(raw: RawMonitor, changes: MonitorChange[], gaps: string[]): number {
+interface PushRetries {
+  grace: number;
+  /** Seconds from the last push until Uptime Kuma alerts, retries included. */
+  kumaAlertAfter: number;
+}
+
+function pushGraceSeconds(
+  raw: RawMonitor,
+  canaryInterval: number,
+  changes: MonitorChange[],
+  gaps: string[],
+  warnings: string[],
+): PushRetries {
+  const kumaInterval = raw.interval as number;
   const retries = raw.maxretries;
-  if (retries === null || retries === undefined || retries === 0) return 0;
+  if (retries === null || retries === undefined || retries === 0) {
+    return { grace: 0, kumaAlertAfter: kumaInterval };
+  }
   if (typeof retries !== "number" || !Number.isInteger(retries) || retries < 0) {
     gaps.push("maxretries could not be read; no grace period was set.");
-    return 0;
+    return { grace: 0, kumaAlertAfter: kumaInterval };
   }
   const retryInterval = raw.retryInterval;
   let every = raw.interval as number;
@@ -618,16 +636,33 @@ function pushGraceSeconds(raw: RawMonitor, changes: MonitorChange[], gaps: strin
   } else if (retryInterval !== null && retryInterval !== undefined && typeof retryInterval !== "number") {
     gaps.push("retry_interval could not be read; the interval was used for the grace period.");
   }
-  const grace = Math.min(retries * every, MAX_GRACE_SECONDS);
+  const allowance = retries * every;
+  const grace = Math.min(allowance, MAX_GRACE_SECONDS);
+  const kumaAlertAfter = kumaInterval + allowance;
+  const canaryAlertAfter = canaryInterval + grace;
+  const retryText = `Uptime Kuma waits for ${retries} retr${retries === 1 ? "y" : "ies"} every ${every} s after a missed push`;
+  let comparison: string;
+  if (canaryAlertAfter === kumaAlertAfter) {
+    comparison = `both alert about ${kumaAlertAfter} s after the last push`;
+  } else if (canaryAlertAfter > kumaAlertAfter) {
+    comparison = `Canary alerts about ${canaryAlertAfter} s after the last push, ${canaryAlertAfter - kumaAlertAfter} s later than Uptime Kuma's ${kumaAlertAfter} s, because its interval is ${canaryInterval} s`;
+  } else {
+    comparison = `Canary alerts about ${canaryAlertAfter} s after the last push, ${kumaAlertAfter - canaryAlertAfter} s sooner than Uptime Kuma's ${kumaAlertAfter} s`;
+  }
   changes.push({
     field: "grace_seconds",
     from: { maxretries: retries, retry_interval: typeof retryInterval === "number" ? retryInterval : 0 },
     to: grace,
     reason:
-      `Uptime Kuma waits for ${retries} retr${retries === 1 ? "y" : "ies"} every ${every} s after a missed push before it alerts; ` +
-      `Canary's grace period of ${grace} s gives the same allowance.`,
+      grace < allowance
+        ? `${retryText}, ${allowance} s in all; Canary's grace period is capped at one year (${MAX_GRACE_SECONDS} s), so ${comparison}.`
+        : `${retryText}; Canary's grace period of ${grace} s gives the same allowance for missed pushes: ${comparison}.`,
   });
-  return grace;
+  warnings.push(
+    `Uptime Kuma 2.2.0 counts the first ${retries} status=down push${retries === 1 ? "" : "es"} in a row as retries (pending) and alerts on the next one; ` +
+      "Canary marks the monitor down and alerts on the first status=down push. (Uptime Kuma 1.23.16 also alerted on the first.)",
+  );
+  return { grace, kumaAlertAfter };
 }
 
 const MAX_GRACE_SECONDS = 31_536_000;
@@ -644,6 +679,7 @@ function buildMonitorPreview(
   const gaps: string[] = [];
   const secrets = emptySecrets();
   const paused = !raw.effectiveActive;
+  let kumaAlertAfterSeconds: number | null = null;
 
   const finish = (
     action: "create" | "skip",
@@ -658,6 +694,7 @@ function buildMonitorPreview(
     action,
     paused,
     ignoreTls: lenientBoolean(raw.ignoreTls) === true && action === "create" && sourceTypeIsHttp(sourceType),
+    kumaAlertAfterSeconds,
     skipReason,
     draft,
     changes,
@@ -699,7 +736,7 @@ function buildMonitorPreview(
   }
   if (paused) {
     gaps.push(
-      "This monitor is paused in Uptime Kuma; Canary's create API cannot create paused monitors, so it will be created active and the plan marks it to pause right after.",
+      "This monitor is paused in Uptime Kuma. The create API has no paused field, so the plan marks it paused: the import page creates it and pauses it right away.",
     );
   }
   if (typeof raw.interval !== "number" || !Number.isInteger(raw.interval) || raw.interval <= 0) {
@@ -722,8 +759,11 @@ function buildMonitorPreview(
       name,
       type: "push",
       interval_seconds: interval,
-      grace_seconds: pushGraceSeconds(raw, changes, gaps),
+      grace_seconds: 0,
     };
+    const retriesInfo = pushGraceSeconds(raw, interval, changes, gaps, warnings);
+    draft.grace_seconds = retriesInfo.grace;
+    kumaAlertAfterSeconds = retriesInfo.kumaAlertAfter;
     applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);
     return finish("create", name, sourceType, null, draft);
   }
@@ -883,7 +923,14 @@ function buildMonitorPreview(
     }
   }
   reportHttpDroppedSettings(raw, gaps);
-  gaps.push(`maxretries ${typeof raw.maxretries === "number" ? raw.maxretries : "unknown"} is not imported; Canary marks a pull monitor down after 2 consecutive failures.`);
+  if (typeof raw.maxretries === "number" && Number.isInteger(raw.maxretries) && raw.maxretries >= 0) {
+    gaps.push(
+      `maxretries ${raw.maxretries} is not imported: Uptime Kuma alerted after ${raw.maxretries + 1} failed check${raw.maxretries === 0 ? "" : "s"} in a row; ` +
+        "Canary marks a pull monitor down after 2 consecutive failures.",
+    );
+  } else {
+    gaps.push("maxretries could not be read and is not imported; Canary marks a pull monitor down after 2 consecutive failures.");
+  }
 
   const draft: CreateMonitorRequest = {
     name,
@@ -939,15 +986,27 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
       intervalChange !== undefined && typeof intervalChange.from === "number"
         ? intervalChange.from
         : (health.draft?.interval_seconds ?? 60);
-    const ttl = healthInterval * 2;
+    const kumaAlert = health.kumaAlertAfterSeconds ?? healthInterval;
+    const ttl = Math.max(healthInterval * 2, kumaAlert);
+    const ttlBasis =
+      ttl === healthInterval * 2
+        ? `twice this monitor's Uptime Kuma interval of ${healthInterval} s`
+        : `its Uptime Kuma interval of ${healthInterval} s plus its retries`;
+    const timing =
+      ttl === kumaAlert
+        ? `Canary marks the joined monitor degraded about ${ttl} s after the last health push, about when Uptime Kuma alerts`
+        : `Canary marks the joined monitor degraded about ${ttl} s after the last health push; Uptime Kuma alerts after about ${kumaAlert} s, so Canary is ${ttl - kumaAlert} s later`;
     const howToPush =
       `push to the token of "${main.name}" with check=${DEFAULT_SUBCHECK_NAME}&ttl=${ttl} (a sub-check without a ttl ` +
-      `never expires; ${ttl} s is twice this monitor's Uptime Kuma interval of ${healthInterval} s), or status=degraded, ` +
+      `never expires; ${ttl} s is ${ttlBasis}; ${timing}), or status=degraded, ` +
       `instead of pushing status=down to its old token`;
     const senderChange = health.paused
       ? `"${health.name}" (Uptime Kuma monitor ${health.sourceId}) is paused in Uptime Kuma, so no active sub-check is ` +
         `suggested for it. If you resume its sender later, it must ${howToPush}.`
       : `Sender for "${health.name}" (Uptime Kuma monitor ${health.sourceId}) must ${howToPush}.`;
+    const pausedMainNote = main.paused
+      ? ` "${main.name}" is paused in Uptime Kuma, so the joined monitor is paused too and nothing is checked until you resume it.`
+      : "";
     suggestions.push({
       id,
       mainSourceId: main.sourceId,
@@ -956,8 +1015,9 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
       healthName: health.name,
       subCheckName: DEFAULT_SUBCHECK_NAME,
       subCheckTtlSeconds: ttl,
+      healthKumaAlertAfterSeconds: kumaAlert,
       healthPaused: health.paused,
-      senderChange,
+      senderChange: senderChange + pausedMainNote,
     });
     main.pairId = id;
     main.pairRole = "main";
@@ -1103,10 +1163,17 @@ export function buildCreateRequests(preview: KumaPreview, options: BuildRequestO
     }
     const pausedFrom: JoinedPairSummary["pausedFrom"] =
       main.paused && health.paused ? "both" : main.paused ? "main" : health.paused ? "health" : null;
-    const droppedFromHealth = [...health.gaps];
+    // The Health half is not created, so its own "created and paused" line does not apply.
+    const droppedFromHealth = health.gaps.filter((gap) => !gap.startsWith("This monitor is paused in Uptime Kuma."));
+    const healthGrace = health.draft.grace_seconds;
+    if (healthGrace > 0) {
+      droppedFromHealth.unshift(
+        `The grace period of ${healthGrace} s from "${health.name}"'s retries is not kept on the joined monitor; the suggested ttl=${pair.subCheckTtlSeconds} covers it.`,
+      );
+    }
     if (health.paused) {
       droppedFromHealth.unshift(
-        `"${health.name}" is paused in Uptime Kuma; the joined monitor follows "${main.name}" and is ${main.paused ? "paused" : "not paused"}.`,
+        `Health half paused: the joined monitor follows "${main.name}" and is ${main.paused ? "paused" : "not paused"}.`,
       );
     }
     const summary: JoinedPairSummary = {
@@ -1163,6 +1230,11 @@ export function buildCreateRequests(preview: KumaPreview, options: BuildRequestO
     });
   }
 
+  // Paused monitors first: each is created and paused before the active ones
+  // fill the budget, because the API counts a monitor as active until paused.
+  const ordered = [...requests.filter((request) => request.paused), ...requests.filter((request) => !request.paused)];
+  requests.length = 0;
+  requests.push(...ordered);
   const limits = importLimitsFor(preview.target);
   const running = requests.filter((request) => !request.paused).map((request) => request.body);
   return {
