@@ -325,18 +325,24 @@ export async function insertMaintenanceWindow(
  * Write a changed window. An early end stays in force: occurrences that
  * started before it stay ended, also when the schedule changes.
  */
+export type UpdateWindowResult =
+  | { ok: true; window: MaintenanceWindow }
+  | { ok: false; reason: "not_found" | "limit" };
+
 export async function updateMaintenanceWindow(
   db: DbAdapter,
   id: string,
   input: WindowInput,
   now: number,
-): Promise<MaintenanceWindow | null> {
+): Promise<UpdateWindowResult> {
   const result = await db
     .prepare(
       `UPDATE maintenance_windows SET
          name = ?, monitor_ids = ?, mode = ?, starts_at = ?, ends_at = ?, weekdays = ?,
          local_start = ?, duration_seconds = ?, timezone = ?, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+         AND (SELECT COUNT(*) FROM maintenance_windows
+              WHERE id <> ? AND (mode = 'repeating' OR ends_at > ?)) < ?`,
     )
     .bind(
       input.name,
@@ -350,14 +356,17 @@ export async function updateMaintenanceWindow(
       input.timezone,
       now,
       id,
+      id,
+      now,
+      MAX_MAINTENANCE_WINDOWS,
     )
     .run();
-  if ((result.meta.changes ?? 0) === 0) return null;
   const row = await db
     .prepare("SELECT * FROM maintenance_windows WHERE id = ?")
     .bind(id)
     .first<MaintenanceWindowRecord>();
-  return row === null ? null : parseMaintenanceWindow({ ...row });
+  if ((result.meta.changes ?? 0) === 0) return { ok: false, reason: row === null ? "not_found" : "limit" };
+  return { ok: true, window: parseMaintenanceWindow({ ...row! }) };
 }
 
 export async function deleteMaintenanceWindow(db: DbAdapter, id: string): Promise<boolean> {

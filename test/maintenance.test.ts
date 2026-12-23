@@ -537,12 +537,12 @@ both("editing a window during its occurrence extends, shortens or clears the pau
   const extended = parseUpdateWindowBody(existing, { ends_at: H + 300 * SEC });
   assert.ok(extended.ok);
   const updated = await updateMaintenanceWindow(adapter, id, extended.value, H + 20 * SEC);
-  assert.ok(updated);
+  assert.ok(updated.ok);
   await reconcileMaintenance(adapter, H + 20 * SEC, RUNNING);
   assert.equal((await getMonitor(adapter, monitor.id)).paused_until, H + 300 * SEC);
 
   // Shorten it.
-  const shortened = parseUpdateWindowBody(updated, { ends_at: H + 100 * SEC });
+  const shortened = parseUpdateWindowBody(updated.window, { ends_at: H + 100 * SEC });
   assert.ok(shortened.ok);
   await updateMaintenanceWindow(adapter, id, shortened.value, H + 30 * SEC);
   await reconcileMaintenance(adapter, H + 30 * SEC, RUNNING);

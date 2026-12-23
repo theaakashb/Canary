@@ -6,8 +6,9 @@ import type { DbAdapter } from "../src/db/types.ts";
 import { createPushRoutes } from "../src/push/routes.ts";
 import { NODE_LIMITS } from "../src/scheduler/limits.ts";
 import { runTick } from "../src/scheduler/tick.ts";
-import { applyPush } from "../src/state/engine.ts";
-import { createD1Backend, createSqliteBackend, insertMonitor, type TestBackend } from "./helpers/backends.ts";
+import { applyPush, commitOperations, setMonitorPaused } from "../src/state/engine.ts";
+import { activeMaintenanceFor, maintenancePause } from "../src/state/maintenance.ts";
+import { createD1Backend, createSqliteBackend, getMonitor, insertMonitor, type TestBackend } from "./helpers/backends.ts";
 
 /*
  * Randomized runs of push monitors behind a daily maintenance window, through
@@ -26,7 +27,13 @@ import { createD1Backend, createSqliteBackend, insertMonitor, type TestBackend }
  *    push makes it `up` again, at the latest when its window ends, with
  *    exactly one recovery;
  * 4. no event or alert inside a window, and no uptime counted in its hours
- *    (except a window that began and ended while Canary was off).
+ *    (except a window that began and ended while Canary was off);
+ * 5. the state a monitor ends in is the state of its last event: a status
+ *    change remembered in a window is recorded, also when the owner paused
+ *    by hand in that window.
+ *
+ * Owners pause and resume by hand too, inside, across and outside windows,
+ * as timed pauses, open-ended pauses and resumes before a timed pause ends.
  *
  * `CANARY_RANDOM_SEEDS=n` runs n seeds on node:sqlite instead of 10, from
  * `CANARY_RANDOM_FIRST` (1).
@@ -39,6 +46,7 @@ const DAY = 86_400_000;
 const H = 1_700_006_400_000;
 const TICK = 5 * MIN;
 const ORIGIN = "https://canary.example";
+const RUNNING = { lastRunAt: null };
 
 function rng(seed: number): () => number {
   let a = seed >>> 0;
@@ -51,7 +59,7 @@ function rng(seed: number): () => number {
   };
 }
 
-type Kind = "healthy" | "dies" | "misses" | "downs";
+type Kind = "healthy" | "dies" | "misses" | "downs" | "flips";
 interface Sender {
   id: string;
   kind: Kind;
@@ -62,6 +70,8 @@ interface Sender {
   /** Index of the run that is missed or pushed `down` (misses, downs). */
   episode: number;
   pushedBefore: boolean;
+  /** Manual pauses: a start, a timed end (or null for open-ended), a manual resume (or null). */
+  pauses: { at: number; until: number | null; resumeAt: number | null }[];
 }
 
 type Span = { from: number; to: number };
@@ -95,21 +105,22 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
     windows.push({ from, to: from + windowLength });
   }
   // Canary off over a window's start, over its end, over all of it, and at
-  // a random time (often over deadlines).
+  // a random time (often over deadlines). The last day is kept free of
+  // outages for the sender that changes status in its window and is paused
+  // by hand there.
   const offs: Span[] = [];
-  const near = (day: number) => windows[Math.min(days - 1, day)];
-  const w1 = near(1 + Math.floor(random() * (days - 1)));
+  const near = (day: number) => windows[Math.min(days - 2, day)];
+  const w1 = near(1 + Math.floor(random() * Math.max(0, days - 2)));
   offs.push({ from: w1.from - (10 + Math.floor(random() * 90)) * MIN, to: w1.from + (5 + Math.floor(random() * 20)) * MIN });
-  const w2 = near(Math.floor(random() * days));
+  const w2 = near(Math.floor(random() * (days - 1)));
   offs.push({ from: w2.to - (5 + Math.floor(random() * 20)) * MIN, to: w2.to + (10 + Math.floor(random() * 120)) * MIN });
   if (random() < 0.5) {
-    const w3 = near(Math.floor(random() * days));
+    const w3 = near(Math.floor(random() * (days - 1)));
     offs.push({ from: w3.from - 20 * MIN, to: w3.to + 20 * MIN });
   }
-  const randomFrom = H + Math.floor(random() * (days * DAY - 8 * HOUR));
+  const randomFrom = H + Math.floor(random() * ((days - 1) * DAY - 8 * HOUR));
   offs.push({ from: randomFrom, to: randomFrom + (10 + Math.floor(random() * 360)) * MIN });
   const off = union(offs);
-  const stopped = union([...off, ...windows]);
   const isOff = (at: number) => off.some((span) => at >= span.from && at < span.to);
   const windowAt = (at: number) => windows.find((span) => at >= span.from && at < span.to) ?? null;
 
@@ -140,7 +151,56 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
       pushes,
       episode: times[episode] ?? end,
       pushedBefore: random() < 0.5,
+      pauses: [],
     });
+  }
+  // A job that changes status inside its window, while its owner pauses it
+  // by hand in that same window: the change must still be recorded when the
+  // pause ends. Even seeds lose a failure, odd seeds lose a recovery.
+  const flipDayStart = H + (days - 1) * DAY;
+  const flipInitialAt = flipDayStart + Math.floor((windowHour * HOUR) / 2);
+  const flipWindowStart = flipDayStart + windowHour * HOUR;
+  const flipResumeAt = flipWindowStart + windowLength + 30 * MIN;
+  const initialStatus = seed % 2 === 0 ? ("up" as const) : ("down" as const);
+  const flipStatus = seed % 2 === 0 ? ("down" as const) : ("up" as const);
+  senders.push({
+    id: `m${count}-flips`,
+    kind: "flips",
+    interval: DAY,
+    grace: 30 * MIN,
+    pushes: [
+      { at: flipInitialAt, status: initialStatus },
+      { at: flipWindowStart + 10 * MIN, status: flipStatus },
+    ],
+    episode: end,
+    pushedBefore: false,
+    pauses: [{ at: flipWindowStart + 30 * MIN, until: null, resumeAt: flipResumeAt }],
+  });
+  const flipExpected = [
+    { state: initialStatus, at: flipInitialAt },
+    { state: flipStatus, at: flipResumeAt },
+  ];
+  for (const sender of senders) {
+    if (sender.kind === "flips") continue;
+    for (let k = 0; k < 2; k += 1) {
+      const at = H + 30 * MIN + Math.floor(random() * (days * DAY - 14 * HOUR));
+      if (isOff(at)) continue;
+      const mode = pick(["open", "timed", "early"] as const);
+      let until: number | null = null;
+      let resumeAt: number | null = null;
+      if (mode === "open") resumeAt = at + (1 + Math.floor(random() * 5)) * HOUR;
+      else if (mode === "timed") until = at + (1 + Math.floor(random() * 3)) * HOUR;
+      else {
+        until = at + (3 + Math.floor(random() * 3)) * HOUR;
+        resumeAt = at + (1 + Math.floor(random() * 2)) * HOUR;
+      }
+      if (resumeAt !== null) {
+        const away = off.find((span) => resumeAt! >= span.from && resumeAt! < span.to);
+        if (away) resumeAt = away.to;
+        if (resumeAt >= end) continue;
+      }
+      sender.pauses.push({ at, until, resumeAt });
+    }
   }
 
   for (const sender of senders) {
@@ -165,13 +225,22 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
     timezone: "UTC",
   });
   assert.ok(parsed.ok);
-  assert.ok((await insertMaintenanceWindow(adapter, parsed.value, H)).ok);
+  const inserted = await insertMaintenanceWindow(adapter, parsed.value, H);
+  assert.ok(inserted.ok);
+  const window = inserted.window;
 
-  type Event = { at: number; sender?: Sender; status?: "up" | "down" };
+  type Event = { at: number; sender?: Sender; status?: "up" | "down"; pause?: boolean; resume?: boolean; until?: number | null };
   const events: Event[] = [];
   for (let at = H; at <= end; at += TICK) events.push({ at });
-  for (const sender of senders) for (const push of sender.pushes) events.push({ at: push.at, sender, status: push.status });
-  events.sort((a, b) => a.at - b.at || (a.sender ? -1 : 1));
+  for (const sender of senders) {
+    for (const push of sender.pushes) events.push({ at: push.at, sender, status: push.status });
+    for (const pause of sender.pauses) {
+      events.push({ at: pause.at, sender, pause: true, until: pause.until });
+      if (pause.resumeAt !== null) events.push({ at: pause.resumeAt, sender, resume: true });
+    }
+  }
+  const order = (event: Event): number => (event.pause || event.resume ? 0 : event.sender ? 1 : 2);
+  events.sort((a, b) => a.at - b.at || order(a) - order(b));
 
   let now = H;
   const app = new Hono().route("/api/push", createPushRoutes({ now: () => now }));
@@ -187,7 +256,17 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
     now = event.at;
     // The ticks between the simulated ones ran, except while Canary was off.
     if (!gap) await adapter.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(now - MIN).run();
-    if (event.sender) {
+    if (event.sender && event.pause) {
+      await setMonitorPaused(adapter, event.sender.id, true, now, RUNNING, event.until ?? null);
+    } else if (event.sender && event.resume) {
+      // As the resume route does: inside a window the monitor stays paused
+      // for maintenance until it ends.
+      const active = activeMaintenanceFor([window], event.sender.id, now);
+      const operation = active
+        ? maintenancePause(active, now, true)
+        : { kind: "set_paused" as const, paused: false, at: now };
+      await commitOperations(adapter, [{ monitorId: event.sender.id, operation }], RUNNING);
+    } else if (event.sender) {
       const response = await app.fetch(
         new Request(`${ORIGIN}/api/push/tok-${seed}-${event.sender.id}?status=${event.status}`),
         { DB: adapter, TARGET: "node" },
@@ -201,10 +280,15 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
   }
 
   const label = (sender: Sender) => `seed ${seed}, ${sender.id}`;
-  const running = (from: number, to: number) => to - from - overlap(from, to, stopped);
   const inWindow = (at: number) => windows.some((span) => at > span.from && at < span.to);
   for (const sender of senders) {
     const period = sender.interval + sender.grace;
+    const pauseSpans = sender.pauses.map((pause) => ({
+      from: pause.at,
+      to: pause.resumeAt ?? pause.until ?? end,
+    }));
+    const senderStopped = union([...off, ...windows, ...pauseSpans]);
+    const runningFor = (from: number, to: number) => to - from - overlap(from, to, senderStopped);
     const rows = await adapter
       .prepare("SELECT from_state, to_state, created_at FROM events WHERE monitor_id = ? ORDER BY id")
       .bind(sender.id)
@@ -241,6 +325,23 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
         row: await adapter.prepare("SELECT state, own_state, own_at, deadline_at, paused, evaluated_at FROM monitors WHERE id = ?").bind(sender.id).first(),
       }));
     }
+    if (sender.kind === "flips") {
+      assert.deepEqual(
+        history.map((entry) => ({ state: entry.to_state, at: entry.created_at })),
+        flipExpected,
+        `${label(sender)}: the status change in the window is recorded once, when the pause ends`,
+      );
+    }
+    // 5. The final state is the state of the last event.
+    const finalRow = await getMonitor(adapter, sender.id);
+    if (finalRow.paused === 0 && finalRow.state !== null) {
+      const last = history.at(-1);
+      assert.equal(
+        last?.to_state,
+        finalRow.state,
+        `${label(sender)}: state ${finalRow.state} with no event (last ${last?.to_state ?? "none"})`,
+      );
+    }
     const downs = history.filter((entry) => entry.to_state === "down");
     const pushedDown = new Set(sender.pushes.filter((push) => push.status === "down").map((push) => push.at));
     // 2. Down only with a cause: a refused push, the sender's own episode or death.
@@ -252,7 +353,15 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
         entry.created_at <= sender.episode + 3 * period + 2 * DAY;
       const lastUp = accepted.get(sender.id)!.at(-1) ?? H;
       const died = sender.kind === "dies" && entry.created_at >= lastUp;
-      assert.ok(refusedBefore || episode || died, `${label(sender)}: down without a cause at ${(entry.created_at - H) / MIN} min`);
+      const pausedRecently = sender.pauses.some((pause) => {
+        const ended = pause.resumeAt ?? pause.until ?? end;
+        return ended <= entry.created_at && entry.created_at <= ended + 3 * period;
+      });
+      const saidDown = [...pushedDown].some((at) => at <= entry.created_at && entry.created_at <= at + 3 * period);
+      assert.ok(
+        refusedBefore || episode || died || pausedRecently || saidDown,
+        `${label(sender)}: down without a cause at ${(entry.created_at - H) / MIN} min`,
+      );
     }
 
     // 1. A stopped sender is reported within a bounded running time.
@@ -261,12 +370,13 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
       const last = accepted.get(sender.id)!.at(-1) ?? H - MIN;
       // Each time Canary was off over a deadline it restarts a full period
       // (the existing gap rule), so each later outage may add one.
-      const bound = (2 + off.filter((span) => span.to > last).length) * period + 2 * TICK;
+      const pausesAfter = sender.pauses.filter((pause) => pause.at > last).length;
+      const bound = (2 + off.filter((span) => span.to > last).length + pausesAfter) * period + 2 * TICK;
       const reported = downs.find((entry) => entry.created_at >= last);
       if (reported) {
-        assert.ok(running(last, reported.created_at) <= bound, `${label(sender)}: reported after ${running(last, reported.created_at) / MIN} running min`);
+        assert.ok(runningFor(last, reported.created_at) <= bound, `${label(sender)}: reported after ${runningFor(last, reported.created_at) / MIN} running min`);
       } else {
-        assert.ok(running(last, end) <= bound, `${label(sender)}: dead and never reported (${running(last, end) / MIN} running min)`);
+        assert.ok(runningFor(last, end) <= bound, `${label(sender)}: dead and never reported (${runningFor(last, end) / MIN} running min)`);
       }
     }
 
@@ -290,7 +400,8 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
         );
         // A refused push may have given Canary nothing to recover from yet.
         const refusedAfter = refused.get(sender.id)!.some((at) => at > down.created_at && at < by);
-        if (!refusedAfter && by <= end) {
+        const pausedBetween = sender.pauses.some((pause) => pause.at <= by && (pause.resumeAt ?? pause.until ?? end) >= down.created_at);
+        if (!refusedAfter && !pausedBetween && by <= end) {
           assert.equal(recoveries.length, 1, `${label(sender)}: recoveries after the down at ${(down.created_at - H) / MIN} min`);
           assert.ok(recoveries[0].created_at <= by, `${label(sender)}: recovered at ${(recoveries[0].created_at - H) / MIN} min, due by ${(by - H) / MIN}`);
         }

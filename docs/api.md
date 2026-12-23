@@ -226,7 +226,7 @@ curl -X POST https://canary.example.com/api/v1/maintenance-windows \
 | `duration_seconds` | Repeating only: 60 to 604,800 (one week). |
 | `timezone` | Repeating only: an IANA time zone name such as `Europe/Berlin` or `UTC`. |
 
-At most **20** windows that have not ended can be stored, and 40 in all; a once window is deleted a day after it ended. Another create answers 400. Unknown fields, wrong mode fields and unknown monitor ids sent in a request answer 400; ids of monitors deleted later are ignored and do not block an edit. `timezone` is stored as given.
+At most **20** windows that have not ended can be stored, and 40 in all; a once window is deleted a day after it ended. A create, or an edit that would make more than 20 windows not ended, answers 400. Unknown fields, wrong mode fields and unknown monitor ids sent in a request answer 400; ids of monitors deleted later are ignored and do not block an edit. `timezone` is stored as given.
 
 Daylight-saving changes: a local start time that occurs twice (fall back) uses the first, earlier instant; one that does not occur (spring forward) moves forward by the gap (for example 02:30 becomes 03:30). The duration is real elapsed time, so a window can cross a daylight-saving change.
 

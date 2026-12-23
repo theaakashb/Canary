@@ -683,9 +683,12 @@ async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Respons
   }
   const now = Date.now();
   const updated = await updateMaintenanceWindow(db, id, parsed.value, now);
-  if (updated === null) return errorResponse(c, 404, "not_found", "maintenance window not found");
+  if (!updated.ok) {
+    if (updated.reason === "not_found") return errorResponse(c, 404, "not_found", "maintenance window not found");
+    return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} maintenance windows that have not ended`);
+  }
   await reconcileMaintenance(db, now, await engineContext(db));
-  return c.json(maintenanceWindowView(updated, now), 200, { "Cache-Control": "no-store" });
+  return c.json(maintenanceWindowView(updated.window, now), 200, { "Cache-Control": "no-store" });
 }
 
 async function removeMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {

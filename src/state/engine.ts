@@ -317,6 +317,16 @@ export function effectiveState(
 }
 
 /**
+ * The words for the state a monitor now has: the message of the sub-check
+ * that is worst, or the monitor's own message.
+ */
+function effectiveMessage(row: MonitorRecord, subchecks: readonly SubCheck[]): string {
+  const state = effectiveState(row.own_state, subchecks);
+  const worst = subchecks.find((check) => check.state === state);
+  return (worst !== undefined && state !== row.own_state ? worst.message : row.own_message) || state || "";
+}
+
+/**
  * A pull failure keeps the current state until `PULL_FAILURES_FOR_DOWN` in a
  * row; any other result is the state.
  */
@@ -1142,7 +1152,11 @@ function planSetPaused(
       // evaluated as usual, and the deadline and TTLs are kept, so the time
       // they had left is restored when the window ends.
       const stop = Math.max(draft.row.evaluated_at, Math.min(operation.from ?? at, at));
-      advance(draft, stop, context);
+      // A gap shorter than the outage limit at the window's start can still be
+      // an outage at `at`: judge it there, limited to the stop.
+      const outage = contextOutage(context, at);
+      const pending = outage !== null && outage.from < stop ? { from: outage.from, to: Math.min(outage.to, stop) } : null;
+      advance(draft, stop, pending !== null ? { ...context, pendingOutage: pending } : context);
       draft.row.evaluated_at = stop;
       draft.row.paused = 1;
       draft.row.state = null;
@@ -1203,9 +1217,11 @@ function planSetPaused(
       else if (!window && check.expires_at <= at) check.expires_at = at + check.ttl_seconds * 1000;
     }
     const next = effectiveState(draft.row.own_state, draft.subchecks);
-    // What the sender said in the window takes effect now, once.
-    if (window) recordStateChange(draft, null, next, draft.row.own_message || (next ?? ""), at, at);
-    draft.row.state = effectiveState(draft.row.own_state, draft.subchecks);
+    // A change remembered while paused (in a window, also one the owner
+    // paused by hand in) is recorded now, once; an ordinary pause and resume
+    // has nothing to record.
+    recordStateChange(draft, null, next, effectiveMessage(draft.row, draft.subchecks), at, at);
+    draft.row.state = next;
   }
   return { kind: "write", write: draft };
 }

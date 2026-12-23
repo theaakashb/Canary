@@ -30,6 +30,7 @@ import { activeOccurrence, getMaintenanceWindow } from "../src/state/maintenance
 import {
   createD1Backend,
   createSqliteBackend,
+  getAlerts,
   getEvents,
   getMonitor,
   insertMonitor,
@@ -526,6 +527,7 @@ async function drive(
   for (const span of off) if (span.to <= to) steps.push({ at: span.to });
   steps.sort((a, b) => a.at - b.at || (a.push ? -1 : 1));
   let now = from;
+  let lastAt = from;
   const routes = new Hono().route("/api/push", createPushRoutes({ now: () => now }));
   let gap = false;
   for (const step of steps) {
@@ -533,6 +535,9 @@ async function drive(
       gap = true;
       continue;
     }
+    // An outage between two steps with no step inside it is still an outage.
+    if (off.some((span) => span.to > lastAt && span.from < step.at && span.to <= step.at)) gap = true;
+    lastAt = step.at;
     now = step.at;
     if (!gap) await adapter.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(now - MIN).run();
     if (step.push) {
@@ -712,4 +717,167 @@ both("time in a window is no data in the hourly and daily figures", async (backe
   assert.equal(hour(H + 4 * HOUR)?.up_ms, HOUR);
   const day = history.days[(H - history.days_start) / DAY];
   assert.deepEqual(day, { up_ms: 6 * HOUR - 50 * MIN - HOUR, degraded_ms: 0, down_ms: 0 });
+});
+
+// ------------------------------------------------------ third review
+
+const WEBHOOK = { notify_type: "webhook", notify_webhook_url: "https://hooks.example.invalid/hook" } as const;
+
+both("a status change in a window survives every way of pausing by hand", async (backend) => {
+  const env = envFor(backend);
+  const adapter = backend.adapter;
+  const cases: { name: string; initial: "up" | "down"; next: "up" | "down" }[] = [
+    { name: "failure", initial: "up", next: "down" },
+    { name: "recovery", initial: "down", next: "up" },
+  ];
+  const ways = (id: string) => [
+    {
+      name: "timed pause and resume",
+      pause: () => call(env, "POST", `/api/v1/monitors/${id}/pause`, { duration_seconds: 3600 }),
+      resume: () => call(env, "POST", `/api/v1/monitors/${id}/resume`),
+    },
+    {
+      name: "open-ended pause and resume",
+      pause: () => call(env, "POST", `/api/v1/monitors/${id}/pause`),
+      resume: () => call(env, "POST", `/api/v1/monitors/${id}/resume`),
+    },
+    {
+      name: "pause-all and resume-all",
+      pause: () => call(env, "POST", "/api/v1/monitors/pause"),
+      resume: () => call(env, "POST", "/api/v1/monitors/resume"),
+    },
+    {
+      name: "timed pause-all and resume-all",
+      pause: () => call(env, "POST", "/api/v1/monitors/pause", { duration_seconds: 3600 }),
+      resume: () => call(env, "POST", "/api/v1/monitors/resume"),
+    },
+    {
+      name: "PATCH paused true and false",
+      pause: () => call(env, "PATCH", `/api/v1/monitors/${id}`, { paused: true }),
+      resume: () => call(env, "PATCH", `/api/v1/monitors/${id}`, { paused: false }),
+    },
+  ];
+  for (const testCase of cases) {
+    for (const makeWay of [ways]) {
+      for (const name of ["timed pause and resume", "open-ended pause and resume", "pause-all and resume-all", "timed pause-all and resume-all", "PATCH paused true and false"]) {
+        const id = `manual-${testCase.name}-${name.replace(/[^a-z]+/gi, "-")}`;
+        await insertMonitor(adapter, { id, interval_seconds: 3600, grace_seconds: 0, push_token: `tok-${id}`.padEnd(12, "x"), ...WEBHOOK });
+        const now = Date.now();
+        await applyPush(adapter, id, { status: testCase.initial, at: now - 10 * MIN }, RUNNING);
+        const created = await call(env, "POST", "/api/v1/maintenance-windows", {
+          name: `Win ${id}`,
+          monitor_ids: [id],
+          mode: "once",
+          starts_at: now - 5000,
+          ends_at: now + HOUR,
+        });
+        assert.equal(created.status, 201, await created.clone().text());
+        const windowId = ((await created.json()) as { id: string }).id;
+        await applyPush(adapter, id, { status: testCase.next, at: now - 1000 }, RUNNING);
+        const way = makeWay(id).find((entry) => entry.name === name);
+        assert.ok(way);
+        assert.equal((await way.pause()).status, 200);
+        // The window ends while the manual pause is still in force; the
+        // manual pause ends afterwards.
+        const ended = await call(env, "POST", `/api/v1/maintenance-windows/${windowId}/end`);
+        assert.equal(ended.status, 200, await ended.clone().text());
+        assert.equal((await way.resume()).status, 200);
+        const history = await getEvents(adapter, id);
+        assert.deepEqual(
+          history.map((event) => [event.from_state, event.to_state]),
+          [
+            [null, testCase.initial],
+            [testCase.initial, testCase.next],
+          ],
+          `${testCase.name}, ${name}`,
+        );
+        const alerts = await getAlerts(adapter, id);
+        if (testCase.next === "down") {
+          assert.equal(alerts.filter((alert) => alert.to_state === "down").length, 1, `${testCase.name}, ${name}: one down alert`);
+        } else {
+          assert.equal(alerts.filter((alert) => alert.to_state === "down").length, 1, `${testCase.name}, ${name}: only the initial down alert`);
+        }
+      }
+    }
+  }
+});
+
+both("an ordinary manual pause and resume without a window records nothing", async (backend) => {
+  const adapter = backend.adapter;
+  const monitor = await insertMonitor(adapter, { id: "plain-pause", interval_seconds: 60, grace_seconds: 10, ...WEBHOOK });
+  await applyPush(adapter, monitor.id, { status: "up", at: H }, RUNNING);
+  await setMonitorPaused(adapter, monitor.id, true, H + 20 * SEC, RUNNING);
+  await setMonitorPaused(adapter, monitor.id, false, H + 40 * SEC, RUNNING);
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.state, "up");
+  assert.equal(row.deadline_at, H + 110 * SEC);
+  assert.equal((await getEvents(adapter, monitor.id)).length, 1);
+  assert.equal((await getAlerts(adapter, monitor.id)).length, 0);
+});
+
+both("a sub-check failure in a window is logged with the sub-check's message", async (backend) => {
+  const adapter = backend.adapter;
+  const token = "token-subcheck-msg";
+  await insertMonitor(adapter, { id: "subcheck-msg", interval_seconds: 3600, grace_seconds: 0, push_token: token });
+  await addWindow(adapter, { name: "W", mode: "once", starts_at: H + 30 * SEC, ends_at: H + 120 * SEC });
+  await drive(
+    adapter,
+    H,
+    H + 130 * SEC,
+    [
+      { at: H, token },
+      { at: H + 40 * SEC, token, query: "status=down&check=disk&msg=disk%20full" },
+    ],
+    [],
+    10 * SEC,
+  );
+  const history = await getEvents(adapter, "subcheck-msg");
+  assert.equal(history.at(-1)?.to_state, "down");
+  assert.equal(history.at(-1)?.message, "disk full");
+});
+
+both("PATCH cannot push the number of windows that have not ended past 20", async (backend) => {
+  const env = envFor(backend);
+  const adapter = backend.adapter;
+  const now = Date.now();
+  const ended: string[] = [];
+  for (let index = 0; index < 20; index += 1) {
+    ended.push(
+      await addWindow(adapter, { name: `Ended ${index}`, mode: "once", starts_at: now - 3 * HOUR, ends_at: now - 2 * HOUR }, now),
+    );
+  }
+  for (let index = 0; index < 19; index += 1) {
+    await addWindow(adapter, { name: `Later ${index}`, mode: "once", starts_at: now + HOUR, ends_at: now + 2 * HOUR }, now);
+  }
+  const first = await call(env, "PATCH", `/api/v1/maintenance-windows/${ended[0]}`, {
+    starts_at: now + HOUR,
+    ends_at: now + 2 * HOUR,
+  });
+  assert.equal(first.status, 200, await first.clone().text());
+  const second = await call(env, "PATCH", `/api/v1/maintenance-windows/${ended[1]}`, {
+    starts_at: now + HOUR,
+    ends_at: now + 2 * HOUR,
+  });
+  assert.equal(second.status, 400);
+});
+
+both("an outage just before a window and returning inside it raises no false down", async (backend) => {
+  const adapter = backend.adapter;
+  const token = "token-short-outage";
+  await insertMonitor(adapter, { id: "short-outage", interval_seconds: 60, grace_seconds: 0, push_token: token, ...WEBHOOK });
+  await addWindow(adapter, { name: "W", mode: "once", starts_at: H + 120 * SEC, ends_at: H + 2400 * SEC });
+  await drive(
+    adapter,
+    H,
+    H + 3700 * SEC,
+    [
+      { at: H, token },
+      { at: H + 1810 * SEC, token },
+    ],
+    [{ from: H + 50 * SEC, to: H + 1800 * SEC }],
+    HOUR,
+  );
+  const history = await getEvents(adapter, "short-outage");
+  assert.deepEqual(history.map((event) => [event.to_state, (event.created_at - H) / SEC]), [["up", 0]], "no false down");
+  assert.equal((await getAlerts(adapter, "short-outage")).length, 0);
 });
