@@ -1112,3 +1112,54 @@ both("bringing a wait forward never overrides a claim another sender made meanwh
   await b;
   assert.equal((await state(adapter, "p"))?.next_attempt_at, claimed?.next_attempt_at);
 });
+
+// ---------------------------------------------------------------- review of the delivery change
+
+both("a sender that read before another finished does not send the same alerts again", async (adapter) => {
+  await insertMonitor(adapter, { id: "m1", ...webhook("ok") });
+  await downAlert(adapter, "m2", webhook("ok"));
+  let batches = 0;
+  const late: DbAdapter = {
+    prepare: (query) => adapter.prepare(query),
+    async batch<T = unknown>(statements: DbStatement[]): Promise<DbResult<T>[]> {
+      batches += 1;
+      if (batches === 2) await deliver(adapter, H); // the other sender delivers between this one's read and claim
+      return adapter.batch<T>(statements);
+    },
+  };
+  const report = await deliver(late, H);
+  assert.equal(fake.hooks().length, 1);
+  assert.equal(report.lostClaims, 1);
+});
+
+both("every claim stores its own time, not only a monitor's first", async (adapter) => {
+  await downAlert(adapter, "m1", webhook("down"));
+  fake.mode("down", "fail");
+  const claimedAt = async () =>
+    (await adapter.prepare("SELECT claimed_at FROM alert_status WHERE monitor_id = 'm1'").first<{ claimed_at: number }>())?.claimed_at;
+  await deliver(adapter, H);
+  assert.equal(await claimedAt(), H);
+  assert.equal((await deliver(adapter, H + 2 * MIN)).subrequests, 1);
+  assert.equal(await claimedAt(), H + 2 * MIN);
+});
+
+both("between failing destinations, the retry due longest goes first", async (adapter) => {
+  // "a" is read first, but "z" has waited longer: a's destination asked for 2 minutes.
+  await insertMonitor(adapter, { id: "a", ...webhook("dest-a") });
+  await insertMonitor(adapter, { id: "z", ...webhook("dest-z") });
+  await storeAlert(adapter, "a", "up", "down", H);
+  await storeAlert(adapter, "z", "up", "down", H);
+  const sent: string[] = [];
+  const fetchFor = async (_url: string, init: RequestInit): Promise<Response> => {
+    const id = String(init.body).includes('"id":"a"') ? "a" : "z";
+    sent.push(id);
+    return id === "a" ? new Response(null, { status: 429, headers: { "retry-after": "120" } }) : new Response(null, { status: 500 });
+  };
+  await deliver(adapter, H, { fetch: fetchFor });
+  assert.deepEqual(sent.sort(), ["a", "z"]);
+  assert.deepEqual([(await state(adapter, "a"))?.next_attempt_at, (await state(adapter, "z"))?.next_attempt_at], [H + 2 * MIN, H + 1 * MIN]);
+  // Both are due; the tick has one send.
+  sent.length = 0;
+  await deliver(adapter, H + 3 * MIN, { fetch: fetchFor, limits: { ...NODE_ALERTS, maxSends: 1 } });
+  assert.deepEqual(sent, ["z"]);
+});

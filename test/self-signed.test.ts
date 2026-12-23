@@ -154,7 +154,7 @@ test("a self-signed target is up with ignore_tls and down without it, in the sam
   assert.equal(trusting?.message, "HTTP 200");
   const verifying = lastResult(await getMonitor(adapter, "verifying"));
   assert.equal(verifying?.status, "down");
-  assert.equal(verifying?.message, "certificate error");
+  assert.equal(verifying?.message, "certificate error (DEPTH_ZERO_SELF_SIGNED_CERT)");
 });
 
 test("a connection opened without verification is never reused, by any monitor", async () => {
@@ -168,7 +168,7 @@ test("a connection opened without verification is never reused, by any monitor",
     // The verified check right after must open its own connection and fail.
     const down = await runHttpCheck(verifying, NODE, { fetch, insecureFetch });
     assert.equal(down.result?.status, "down");
-    assert.equal(down.result?.message, "certificate error");
+    assert.equal(down.result?.message, "certificate error (DEPTH_ZERO_SELF_SIGNED_CERT)");
   }
   // Each unverified request made its own handshake and carried one request.
   assert.equal(target.reusedRequests() - reusedBefore, 0);
@@ -187,7 +187,7 @@ test("a redirect on the monitor's own host skips verification; one to another ho
   const away = { ...row, url: `${target.base}/redirect?to=${encodeURIComponent(`${other.base}/ok`)}` };
   const outcome = await runHttpCheck(away, NODE, { fetch, insecureFetch });
   assert.equal(outcome.result?.status, "down");
-  assert.equal(outcome.result?.message, "certificate error");
+  assert.equal(outcome.result?.message, "certificate error (DEPTH_ZERO_SELF_SIGNED_CERT)");
   assert.equal(outcome.subrequests, 2);
 });
 
@@ -320,7 +320,7 @@ test("a certificate with a weak key reads as a certificate error, and ignore_tls
   try {
     const row = { ...(await insertMonitor(sqlite.adapter, pullSeed("weak", `${weak.base}/ok`, false))) };
     const verified = await runHttpCheck(row, NODE, { fetch, insecureFetch });
-    assert.equal(verified.result?.message, "certificate error");
+    assert.equal(verified.result?.message, "certificate error (UNSPECIFIED)");
     const unverified = await runHttpCheck({ ...row, ignore_tls: 1 }, NODE, { fetch, insecureFetch });
     assert.equal(unverified.result?.status, "up", unverified.result?.message);
   } finally {

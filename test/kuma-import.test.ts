@@ -1416,6 +1416,20 @@ test("explicit status=down pushes are not retried in Canary (third review, case 
   assert.ok(!monitorByName(preview, "No Retries").warnings.some((warning) => warning.includes("status=down")));
 });
 
+test("each push monitor warns that it raises no alert until its first push", async () => {
+  const bytes = buildDatabase(true, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Example" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Paused", active: 0 }));
+    insertRow(db, "monitor", monitorRow({ id: 3, name: "Example API", type: "http", url: "https://api.example.test/health" }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const warned = (name: string) =>
+    monitorByName(preview, name).warnings.some((warning) => warning.includes("no data and raises no alert") && warning.includes("first time"));
+  assert.ok(warned("Watchdog - Example"));
+  assert.ok(warned("Watchdog - Paused"));
+  assert.ok(!warned("Example API"), "a pull monitor is checked from the start");
+});
+
 test("a capped grace period does not claim the same allowance", async () => {
   const bytes = buildDatabase(false, (db) => {
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Yearly", interval: 31_536_000, maxretries: 2 }));
