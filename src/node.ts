@@ -40,6 +40,13 @@ function installShutdownHandlers(server: ReturnType<typeof serve>): void {
     if ("closeIdleConnections" in server) {
       server.closeIdleConnections();
     }
+    // An unfinished request keeps close() waiting, so force remaining
+    // connections closed after a short grace period.
+    setTimeout(() => {
+      if ("closeAllConnections" in server) {
+        server.closeAllConnections();
+      }
+    }, 3000).unref();
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
