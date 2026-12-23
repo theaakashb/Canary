@@ -3,7 +3,9 @@ import { after, before, beforeEach, test } from "node:test";
 import type { DbAdapter } from "../src/db/types.ts";
 import {
   MAX_WRITE_ATTEMPTS,
-  MIN_SUBCHECK_CADENCE_SECONDS,
+  ROW_COST,
+  SUBCHECK_LIMIT,
+  SUBCHECK_ROWS_PER_HOUR,
   applyPullResult,
   applyPush,
   commitOperations,
@@ -14,7 +16,7 @@ import {
   pruneRetention,
   pushAllowancePerHour,
   readMonitors,
-  subcheckCadenceSeconds,
+  subcheckRowsUsed,
   truncateMessage,
   type EngineContext,
   type MonitorRecord,
@@ -1154,48 +1156,280 @@ both("senders that keep to their interval are never refused in a full hour", asy
   assert.equal(fastRow.push_hour_count, 16); // 01:00:00 to 01:05:00
 });
 
-both("the hourly cap still stops runaway senders, each channel on its own", async (adapter) => {
-  // Interval 1 h and a limit of 3: the monitor itself and each sub-check without ttl get 3 an hour.
+// ---------------------------------------------------------------- write budget
+
+interface ScheduledPush {
+  at: number;
+  input: Partial<Omit<PushInput, "at">>;
+}
+
+interface SimulationResult {
+  /** D1 rows_written per clock hour, by the hour's start. */
+  rowsByHour: Map<number, number>;
+  accepted: number;
+  refused: number;
+  /** Refused pushes to the monitor itself, not to a sub-check. */
+  refusedOwn: number;
+}
+
+/**
+ * Run pushes in time order with a scheduler tick (an evaluation) every
+ * minute, and count D1 rows_written per clock hour of the write.
+ */
+async function simulate(
+  adapter: DbAdapter,
+  monitorId: string,
+  from: number,
+  to: number,
+  pushesAt: (at: number) => Partial<Omit<PushInput, "at">>[],
+  stepMs = 1 * SEC,
+): Promise<SimulationResult> {
+  const recorder = recordingAdapter(adapter);
+  const result: SimulationResult = { rowsByHour: new Map(), accepted: 0, refused: 0, refusedOwn: 0 };
+  const count = (at: number, before: number) => {
+    const hour = hourStart(at);
+    result.rowsByHour.set(hour, (result.rowsByHour.get(hour) ?? 0) + recorder.rowsWritten() - before);
+  };
+  const queue: ScheduledPush[] = [];
+  for (let at = from; at < to; at += stepMs) {
+    for (const input of pushesAt(at)) queue.push({ at, input });
+  }
+  let next = 0;
+  for (let tick = from; tick < to; tick += MIN) {
+    while (next < queue.length && queue[next].at < tick + MIN) {
+      const { at, input } = queue[next++];
+      const before = recorder.rowsWritten();
+      const outcome = await push(recorder.adapter, monitorId, at, input);
+      if (outcome.ok) result.accepted += 1;
+      else {
+        assert.equal(outcome.reason, "rate_limited");
+        result.refused += 1;
+        if (input.check === undefined) result.refusedOwn += 1;
+      }
+      count(at, before);
+    }
+    const before = recorder.rowsWritten();
+    await evaluateMonitor(recorder.adapter, monitorId, tick + MIN, RUNNING);
+    count(tick + MIN, before);
+  }
+  return result;
+}
+
+/** The analytic bound from the spec, for a 1-minute monitor at the default limit of 120. */
+const OWN_ROWS_PER_HOUR = (120 + 120) * (ROW_COST.monitor + ROW_COST.event + ROW_COST.alert);
+const SUBCHECK_ROWS_BOUND =
+  SUBCHECK_ROWS_PER_HOUR + SUBCHECK_LIMIT * (ROW_COST.monitor + ROW_COST.event + ROW_COST.alert);
+const MONITOR_ROWS_PER_HOUR = OWN_ROWS_PER_HOUR + SUBCHECK_ROWS_BOUND + 1 + 2 * ROW_COST.rollup;
+
+test("the write budget bound for one 1-minute monitor", () => {
+  assert.equal(OWN_ROWS_PER_HOUR, 1920);
+  assert.equal(SUBCHECK_ROWS_BOUND, 1660);
+  assert.equal(MONITOR_ROWS_PER_HOUR, 3585);
+  assert.equal(MONITOR_ROWS_PER_HOUR * 24, 86_040);
+  assert.equal(pushAllowancePerHour(120, 60), 120);
+  assert.equal(pushAllowancePerHour(120, 20), 360);
+  assert.equal(pushAllowancePerHour(3, 3600), 3);
+});
+
+test("a sub-check with a TTL shorter than its push interval stays within the row budget [d1]", async (t) => {
+  // The review's failing case: one sub-check, ttl=5, pushed `up` every 10 s,
+  // and the monitor itself every 60 s, from 23:55 to 01:05.
+  const monitor = await insertMonitor(d1.adapter, { id: "budget-short-ttl", ...WEBHOOK });
+  const result = await simulate(d1.adapter, monitor.id, H - 5 * MIN, H + 65 * MIN, (at) => {
+    const second = (at - H) / SEC;
+    const pushes: Partial<Omit<PushInput, "at">>[] = [];
+    if (second % 60 === 0) pushes.push({});
+    if (((second % 10) + 10) % 10 === 1) pushes.push({ check: "db", ttlSeconds: 5 });
+    return pushes;
+  });
+  const fullHour = result.rowsByHour.get(H) ?? 0;
+  t.diagnostic(`rows in 00:00-01:00: ${fullHour}; accepted ${result.accepted}, refused ${result.refused}`);
+  assert.equal(result.refusedOwn, 0);
+  // Without the budget this sender wrote 5,509 rows an hour.
+  assert.ok(fullHour <= SUBCHECK_ROWS_BOUND + 60 + 5, `${fullHour} rows`);
+  assert.ok(result.refused > 0);
+  const row = await getMonitor(d1.adapter, monitor.id);
+  assert.equal(row.own_state, "up");
+  assert.equal(
+    (await getEvents(d1.adapter, monitor.id)).some((event) => event.to_state === "down"),
+    false,
+  );
+});
+
+test("a sender that changes state on every push stays within the bound [d1]", async (t) => {
+  // From 23:58 to 01:02, alerts on. 20 sub-checks, each pushed every 60 s
+  // with ttl=10 and the opposite status, so every push follows an expiry and
+  // changes the state. The monitor itself pushed every 5 s for the first
+  // 10 minutes of the hour and every 15 s after, its status alternating on
+  // every push that can be written: its 120, then one per 30 s.
+  const monitor = await insertMonitor(d1.adapter, { id: "budget-flapping", ...WEBHOOK });
+  const names = Array.from({ length: SUBCHECK_LIMIT }, (_, index) => `check ${index}`);
+  const result = await simulate(d1.adapter, monitor.id, H - 2 * MIN, H + 62 * MIN, (at) => {
+    const second = (at - H) / SEC;
+    const flip = (period: number) => (Math.floor(second / period) % 2 === 0 ? "up" : "down");
+    const inHour = ((second % 3600) + 3600) % 3600;
+    const pushes: Partial<Omit<PushInput, "at">>[] = [];
+    if (inHour < 600 ? second % 5 === 0 : second % 15 === 0) {
+      pushes.push({ status: inHour < 600 ? flip(5) : flip(30) });
+    }
+    names.forEach((check, index) => {
+      if (((second - index) % 60 + 60) % 60 === 0) pushes.push({ status: flip(60), check, ttlSeconds: 10 });
+    });
+    return pushes;
+  });
+  const fullHour = result.rowsByHour.get(H) ?? 0;
+  const worst = Math.max(...result.rowsByHour.values());
+  t.diagnostic(`rows in 00:00-01:00: ${fullHour}; worst clock hour ${worst}; refused ${result.refused}`);
+  // Without the budget a sender like this wrote 57,672 rows an hour.
+  assert.ok(worst <= MONITOR_ROWS_PER_HOUR, `${worst} rows`);
+  assert.ok(result.refused > result.refusedOwn);
+  // Refused pushes to the monitor itself never made it miss its deadline.
+  assert.ok(result.refusedOwn > 0);
+  assert.equal(
+    (await getEvents(d1.adapter, monitor.id)).some((event) => event.message === "missed push"),
+    false,
+  );
+});
+
+async function assertHealthy(adapter: DbAdapter, cadences: readonly number[], from: number, to: number) {
+  // Interval 60 s, grace 10 s, with a tick every minute.
+  for (const cadence of cadences) {
+    const monitor = await insertMonitor(adapter, { id: `healthy-${cadence}`, ...WEBHOOK });
+    const result = await simulate(adapter, monitor.id, from, to, (at) =>
+      ((at - from) / SEC) % cadence === 0 ? [{}] : [],
+    );
+    const label = `every ${cadence} s`;
+    const row = await getMonitor(adapter, monitor.id);
+    assert.equal(row.state, "up", label);
+    assert.equal(row.down_ms + row.degraded_ms, 0, label);
+    const rollups = hourly(await getHourlyRollups(adapter, monitor.id));
+    assert.equal(rollups.length, 2, label);
+    assert.deepEqual(
+      rollups.map((entry) => [entry.degraded, entry.down]),
+      [
+        [0, 0],
+        [0, 0],
+      ],
+      label,
+    );
+    assert.equal((await getEvents(adapter, monitor.id)).length, 1, label);
+    assert.equal((await getAlerts(adapter, monitor.id)).length, 0, label);
+    // Pushing more than twice per interval goes over the allowance; at most twice never does.
+    if (cadence >= 30) assert.equal(result.refused, 0, label);
+    else assert.ok(result.refused > 0, label);
+  }
+}
+
+both("senders that push more than twice per interval never go down across two hour boundaries", async (adapter) => {
+  // The review's cadences, from 00:50 to 02:10: the full hour 01:00 to 02:00
+  // goes over the allowance of 120.
+  await assertHealthy(adapter, [20, 25, 29], H + 50 * MIN, H + 130 * MIN);
+});
+
+test("healthy senders at any cadence up to their interval never go down across two hour boundaries [sqlite]", async () => {
+  await assertHealthy(sqlite.adapter, [10, 20, 25, 29, 30, 45, 59, 60], H, H + 130 * MIN);
+});
+
+test("20 sub-checks pushed every minute are never refused [sqlite]", async () => {
+  const adapter = sqlite.adapter;
+  const monitor = await insertMonitor(adapter, { id: "budget-twenty", ...WEBHOOK });
+  const names = Array.from({ length: SUBCHECK_LIMIT }, (_, index) => `check ${index}`);
+  const result = await simulate(
+    adapter,
+    monitor.id,
+    H - 5 * MIN,
+    H + 65 * MIN,
+    (at) => (((at - H) / SEC) % 60 === 0 ? [{}, ...names.map((check) => ({ check, ttlSeconds: 90 }))] : []),
+  );
+  assert.equal(result.refused, 0);
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.state, "up");
+  assert.equal(subcheckRowsUsed(parseSubchecks(row), H + HOUR), 5 * SUBCHECK_LIMIT);
+  assert.equal((await getEvents(adapter, monitor.id)).length, 1);
+});
+
+both("the monitor's own push is never refused because of its sub-checks", async (adapter) => {
   const monitor = await insertMonitor(adapter, {
-    id: "cap-runaway",
+    id: "budget-own-push",
+    interval_seconds: 3600,
+    grace_seconds: 0,
+    ...WEBHOOK,
+  });
+  await push(adapter, monitor.id, H);
+  // One looping sub-check that changes state on every push (8 rows each)...
+  let second = 1;
+  for (; second < 3600; second++) {
+    const outcome = await push(adapter, monitor.id, H + second * SEC, {
+      check: "loop",
+      status: second % 2 === 0 ? "up" : "down",
+    });
+    if (!outcome.ok) {
+      assert.equal(outcome.reason, "rate_limited");
+      assert.equal(outcome.retryAfterSeconds, 3600 - second);
+      break;
+    }
+  }
+  assert.equal(second, Math.floor(SUBCHECK_ROWS_PER_HOUR / 8) + 1);
+  // ...and then without a change (1 row each) uses up the shared budget,
+  const last = second % 2 === 0 ? "down" : "up";
+  for (; ; second++) {
+    const outcome = await push(adapter, monitor.id, H + second * SEC, {
+      check: "loop",
+      status: last,
+      message: `${second}`,
+    });
+    if (!outcome.ok) break;
+  }
+  assert.equal(subcheckRowsUsed(parseSubchecks(await getMonitor(adapter, monitor.id)), H), SUBCHECK_ROWS_PER_HOUR);
+  // so another sub-check of the same monitor is refused too,
+  const other = await push(adapter, monitor.id, H + (second + 1) * SEC, { check: "other" });
+  assert.deepEqual([other.ok, other.reason], [false, "rate_limited"]);
+  // but the monitor's own push is written every minute for the rest of the hour.
+  for (let at = H + 5 * MIN; at < H + HOUR; at += MIN) {
+    const own = await push(adapter, monitor.id, at, { message: `${at}` });
+    assert.equal(own.written, true);
+  }
+  // The budget starts again with the next clock hour.
+  assert.equal((await push(adapter, monitor.id, H + HOUR + 1 * SEC, { check: "other" })).written, true);
+});
+
+both("a TTL expiry is charged to the sub-check budget", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { id: "budget-expiry", ...WEBHOOK });
+  await push(adapter, monitor.id, H);
+  await push(adapter, monitor.id, H + 1 * SEC, { check: "db", ttlSeconds: 5 });
+  const pushed = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
+  assert.equal(pushed.rows_hour_count, 1);
+  // The expiry writes the monitor row, an event and an alert: 8 rows on D1.
+  await evaluateMonitor(adapter, monitor.id, H + 10 * SEC, RUNNING);
+  const expired = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
+  assert.deepEqual([expired.message, expired.rows_hour_count], ["expired", 1 + 8]);
+  // The recovery push costs its row, an event and an alert.
+  await push(adapter, monitor.id, H + 20 * SEC, { check: "db", ttlSeconds: 5 });
+  const recovered = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
+  assert.deepEqual([recovered.state, recovered.rows_hour_count], ["up", 1 + 8 + 8]);
+  // An expiry inside the push itself is not charged twice.
+  await push(adapter, monitor.id, H + 30 * SEC, { check: "db", ttlSeconds: 5 });
+  const again = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
+  assert.equal(again.rows_hour_count, 1 + 8 + 8 + 15);
+});
+
+both("above its allowance the monitor's own push is accepted every half interval", async (adapter) => {
+  // Interval 1 h and a limit of 3: after 3 pushes, one more every 30 min.
+  const monitor = await insertMonitor(adapter, {
+    id: "cap-half-interval",
     interval_seconds: 3600,
     grace_seconds: 0,
     push_limit_per_hour: 3,
   });
   const at = (second: number) => H + second * SEC;
   for (const second of [1, 2, 3]) {
-    assert.equal((await push(adapter, monitor.id, at(second), { check: "db", message: `${second}` })).written, true);
-  }
-  const refusedCheck = await push(adapter, monitor.id, at(4), { check: "db", message: "4" });
-  assert.deepEqual([refusedCheck.ok, refusedCheck.reason], [false, "rate_limited"]);
-  // Sub-check pushes did not use up the monitor's own allowance, nor another sub-check's.
-  for (const second of [5, 6, 7]) {
     assert.equal((await push(adapter, monitor.id, at(second), { message: `${second}` })).written, true);
   }
-  assert.equal((await push(adapter, monitor.id, at(8), { message: "8" })).reason, "rate_limited");
-  assert.equal((await push(adapter, monitor.id, at(9), { check: "api" })).written, true);
+  assert.equal((await push(adapter, monitor.id, at(1802), { message: "early" })).reason, "rate_limited");
+  assert.equal((await push(adapter, monitor.id, at(1803), { message: "half" })).written, true);
+  assert.equal((await push(adapter, monitor.id, at(3402), { message: "early" })).reason, "rate_limited");
   const row = await getMonitor(adapter, monitor.id);
-  assert.equal(row.push_hour_count, 3);
-  assert.deepEqual(
-    parseSubchecks(row).map((check) => [check.name, check.push_hour_count]),
-    [
-      ["db", 3],
-      ["api", 1],
-    ],
-  );
-});
-
-test("the push allowance scales with the interval and floors short TTLs", () => {
-  assert.equal(pushAllowancePerHour(120, 60), 120);
-  assert.equal(pushAllowancePerHour(120, 20), 360);
-  assert.equal(pushAllowancePerHour(120, 3600), 120);
-  assert.equal(pushAllowancePerHour(3, 3600), 3);
-  assert.equal(MIN_SUBCHECK_CADENCE_SECONDS, 20);
-  assert.equal(subcheckCadenceSeconds(60, null), 60);
-  assert.equal(subcheckCadenceSeconds(60, 25), 25);
-  assert.equal(subcheckCadenceSeconds(60, 1), 20);
-  assert.equal(subcheckCadenceSeconds(10, 1), 10);
-  assert.equal(subcheckCadenceSeconds(60, 90), 90);
+  assert.deepEqual([row.push_hour_count, row.own_message], [4, "half"]);
 });
 
 both("push validation and the hourly cap write nothing when refused", async (adapter) => {

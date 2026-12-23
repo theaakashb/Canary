@@ -25,17 +25,28 @@ export const PULL_FAILURES_FOR_DOWN = 2;
 /** One initial attempt plus up to three retries after a lost race. */
 export const MAX_WRITE_ATTEMPTS = 4;
 /**
- * A push channel (the monitor itself, or one sub-check) may write this many
- * times its expected pushes per clock hour, and never fewer than the monitor's
- * `push_limit_per_hour`.
+ * The monitor's own pushes may be written this many times their expected
+ * number per clock hour, and never fewer than the monitor's
+ * `push_limit_per_hour`. Above that, a push is still written once half an
+ * interval has passed since the last written one.
  */
 export const PUSH_ALLOWANCE_FACTOR = 2;
 /**
- * For the hourly allowance, a sub-check TTL shorter than this (or than the
- * monitor's interval, if that is shorter) counts as this, so a runaway sender
- * cannot raise its own cap by pushing a tiny TTL.
+ * All sub-checks of one monitor share this many D1 rows written per clock
+ * hour: their pushes, the state changes those cause, and TTL expiries.
  */
-export const MIN_SUBCHECK_CADENCE_SECONDS = 20;
+export const SUBCHECK_ROWS_PER_HOUR = 1500;
+/** D1 rows written per statement kind, index entries included. */
+export const ROW_COST = {
+  /** The monitor row; no index covers a column it changes. */
+  monitor: 1,
+  /** The row, two indexes and the AUTOINCREMENT sequence. */
+  event: 4,
+  /** The row, one index and the AUTOINCREMENT sequence. */
+  alert: 3,
+  /** The row and its primary-key index when new; 1 when updated. */
+  rollup: 2,
+} as const;
 
 export const RETENTION = {
   hourlyMs: 7 * DAY_MS,
@@ -60,10 +71,13 @@ export interface SubCheck {
    * inferred, not reported, and is no data while Canary was not running.
    */
   expires_at: number | null;
-  /** Start of the clock hour counted by `push_hour_count`. Missing means 0. */
-  push_hour_start?: number;
-  /** Written pushes to this sub-check in that hour. Missing means 0. */
-  push_hour_count?: number;
+  /** Start of the clock hour counted by `rows_hour_count`. Missing means 0. */
+  rows_hour_start?: number;
+  /**
+   * Rows charged to this sub-check in that hour, towards the monitor's shared
+   * `SUBCHECK_ROWS_PER_HOUR`. Missing means 0.
+   */
+  rows_hour_count?: number;
 }
 
 export interface ResultEntry {
@@ -259,19 +273,29 @@ export function alertMessage(name: string, from: MonitorState | null, to: Monito
   return `${name}: ${from} to ${to}`;
 }
 
-/** The most written pushes one channel accepts in a clock hour. */
-export function pushAllowancePerHour(limitPerHour: number, cadenceSeconds: number): number {
-  return Math.max(limitPerHour, PUSH_ALLOWANCE_FACTOR * Math.ceil(3600 / cadenceSeconds));
+/**
+ * The monitor's own pushes written in a clock hour before the half-interval
+ * rule applies.
+ */
+export function pushAllowancePerHour(limitPerHour: number, intervalSeconds: number): number {
+  return Math.max(limitPerHour, PUSH_ALLOWANCE_FACTOR * Math.ceil(3600 / intervalSeconds));
 }
 
-/**
- * The cadence a sub-check sender is expected to keep: its TTL if it has one,
- * floored at the smaller of the monitor's interval and
- * `MIN_SUBCHECK_CADENCE_SECONDS`; otherwise the monitor's interval.
- */
-export function subcheckCadenceSeconds(intervalSeconds: number, ttlSeconds: number | null): number {
-  if (ttlSeconds === null) return intervalSeconds;
-  return Math.max(ttlSeconds, Math.min(intervalSeconds, MIN_SUBCHECK_CADENCE_SECONDS));
+/** Rows charged to a sub-check in the clock hour starting at `windowStart`. */
+function subcheckRowsInHour(check: SubCheck, windowStart: number): number {
+  return (check.rows_hour_start ?? 0) === windowStart ? (check.rows_hour_count ?? 0) : 0;
+}
+
+/** Rows all sub-checks of a monitor were charged in the clock hour starting at `windowStart`. */
+export function subcheckRowsUsed(subchecks: readonly SubCheck[], windowStart: number): number {
+  let used = 0;
+  for (const check of subchecks) used += subcheckRowsInHour(check, windowStart);
+  return used;
+}
+
+function chargeSubcheck(check: SubCheck, windowStart: number, rows: number): void {
+  check.rows_hour_count = subcheckRowsInHour(check, windowStart) + rows;
+  check.rows_hour_start = windowStart;
 }
 
 /** The not-running window implied by the scheduler's last run, if any. */
@@ -380,6 +404,21 @@ export interface MonitorWrite {
   events: EventRow[];
   alerts: AlertRow[];
   awaitingMainPush?: boolean;
+  /** Rows already charged to sub-checks by TTL expiries in this write. */
+  expiryRowsCharged: number;
+}
+
+/**
+ * The D1 rows a write costs at most, index entries included. A rollup that
+ * only adds to an existing row costs 1, so this can count 1 too many.
+ */
+export function writeRowCost(write: MonitorWrite): number {
+  return (
+    ROW_COST.monitor +
+    ROW_COST.rollup * (write.hourly.size + write.daily.size) +
+    ROW_COST.event * write.events.length +
+    ROW_COST.alert * write.alerts.length
+  );
 }
 
 export type MonitorPlan =
@@ -396,6 +435,7 @@ function createDraft(row: MonitorRecord): MonitorWrite {
     daily: new Map(),
     events: [],
     alerts: [],
+    expiryRowsCharged: 0,
   };
 }
 
@@ -531,24 +571,39 @@ function creditSpan(
   }
 }
 
-/** A push deadline or sub-check expiry that passed while Canary was running. */
+/**
+ * A push deadline or sub-check expiry that passed while Canary was running.
+ * An expiry is charged to the sub-check's hour of `now`: the monitor row plus
+ * the event and alert it causes.
+ */
 function applyTransition(draft: MonitorWrite, transition: Transition, now: number): void {
   const previous = draft.row.state;
+  const events = draft.events.length;
+  const alerts = draft.alerts.length;
   let message: string;
+  let expired: SubCheck | undefined;
   if (transition.kind === "deadline") {
     draft.row.own_state = "down";
     draft.row.own_message = "missed push";
     message = "missed push";
   } else {
-    const check = draft.subchecks.find((entry) => entry.name === transition.name);
-    if (!check) return;
-    check.state = "degraded";
-    check.message = "expired";
+    expired = draft.subchecks.find((entry) => entry.name === transition.name);
+    if (!expired) return;
+    expired.state = "degraded";
+    expired.message = "expired";
     message = "expired";
   }
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
   recordStateChange(draft, previous, next, message, transition.at, now);
+  if (expired) {
+    const rows =
+      ROW_COST.monitor +
+      ROW_COST.event * (draft.events.length - events) +
+      ROW_COST.alert * (draft.alerts.length - alerts);
+    chargeSubcheck(expired, hourStart(now), rows);
+    draft.expiryRowsCharged += rows;
+  }
 }
 
 /**
@@ -733,29 +788,23 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
     });
   }
 
-  // The monitor's own pushes and each sub-check have separate allowances, so
-  // sub-check pushes never use up the allowance for the monitor's own push.
+  // The monitor's own pushes are counted in the monitor row; sub-checks share
+  // a budget of rows kept in their entries. Neither limits the other, so
+  // sub-checks can never cause the monitor's own push to be refused.
   const windowStart = hourStart(now);
-  const entryBefore = check === null ? undefined : existing.find((entry) => entry.name === check);
-  const countInWindow =
-    check === null
-      ? row.push_hour_start === windowStart
-        ? row.push_hour_count
-        : 0
-      : entryBefore !== undefined && (entryBefore.push_hour_start ?? 0) === windowStart
-        ? (entryBefore.push_hour_count ?? 0)
-        : 0;
-  const allowance = pushAllowancePerHour(
-    row.push_limit_per_hour,
-    check === null ? row.interval_seconds : subcheckCadenceSeconds(row.interval_seconds, ttl),
-  );
-  if (countInWindow >= allowance) {
-    return skip({
+  const rateLimited = (): MonitorPlan =>
+    skip({
       ...baseOutcome(row),
       ok: false,
       reason: "rate_limited",
       retryAfterSeconds: Math.max(1, Math.ceil((windowStart + HOUR_MS - now) / 1000)),
     });
+  const ownCount = row.push_hour_start === windowStart ? row.push_hour_count : 0;
+  if (check === null && ownCount >= pushAllowancePerHour(row.push_limit_per_hour, row.interval_seconds)) {
+    // Above the allowance, a steady sender still lands one push per half
+    // interval, so it never misses its deadline.
+    const halfIntervalPassed = row.own_at !== null && now - row.own_at >= row.interval_seconds * 500;
+    if (!halfIntervalPassed) return rateLimited();
   }
 
   if (check !== null && !existing.some((entry) => entry.name === check) && existing.length >= SUBCHECK_LIMIT) {
@@ -768,7 +817,7 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
   const previous = draft.row.state;
   if (check === null) {
     draft.row.push_hour_start = windowStart;
-    draft.row.push_hour_count = countInWindow + 1;
+    draft.row.push_hour_count = ownCount + 1;
     draft.row.own_state = input.status;
     draft.row.own_message = message;
     draft.row.own_at = now;
@@ -777,6 +826,7 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
     draft.results.push({ at: now, status: input.status, message, latency_ms: input.latencyMs ?? null });
     trimResults(draft.results);
   } else {
+    const index = draft.subchecks.findIndex((item) => item.name === check);
     const entry: SubCheck = {
       name: check,
       state: input.status,
@@ -784,10 +834,9 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
       updated_at: now,
       ttl_seconds: ttl,
       expires_at: ttl === null ? null : now + ttl * 1000,
-      push_hour_start: windowStart,
-      push_hour_count: countInWindow + 1,
+      rows_hour_start: windowStart,
+      rows_hour_count: index === -1 ? 0 : subcheckRowsInHour(draft.subchecks[index], windowStart),
     };
-    const index = draft.subchecks.findIndex((item) => item.name === check);
     if (index === -1) draft.subchecks.push(entry);
     else draft.subchecks[index] = entry;
     draft.awaitingMainPush = draft.row.own_at === null;
@@ -796,6 +845,16 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
   recordStateChange(draft, previous, next, message || input.status, now, now);
+
+  if (check !== null) {
+    // Charge the whole write, less what expiries in it already charged, and
+    // refuse it if the monitor's sub-checks would go over their shared budget.
+    const used = subcheckRowsUsed(draft.subchecks, windowStart);
+    const rows = Math.max(ROW_COST.monitor, writeRowCost(draft) - draft.expiryRowsCharged);
+    if (used + rows > SUBCHECK_ROWS_PER_HOUR) return rateLimited();
+    const entry = draft.subchecks.find((item) => item.name === check);
+    if (entry) chargeSubcheck(entry, windowStart, rows);
+  }
   return { kind: "write", write: draft };
 }
 
@@ -1074,7 +1133,7 @@ async function commitOne(
 
 /**
  * Apply one push: either the monitor itself, or one keyed sub-check. A
- * duplicate push or a push over the hourly cap writes nothing.
+ * duplicate push or a push over its hourly limit writes nothing.
  */
 export async function applyPush(
   adapter: DbAdapter,
