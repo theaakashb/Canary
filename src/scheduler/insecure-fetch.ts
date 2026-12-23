@@ -1,7 +1,15 @@
 // Node only: never import this from code bundled for Cloudflare.
 
 import { request } from "node:https";
+import { CONNECT_TIMEOUT_CODE } from "./failure.ts";
 import type { FetchLike } from "./http-check.ts";
+
+/** fetch's own limit for opening a connection, TLS handshake included. */
+export const CONNECT_TIMEOUT_MS = 10_000;
+
+function coded(message: string, code: string): Error {
+  return Object.assign(new Error(message), { code });
+}
 
 /**
  * One HTTPS request that does not verify the server's certificate, for a
@@ -29,7 +37,7 @@ export const insecureFetch: FetchLike = (input, init) =>
       reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
       return;
     }
-    // Failures read like fetch's, so a stored message does not tell which path ran.
+    // The check stores only a fixed message per error code (see failure.ts).
     const failed = (cause: Error): void => reject(new TypeError("fetch failed", { cause }));
     const headers: Record<string, string> = {};
     new Headers(init.headers).forEach((value, key) => {
@@ -53,6 +61,12 @@ export const insecureFetch: FetchLike = (input, init) =>
         const status = res.statusCode ?? 0;
         // Close the connection without reading the body.
         res.destroy();
+        // fetch fails on a 407 when no proxy is configured; do the same, so
+        // both paths store the same message.
+        if (status === 407) {
+          failed(new Error("proxy authentication required"));
+          return;
+        }
         // Response refuses statuses outside 200-599, which fetch still reports
         // (Node's parser allows 100-999); keep the real one for the message.
         const inRange = status >= 200 && status <= 599;
@@ -61,6 +75,16 @@ export const insecureFetch: FetchLike = (input, init) =>
         resolve(response);
       },
     );
+    // Like fetch, give up on a connection not open within 10 s, so a stalled
+    // handshake fails the same way on both paths.
+    req.on("socket", (socket) => {
+      const timer = setTimeout(
+        () => req.destroy(coded("connect timeout", CONNECT_TIMEOUT_CODE)),
+        CONNECT_TIMEOUT_MS,
+      );
+      socket.once("secureConnect", () => clearTimeout(timer));
+      socket.once("close", () => clearTimeout(timer));
+    });
     // A 101 answer: Node would destroy the request without an error.
     req.on("upgrade", (_res, socket) => {
       socket.destroy();
@@ -69,6 +93,6 @@ export const insecureFetch: FetchLike = (input, init) =>
     req.on("error", (error) => failed(error));
     // Anything else that ends the request without a response or an error
     // must still settle it; after a response this does nothing.
-    req.on("close", () => failed(new Error("other side closed")));
+    req.on("close", () => failed(coded("other side closed", "UND_ERR_SOCKET")));
     req.end();
   });

@@ -1,5 +1,6 @@
 import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 import type { TickLimits } from "./limits.ts";
+import { failureMessage } from "./failure.ts";
 import { checkTarget } from "./target.ts";
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
@@ -19,7 +20,6 @@ export interface CheckOutcome {
 
 export const CHECKED_METHODS = new Set(["GET", "HEAD"]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const ERROR_MESSAGE_LIMIT = 200;
 
 export function effectiveTimeoutMs(row: Pick<MonitorRecord, "timeout_ms">, limits: Pick<TickLimits, "maxTimeoutMs">): number {
   const requested = Number.isFinite(row.timeout_ms) && row.timeout_ms > 0 ? row.timeout_ms : limits.maxTimeoutMs;
@@ -43,11 +43,6 @@ async function discardBody(response: Response): Promise<void> {
   }
 }
 
-function errorText(error: unknown): string {
-  const cause = error instanceof Error && error.cause instanceof Error ? `: ${error.cause.message}` : "";
-  const text = error instanceof Error ? `${error.message}${cause}` : String(error);
-  return text.length > ERROR_MESSAGE_LIMIT ? `${text.slice(0, ERROR_MESSAGE_LIMIT)}…` : text;
-}
 
 /**
  * Run one HTTP(S) check. The timeout starts here, when the check itself
@@ -150,7 +145,8 @@ export async function runHttpCheck(
   } catch (error) {
     if (timedOut) return fail(`timeout after ${timeoutMs} ms`);
     if (options.signal?.aborted) return { result: null, subrequests };
-    return fail(`network error: ${errorText(error)}`);
+    // A fixed message, never the library's text: see failure.ts.
+    return fail(failureMessage(error));
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", onStop);

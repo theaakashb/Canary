@@ -4,12 +4,8 @@
 // temporary directory removed straight away; nothing is committed.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:https";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
@@ -29,6 +25,7 @@ import {
   resetBackend,
   type TestBackend,
 } from "./helpers/backends.ts";
+import { makeCertificate } from "./helpers/tls.ts";
 
 const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const H = 1_700_006_400_000;
@@ -46,25 +43,6 @@ interface TlsTarget {
   /** The headers of the last request. */
   lastHeaders(): Record<string, string | string[] | undefined>;
   close(): Promise<void>;
-}
-
-function makeCertificate(): { key: string; cert: string } {
-  const dir = mkdtempSync(join(tmpdir(), "canary-tls-"));
-  try {
-    execFileSync(
-      "openssl",
-      [
-        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1",
-        "-subj", "/CN=self-signed.example",
-        "-addext", "subjectAltName=DNS:self-signed.example,IP:127.0.0.1,IP:127.0.0.2",
-        "-keyout", join(dir, "key.pem"), "-out", join(dir, "cert.pem"),
-      ],
-      { stdio: "ignore" },
-    );
-    return { key: readFileSync(join(dir, "key.pem"), "utf8"), cert: readFileSync(join(dir, "cert.pem"), "utf8") };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
 }
 
 async function startTlsTarget(credentials: { key: string; cert: string }, host: string): Promise<TlsTarget> {
@@ -176,7 +154,7 @@ test("a self-signed target is up with ignore_tls and down without it, in the sam
   assert.equal(trusting?.message, "HTTP 200");
   const verifying = lastResult(await getMonitor(adapter, "verifying"));
   assert.equal(verifying?.status, "down");
-  assert.match(verifying?.message ?? "", /network error: .*certificate/i);
+  assert.equal(verifying?.message, "certificate error");
 });
 
 test("a connection opened without verification is never reused, by any monitor", async () => {
@@ -190,7 +168,7 @@ test("a connection opened without verification is never reused, by any monitor",
     // The verified check right after must open its own connection and fail.
     const down = await runHttpCheck(verifying, NODE, { fetch, insecureFetch });
     assert.equal(down.result?.status, "down");
-    assert.match(down.result?.message ?? "", /certificate/i);
+    assert.equal(down.result?.message, "certificate error");
   }
   // Each unverified request made its own handshake and carried one request.
   assert.equal(target.reusedRequests() - reusedBefore, 0);
@@ -209,7 +187,7 @@ test("a redirect on the monitor's own host skips verification; one to another ho
   const away = { ...row, url: `${target.base}/redirect?to=${encodeURIComponent(`${other.base}/ok`)}` };
   const outcome = await runHttpCheck(away, NODE, { fetch, insecureFetch });
   assert.equal(outcome.result?.status, "down");
-  assert.match(outcome.result?.message ?? "", /certificate/i);
+  assert.equal(outcome.result?.message, "certificate error");
   assert.equal(outcome.subrequests, 2);
 });
 
@@ -271,10 +249,10 @@ test("a 101 answer or a closed connection settles the check, and the scheduler c
   assert.equal(reports[0]?.results, 3);
   const upgrade = lastResult(await getMonitor(sqlite.adapter, "upgrade"));
   assert.equal(upgrade?.status, "down");
-  assert.equal(upgrade?.message, "network error: fetch failed: bad upgrade");
+  assert.equal(upgrade?.message, "network error");
   const closed = lastResult(await getMonitor(sqlite.adapter, "closed"));
   assert.equal(closed?.status, "down");
-  assert.match(closed?.message ?? "", /^network error: fetch failed: /);
+  assert.equal(closed?.message, "connection closed");
   const healthy = lastResult(await getMonitor(sqlite.adapter, "healthy"));
   assert.equal(healthy?.status, "up", healthy?.message);
 });
@@ -293,7 +271,7 @@ test("unusual statuses and connection errors read as they do on the verified pat
   const refused = `https://127.0.0.1:${freePort}/`;
   const verified = await runHttpCheck({ ...row, url: refused, ignore_tls: 0 }, NODE, { fetch, insecureFetch });
   const unverified = await runHttpCheck({ ...row, url: refused }, NODE, { fetch, insecureFetch });
-  assert.match(verified.result?.message ?? "", /^network error: fetch failed: connect ECONNREFUSED/);
+  assert.equal(verified.result?.message, "connection refused");
   assert.equal(unverified.result?.message, verified.result?.message);
 });
 

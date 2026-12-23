@@ -74,7 +74,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `timeout_ms` | `8000` | 1 to 8000 on Cloudflare, 1 to 30000 on Docker/Node: the scheduler's limit on each target. |
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
-| `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
+| `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Changing `url` keeps it: switch it off when the new host has a valid certificate. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
 | `push_limit_per_hour` | `120` | 1 to 138 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
@@ -126,7 +126,7 @@ Visibility is one setting for the whole instance, `off` by default:
 
 - `state` is `up`, `degraded`, `down` or `null` (no data, or paused).
 - `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters, each between 0 and 1; all are 0 when there is no data.
-- Target URLs, push tokens, notification settings, `ignore_tls` and the last 60 results are never public. At `status` level, messages and check names are not public either.
+- Target URLs, push tokens, notification settings and the last 60 results are never public. The public endpoint does not return `ignore_tls`, and stored messages name neither it nor the path a check used; someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`. At `status` level, messages and check names are not public either.
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/settings \
