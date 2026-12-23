@@ -2,7 +2,8 @@
 
 ## Setup
 
-Requirements: Node.js 24 (the repo targets `24.22.1`) and npm.
+Requirements: Node.js 24.11 or later in the 24 line (the repo targets
+`24.22.1`) and npm.
 
 ```sh
 npm ci
@@ -25,6 +26,14 @@ make test
 - `make test` runs the `node --test` suite.
 
 CI runs the same three commands, builds both targets, smoke tests the health route and page under Node and `cf dev`, builds the Docker image and checks the container's health route, and scans the full Git history for secrets.
+
+## Documentation
+
+A pull request that changes behaviour updates the guide that covers it, in the
+same pull request. If the feature has no guide yet, add one under `docs/` and
+move its row in `docs/README.md` from the planned guides table to the guides
+list. Add every new setting to `docs/configuration.md`. If a design decision
+changes, update `docs/SPEC.md`.
 
 ## Running locally
 

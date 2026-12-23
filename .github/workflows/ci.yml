@@ -116,24 +116,66 @@ jobs:
           persist-credentials: false
       - name: Build image
         run: docker build -t canary:ci .
-      - name: Start container and check health
+      - name: Start container on a custom port and check health
         run: |
-          docker run -d --name canary-ci -p 3000:3000 canary:ci
+          docker run -d --name canary-ci -e PORT=8080 -p 8080:8080 canary:ci
           cleanup() {
             status=$?
             if [ "$status" -ne 0 ]; then
               docker logs canary-ci || true
+              docker inspect canary-ci || true
             fi
             docker rm -f canary-ci || true
             exit "$status"
           }
           trap cleanup EXIT
           for _ in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 && break
+            curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1 && break
             sleep 1
           done
-          curl -fsS http://127.0.0.1:3000/api/health | grep -q '"status":"ok"'
-          curl -fsS http://127.0.0.1:3000/ | grep -q "<title>Canary</title>"
+          curl -fsS http://127.0.0.1:8080/api/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:8080/ | grep -q "<title>Canary</title>"
+          curl -fsS http://127.0.0.1:8080/monitors/example | grep -q "<title>Canary</title>"
+          status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/unknown)
+          test "$status" = "404"
+          health=""
+          for _ in $(seq 1 90); do
+            health=$(docker inspect --format '{{.State.Health.Status}}' canary-ci)
+            [ "$health" = "healthy" ] && break
+            sleep 1
+          done
+          echo "Docker health status: $health"
+          test "$health" = "healthy"
+      - name: Container stops on SIGTERM
+        run: |
+          docker run -d --name canary-stop -e PORT=8080 -p 8080:8080 canary:ci
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs canary-stop || true
+              docker inspect canary-stop || true
+            fi
+            docker rm -f canary-stop || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/api/health | grep -q '"status":"ok"'
+          docker kill --signal SIGTERM canary-stop
+          running="true"
+          for _ in $(seq 1 20); do
+            running=$(docker inspect --format '{{.State.Running}}' canary-stop)
+            [ "$running" = "false" ] && break
+            sleep 0.5
+          done
+          echo "Container running after SIGTERM: $running"
+          test "$running" = "false"
+          exit_code=$(docker inspect --format '{{.State.ExitCode}}' canary-stop)
+          echo "Container exit code: $exit_code"
+          test "$exit_code" = "0"
 
   secret-scan:
     runs-on: ubuntu-latest
