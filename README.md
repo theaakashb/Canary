@@ -1,32 +1,28 @@
 # Canary
 
-Canary is planned as a small uptime monitor. The v1 design is for it to check
-HTTP endpoints and accept push heartbeats, record each monitor as `up`,
-`degraded` or `down`, and keep uptime as three separate shares instead of one
-score.
+Canary is a small uptime monitor. It checks web addresses and listens for
+reports from your jobs, records each monitor as `up`, `degraded` or `down`, and
+keeps uptime as three separate shares instead of one score.
 
-**Status: early.** The admin API can create and manage monitors, pause them,
-set public visibility, and send Telegram and webhook alerts; a read-only public
-status endpoint exists. The scheduler runs HTTP checks and push deadlines.
-There is no dashboard and no Uptime Kuma import page yet, and the public status
-page is not built.
+**Status: early.** The dashboard, HTTP checks, push monitors, maintenance
+windows, Telegram and webhook alerts, and a public status page work. There is
+no Uptime Kuma import page yet, and no numbered release.
 
-## Two targets (planned)
+## Two targets
 
-The v1 design is for Canary to run on either of two targets, from one codebase:
+Canary runs on either of two targets, from one codebase:
 
 - **Cloudflare Free** — a Worker with D1 and a cron trigger. Nothing to keep
   running. It cannot reach hosts on a private network, and it has limits: a
-  planned budget of 50 results a minute, of which at most 40 can be HTTP
+  budget of 50 results a minute, of which at most 40 can be HTTP
   checks, and a daily D1 write budget.
 - **Docker / local** — one Node 24 container with SQLite. It can reach hosts on
   a private network, pull checks as often as every 10 seconds, and is limited
   only by the host.
 
-Both targets run the scheduler, HTTP checks, the push endpoint, alerts and the
-admin API. There is no dashboard yet: use the API (see
-[docs/first-steps.md](docs/first-steps.md)). The full comparison, limits and
-design are in [docs/SPEC.md](docs/SPEC.md).
+Both targets run the same dashboard, checks, push endpoint, alerts and admin
+API. Start with [docs/first-steps.md](docs/first-steps.md). The full comparison,
+limits and design are in [docs/SPEC.md](docs/SPEC.md).
 
 ## Run it locally
 
@@ -80,7 +76,7 @@ the full Docker guide is in [docs/docker.md](docs/docker.md).
 - [Documentation index](docs/README.md) — guides, and which ones are planned
 - [Running with Docker](docs/docker.md) — build, run, back up and update the container
 - [Running on Cloudflare](docs/cloudflare.md) — from an empty account to a working site
-- [First steps with the API](docs/first-steps.md) — create monitors and an alert destination
+- [First steps](docs/first-steps.md) — create monitors and an alert destination
 - [Configuration](docs/configuration.md) — every setting that exists today
 - [Access](docs/access.md) — who can reach Canary, by network
 - [API and public status](docs/api.md) — admin token, endpoints, limits and public visibility
@@ -91,3 +87,8 @@ the full Docker guide is in [docs/docker.md](docs/docker.md).
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE). The bundled fonts keep their own license, the SIL Open Font
+License, in `public/status/fonts/`.
