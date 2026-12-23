@@ -89,6 +89,7 @@ export function startServer(options: {
   if (!admin.ok) {
     console.error(`Canary: ${adminTokenProblemMessage(admin.reason)}`);
   }
+  const startedAt = Date.now();
   const policy = {
     ...nodeGatePolicy(),
     publicStatusVisible: () => isPublicStatusVisible(db),
@@ -107,6 +108,7 @@ export function startServer(options: {
       DB: db,
       ADMIN_TOKEN: process.env.ADMIN_TOKEN,
       TARGET: "node",
+      STARTED_AT: startedAt,
     };
     return nodeApp.fetch(request, env);
   }, policy);

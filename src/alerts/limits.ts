@@ -77,3 +77,11 @@ export const NODE_ALERT_LIMITS: AlertLimits = {
   timeoutMs: 10_000,
   allowPrivateTargets: true,
 };
+
+/**
+ * After a batch is given up, the self-heartbeat reports `degraded` this long:
+ * its alerts never arrived, and a backup Canary that sees the same change a
+ * little later must still send it. A batch waiting for a retry after a failed
+ * send reports `degraded` until it is delivered or given up.
+ */
+export const DELIVERY_TROUBLE_MS = 3_600_000;

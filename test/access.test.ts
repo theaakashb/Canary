@@ -9,7 +9,20 @@ import { contains, formatAddress, parseAddress, parseNetwork } from "../src/acce
 import { checkNodeRequest, createSystemLookup, nodeGatePolicy, withNodeGate } from "../src/access/node.ts";
 import { HostnameCache, parseClientList, type Lookup } from "../src/access/rules.ts";
 import worker from "../src/cloudflare.ts";
+import { applyMigrations } from "../src/db/schema.ts";
+import { createSqliteAdapter, type SqliteAdapter } from "../src/db/sqlite.ts";
 import { createNodeApp, startServer } from "../src/node.ts";
+
+/**
+ * A database whose scheduler ticked just now, so `/api/health` answers 200
+ * once the gate lets a request through; the gate tests probe with it.
+ */
+async function tickedDatabase(): Promise<SqliteAdapter> {
+  const db = createSqliteAdapter(":memory:");
+  await applyMigrations(db);
+  await db.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(Date.now()).run();
+  return db;
+}
 
 // Documentation ranges only: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32.
 
@@ -374,6 +387,7 @@ const DNS: Record<string, { A?: string[]; AAAA?: string[] }> = {
 };
 
 describe("Cloudflare gate", () => {
+  let ticked: SqliteAdapter | undefined;
   const realFetch = globalThis.fetch;
   let dohQueries: string[] = [];
 
@@ -433,6 +447,7 @@ describe("Cloudflare gate", () => {
 
   async function get(path: string, allowed: string | undefined, client?: string, headers: Record<string, string> = {}) {
     const env = {
+      DB: (ticked ??= await tickedDatabase()),
       ALLOWED_CLIENTS: allowed,
       ASSETS: { fetch: async () => new Response("asset") },
     } as unknown as Env;
@@ -887,7 +902,10 @@ describe("Node gate", () => {
   });
 
   test("the gate wraps page, asset and API with a 403 page", async () => {
-    const fetch = withNodeGate(createNodeApp(staticRoot).fetch, policy({ ALLOWED_CLIENTS: "192.0.2.1, home4.example.com" }));
+    const db = await tickedDatabase();
+    const app = createNodeApp(staticRoot);
+    const withDb = (request: Request, bindings: object) => app.fetch(request, { ...bindings, DB: db });
+    const fetch = withNodeGate(withDb, policy({ ALLOWED_CLIENTS: "192.0.2.1, home4.example.com" }));
     const from = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress } } });
     for (const path of ["/", "/app.js", "/api/health"]) {
       const refused = await fetch(new Request(`http://canary.local${path}`), from("203.0.113.5"));
@@ -907,7 +925,7 @@ describe("Node gate", () => {
     assert.match(await proxied.text(), /TRUSTED_PROXIES/);
     // With loopback trusted, only the health check skips the proxy rules.
     const loopbackProxy = withNodeGate(
-      createNodeApp(staticRoot).fetch,
+      withDb,
       policy({ ALLOWED_CLIENTS: "192.0.2.1", TRUSTED_PROXIES: "127.0.0.1" }),
     );
     const page = await loopbackProxy(new Request("http://canary.local/"), from("127.0.0.1"));

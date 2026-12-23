@@ -182,6 +182,7 @@ both("admin routes are disabled when ADMIN_TOKEN is missing or shorter than 32 c
 
 both("the health route still answers when ADMIN_TOKEN is missing", async (backend) => {
   const env = envFor(backend, { ADMIN_TOKEN: undefined });
+  await backend.adapter.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(Date.now()).run();
   const response = await call(env, "GET", "/api/health");
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { status: "ok" });
@@ -920,7 +921,7 @@ both("the public status endpoint is off by default and shows exact fields per le
   assert.equal((await call(env, "GET", "/api/v1/settings")).status, 401);
   const initial = await call(env, "GET", "/api/v1/settings", { token: ADMIN_TOKEN });
   assert.equal(initial.status, 200);
-  assert.deepEqual(await initial.json(), { visibility: "off" });
+  assert.deepEqual(await initial.json(), { visibility: "off", standby_for: null });
   assert.equal(initial.headers.get("cache-control"), "no-store");
 
   // Seed state, a sub-check, and rollups for uptime.
@@ -958,7 +959,7 @@ both("the public status endpoint is off by default and shows exact fields per le
     body: { visibility: "status" },
   });
   assert.equal(toStatus.status, 200);
-  assert.deepEqual(await toStatus.json(), { visibility: "status" });
+  assert.deepEqual(await toStatus.json(), { visibility: "status", standby_for: null });
 
   const statusResponse = await call(env, "GET", "/api/status");
   assert.equal(statusResponse.status, 200);
@@ -1687,4 +1688,34 @@ both("channel settings that delivery would always refuse are refused by the API"
     body: { notify_telegram_bot_token: "not-a-token" },
   });
   assert.equal(patch.status, 400);
+});
+
+// ------------------------------------------------------------- backup mode
+
+both("standby_for is a setting naming a push monitor, and null turns it off", async (backend) => {
+  const env = envFor(backend);
+  const main = await createMonitor(env, { name: "Home Canary - Example", type: "push", interval_seconds: 60, grace_seconds: 240 });
+  const pull = await createMonitor(env, { name: "Site - Example", type: "pull", interval_seconds: 60, url: "https://example.com/" });
+  const patch = (body: unknown) => call(env, "PATCH", "/api/v1/settings", { token: ADMIN_TOKEN, body });
+
+  for (const bad of [pull.id, "no-such-monitor", 42, ""]) {
+    const refused = await patch({ standby_for: bad });
+    assert.equal(refused.status, 400, String(bad));
+    assert.equal(((await refused.json()) as { error: string }).error, "invalid_request");
+  }
+  assert.equal((await patch({})).status, 400, "an empty change is refused");
+
+  const set = await patch({ standby_for: main.id });
+  assert.equal(set.status, 200);
+  assert.deepEqual(await set.json(), { visibility: "off", standby_for: main.id });
+  // Changing the visibility keeps it, and both may change together.
+  const both = await patch({ visibility: "status" });
+  assert.deepEqual(await both.json(), { visibility: "status", standby_for: main.id });
+  const read = await call(env, "GET", "/api/v1/settings", { token: ADMIN_TOKEN });
+  assert.deepEqual(await read.json(), { visibility: "status", standby_for: main.id });
+
+  const off = await patch({ standby_for: null, visibility: "off" });
+  assert.deepEqual(await off.json(), { visibility: "off", standby_for: null });
+  const row = await backend.adapter.prepare("SELECT COUNT(*) AS n FROM settings WHERE key = 'standby_for'").first<{ n: number }>();
+  assert.equal(row?.n, 0, "unset leaves no row");
 });

@@ -9,6 +9,8 @@ export interface ApiBindings {
   ADMIN_TOKEN?: string;
   /** Set by the Node entrypoint; defaults to the Cloudflare target when absent. */
   TARGET?: ApiTarget;
+  /** Set by the Node entrypoint: when this process started serving (epoch ms). */
+  STARTED_AT?: number;
 }
 
 export type AdminAuthVia = "bearer" | "cookie";

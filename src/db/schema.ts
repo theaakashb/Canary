@@ -228,6 +228,19 @@ export const IGNORE_TLS_SCHEMA_SQL = `-- Migration number: 0006
 ALTER TABLE monitors ADD COLUMN ignore_tls INTEGER NOT NULL DEFAULT 0;
 `;
 
+/**
+ * `migrations/0008_standby.sql`; a test asserts the two stay identical.
+ * Numbered 0008 and recorded by id, so it applies with or without 0007.
+ */
+export const STANDBY_SCHEMA_SQL = `-- Migration number: 0008
+-- Backup mode: the last state this Canary delivered for each monitor, so a
+-- backup that reported a failure also reports the recovery. Written in the
+-- same row update that ends a delivered batch, so it adds no rows.
+-- Numbered 0008 and recorded by id, so it applies with or without 0007.
+
+ALTER TABLE alert_status ADD COLUMN sent_state TEXT;
+`;
+
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -247,6 +260,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0004_scheduler", sql: SCHEDULER_SCHEMA_SQL },
   { id: "0005_alerts", sql: ALERTS_SCHEMA_SQL },
   { id: "0006_ignore_tls", sql: IGNORE_TLS_SCHEMA_SQL },
+  { id: "0008_standby", sql: STANDBY_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */
