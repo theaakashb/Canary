@@ -113,17 +113,20 @@ leave Preview builds off.
 
 ## Preview URLs
 
-When a pull request's branch builds, Workers Builds posts a comment on the
-pull request with the build's status. On a public repository anyone can read
-it. `npm run deploy:preview` does not hand the Preview URL to Workers Builds
-(it removes the report file that `cf` writes it to), and runs
+A Preview is public by default. When a pull request's branch builds, Workers
+Builds posts a comment on the pull request with the build's status, and
+Cloudflare's bot can post the Preview URL there too. The URL does not reliably
+stay off the pull request: treat it as public.
+
+`npm run deploy:preview` does not hand the Preview URL to Workers Builds (it
+removes the report file that `cf` writes it to), and runs
 `cf previews deploy --quiet`, which leaves the result with the URL out of the
-build log. The comment then says there is no Preview URL. Find the URL under
-your Worker's **Previews** in the dashboard.
+build log. That keeps the URL out of the build log and the report file, but not
+off the pull request. Find the URL under your Worker's **Previews** in the
+dashboard.
 
 Cloudflare's documentation describes no way to turn the comment off while
-Preview builds are on. Keeping the URL off the pull request hides it but does
-not protect it: on `workers.dev` a Preview URL is
+Preview builds are on. On `workers.dev` a Preview URL is
 `<branch>-canary.<your-subdomain>.workers.dev`, which anyone who knows your
 production URL can guess. `ALLOWED_CLIENTS` is what keeps visitors out.
 

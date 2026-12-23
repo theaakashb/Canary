@@ -1,0 +1,17 @@
+# Copy to compose.yaml and fill in .env before `docker compose up -d`.
+# See docs/docker.md.
+services:
+  canary:
+    image: canary
+    build: .
+    restart: unless-stopped
+    ports:
+      # Loopback only. To reach Canary from other devices on your LAN, use the
+      # host's LAN address instead, for example "192.168.1.20:3000:3000", and
+      # read docs/access.md first.
+      - "127.0.0.1:3000:3000"
+    environment:
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      ALLOWED_CLIENTS: ${ALLOWED_CLIENTS:-}
+    volumes:
+      - ./canary-data:/data
