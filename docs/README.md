@@ -13,10 +13,10 @@ Each guide is written with the feature it covers. None of these exist yet.
 
 | Guide | Covers | Status |
 |---|---|---|
-| Access | Admin token, session cookie and public visibility | Planned |
+| Access | Network restrictions: address allowlist, dynamic DNS, LAN and tunnel. It does not replace the admin token | Planned |
 | Push checks | Push heartbeats and sub-checks | Planned |
 | HTTP checks | Pull monitors, thresholds and redirects | Planned |
-| API | Endpoints, tokens and request formats | Planned |
+| API | Endpoints, admin token, push tokens, session cookie, request formats and public visibility | Planned |
 | Alerts | Telegram and JSON webhook notifications | Planned |
 | Uptime Kuma import | Importing monitors from `kuma.db` | Planned |
 | Deploying | Deploying to Cloudflare and to Docker | Planned |
