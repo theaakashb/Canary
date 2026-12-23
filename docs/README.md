@@ -1,23 +1,41 @@
 # Canary documentation
 
-Guides for people who run Canary themselves.
+Guides for people who run Canary themselves. There is no dashboard yet and no
+Uptime Kuma import page yet: monitors are created and changed through the API.
+Start with [First steps with the API](first-steps.md).
+
+## Choosing Docker or Cloudflare
+
+| | Docker (Node) | Cloudflare Free |
+|---|---|---|
+| Where it runs | One container on a machine you keep on | A Worker with D1 and a cron trigger |
+| Checks as often as | Every 10 seconds | Every 60 seconds |
+| Pull checks | No fixed budget; limited by the host (not measured) | At most 40 a minute, and 50 results a minute with pushes |
+| Private addresses (home network) | Yes | No |
+| Self-signed certificates | Yes, per monitor (`ignore_tls`) | No; always verified |
+| Cost | Your machine and electricity | Cloudflare Free plan, with D1 daily row limits |
+| Who keeps it running | You: the machine and Docker must stay on | Cloudflare: the cron trigger runs every minute |
+| HTTPS | Not included; use a reverse proxy | Included on `workers.dev` and custom domains |
+| Database | SQLite file in a local folder | D1, created by the deploy command |
 
 ## Guides
 
+- [Docker](docker.md) — build the image, run it with Compose, data folder and backup, update, HTTPS with a reverse proxy, next to Uptime Kuma.
+- [Cloudflare](cloudflare.md) — from an empty account to a working site, and the secrets to set first.
+- [First steps with the API](first-steps.md) — create a web monitor, a push monitor, a self-signed monitor, and an alert destination with a test alert.
 - [Configuration](configuration.md) — every setting that exists today.
-- [Access](access.md) — restrict who can reach Canary by network.
+- [Access](access.md) — restrict who can reach Canary by network, proxies, tunnels and Cloudflare Access.
 - [API and public status](api.md) — admin token, session cookie, monitor endpoints, limits, pausing and public visibility.
 - [Push checks](push.md) — push heartbeats, sub-checks, TTL and limits.
 - [HTTP checks](http-checks.md) — how pull monitors are checked and scheduled.
-- [Deploying to Cloudflare](deploy.md) — deploy `main` and branch Previews from GitHub with Workers Builds.
+- [Deploying to Cloudflare from GitHub](deploy.md) — deploy `main` and branch Previews from GitHub with Workers Builds.
 - [Specification](SPEC.md) — the v1 design reference, not a user guide.
 
 ## Planned guides
 
-Each guide is written with the feature it covers. None of these exist yet.
+Each guide is written with the feature it covers.
 
 | Guide | Covers | Status |
 |---|---|---|
-| Alerts | Telegram and JSON webhook notifications | Planned |
-| Uptime Kuma import | Importing monitors from `kuma.db` | Planned |
-| Deploying to Docker | Running the container in production | Planned |
+| Alerts | Telegram and JSON webhook notifications | Planned; settings and test alerts are in [API and public status](api.md#test-alerts) |
+| Uptime Kuma import | Importing monitors from `kuma.db` | Planned; no import page yet |

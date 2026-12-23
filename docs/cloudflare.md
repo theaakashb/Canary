@@ -1,0 +1,97 @@
+# Running Canary on Cloudflare
+
+Canary runs on a Cloudflare Free account as one Worker with a D1 database and a
+cron trigger. Cloudflare keeps it running; you do not need a machine that stays
+on. HTTPS is included. Canary cannot reach private addresses on Cloudflare, and
+always verifies certificates.
+
+You need a Cloudflare account (the Free plan is enough) and a GitHub account
+with a fork of this repository.
+
+**Not tested on Cloudflare yet.** The steps come from Cloudflare's
+documentation, the `cf` command-line tool and the deploy script; nobody has
+followed them on a new account.
+
+## 1. Make an admin token
+
+On your computer, print a random token:
+
+```sh
+openssl rand -hex 32
+```
+
+Save it in your password manager. It is the admin API password: never put it
+in a URL. You set it on Cloudflare in the next step, and Cloudflare never shows
+it again.
+
+## 2. Create the Worker, set the secrets, connect the fork
+
+Follow [Connect your fork](deploy.md#connect-your-fork). In short: create a
+Hello World Worker named `canary`, add the secrets `ALLOWED_CLIENTS` and
+`ADMIN_TOKEN`, connect your fork under **Settings** > **Builds**, and give the
+build token D1 Edit. The order matters: the first deploy of Canary stops unless
+both secrets already exist on the Worker.
+
+`ALLOWED_CLIENTS` decides who may reach Canary at all. On Cloudflare, unset
+means nobody. Use your home dynamic-DNS name, such as `home.example.com`, or
+`*` together with Cloudflare Access. See [Access](access.md).
+
+## 3. Deploy
+
+Connecting the fork may not start a build. To start one, retry the build in
+the dashboard, or push a commit to `main` of your fork. In a clone of a fresh
+fork with nothing to change, an empty commit does it:
+
+```sh
+git commit --allow-empty -m "Deploy Canary"
+git push
+```
+
+`npm run deploy:production` creates the D1 database `canary` if it does not
+exist yet, applies the files in `migrations/`, and deploys the Worker with its
+every-minute cron trigger. If a migration fails, nothing is deployed. See
+[What the commands do](deploy.md#what-the-commands-do).
+
+## 4. Check it works
+
+The Worker answers on `https://canary.<your-subdomain>.workers.dev` (unless you
+turn `workers.dev` off) and on any custom domain you add to it. From a device
+that is in `ALLOWED_CLIENTS`, run:
+
+```sh
+curl https://canary.example.com/api/health
+```
+
+Replace `canary.example.com` with your Worker's address. The answer is
+`{"status":"ok"}`. If it still says "Hello World", the Canary build has not
+deployed yet: check the build log under **Settings** > **Builds**. If you see
+Canary's 403 page, it shows the address Canary saw: add that address or name to
+`ALLOWED_CLIENTS`, or connect from a network you listed.
+
+The page in a browser is a placeholder that shows the health status. There is
+no dashboard yet.
+
+## HTTPS and custom domains
+
+Cloudflare serves the certificate for `workers.dev`, and manages the
+certificate for a custom domain added to the Worker as a
+[Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/).
+Canary does not manage its own certificate.
+
+If you put Cloudflare Access in front of the Worker, keep the push paths
+public, as described in [Access](access.md#for-the-worker).
+
+## Optional: self-heartbeat
+
+`HEARTBEAT_URL` is optional. Set it as a Worker secret after the first deploy,
+and do not declare it in `cloudflare.config.ts`. Canary then sends one `GET`
+to it after each tick whose database write succeeded. See
+[Configuration](configuration.md).
+
+## Next steps
+
+Create your first monitors through the API: see
+[First steps with the API](first-steps.md). On Cloudflare, intervals are at
+least 60 seconds, at most 40 pull checks and 50 results run a minute, and D1
+has daily row limits; see [API and public status](api.md#limits) and the
+[Cloudflare Free budget](SPEC.md#cloudflare-free-budget).
