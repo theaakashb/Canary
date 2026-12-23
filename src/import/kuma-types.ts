@@ -1,0 +1,244 @@
+// Public types and limits for the Uptime Kuma importer (parser and planner).
+// This module is shared by the browser import page and tests; it uses no
+// Node-only APIs.
+
+export type ImportTarget = "cloudflare" | "node";
+
+export type KumaSourceFormat = "kuma-db-v1" | "kuma-db-v2" | "kuma-backup-v1";
+
+/**
+ * The subset of Canary's `POST /api/v1/monitors` body that the importer
+ * produces. Only fields accepted by the create API are included.
+ */
+export interface CreateMonitorRequest {
+  name: string;
+  type: "push" | "pull";
+  interval_seconds: number;
+  grace_seconds: number;
+  url?: string;
+  method?: string;
+  expected_status?: number | null;
+  timeout_ms?: number;
+  follow_redirects?: boolean;
+  notify_type?: "telegram" | "webhook";
+  notify_webhook_url?: string;
+  notify_telegram_bot_token?: string;
+  notify_telegram_chat_id?: string;
+  notify_telegram_thread_id?: string;
+  notify_telegram_silent?: boolean;
+}
+
+export interface MonitorChange {
+  field: string;
+  from: unknown;
+  to: unknown;
+  reason: string;
+}
+
+export interface BasicAuthSecret {
+  user: string;
+  password: string;
+}
+
+/** Presence flags for secrets, with values only when the caller opted in. */
+export interface SecretReport {
+  pushToken: boolean;
+  telegramBotToken: boolean;
+  webhookUrl: boolean;
+  basicAuth: boolean;
+  headers: boolean;
+  values?: {
+    pushToken?: string;
+    telegramBotToken?: string;
+    webhookUrl?: string;
+    basicAuth?: BasicAuthSecret;
+    headers?: string;
+  };
+}
+
+export type PairRole = "main" | "health";
+
+export interface MonitorPreview {
+  sourceId: string;
+  name: string;
+  sourceType: string;
+  action: "create" | "skip";
+  skipReason: string | null;
+  /** The request body for this monitor, with secrets only if opted in. */
+  draft: CreateMonitorRequest | null;
+  changes: MonitorChange[];
+  warnings: string[];
+  /** Settings and features Canary cannot store, or API fields that do not exist. */
+  gaps: string[];
+  secrets: SecretReport;
+  pairId: string | null;
+  pairRole: PairRole | null;
+}
+
+export interface PairSuggestion {
+  id: string;
+  mainSourceId: string;
+  mainName: string;
+  healthSourceId: string;
+  healthName: string;
+  subCheckName: string;
+  senderChange: string;
+}
+
+export interface KumaPreview {
+  sourceFormat: KumaSourceFormat;
+  target: ImportTarget;
+  includeSecrets: boolean;
+  monitors: MonitorPreview[];
+  pairSuggestions: PairSuggestion[];
+  warnings: string[];
+  gaps: string[];
+  summary: {
+    total: number;
+    create: number;
+    skip: number;
+    pairs: number;
+  };
+}
+
+export interface JoinedPairSummary extends PairSuggestion {
+  /** How the health sender has to change after the two monitors are joined. */
+  senderAction: string;
+}
+
+export interface PlannedRequest {
+  sourceIds: string[];
+  body: CreateMonitorRequest;
+  joinedPair: JoinedPairSummary | null;
+}
+
+export interface ImportPlan {
+  requests: PlannedRequest[];
+  joinedPairs: JoinedPairSummary[];
+  skipped: { sourceId: string; name: string; reason: string }[];
+  warnings: string[];
+  gaps: string[];
+}
+
+export interface KumaSqlJsConfig {
+  locateFile?: (file: string, prefix?: string) => string;
+  wasmBinary?: Uint8Array;
+}
+
+export interface SqlJsStatement {
+  step(): boolean;
+  getAsObject(): Record<string, unknown>;
+  free(): void;
+}
+
+export interface SqlJsDatabase {
+  exec(sql: string): { columns: string[]; values: unknown[][] }[];
+  prepare(sql: string): SqlJsStatement;
+  close(): void;
+}
+
+export interface SqlJsStatic {
+  Database: new (data?: Uint8Array | null) => SqlJsDatabase;
+}
+
+export type LoadSqlJs = () => Promise<SqlJsStatic>;
+
+export interface KumaImportOptions {
+  /** Target the requests will be sent to; controls the minimum interval and private-host warnings. */
+  target: ImportTarget;
+  /** Include secret values in the preview and request bodies. Defaults to false. */
+  includeSecrets?: boolean;
+  /** Override how sql.js is loaded (the import page supplies the WASM URL). */
+  loadSqlJs?: LoadSqlJs;
+  /** Passed to sql.js when the default loader is used. */
+  sqlJsConfig?: KumaSqlJsConfig;
+  /** Override the database size limit (bytes), mainly for tests. */
+  maxDatabaseBytes?: number;
+  /** Override the JSON backup size limit (bytes), mainly for tests. */
+  maxJsonBytes?: number;
+}
+
+export interface BuildRequestOptions {
+  /**
+   * Confirmed Watchdog-style pair joins. `true` joins every suggestion, an
+   * array joins only the named pair ids, and false/undefined joins none.
+   */
+  joinPairs?: boolean | readonly string[];
+}
+
+export type KumaErrorCode =
+  | "invalid_file"
+  | "file_too_large"
+  | "invalid_database"
+  | "missing_table"
+  | "missing_column"
+  | "unexpected_type"
+  | "invalid_value"
+  | "invalid_json"
+  | "invalid_options";
+
+export class KumaImportError extends Error {
+  readonly code: KumaErrorCode;
+
+  constructor(code: KumaErrorCode, message: string) {
+    super(message);
+    this.name = "KumaImportError";
+    this.code = code;
+  }
+}
+
+export interface TargetImportLimits {
+  target: ImportTarget;
+  targetLabel: string;
+  minIntervalSeconds: number;
+  maxIntervalSeconds: number;
+  maxTimeoutMs: number;
+  maxRedirects: number;
+  allowPrivateTargets: boolean;
+}
+
+export const MAX_DATABASE_BYTES = 128 * 1024 * 1024;
+export const MAX_JSON_BYTES = 32 * 1024 * 1024;
+export const MAX_NAME_LENGTH = 200;
+export const MAX_URL_LENGTH = 2048;
+export const MAX_CHAT_ID_LENGTH = 128;
+export const MAX_SECRET_LENGTH = 512;
+export const MAX_PUSH_TOKEN_LENGTH = 512;
+
+export function importLimitsFor(target: ImportTarget): TargetImportLimits {
+  if (target === "node") {
+    return {
+      target,
+      targetLabel: "Docker/Node",
+      minIntervalSeconds: 10,
+      maxIntervalSeconds: 31_536_000,
+      maxTimeoutMs: 8_000,
+      maxRedirects: 3,
+      allowPrivateTargets: true,
+    };
+  }
+  return {
+    target: "cloudflare",
+    targetLabel: "Cloudflare",
+    minIntervalSeconds: 60,
+    maxIntervalSeconds: 31_536_000,
+    maxTimeoutMs: 8_000,
+    maxRedirects: 3,
+    allowPrivateTargets: false,
+  };
+}
+
+/**
+ * Shown by the import page: Uptime Kuma runs SQLite in WAL mode (v1.23.16 and
+ * v2.2.0 both set PRAGMA journal_mode = WAL), so copying kuma.db while it is
+ * running can miss recent changes still in the -wal file. SQLite's backup
+ * command takes a consistent copy without stopping Uptime Kuma.
+ */
+export const KUMA_EXPORT_GUIDANCE =
+  'Uptime Kuma runs SQLite in WAL mode, so a plain copy of kuma.db can miss recent changes. ' +
+  'Export a consistent copy from the running instance with: ' +
+  'sqlite3 /app/data/kuma.db ".backup \'/tmp/kuma-copy.db\'" ' +
+  '(then copy /tmp/kuma-copy.db out of the container), or stop Uptime Kuma first and copy kuma.db.';
+
+export const SUPPORTED_PUSH_SUFFIX = " health";
+export const DEFAULT_SUBCHECK_NAME = "health";
