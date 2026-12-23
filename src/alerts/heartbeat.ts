@@ -15,9 +15,9 @@ export type HeartbeatOutcome = { ok: true; requested: true } | { ok: false; requ
  * it never appears in the outcome.
  *
  * With `degraded` (this Canary cannot deliver its alerts), the URL's `status`
- * query parameter is set to `degraded` and `msg` to a short reason, the push
- * format of Canary and Uptime Kuma, so a Canary that watches this one, such
- * as a backup, treats it as not fully working.
+ * query parameter is set to `degraded` and `msg` to a short reason, as
+ * Canary's push route reads them, so a Canary that watches this one, such as
+ * a backup, treats it as not fully working.
  */
 export async function sendHeartbeat(
   url: string,

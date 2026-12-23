@@ -8,7 +8,7 @@ The design reference is [SPEC.md](SPEC.md). The network gate runs in front of th
 
 Set `ADMIN_TOKEN` as a Worker secret on Cloudflare or an environment variable on Node and Docker. It must be **at least 32 characters** with no whitespace.
 
-- When the token is unset, shorter than 32 characters, or contains whitespace, every `/api/v1` route answers 503 with `admin_disabled` and the Node server logs why. `/api/health` still answers.
+- When the token is unset, shorter than 32 characters, or contains whitespace, every `/api/v1` route answers 503 with `admin_disabled` and the Node server logs why. `/api/health` still answers: 200 `{"status":"ok"}` while the scheduler's last tick is at most 4 minutes old (on Node, also in the first 4 minutes after start), otherwise 503 `{"status":"unavailable"}`. It needs no token and says nothing else.
 - Send it as `Authorization: Bearer <token>`. Comparison is constant-time.
 - The token is never returned by any endpoint. Rotating it invalidates all session cookies.
 
@@ -53,8 +53,8 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `POST` | `/api/v1/monitors/:id/test-alert` | Send a test alert through the monitor's notification channel. See [Test alerts](#test-alerts). |
 | `POST` | `/api/v1/monitors/pause` | Pause every monitor, with the same optional duration body. |
 | `POST` | `/api/v1/monitors/resume` | Resume every monitor. |
-| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details"}`. |
-| `PATCH` | `/api/v1/settings` | Set `visibility`. |
+| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null}`. |
+| `PATCH` | `/api/v1/settings` | Set `visibility`, `standby_for`, or both. |
 | `GET` | `/api/status` | Public, read-only status endpoint. |
 
 Errors are JSON: `{"error": "<code>", "message": "<explanation>"}`.
@@ -159,3 +159,16 @@ curl https://canary.example.com/api/status
 The answer comes from one stored snapshot that is rebuilt at most every 30 seconds for the whole deployment, whatever the query string, and `Cache-Control: public, max-age=N` gives the browser what is left of 60 seconds, so an answer is at most 65 seconds old: 60 seconds, plus up to 5 seconds allowed for overlapping requests. Changing visibility through the API, including turning it `off` or from `details` to `status`, applies to the next request on the server instance that handled the change; other instances follow within 5 seconds, and browsers within what is left of their 60 seconds, so the total stays within the same 65 seconds. Other monitor changes through the API behave the same. Uptime figures can lag by up to 10 minutes. While the snapshot is being rebuilt and no copy under 60 seconds old exists, or after a database failure, the endpoint answers 503 with `no-store` and `Retry-After`; nothing is cached then. The network gate's exemption for outsiders follows the same 60-second limit, and a visibility read that fails or takes more than 2 seconds refuses outsiders.
 
 When visibility is `status` or `details`, the network gate lets anyone read the public status page paths `/status`, `/status/app.js`, `/status/app.css` and the endpoint `/api/status`, as exact `GET` paths only. The public page itself is not built yet, so its three paths answer 404 for now. Everything else, including the admin UI, sign-in and every other `/api/v1` route, stays behind the gate. While visibility is `off`, the gate applies as usual and outsiders cannot tell the page exists. See [Access](access.md).
+
+## Backup mode
+
+`standby_for` makes this Canary a quiet backup for another one. Set it to the id of a push monitor that the other Canary's self-heartbeat reaches; `null` turns it off, and unset is the default:
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"standby_for":"<monitor id>"}'
+```
+
+Anything but the id of an existing push monitor, or `null`, is refused with 400 `invalid_request`. While that monitor is `up` and within its deadline, other monitors' alerts are held; if it is later deleted, paused or changed, this Canary sends everything. The guide [Two Canaries](two-canaries.md) explains what is held, when, and what it does not cover.

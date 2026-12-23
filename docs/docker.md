@@ -106,7 +106,10 @@ docker compose ps
 curl http://127.0.0.1:3000/api/health
 ```
 
-The health answer is `{"status":"ok"}`. Open http://127.0.0.1:3000 in a browser:
+The health answer is `{"status":"ok"}`. It turns to 503
+`{"status":"unavailable"}`, and the container to `unhealthy`, when the
+scheduler has not completed a tick for over 4 minutes, for example because the
+database no longer accepts writes. Open http://127.0.0.1:3000 in a browser:
 the page is a placeholder that shows the health status. There is no dashboard
 yet. Next, create monitors through the API: see
 [First steps with the API](first-steps.md).
