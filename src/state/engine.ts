@@ -46,6 +46,12 @@ export const SUBCHECK_ROWS_PER_HOUR = 1500;
  * once per interval fit at any interval: 25 × 60 = 1,500 at 1 minute.
  */
 export const SUBCHECK_ROWS_PER_PUSH = 25;
+/**
+ * How far ahead of `now` a stored hour may start and still be the hour of a
+ * concurrent push across the hour end. Anything further ahead is left over
+ * from a host clock that ran ahead and was corrected.
+ */
+export const HOUR_RACE_MS = 30_000;
 /** D1 rows written per statement kind, index entries included. */
 export const ROW_COST = {
   /** The monitor row; no index covers a column it changes. */
@@ -358,7 +364,8 @@ export function subcheckRowsUsed(subchecks: readonly SubCheck[], windowStart: nu
 function chargeSubcheck(check: SubCheck, windowStart: number, latestHour: number, rows: number): void {
   // A write stamped before a newer hour already counted goes to that hour,
   // so it never resets the newer hour's count. A stored hour further ahead
-  // than the next one is left over from a clock that ran ahead: ignore it.
+  // than a concurrent push can be is left over from a clock that ran ahead:
+  // ignore it.
   const stored = check.rows_hour_start ?? 0;
   const hour = stored > windowStart && stored <= latestHour ? stored : windowStart;
   check.rows_hour_count = subcheckRowsInHour(check, hour) + rows;
@@ -696,7 +703,7 @@ function applyTransition(draft: MonitorWrite, transition: Transition, now: numbe
       ROW_COST.monitor +
       ROW_COST.event * (draft.events.length - events) +
       ROW_COST.alert * (draft.alerts.length - alerts);
-    chargeSubcheck(expired, hourStart(now), hourStart(now) + HOUR_MS, rows);
+    chargeSubcheck(expired, hourStart(now), now + HOUR_RACE_MS, rows);
     draft.expiryRowsCharged += rows;
   }
 }
@@ -897,11 +904,11 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
   // a budget of rows kept in their entries. Neither limits the other, so
   // sub-checks can never cause the monitor's own push to be refused. A push
   // stamped before a newer hour already counted is counted in that hour, but
-  // a stored hour more than one hour ahead of now is left over from a clock
-  // that ran ahead and is ignored, so the counters start again in the current
-  // hour instead of in the future.
+  // a stored hour further ahead than a concurrent push can be is left over
+  // from a clock that ran ahead and is ignored, so the counters start again
+  // in the current hour instead of in the future.
   const nowHour = hourStart(now);
-  const latestHour = nowHour + HOUR_MS;
+  const latestHour = now + HOUR_RACE_MS;
   const keptHour = (hour: number): number => (hour <= latestHour ? hour : 0);
   const windowStart = Math.max(
     nowHour,
@@ -973,7 +980,7 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
     const rows = Math.max(ROW_COST.monitor, writeRowCost(draft) - draft.expiryRowsCharged);
     if (used + rows > subcheckRowsPerHour(row.interval_seconds)) return rateLimited();
     const entry = draft.subchecks.find((item) => item.name === check);
-    if (entry) chargeSubcheck(entry, windowStart, latestHour, rows);
+    if (entry) chargeSubcheck(entry, windowStart, now + HOUR_RACE_MS, rows);
   }
   return { kind: "write", write: draft };
 }

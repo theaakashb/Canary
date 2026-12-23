@@ -1267,6 +1267,17 @@ both("a clock jump ahead does not keep counters in a future hour", async (adapte
   const row = await getMonitor(adapter, monitor.id);
   assert.equal(row.push_hour_start, H);
   assert.equal(parseSubchecks(row)[0].rows_hour_start, H);
+
+  // A small jump across an hour end is ignored the same way once corrected.
+  const small = await insertMonitor(adapter, { id: "clock-future-hour-small", ...WEBHOOK });
+  await push(adapter, small.id, H + 50 * MIN);
+  await push(adapter, small.id, H + HOUR + 1 * MIN);
+  const back = H + 55 * MIN;
+  await push(adapter, small.id, back);
+  await push(adapter, small.id, back + 1 * SEC, { check: "db" });
+  const smallRow = await getMonitor(adapter, small.id);
+  assert.equal(smallRow.push_hour_start, H);
+  assert.equal(parseSubchecks(smallRow)[0].rows_hour_start, H);
 });
 
 test("healthy sub-checks are not refused after a large clock jump ahead is corrected [sqlite]", async () => {
