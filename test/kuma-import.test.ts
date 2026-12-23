@@ -41,6 +41,7 @@ const CREATE_FIELDS = new Set([
   "notify_telegram_chat_id",
   "notify_telegram_thread_id",
   "notify_telegram_silent",
+  "push_token",
 ]);
 
 /**
@@ -555,8 +556,27 @@ test("v1 database with secrets opted in includes supported secrets only", async 
   assert.equal(watchdog.draft?.notify_type, "webhook");
   assert.equal(watchdog.draft?.notify_webhook_url, "https://hooks.example.test/secret");
   assert.equal(watchdog.secrets.values?.pushToken, "push-token-secret-one");
-  assert.ok(watchdog.gaps.some((gap) => gap.includes("push token cannot be kept")));
-  assert.ok(!JSON.stringify(watchdog.draft).includes("push-token-secret-one"));
+  assert.equal(watchdog.draft?.push_token, "push-token-secret-one", "the old token is kept when opted in");
+  assert.ok(!watchdog.gaps.some((gap) => gap.includes("push token cannot be kept")));
+  assertAllowedCreateFields(watchdog.draft!);
+});
+
+test("an old push token that Canary cannot accept is replaced and reported", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Bad Token", push_token: "bad token!" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Short Token", push_token: "short" }));
+  });
+  const preview = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  for (const [name, token] of [
+    ["Watchdog - Bad Token", "bad token!"],
+    ["Watchdog - Short Token", "short"],
+  ] as [string, string][]) {
+    const monitor = monitorByName(preview, name);
+    assert.equal(monitor.secrets.pushToken, true);
+    assert.equal(monitor.secrets.values?.pushToken, token);
+    assert.ok(monitor.gaps.some((gap) => gap.includes("push token cannot be kept")));
+    assert.ok(!("push_token" in (monitor.draft ?? {})));
+  }
 });
 
 test("v2 database detected, Node target allows private targets and short intervals", async () => {
@@ -780,6 +800,7 @@ test("joining a pair keeps or lists the Health half's settings (finding 4)", asy
   const soloPlan = buildCreateRequests(solo, { joinPairs: true });
   const soloJoined = soloPlan.requests.find((request) => request.joinedPair !== null);
   assert.ok(soloJoined, "solo pair joined");
+  assert.equal(soloJoined.body.push_token, "solo-token", "the main half's token is kept");
   assert.equal(soloJoined.body.notify_type, "telegram", "notification kept from the Health half");
   assert.equal(soloJoined.body.notify_telegram_bot_token, "health-telegram-token");
   assert.ok(soloJoined.joinedPair?.notificationAction?.includes("kept from"));

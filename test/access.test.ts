@@ -602,11 +602,31 @@ describe("Cloudflare gate", () => {
     assert.equal(response.status, 403);
   });
 
-  test("push stays outside the gate", async () => {
-    assert.equal(await status(undefined, "203.0.113.5", "/api/push"), 404);
-    assert.equal(await status(undefined, "203.0.113.5", "/api/push/token"), 404);
-    assert.equal(await status(undefined, "203.0.113.5", "/api/pushx"), 403);
-    assert.equal(await status(undefined, "203.0.113.5", "/api/v1/push"), 403);
+  test("push stays outside the gate, in its exact shapes only", async () => {
+    for (const path of [
+      "/api/push",
+      "/api/push/",
+      "/api/push/token",
+      "/api/push/token/",
+      "/api/push/token?status=up",
+      "/api/push/token/?status=up",
+    ]) {
+      assert.equal(await status(undefined, "203.0.113.5", path), 404, path);
+    }
+    for (const path of [
+      "/api/pushx",
+      "/api/v1/push",
+      "/api/push/token//",
+      "/api/push/token/extra",
+      "/api/push/token/extra/",
+      "/api/push//token",
+      "/api/push///",
+      "/api/PUSH/token",
+      "/api/push/token%2Fextra",
+      "/api/push/token/../api/v1/monitors",
+    ]) {
+      assert.equal(await status(undefined, "203.0.113.5", path), 403, path);
+    }
   });
 
   test("the 403 page names the address and the setting, nothing else", async () => {
@@ -827,10 +847,31 @@ describe("Node gate", () => {
     assert.equal(star?.kind, "untrusted-proxy");
   });
 
-  test("push stays outside the gate", async () => {
-    assert.ok(await nodeAllowed({}, "203.0.113.5", {}, "/api/push/token"));
+  test("push stays outside the gate, in its exact shapes only", async () => {
+    for (const path of [
+      "/api/push",
+      "/api/push/",
+      "/api/push/token",
+      "/api/push/token/",
+      "/api/push/token?status=up",
+      "/api/push/token/?status=up",
+    ]) {
+      assert.ok(await nodeAllowed({}, "203.0.113.5", {}, path), path);
+    }
     assert.ok(await nodeAllowed({}, "203.0.113.5", { "X-Forwarded-For": "198.51.100.1" }, "/api/push"));
-    assert.ok(!(await nodeAllowed({}, "203.0.113.5", {}, "/api/pushx")));
+    for (const path of [
+      "/api/pushx",
+      "/api/push/token//",
+      "/api/push/token/extra",
+      "/api/push/token/extra/",
+      "/api/push//token",
+      "/api/push///",
+      "/api/PUSH/token",
+      "/api/push/token%2Fextra",
+      "/api/push/token/../api/v1/monitors",
+    ]) {
+      assert.ok(!(await nodeAllowed({}, "203.0.113.5", {}, path)), path);
+    }
   });
 
   test("an unknown socket address is refused", async () => {
