@@ -29,6 +29,12 @@ export function retentionBatch(monitors: number): { hourly: number; daily: numbe
   return { hourly: 2 * monitors + 20, daily: Math.ceil(monitors / 12) + 5, events: 30 };
 }
 
+/**
+ * A stored last run this far ahead of the current tick's start means the host
+ * clock was set back. Ordinary skew between overlapping ticks is far smaller.
+ */
+export const CLOCK_BACK_THRESHOLD_MS = 60_000;
+
 export interface TickOptions {
   limits: TickLimits;
   /** The tick's start time: the evaluation time of everything in the tick. */
@@ -74,6 +80,8 @@ export interface TickReport {
   retention: boolean;
   /** Monitors whose timed pause had ended, resumed in this tick's write batch. */
   resumed: number;
+  /** Monitors repaired after the host clock was set back, in this tick's write batch. */
+  clockReset: number;
 }
 
 export interface TickPlan {
@@ -159,29 +167,55 @@ export function retentionStatements(adapter: DbAdapter, now: number, monitors: n
 }
 
 /**
- * Store the tick's start as the last-run time (never moving it back), record
- * the not-running window still open for some monitors, and release the lease
- * — the last two only if this tick still holds the lease. It runs in the
- * tick's write batch, so it applies only when that batch succeeds. One row
- * written.
+ * Store the tick's start as the last-run time (normally never moving it back,
+ * except when the clock was set back), record the not-running window still
+ * open for some monitors, record or clear the pending clock correction, and
+ * release the lease — all but the last-run time only if this tick still holds
+ * the lease. It runs in the tick's write batch, so it applies only when that
+ * batch succeeds. One row written.
  */
 function finishStatement(
   adapter: DbAdapter,
   startedAt: number,
   leaseId: string,
   pending: { from: number; to: number } | null,
+  clock: { resetLastRun?: boolean; clockResetAt?: number | null } = {},
 ): DbStatement {
   return adapter
     .prepare(
       `UPDATE scheduler_state SET
-         last_run_at = MAX(COALESCE(last_run_at, 0), ?),
+         last_run_at = CASE WHEN ? THEN ? ELSE MAX(COALESCE(last_run_at, 0), ?) END,
          gap_from = CASE WHEN lease_id = ? THEN ? ELSE gap_from END,
          gap_to = CASE WHEN lease_id = ? THEN ? ELSE gap_to END,
+         clock_reset_at = CASE WHEN lease_id = ? THEN ? ELSE clock_reset_at END,
          lease_until = CASE WHEN lease_id = ? THEN 0 ELSE lease_until END,
          lease_id = CASE WHEN lease_id = ? THEN NULL ELSE lease_id END
        WHERE id = 1`,
     )
-    .bind(startedAt, leaseId, pending?.from ?? null, leaseId, pending?.to ?? null, leaseId, leaseId);
+    .bind(
+      clock.resetLastRun ? 1 : 0,
+      startedAt,
+      startedAt,
+      leaseId,
+      pending?.from ?? null,
+      leaseId,
+      pending?.to ?? null,
+      leaseId,
+      clock.clockResetAt ?? null,
+      leaseId,
+      leaseId,
+    );
+}
+
+/** A not-running window cut off at `now`: nothing after it can be a gap. */
+function clampGap(
+  gap: { from: number; to: number } | null | undefined,
+  now: number,
+): { from: number; to: number } | null {
+  if (gap === null || gap === undefined) return null;
+  const from = Math.min(gap.from, now);
+  const to = Math.min(gap.to, now);
+  return from < to ? { from, to } : null;
 }
 
 /** Order for evaluations: the oldest `evaluated_at` first, so none starves under the cap. */
@@ -229,6 +263,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     conflicts: 0,
     retention: false,
     resumed: 0,
+    clockReset: 0,
   };
 
   const [claim, state, monitors] = await adapter.batch<Record<string, unknown>>([
@@ -239,7 +274,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
          WHERE scheduler_state.lease_until <= ?`,
       )
       .bind(leaseId, startedAt + limits.leaseMs, startedAt),
-    adapter.prepare("SELECT last_run_at, gap_from, gap_to FROM scheduler_state WHERE id = 1"),
+    adapter.prepare("SELECT last_run_at, gap_from, gap_to, clock_reset_at FROM scheduler_state WHERE id = 1"),
     // Unpaused monitors and timed pauses that have ended, in one scan.
     adapter
       .prepare("SELECT * FROM monitors WHERE paused = 0 OR (paused_until IS NOT NULL AND paused_until <= ?)")
@@ -249,7 +284,10 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
   report.ran = true;
 
   try {
-    const context: EngineContext = schedulerContext(state?.results[0]);
+    const stateRow = state?.results[0] as
+      | { last_run_at?: number | null; gap_from?: number | null; gap_to?: number | null; clock_reset_at?: number | null }
+      | undefined;
+    const context: EngineContext = schedulerContext(stateRow);
     const lastRunAt = context.lastRunAt;
     report.lastRunAt = lastRunAt;
     const rows = new Map<string, MonitorRecord>();
@@ -258,6 +296,56 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       if (row.paused) resuming.push({ ...row });
       else rows.set(row.id, { ...row });
     }
+
+    // A stored last run ahead of now means the host clock was set back. The
+    // last run follows the clock back, and every monitor with stored times in
+    // the future is repaired once, in batches, before normal operation.
+    const clockBack = lastRunAt !== null && lastRunAt > startedAt + CLOCK_BACK_THRESHOLD_MS;
+    const storedResetAt = stateRow?.clock_reset_at ?? null;
+    const resetAt = clockBack ? startedAt : storedResetAt;
+    const pendingGap = clockBack ? clampGap(context.pendingOutage, startedAt) : (context.pendingOutage ?? null);
+    if (resetAt !== null) {
+      const resetHour = hourStart(resetAt);
+      const future = await adapter
+        .prepare(
+          `SELECT * FROM monitors
+           WHERE evaluated_at > ? OR own_at > ? OR open_hour > ? OR push_hour_start > ?
+           ORDER BY id LIMIT ?`,
+        )
+        .bind(resetAt, resetAt, resetHour, resetHour, limits.maxEvaluations)
+        .all<MonitorRecord>();
+      if (future.results.length > 0) {
+        const resetRows = future.results.map((row) => ({ ...row }));
+        const resetMap = new Map(resetRows.map((row) => [row.id, row]));
+        const resetRequests: OperationRequest[] = resetRows.map((row) => ({
+          monitorId: row.id,
+          operation: { kind: "clock_reset" as const, at: resetAt },
+        }));
+        const resetStatements = [
+          finishStatement(adapter, startedAt, leaseId, pendingGap, {
+            resetLastRun: clockBack,
+            clockResetAt: resetAt,
+          }),
+        ];
+        if (lastRunAt === null || hourStart(lastRunAt) !== hourStart(startedAt)) {
+          resetStatements.push(...retentionStatements(adapter, startedAt, rows.size));
+          report.retention = true;
+        }
+        const outcomes = await commitOperations(adapter, resetRequests, context, {
+          rows: resetMap,
+          extraStatements: resetStatements,
+        });
+        for (const outcome of outcomes) {
+          if (outcome.written) {
+            report.written += 1;
+            report.clockReset += 1;
+          }
+          if (outcome.reason === "conflict") report.conflicts += 1;
+        }
+        return report;
+      }
+    }
+    const engineContext: EngineContext = clockBack ? { ...context, pendingOutage: pendingGap } : context;
 
     const plan = planChecks([...rows.values()], startedAt, limits);
     report.due = plan.checks.length + plan.deferred.length;
@@ -295,7 +383,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
             input: { status: result.status, message: result.message, at: startedAt, latencyMs: result.latencyMs, checkedKey: key },
           },
         });
-      } else if (isEvaluationDue(row, startedAt, context)) {
+      } else if (isEvaluationDue(row, startedAt, engineContext)) {
         evaluations.push(row);
       }
     }
@@ -321,14 +409,22 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
 
     // A gap that some monitors still have to close stays recorded, so they
     // get it on later ticks after the last-run time has moved on.
-    const outage = contextOutage(context, startedAt);
+    const outage = contextOutage(engineContext, startedAt);
     const open = outage !== null && waiting.some((row) => row.evaluated_at !== null && row.evaluated_at < outage.to);
-    const extraStatements = [finishStatement(adapter, startedAt, leaseId, open ? outage : null)];
+    const extraStatements = [
+      finishStatement(adapter, startedAt, leaseId, open ? outage : null, {
+        resetLastRun: clockBack,
+        clockResetAt: null,
+      }),
+    ];
     if (lastRunAt === null || hourStart(lastRunAt) !== hourStart(startedAt)) {
       extraStatements.push(...retentionStatements(adapter, startedAt, rows.size));
       report.retention = true;
     }
-    const outcomes: MutationOutcome[] = await commitOperations(adapter, requests, context, { rows: writeRows, extraStatements });
+    const outcomes: MutationOutcome[] = await commitOperations(adapter, requests, engineContext, {
+      rows: writeRows,
+      extraStatements,
+    });
     for (const outcome of outcomes) {
       if (outcome.written) report.written += 1;
       if (outcome.reason === "conflict") report.conflicts += 1;

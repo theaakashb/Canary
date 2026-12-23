@@ -46,12 +46,6 @@ export const SUBCHECK_ROWS_PER_HOUR = 1500;
  * once per interval fit at any interval: 25 × 60 = 1,500 at 1 minute.
  */
 export const SUBCHECK_ROWS_PER_PUSH = 25;
-/**
- * How far ahead of `now` a stored hour may start and still be the hour of a
- * concurrent push across the hour end. Anything further ahead is left over
- * from a host clock that ran ahead and was corrected.
- */
-export const HOUR_RACE_MS = 30_000;
 /** D1 rows written per statement kind, index entries included. */
 export const ROW_COST = {
   /** The monitor row; no index covers a column it changes. */
@@ -245,7 +239,8 @@ export type MonitorOperation =
       /** Resume only if the timed pause has ended at `at` (the automatic resume). */
       onlyIfDue?: boolean;
     }
-  | { kind: "reschedule"; at: number; interval_seconds: number; grace_seconds: number };
+  | { kind: "reschedule"; at: number; interval_seconds: number; grace_seconds: number }
+  | { kind: "clock_reset"; at: number };
 
 export interface OperationRequest {
   monitorId: string;
@@ -361,13 +356,10 @@ export function subcheckRowsUsed(subchecks: readonly SubCheck[], windowStart: nu
   return used;
 }
 
-function chargeSubcheck(check: SubCheck, windowStart: number, latestHour: number, rows: number): void {
+function chargeSubcheck(check: SubCheck, windowStart: number, rows: number): void {
   // A write stamped before a newer hour already counted goes to that hour,
-  // so it never resets the newer hour's count. A stored hour further ahead
-  // than a concurrent push can be is left over from a clock that ran ahead:
-  // ignore it.
-  const stored = check.rows_hour_start ?? 0;
-  const hour = stored > windowStart && stored <= latestHour ? stored : windowStart;
+  // so it never resets the newer hour's count.
+  const hour = Math.max(windowStart, check.rows_hour_start ?? 0);
   check.rows_hour_count = subcheckRowsInHour(check, hour) + rows;
   check.rows_hour_start = hour;
 }
@@ -703,7 +695,7 @@ function applyTransition(draft: MonitorWrite, transition: Transition, now: numbe
       ROW_COST.monitor +
       ROW_COST.event * (draft.events.length - events) +
       ROW_COST.alert * (draft.alerts.length - alerts);
-    chargeSubcheck(expired, hourStart(now), now + HOUR_RACE_MS, rows);
+    chargeSubcheck(expired, hourStart(now), rows);
     draft.expiryRowsCharged += rows;
   }
 }
@@ -751,13 +743,11 @@ function advance(draft: MonitorWrite, now: number, context: EngineContext): void
   const transitions: Transition[] = [];
   const overdue: Transition[] = [];
 
-  // A deadline or expiry at or before evaluated_at was recorded while the
-  // host clock was ahead: it is still pending and due. An expiry already
-  // applied keeps its "expired" state, so it is not applied again.
   if (
     row.type === "push" &&
     row.own_state !== "down" &&
     row.deadline_at !== null &&
+    row.deadline_at > start &&
     row.deadline_at <= now
   ) {
     const transition: Transition = { kind: "deadline", at: row.deadline_at };
@@ -765,12 +755,7 @@ function advance(draft: MonitorWrite, now: number, context: EngineContext): void
     else transitions.push(transition);
   }
   for (const check of draft.subchecks) {
-    const alreadyExpired = check.state === "degraded" && check.message === "expired";
-    if (
-      check.expires_at !== null &&
-      check.expires_at <= now &&
-      !(check.expires_at <= start && alreadyExpired)
-    ) {
+    if (check.expires_at !== null && check.expires_at > start && check.expires_at <= now) {
       const transition: Transition = { kind: "expiry", at: check.expires_at, name: check.name };
       if (duringOutage(transition.at)) overdue.push(transition);
       else transitions.push(transition);
@@ -784,11 +769,8 @@ function advance(draft: MonitorWrite, now: number, context: EngineContext): void
 
   let cursor = start;
   for (const transition of transitions) {
-    // A transition at or before evaluated_at was already passed when the
-    // current state was recorded: credit no earlier time twice.
-    const at = Math.max(cursor, transition.at);
-    creditSpan(draft, cursor, at, outage);
-    cursor = at;
+    creditSpan(draft, cursor, transition.at, outage);
+    cursor = transition.at;
     applyTransition(draft, transition, now);
   }
   creditSpan(draft, cursor, now, outage);
@@ -903,17 +885,11 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
   // The monitor's own pushes are counted in the monitor row; sub-checks share
   // a budget of rows kept in their entries. Neither limits the other, so
   // sub-checks can never cause the monitor's own push to be refused. A push
-  // stamped before a newer hour already counted is counted in that hour, but
-  // a stored hour further ahead than a concurrent push can be is left over
-  // from a clock that ran ahead and is ignored, so the counters start again
-  // in the current hour instead of in the future.
-  const nowHour = hourStart(now);
-  const latestHour = now + HOUR_RACE_MS;
-  const keptHour = (hour: number): number => (hour <= latestHour ? hour : 0);
+  // stamped before a newer hour already counted is counted in that hour.
   const windowStart = Math.max(
-    nowHour,
-    keptHour(row.push_hour_start),
-    ...existing.map((entry) => keptHour(entry.rows_hour_start ?? 0)),
+    hourStart(now),
+    row.push_hour_start,
+    ...existing.map((entry) => entry.rows_hour_start ?? 0),
   );
   const rateLimited = (acceptedAt = windowStart + HOUR_MS): MonitorPlan =>
     skip({
@@ -980,7 +956,7 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
     const rows = Math.max(ROW_COST.monitor, writeRowCost(draft) - draft.expiryRowsCharged);
     if (used + rows > subcheckRowsPerHour(row.interval_seconds)) return rateLimited();
     const entry = draft.subchecks.find((item) => item.name === check);
-    if (entry) chargeSubcheck(entry, windowStart, now + HOUR_RACE_MS, rows);
+    if (entry) chargeSubcheck(entry, windowStart, rows);
   }
   return { kind: "write", write: draft };
 }
@@ -1132,8 +1108,57 @@ function planReschedule(
   return { kind: "write", write: draft };
 }
 
+/**
+ * One-time repair after the host clock was set back. Stored times after `at`
+ * came from the wrong clock: clamp them to `at`, restart hour counters that
+ * belong to a future hour in the hour of `at`, and give pending deadlines and
+ * sub-check TTLs one full period or TTL from `at`. States, events and alerts
+ * are left alone, and a paused monitor stays paused with its `paused_until`.
+ */
+function planClockReset(row: MonitorRecord, at: number): MonitorPlan {
+  const draft = createDraft(row);
+  const next = draft.row;
+  const hour = hourStart(at);
+  if (next.evaluated_at !== null && next.evaluated_at > at) next.evaluated_at = at;
+  if (next.own_at !== null && next.own_at > at) next.own_at = at;
+  if (next.open_hour > hour) {
+    next.open_hour = hour;
+    next.up_ms = 0;
+    next.degraded_ms = 0;
+    next.down_ms = 0;
+  }
+  if (next.push_hour_start > hour) {
+    next.push_hour_start = hour;
+    next.push_hour_count = 0;
+  }
+  for (const check of draft.subchecks) {
+    if ((check.rows_hour_start ?? 0) > hour) {
+      check.rows_hour_start = hour;
+      check.rows_hour_count = 0;
+    }
+    if (check.updated_at > at) check.updated_at = at;
+    if (check.ttl_seconds !== null && check.expires_at !== null) {
+      const expired = check.state === "degraded" && check.message === "expired";
+      check.expires_at = expired ? Math.min(check.expires_at, at) : at + check.ttl_seconds * 1000;
+    }
+  }
+  if (next.deadline_at !== null) {
+    if (next.type === "push" && next.own_state === "down") {
+      if (next.deadline_at > at) next.deadline_at = at;
+    } else {
+      next.deadline_at = at + periodMs(next);
+    }
+  }
+  return { kind: "write", write: draft };
+}
+
 function operationTime(operation: MonitorOperation): number {
-  if (operation.kind === "evaluate" || operation.kind === "set_paused" || operation.kind === "reschedule") {
+  if (
+    operation.kind === "evaluate" ||
+    operation.kind === "set_paused" ||
+    operation.kind === "reschedule" ||
+    operation.kind === "clock_reset"
+  ) {
     return operation.at;
   }
   return operation.input.at;
@@ -1153,6 +1178,7 @@ export function planOperation(
   else if (operation.kind === "pull") plan = planPullResult(row, operation.input, context);
   else if (operation.kind === "set_paused") plan = planSetPaused(row, operation, context);
   else if (operation.kind === "reschedule") plan = planReschedule(row, operation, context);
+  else if (operation.kind === "clock_reset") plan = planClockReset(row, operation.at);
   else plan = planEvaluation(row, operation.at, context);
   if (plan.kind === "write") {
     plan.write.row.rev = crypto.randomUUID();
