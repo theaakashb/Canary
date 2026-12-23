@@ -210,8 +210,8 @@ function effectiveTimeoutMs(timeout: number, interval: number, limits: TargetImp
       to: limits.maxTimeoutMs,
       reason:
         timeout > 0
-          ? `Timeout ${from} ms is above Canary's ${limits.maxTimeoutMs} ms limit; cut to ${limits.maxTimeoutMs} ms.`
-          : `Uptime Kuma's default timeout (80% of the ${interval} s interval) is ${from} ms, above Canary's ${limits.maxTimeoutMs} ms limit; cut to ${limits.maxTimeoutMs} ms.`,
+          ? `Timeout ${from} ms is above Canary's ${limits.maxTimeoutMs} ms limit on ${limits.targetLabel}; cut to ${limits.maxTimeoutMs} ms.`
+          : `Uptime Kuma's default timeout (80% of the ${interval} s interval) is ${from} ms, above Canary's ${limits.maxTimeoutMs} ms limit on ${limits.targetLabel}; cut to ${limits.maxTimeoutMs} ms.`,
     });
     return limits.maxTimeoutMs;
   }
@@ -659,7 +659,8 @@ function pushGraceSeconds(
         : `${retryText}; Canary's grace period of ${grace} s gives the same allowance for missed pushes: ${comparison}.`,
   });
   warnings.push(
-    `Uptime Kuma 2.2.0 counts the first ${retries} status=down push${retries === 1 ? "" : "es"} in a row as retries (pending) and alerts on the next one; ` +
+    `Uptime Kuma 2.2.0 spends this monitor's ${retries} retr${retries === 1 ? "y" : "ies"} on status=down pushes, and on its own checks while pending, ` +
+      `before it alerts, so it alerts after at most ${retries + 1} status=down pushes in a row; ` +
       "Canary marks the monitor down and alerts on the first status=down push. (Uptime Kuma 1.23.16 also alerted on the first.)",
   );
   return { grace, kumaAlertAfter };
@@ -996,10 +997,14 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
       ttl === kumaAlert
         ? `Canary marks the joined monitor degraded about ${ttl} s after the last health push, about when Uptime Kuma alerts`
         : `Canary marks the joined monitor degraded about ${ttl} s after the last health push; Uptime Kuma alerts after about ${kumaAlert} s, so Canary is ${ttl - kumaAlert} s later`;
+    const check = `check=${encodeURIComponent(DEFAULT_SUBCHECK_NAME)}`;
     const howToPush =
-      `push to the token of "${main.name}" with check=${DEFAULT_SUBCHECK_NAME}&ttl=${ttl} (a sub-check without a ttl ` +
-      `never expires; ${ttl} s is ${ttlBasis}; ${timing}), or status=degraded, ` +
-      `instead of pushing status=down to its old token`;
+      `push to the token of "${main.name}", always with ${check}: ` +
+      `${check}&status=up&ttl=${ttl} when healthy, and ${check}&status=degraded&ttl=${ttl} (add msg= for the reason) ` +
+      `where it used to push status=down to its old token. ` +
+      `Both pushes need ${check}: a push without it reports "${main.name}" itself, so status=degraded alone is cleared ` +
+      `by the main sender's next push, and an up push alone can hide a dead main sender; and a push without status ` +
+      `counts as up. The ttl is required: a sub-check without one never expires. ${ttl} s is ${ttlBasis}; ${timing}`;
     const senderChange = health.paused
       ? `"${health.name}" (Uptime Kuma monitor ${health.sourceId}) is paused in Uptime Kuma, so no active sub-check is ` +
         `suggested for it. If you resume its sender later, it must ${howToPush}.`

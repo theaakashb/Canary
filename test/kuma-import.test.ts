@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { before, test } from "node:test";
+import { after, before, test } from "node:test";
+import { Hono } from "hono";
+import { createPushRoutes } from "../src/push/routes.ts";
+import { createSqliteBackend, getAlerts, getMonitor, insertMonitor, type TestBackend } from "./helpers/backends.ts";
 import initSqlJs from "sql.js";
 import {
   buildCreateRequests,
@@ -484,7 +487,8 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
   assert.equal(pair.subCheckName, "health");
   assert.equal(pair.subCheckTtlSeconds, 60, "twice the health monitor's 30 s interval");
   assert.ok(pair.senderChange.includes("watchdog - example Health"));
-  assert.ok(pair.senderChange.includes("check=health&ttl=60"));
+  assert.ok(pair.senderChange.includes("check=health&status=up&ttl=60"));
+  assert.ok(pair.senderChange.includes("check=health&status=degraded&ttl=60"));
   assert.ok(pair.senderChange.includes("never expires"));
   assert.ok(pair.senderChange.includes("status=degraded"));
   assert.ok(pair.senderChange.includes("Watchdog - Example"));
@@ -963,10 +967,10 @@ test("v1 JSON backup parses, pairs and plans requests", async () => {
   const site = monitorByName(preview, "Example Site");
   assert.equal(site.draft?.type, "pull");
   assert.equal(site.draft?.expected_status, 200);
-  assert.equal(site.draft?.timeout_ms, 8000);
+  assert.equal(site.draft?.timeout_ms, 30000, "Docker/Node allows 30 s");
   assert.equal(site.draft?.follow_redirects, true, "backups default to following redirects");
   assert.ok(site.gaps.some((gap) => gap.includes("maxredirects 10")), "the redirect hop count is still listed");
-  assert.ok(site.changes.some((change) => change.field === "timeout_ms" && change.from === 48000));
+  assert.ok(site.changes.some((change) => change.field === "timeout_ms" && change.from === 48000 && change.to === 30000 && change.reason.includes("30000 ms limit on Docker/Node")));
   assert.ok(site.warnings.some((warning) => warning.includes("ignore_tls")));
   assert.ok(site.gaps.some((gap) => gap.includes("maxretries 2")));
   assert.ok(site.gaps.some((gap) => gap.includes("Retry interval 5")));
@@ -1373,9 +1377,9 @@ test("explicit status=down pushes are not retried in Canary (third review, case 
   });
   const preview = await parseKumaDatabase(bytes, options());
   const main = monitorByName(preview, "Watchdog - Down");
-  assert.ok(main.warnings.some((warning) => warning.includes("first 3 status=down pushes") && warning.includes("alerts on the first status=down push")));
+  assert.ok(main.warnings.some((warning) => warning.includes("alerts after at most 4 status=down pushes in a row") && warning.includes("alerts on the first status=down push")));
   const health = monitorByName(preview, "Watchdog - Down Health");
-  assert.ok(health.warnings.some((warning) => warning.includes("first 1 status=down push in a row")));
+  assert.ok(health.warnings.some((warning) => warning.includes("alerts after at most 2 status=down pushes in a row")));
   assert.ok(!monitorByName(preview, "No Retries").warnings.some((warning) => warning.includes("status=down")));
 });
 
@@ -1451,4 +1455,101 @@ test("read-through wording: retries count, default timeout and a paused main hal
   assert.ok(site.changes.some((change) => change.field === "timeout_ms" && change.reason.includes("default timeout (80% of the 60 s interval)")));
   const pair = preview.pairSuggestions[0];
   assert.ok(pair?.senderChange.includes("the joined monitor is paused too and nothing is checked until you resume it"));
+});
+
+/** Pull the query strings the sender text prints, e.g. "check=health&status=up&ttl=120". */
+function printedPushes(text: string): string[] {
+  return [...text.matchAll(/check=[^\s&:,]+&status=[a-z]+&ttl=\d+/g)].map((match) => match[0]);
+}
+
+let pushBackend: TestBackend | undefined;
+after(async () => {
+  await pushBackend?.close();
+});
+
+test("the printed Health sender pushes work through the real push route (fourth review)", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Disk", interval: 60 }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Disk Health", interval: 60 }));
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const plan = buildCreateRequests(preview, { joinPairs: true });
+  const joined = plan.requests.find((request) => request.joinedPair !== null);
+  assert.ok(joined?.joinedPair);
+  const text = joined.joinedPair.senderAction;
+  const pushes = printedPushes(text);
+  assert.equal(pushes.length, 2, `expected two full pushes in: ${text}`);
+  const [healthy, failing] = pushes as [string, string];
+  assert.ok(healthy.includes("status=up") && failing.includes("status=degraded"));
+  // Every push the sender text names carries check=health; status=degraded never appears without it.
+  for (const match of text.matchAll(/status=degraded/g)) {
+    const before = text.slice(Math.max(0, (match.index ?? 0) - 20), match.index);
+    assert.ok(before.includes("check=health&") || text.slice(0, match.index).endsWith("so "), `bare status=degraded in: ${text}`);
+  }
+  assert.ok(!/(^|[\s(])status=degraded&/.test(text));
+
+  pushBackend ??= await createSqliteBackend();
+  const adapter = pushBackend.adapter;
+  const monitor = await insertMonitor(adapter, {
+    push_token: "disk-token",
+    interval_seconds: joined.body.interval_seconds,
+    grace_seconds: joined.body.grace_seconds,
+    notify_type: "webhook",
+    notify_webhook_url: "https://example.invalid/hook",
+  });
+  const H = 1_700_006_400_000;
+  let clock = H;
+  const routes = new Hono().route("/api/push", createPushRoutes({ now: () => clock }));
+  const push = async (query: string) => {
+    const response = await routes.request(`/api/push/disk-token?${query}`, undefined, { DB: adapter });
+    assert.equal(response.status, 200, `push ${query} failed`);
+  };
+
+  await push("status=up");
+  clock = H + 1_000;
+  await push(healthy);
+  assert.equal((await getMonitor(adapter, monitor.id)).state, "up", "the healthy push keeps the monitor up");
+
+  clock = H + 30_000;
+  await push(`${failing}&msg=disk%20full`);
+  const afterFailing = await getMonitor(adapter, monitor.id);
+  assert.equal(afterFailing.state, "degraded", "the failing push makes it degraded");
+  const alerts = (await getAlerts(adapter, monitor.id)).length;
+  assert.ok(alerts >= 1, "the failure alerts");
+
+  // The main sender keeps to its interval (its deadline is interval + grace after its last push).
+  clock = H + 50_000;
+  await push("status=up");
+  assert.equal((await getMonitor(adapter, monitor.id)).state, "degraded", "the main sender's next push does not hide it");
+  assert.equal((await getAlerts(adapter, monitor.id)).length, alerts, "and no false recovery is sent");
+});
+
+test("the timeout limit comes from the target", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Sixteen", type: "http", url: "https://t.example.test/", timeout: 16 }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Forty", type: "http", url: "https://f.example.test/", timeout: 40 }));
+  });
+  const cf = await parseKumaDatabase(bytes, options());
+  const cfSixteen = monitorByName(cf, "Sixteen");
+  assert.equal(cfSixteen.draft?.timeout_ms, 8000);
+  assert.ok(cfSixteen.changes.some((change) => change.field === "timeout_ms" && change.reason.includes("8000 ms limit on Cloudflare")));
+  const node = await parseKumaDatabase(bytes, options({ target: "node" }));
+  const nodeSixteen = monitorByName(node, "Sixteen");
+  assert.equal(nodeSixteen.draft?.timeout_ms, 16000, "16 s fits Docker's 30 s limit");
+  assert.ok(!nodeSixteen.changes.some((change) => change.field === "timeout_ms"));
+  const nodeForty = monitorByName(node, "Forty");
+  assert.equal(nodeForty.draft?.timeout_ms, 30000);
+  assert.ok(nodeForty.changes.some((change) => change.reason.includes("30000 ms limit on Docker/Node")));
+});
+
+test("the export guidance warns about read-only data folders", () => {
+  assert.ok(KUMA_EXPORT_GUIDANCE.includes("still creates a kuma.db-shm file"));
+  assert.ok(KUMA_EXPORT_GUIDANCE.includes("on a read-only mount it fails and leaves an empty copy"));
+});
+
+test("docs/SPEC.md gives the joined sender both full pushes", async () => {
+  const spec = await readFile("docs/SPEC.md", "utf8");
+  assert.ok(spec.includes("`check=health&status=up&ttl=<seconds>`"));
+  assert.ok(spec.includes("`check=health&status=degraded&ttl=<seconds>`"));
+  assert.ok(!spec.includes("`status=degraded` or `check=<name>`"), "never status=degraded without check=health");
 });

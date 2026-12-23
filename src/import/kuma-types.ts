@@ -278,7 +278,8 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
       targetLabel: "Docker/Node",
       minIntervalSeconds: 10,
       maxIntervalSeconds: 31_536_000,
-      maxTimeoutMs: 8_000,
+      // NODE_LIMITS.maxTimeoutMs in src/scheduler/limits.ts; docs/http-checks.md.
+      maxTimeoutMs: 30_000,
       maxRedirects: 3,
       allowPrivateTargets: true,
       maxPullPerMinute: null,
@@ -290,6 +291,7 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
     targetLabel: "Cloudflare",
     minIntervalSeconds: 60,
     maxIntervalSeconds: 31_536_000,
+    // CLOUDFLARE_LIMITS.maxTimeoutMs in src/scheduler/limits.ts.
     maxTimeoutMs: 8_000,
     maxRedirects: 3,
     allowPrivateTargets: false,
@@ -313,7 +315,9 @@ export const KUMA_EXPORT_GUIDANCE =
   "so the single copy holds every change. " +
   "If the copy is too large to import, shrink the copy, never the live kuma.db, with " +
   KUMA_SHRINK_COPY_COMMAND +
-  "; monitor history is not imported, so this loses nothing for the import.";
+  "; monitor history is not imported, so this loses nothing for the import. " +
+  "-readonly still creates a kuma.db-shm file next to kuma.db, so run the command where the data folder is writable, " +
+  "for example inside the container; on a read-only mount it fails and leaves an empty copy.";
 
 export const SUPPORTED_PUSH_SUFFIX = " health";
 export const DEFAULT_SUBCHECK_NAME = "health";
