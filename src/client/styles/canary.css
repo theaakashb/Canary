@@ -51,7 +51,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 
 /* Type */
 .cn-headline { font: 900 clamp(44px, 5.4vw, 68px)/1 var(--font-display); letter-spacing: -0.03em; }
-.cn-title { font: 900 36px/1 var(--font-display); letter-spacing: -0.02em; }
+.cn-title { font: 900 36px/1 var(--font-display); letter-spacing: -0.02em; overflow-wrap: anywhere; }
 .cn-h2 { font: 500 20px/1.3 var(--font-sans); }
 .cn-lead { max-width: 560px; font-size: 18px; color: var(--soft); }
 .cn-soft { color: var(--soft); }
@@ -143,6 +143,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 /* Thirty-day dots */
 .cn-days { display: block; width: 100%; max-width: 400px; }
 .cn-days-base { stroke: var(--dot); }
+.cn-days-none { stroke: var(--dot); }
 .cn-days-past { fill: var(--card); stroke: var(--text); }
 .cn-days-today { fill: var(--text); }
 .cn-days-today.cn-is-degraded { fill: var(--degraded); }
@@ -305,9 +306,12 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 /* Phone */
 @media (max-width: 720px) {
   .cn-page { padding: 12px 16px 32px; gap: 16px; }
-  .cn-nav { width: 100%; margin: 0 -10px; flex-wrap: nowrap; overflow-x: auto; }
-  .cn-nav a { flex: none; padding: 0 10px; }
-  .cn-head .cn-btn-primary { position: absolute; top: 12px; right: 16px; }
+  /* Links and "Add monitor" line up with the page margins: no negative margin on the row,
+     the first link flush left, and the button at the right edge of the content column. */
+  .cn-nav { width: 100%; margin: 0; flex-wrap: nowrap; overflow-x: auto; }
+  .cn-nav a { flex: none; padding: 0 12px; }
+  .cn-nav a:first-child { padding-left: 0; }
+  .cn-head .cn-btn-primary { position: absolute; top: 0; right: 0; }
   .cn-head { position: relative; }
   .cn-hero-bird { width: 120px; }
   .cn-hero-text { flex-basis: 100%; }
@@ -347,6 +351,11 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   .cn-side-who .cn-bird { width: 72px; }
   .cn-title { font-size: 30px; }
   .cn-dialog { padding: 22px 20px; }
+  /* More options on phones: keep a clear gap between each label and the control under it. */
+  .cn-more-body .cn-field-row { gap: 22px; }
+  .cn-more-body .cn-field { gap: 8px; }
+  /* The state line in the list keeps a little space above the uptime figure. */
+  .cn-pmonitor { row-gap: 6px; }
 }
 
 /* ---------- The built page: parts the sample pages draw with inline styles or do not have ---------- */
@@ -389,6 +398,13 @@ dialog.cn-side::backdrop { background: var(--veil); }
   .cn-only-narrow { display: block; }
   dialog.cn-side { border-left: 0; }
 }
+
+/* Revealed command with the push token: shown only when copying was not allowed. */
+.cn-reveal { height: auto; min-height: var(--control); padding: 10px 16px; resize: none; line-height: 1.6; overflow-wrap: anywhere; }
+/* Phone list: the group count is text colour, coloured only for a group with a slow or down monitor. */
+.cn-pcount { color: var(--text); }
+.cn-pcount.cn-is-degraded { color: var(--degraded); }
+.cn-pcount.cn-is-down { color: var(--down); }
 
 @media (prefers-reduced-motion: no-preference) {
   .cn-chevron { transition: transform 0.15s ease-out; }

@@ -30,17 +30,19 @@ export default {
     }
     const asset = await env.ASSETS.fetch(request);
     // The public page's paths pass the gate: serve only its own files there,
-    // never the admin page that unknown paths fall back to.
+    // never the admin page that unknown paths fall back to. A 304 Not Modified
+    // is the asset store's answer to a returning browser and passes like a 200.
     if (isPublicStatusPagePath(pathname)) {
       const { type } = publicPageFile(pathname);
-      if (!asset.ok || !type.test(asset.headers.get("Content-Type") ?? "")) {
+      const usable = asset.status === 304 || (asset.ok && type.test(asset.headers.get("Content-Type") ?? ""));
+      if (!usable) {
         await asset.body?.cancel();
         return publicStatusPageNotFound();
       }
     }
     // Under `cf dev` the page comes from Vite's dev server, which injects
     // styles inline; the policy applies to built pages.
-    return devServer() ? asset : withPageHeaders(asset);
+    return devServer() ? asset : withPageHeaders(asset, pathname);
   },
   async scheduled(_controller, env): Promise<void> {
     await runScheduledTick(env.DB, {

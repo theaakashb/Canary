@@ -4,8 +4,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { draw } from "../src/client/lib/bird.ts";
-import { buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, addressProblem } from "../src/client/lib/form.ts";
-import { ago, duration, every, meanShares, meter, names, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
+import { copyText } from "../src/client/lib/copy.ts";
+import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, toMsAmount, addressProblem, PUSH_UNITS, TIMEOUT_UNITS } from "../src/client/lib/form.ts";
+import { ago, duration, every, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
 import { href, parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
@@ -87,16 +88,18 @@ test("numbers, durations and times in Canary's words", () => {
   assert.equal(thousands(1840), "1,840");
   assert.equal(thousands(1234567), "1,234,567");
   assert.equal(thousands(12.5), "12.5");
-  assert.equal(duration(40_000), "40 s");
-  assert.equal(duration(12 * MIN), "12 min");
-  assert.equal(duration(65 * MIN), "1 h 5 min");
-  assert.equal(duration(120 * MIN), "2 h");
-  assert.equal(duration(51 * 60 * MIN), "2 d 3 h");
-  assert.equal(duration(-5), "0 s");
+  // A number and its unit never break apart: they are joined by a non-breaking space.
+  assert.equal(msText(1840), `1,840${NBSP}ms`);
+  assert.equal(duration(40_000), `40${NBSP}s`);
+  assert.equal(duration(12 * MIN), `12${NBSP}min`);
+  assert.equal(duration(65 * MIN), `1${NBSP}h 5${NBSP}min`);
+  assert.equal(duration(120 * MIN), `2${NBSP}h`);
+  assert.equal(duration(51 * 60 * MIN), `2${NBSP}d 3${NBSP}h`);
+  assert.equal(duration(-5), `0${NBSP}s`);
   assert.equal(every(60), "minute");
-  assert.equal(every(900), "15 minutes");
+  assert.equal(every(900), `15${NBSP}minutes`);
   assert.equal(every(86_400), "day");
-  assert.equal(every(90), "90 seconds");
+  assert.equal(every(90), `90${NBSP}seconds`);
   assert.equal(ago(NOW - 40_000, NOW), "40 seconds ago");
   assert.equal(ago(NOW - 2000, NOW), "just now");
   assert.equal(ago(NOW - MIN, NOW), "1 minute ago");
@@ -126,18 +129,19 @@ test("a monitor has exactly one state", () => {
 
 test("the detail after the state word comes only from Canary's data", () => {
   const slow = monitor({ state: "degraded", results: [...results("uuuuu", 63), { at: NOW, status: "degraded", message: "", latency_ms: 1840 }] });
-  assert.equal(stateLine(slow, NOW), "Degraded · 1,840 ms");
+  assert.equal(stateLine(slow, NOW), `Degraded · 1,840${NBSP}ms`);
   const down = monitor({ state: "down", results: results("uuuudd") });
-  assert.equal(stateLine(down, NOW), "Down · 1 min");
+  assert.equal(stateLine(down, NOW), `Down · 1${NBSP}min`);
   // A run of failures that fills all 60 results began earlier: no length is shown.
   assert.equal(stateLine(monitor({ state: "down", results: results("d".repeat(60)) }), NOW), "Down");
-  // A change from the server wins.
-  assert.equal(detail(down, "down", NOW, [{ at: NOW - 12 * MIN, from: "up", to: "down", message: null, since_change_ms: null }]), "12 min");
+  // A change from the server wins when it is the newest evidence: results 15 min old, change 12 min old.
+  const older = monitor({ state: "down", results: results("uuuudd", 100, NOW - 15 * MIN) });
+  assert.equal(detail(older, "down", NOW, [{ at: NOW - 12 * MIN, from: "up", to: "down", message: null, since_change_ms: null }]), `12${NBSP}min`);
   // A missed push: down since its deadline.
   const missed = monitor({ type: "push", state: "down", interval_seconds: 60, grace_seconds: 30, results: results("u", null as unknown as number, NOW - 13 * MIN) });
-  assert.equal(badSince(missed, "down"), NOW - 13 * MIN + 90_000);
-  assert.equal(stateLine(missed, NOW), "Down · 11 min");
-  assert.equal(stateLine(monitor({ paused: true, paused_until: NOW + 48 * MIN }), NOW), "Paused · 48 min left");
+  assert.equal(badSince(missed, "down", undefined, NOW), NOW - 13 * MIN + 90_000);
+  assert.equal(stateLine(missed, NOW), `Down · 11${NBSP}min`);
+  assert.equal(stateLine(monitor({ paused: true, paused_until: NOW + 48 * MIN }), NOW), `Paused · 48${NBSP}min left`);
   assert.equal(stateLine(monitor({ paused: true }), NOW), "Paused");
   const until3 = new Date(2026, 11, 23, 23, 0).getTime();
   assert.equal(stateLine(monitor({ paused: true, pause_reason: "maintenance", maintenance: { id: "w", name: "Move", ends_at: until3 } }), NOW), "Maintenance · until 23:00");
@@ -155,7 +159,10 @@ test("the list: pinned problems, groups by name, ungrouped after them, and searc
     monitor({ id: "e", name: "Quiet", group: null, paused: true }),
   ];
   const l = listing(list);
+  // Down comes before degraded among the pinned rows, whatever the names.
   assert.deepEqual(l.pinned.map((m) => m.id), ["d", "c"]);
+  const named = listing([monitor({ id: "a", name: "A slow", state: "degraded" }), monitor({ id: "z", name: "Z dead", state: "down" })]);
+  assert.deepEqual(named.pinned.map((m) => m.id), ["z", "a"]);
   assert.deepEqual(l.groups.map((g) => g.name), ["Websites", "websites2"]);
   assert.deepEqual(l.groups[0].monitors.map((m) => m.id), ["a", "c"]);
   assert.deepEqual(l.loose.map((m) => m.id), ["d", "e"]);
@@ -167,14 +174,33 @@ test("the list: pinned problems, groups by name, ungrouped after them, and searc
   assert.ok(matches(list[3], " down "));
 });
 
-test("thirty-day dots: rings for earlier downtime, today only when bad", () => {
-  const days = Array.from({ length: 30 }, (_, i) => (i === 3 || i === 29 ? { up_ms: 1, degraded_ms: 0, down_ms: 5 } : i === 4 ? null : { up_ms: 10, degraded_ms: 2, down_ms: 0 }));
-  const d = dayDots(days, "down");
-  assert.deepEqual(d, { past: [3], today: "down" });
-  assert.equal(dayDotsLabel(d), "Down on 1 earlier day, down today");
-  assert.deepEqual(dayDots(days, "up"), { past: [3], today: undefined });
-  assert.equal(dayDotsLabel({ past: [] }), "No earlier downtime");
-  assert.deepEqual(mergeDots([{ past: [3, 5] }, { past: [5, 1], today: "degraded" }]), { past: [1, 3, 5], today: "degraded" });
+test("thirty-day dots: rings for downtime, dashes for days without data, and both in words", () => {
+  const days = Array.from({ length: 30 }, (_, i) => (i === 3 || i === 29 ? { up_ms: 1, degraded_ms: 0, down_ms: 5 } : i === 4 || i === 10 ? null : { up_ms: 10, degraded_ms: 2, down_ms: 0 }));
+  // Down right now: today is the larger filled dot; the earlier ring stays.
+  const bad = dayDots(days, "down");
+  assert.deepEqual(bad, { rings: [3], nodata: [4, 10], today: "down" });
+  assert.equal(dayDotsLabel(bad), "Down on 1 earlier day, no data on 2 days, down today");
+  // Up now, but down earlier today: today gets the same ring as a past day with downtime.
+  const up = dayDots(days, "up");
+  assert.deepEqual(up, { rings: [3, 29], nodata: [4, 10] });
+  assert.equal(dayDotsLabel(up), "Down on 1 earlier day, no data on 2 days, down earlier today");
+  assert.equal(dayDotsLabel({ rings: [], nodata: [1, 2, 3] }), "No data on 3 days");
+  assert.equal(dayDotsLabel({ rings: [], nodata: [] }), "No earlier downtime");
+  // A shorter list still ends at today.
+  assert.deepEqual(dayDots([null, { up_ms: 1, degraded_ms: 0, down_ms: 2 }, { up_ms: 1, degraded_ms: 0, down_ms: 0 }], "up"), { rings: [28], nodata: [27] });
+  assert.deepEqual(mergeDots([{ rings: [3, 5], nodata: [1, 2] }, { rings: [5, 1], nodata: [2, 3], today: "degraded" }]), { rings: [1, 3, 5], nodata: [2], today: "degraded" });
+});
+
+test("down time uses the newest evidence, so a stale list of changes cannot stretch it", () => {
+  // Down 8 h ago in the changes loaded when the page opened, but the results show a fresh failure 2 min ago.
+  const m = monitor({ state: "down", results: results("uuuudd", 100, NOW) });
+  const stale = [{ at: NOW - 8 * 60 * MIN, from: "up" as const, to: "down" as const, message: null, since_change_ms: null }];
+  assert.equal(badSince(m, "down", stale), NOW - MIN);
+  assert.equal(stateLine(m, NOW, stale), `Down · 1${NBSP}min`);
+  // A fresh change with results that fill all 60 checks still gives the change's time.
+  const full = monitor({ state: "down", results: results("d".repeat(60), 100, NOW) });
+  const fresh = [{ at: NOW - 2 * MIN, from: "up" as const, to: "down" as const, message: null, since_change_ms: null }];
+  assert.equal(badSince(full, "down", fresh), NOW - 2 * MIN);
 });
 
 test("the top of the page names the worst state, and the rest are counted", () => {
@@ -188,14 +214,14 @@ test("the top of the page names the worst state, and the rest are counted", () =
   assert.equal(hero([up, monitor({ id: "b" })], NOW).lead, "All 2 are up.");
   const slow = monitor({ id: "s", name: "API", state: "degraded", results: [...results("uuuuu", 63), { at: NOW, status: "degraded", message: "", latency_ms: 1840 }] });
   assert.deepEqual(hero([up, slow], NOW).title, "1 is slow");
-  assert.equal(hero([up, slow], NOW).lead, "API is taking 1,840 ms. It usually takes 63 ms.");
+  assert.equal(hero([up, slow], NOW).lead, `API is taking 1,840${NBSP}ms. It usually takes 63${NBSP}ms.`);
   const downs = ["One", "Two", "Three"].map((name, i) => monitor({ id: `w${i}`, name, group: "Watchdogs", state: "down" }));
   const h = hero([up, slow, ...downs], NOW);
   assert.equal(h.mood, "down");
   assert.equal(h.title, "3 are down");
   assert.equal(h.lead, "All 3 are in Watchdogs. 1 is slow as well.");
   assert.equal(h.down.length, 3);
-  assert.equal(hero([monitor({ name: "Solo", state: "down", results: results("udd") })], NOW).lead, "Solo has been down for 1 min.");
+  assert.equal(hero([monitor({ name: "Solo", state: "down", results: results("udd") })], NOW).lead, `Solo has been down for 1${NBSP}min.`);
 });
 
 test("check bars: sixty, oldest first, stubs where there was no check, and said in words", () => {
@@ -217,10 +243,10 @@ test("changes are written in Canary's own words", () => {
     { at: 2, from: "degraded" as const, to: "down" as const, message: "HTTP 503", since_change_ms: null },
     { at: 1, from: "up" as const, to: "degraded" as const, message: null, since_change_ms: null },
   ];
-  assert.equal(changeText(changes, 0), "Recovered, 1 h 5 min after it became degraded");
+  assert.equal(changeText(changes, 0), `Recovered, 1${NBSP}h 5${NBSP}min after it became degraded`);
   assert.equal(changeText(changes, 1), "Went down: HTTP 503");
   assert.equal(changeText(changes, 2), "Became degraded");
-  assert.equal(changeText([{ at: 1, from: "down", to: "up", message: null, since_change_ms: 40_000 }], 0), "Recovered, 40 s after it went down");
+  assert.equal(changeText([{ at: 1, from: "down", to: "up", message: null, since_change_ms: 40_000 }], 0), `Recovered, 40${NBSP}s after it went down`);
   assert.equal(changeText([{ at: 1, from: "down", to: "up", message: null, since_change_ms: null }], 0), "Recovered");
   assert.equal(changeText([{ at: 1, from: null, to: "up", message: null, since_change_ms: null }], 0), "First result: up");
 });
@@ -256,6 +282,14 @@ test("amounts with units", () => {
   assert.deepEqual(toAmount(90, ["seconds", "minutes", "hours"]), { n: "90", unit: "seconds" });
   assert.deepEqual(toAmount(0.8, ["milliseconds", "seconds"]), { n: "800", unit: "milliseconds" });
   assert.deepEqual(toAmount(0, ["seconds", "minutes"]), { n: "0", unit: "seconds" });
+  // Push intervals offer seconds, so a 10 s or 90 s monitor shows as stored.
+  assert.deepEqual(toAmount(10, PUSH_UNITS), { n: "10", unit: "seconds" });
+  assert.deepEqual(toAmount(90, PUSH_UNITS), { n: "90", unit: "seconds" });
+  // Timeouts and latency thresholds show whole seconds as seconds and anything else in milliseconds.
+  assert.deepEqual(toMsAmount(8000), { n: "8", unit: "seconds" });
+  assert.deepEqual(toMsAmount(2500), { n: "2500", unit: "milliseconds" });
+  assert.deepEqual(toMsAmount(500), { n: "500", unit: "milliseconds" });
+  assert.deepEqual(TIMEOUT_UNITS, ["milliseconds", "seconds"]);
 });
 
 test("form problems say what is wrong and what to do", () => {
@@ -281,7 +315,7 @@ test("form problems say what is wrong and what to do", () => {
   assert.ok("problems" in token && token.problems.token);
 });
 
-test("a new monitor sends a full body; an edit sends only what changed", () => {
+test("a new monitor sends a full body", () => {
   const add = buildBody({ ...emptyForm("pull"), name: " API ", group: "  Web   apps ", url: "https://api.example.com/", slow: { n: "1", unit: "seconds" } }, { installation: CLOUDFLARE, groups: true });
   assert.ok("body" in add);
   assert.deepEqual(add.body, {
@@ -304,23 +338,161 @@ test("a new monitor sends a full body; an edit sends only what changed", () => {
   assert.equal("group" in old.body, false);
   assert.equal(old.body.push_token, "abcdefghij");
   assert.equal(old.body.grace_seconds, 60);
+  // 64 emoji are 64 characters for the API, not 128.
+  const emoji = buildBody({ ...emptyForm("pull"), name: "E", url: "https://example.com/", group: "😀".repeat(64) }, { groups: true });
+  assert.ok("body" in emoji);
+  const tooLong = buildBody({ ...emptyForm("pull"), name: "E", url: "https://example.com/", group: "😀".repeat(65) }, { groups: true });
+  assert.ok("problems" in tooLong && tooLong.problems.group === "Use 64 characters or fewer.");
+});
 
+/** An edit form opened on `m`, then changed with `change`. */
+function edit(m: ApiMonitor, change: (v: ReturnType<typeof formFrom>) => ReturnType<typeof formFrom>, inst: ApiInstallation | undefined = CLOUDFLARE, groups = true) {
+  const initial = formFrom(m);
+  return buildBody(change({ ...initial }), { existing: m, initial, installation: inst, groups });
+}
+
+test("an edit sends only the fields the person touched, compared with what the form opened with", () => {
   const existing = monitor({ notify_type: "telegram", notify_telegram_bot_token_set: true, notify_telegram_chat_id: "-100", group: "APIs" });
-  const same = buildBody(formFrom(existing), { existing, installation: CLOUDFLARE, groups: true });
+  const same = edit(existing, (v) => v);
   assert.ok("body" in same);
   assert.deepEqual(same.body, {});
-  const renamed = buildBody({ ...formFrom(existing), name: "API 2", every: { n: "5", unit: "minutes" } }, { existing, installation: CLOUDFLARE, groups: true });
+  const renamed = edit(existing, (v) => ({ ...v, name: "API 2" }));
   assert.ok("body" in renamed);
-  assert.deepEqual(renamed.body, { name: "API 2", interval_seconds: 300 });
-  // A saved bot token is kept when the field stays empty, and replaced when typed.
-  const newToken = buildBody({ ...formFrom(existing), bot: "123456:abcdefghijklmnopqrstuvwxyz" }, { existing, groups: true });
-  assert.ok("body" in newToken);
-  assert.deepEqual(newToken.body, { notify_telegram_bot_token: "123456:abcdefghijklmnopqrstuvwxyz" });
-  const off = buildBody({ ...formFrom(existing), channel: "none" }, { existing, groups: true });
-  assert.ok("body" in off);
-  assert.deepEqual(off.body, { notify_type: null });
+  assert.deepEqual(renamed.body, { name: "API 2" });
+  const reEvery = edit(existing, (v) => ({ ...v, every: { n: "5", unit: "minutes" } }));
+  assert.ok("body" in reEvery);
+  assert.deepEqual(reEvery.body, { interval_seconds: 300 });
+  // Changing the unit without changing the value is not a change.
+  const unitOnly = edit(existing, (v) => ({ ...v, every: { n: "60", unit: "seconds" } }));
+  assert.ok("body" in unitOnly);
+  assert.deepEqual(unitOnly.body, {});
   // The kind cannot change, so an edit never sends it.
   assert.equal("type" in renamed.body, false);
+
+  // A form left open while someone else renamed the monitor: the name still shows the old value
+  // and was not touched, so it is not sent; only the interval the person changed goes out.
+  const refreshed = { ...existing, name: "Renamed elsewhere" };
+  const initial = formFrom(existing);
+  const body = buildBody({ ...initial, every: { n: "5", unit: "minutes" } }, { existing: refreshed, initial, installation: CLOUDFLARE, groups: true });
+  assert.ok("body" in body);
+  assert.deepEqual(body.body, { interval_seconds: 300 });
+});
+
+test("an edit shows every stored value exactly, so renaming does not round timing", () => {
+  // A push monitor expected every 90 s: the form offers seconds and shows 90 seconds.
+  const push = monitor({ type: "push", url: null, interval_seconds: 90, grace_seconds: 0, timeout_ms: 8000, latency_threshold_ms: null, push_token: "tok", notify_type: "webhook", notify_webhook_url_set: true });
+  const pf = formFrom(push);
+  assert.deepEqual(pf.pushEvery, { n: "90", unit: "seconds" });
+  const pRename = edit(push, (v) => ({ ...v, name: "Renamed" }), { ...CLOUDFLARE, min_interval_seconds: 10 });
+  assert.ok("body" in pRename);
+  assert.deepEqual(pRename.body, { name: "Renamed" });
+  // A 10 s push monitor (allowed on Docker) shows as 10 seconds and can be renamed.
+  const fast = monitor({ ...push, interval_seconds: 10 });
+  assert.deepEqual(formFrom(fast).pushEvery, { n: "10", unit: "seconds" });
+  const fRename = edit(fast, (v) => ({ ...v, name: "Fast" }), { ...CLOUDFLARE, min_interval_seconds: 10 });
+  assert.ok("body" in fRename);
+  assert.deepEqual(fRename.body, { name: "Fast" });
+  // Timeouts show exactly: 2,500 ms and 500 ms stay milliseconds, 8,000 ms is 8 seconds.
+  const slowTimeout = monitor({ timeout_ms: 2500 });
+  assert.deepEqual(formFrom(slowTimeout).timeout, { n: "2500", unit: "milliseconds" });
+  const tRename = edit(slowTimeout, (v) => ({ ...v, name: "T" }));
+  assert.ok("body" in tRename);
+  assert.deepEqual(tRename.body, { name: "T" });
+  assert.deepEqual(formFrom(monitor({ timeout_ms: 500 })).timeout, { n: "500", unit: "milliseconds" });
+  assert.deepEqual(formFrom(monitor({ timeout_ms: 8000 })).timeout, { n: "8", unit: "seconds" });
+  assert.deepEqual(formFrom(monitor({ latency_threshold_ms: 1500 })).slow, { n: "1500", unit: "milliseconds" });
+  // A timeout the person does change is sent exactly, in ms or seconds.
+  const changed = edit(slowTimeout, (v) => ({ ...v, timeout: { n: "3", unit: "seconds" } }));
+  assert.ok("body" in changed);
+  assert.deepEqual(changed.body, { timeout_ms: 3000 });
+  const msChanged = edit(slowTimeout, (v) => ({ ...v, timeout: { n: "1200", unit: "milliseconds" } }));
+  assert.ok("body" in msChanged);
+  assert.deepEqual(msChanged.body, { timeout_ms: 1200 });
+});
+
+test("a stored value this installation does not allow blocks saving only when the person touches it", () => {
+  // Moved from Docker to Cloudflare: 10 s push interval, 10 s timeout, unverified certificates on.
+  const moved = monitor({ interval_seconds: 10, timeout_ms: 10_000, ignore_tls: true });
+  const renamed = edit(moved, (v) => ({ ...v, name: "Moved" }), CLOUDFLARE);
+  assert.ok("body" in renamed);
+  assert.deepEqual(renamed.body, { name: "Moved" });
+  // Touching the interval or the timeout now checks them against Cloudflare's limits.
+  const touchedEvery = edit(moved, (v) => ({ ...v, every: { n: "30", unit: "seconds" } }), CLOUDFLARE);
+  assert.ok("problems" in touchedEvery && touchedEvery.problems.every === "Check every 1 minute or more here.");
+  const touchedTimeout = edit(moved, (v) => ({ ...v, timeout: { n: "12", unit: "seconds" } }), CLOUDFLARE);
+  assert.ok("problems" in touchedTimeout && touchedTimeout.problems.timeout === "Give up after 1 to 8 seconds here.");
+  // Turning unverified certificates off is allowed; the untouched true value was not sent.
+  const off = edit(moved, (v) => ({ ...v, ignoreTls: false }), CLOUDFLARE);
+  assert.ok("body" in off);
+  assert.deepEqual(off.body, { ignore_tls: false });
+  const on = edit(moved, (v) => ({ ...v, ignoreTls: true, follow: true }), { ...CLOUDFLARE, unverified_certificates: true });
+  assert.ok("body" in on);
+  assert.deepEqual(on.body, { follow_redirects: true });
+  // On a fresh form, a value Cloudflare never allows is refused before sending.
+  const fresh = buildBody({ ...emptyForm("pull"), name: "X", url: "https://example.com/", ignoreTls: true }, { installation: CLOUDFLARE, groups: true });
+  assert.ok("problems" in fresh && fresh.problems.ignoreTls === "Only on Docker. Cloudflare always verifies certificates.");
+});
+
+test("telegram settings: topic ID and silent are sent when changed, and saved secrets stay saved", () => {
+  const existing = monitor({ notify_type: "telegram", notify_telegram_bot_token_set: true, notify_telegram_chat_id: "-100", notify_telegram_thread_id: "7", notify_telegram_silent: false });
+  // Topic ID changed: sent on its own; the saved bot token and chat ID are untouched.
+  const topic = edit(existing, (v) => ({ ...v, thread: "8" }));
+  assert.ok("body" in topic);
+  assert.deepEqual(topic.body, { notify_telegram_thread_id: "8" });
+  // Topic ID cleared: sent as null.
+  const clearTopic = edit(existing, (v) => ({ ...v, thread: "" }));
+  assert.ok("body" in clearTopic);
+  assert.deepEqual(clearTopic.body, { notify_telegram_thread_id: null });
+  // Send silently switched on: sent on its own.
+  const silent = edit(existing, (v) => ({ ...v, silent: true }));
+  assert.ok("body" in silent);
+  assert.deepEqual(silent.body, { notify_telegram_silent: true });
+  // Saved bot token: an empty field keeps it when another setting changes.
+  const chat = edit(existing, (v) => ({ ...v, chat: "-200" }));
+  assert.ok("body" in chat);
+  assert.deepEqual(chat.body, { notify_telegram_chat_id: "-200" });
+  // Typed bot token replaces it.
+  const newToken = edit(existing, (v) => ({ ...v, bot: "123456:abcdefghijklmnopqrstuvwxyz" }));
+  assert.ok("body" in newToken);
+  assert.deepEqual(newToken.body, { notify_telegram_bot_token: "123456:abcdefghijklmnopqrstuvwxyz" });
+  // Switching the channel to Nothing clears it on the server.
+  const off = edit(existing, (v) => ({ ...v, channel: "none" }));
+  assert.ok("body" in off);
+  assert.deepEqual(off.body, { notify_type: null });
+  // Switching to Telegram from another channel needs the bot token, even though it was saved for the other one.
+  const webhook = monitor({ notify_type: "webhook", notify_webhook_url_set: true });
+  const toTelegram = edit(webhook, (v) => ({ ...v, channel: "telegram", chat: "-100" }));
+  assert.ok("problems" in toTelegram && toTelegram.problems.bot === "Paste the bot token BotFather gave you.");
+  const webhookSaved = edit(existing, (v) => ({ ...v, channel: "webhook" }));
+  assert.ok("problems" in webhookSaved && webhookSaved.problems.hook === "Type the address Canary should send alerts to.");
+  // The saved webhook address is kept when another webhook setting... a typed one replaces it.
+  const newHook = edit(webhook, (v) => ({ ...v, hook: "https://hooks.example.com/x" }));
+  assert.ok("body" in newHook);
+  assert.deepEqual(newHook.body, { notify_webhook_url: "https://hooks.example.com/x" });
+});
+
+test("refused saves go to the field the API names, otherwise to the notice", () => {
+  assert.deepEqual(apiProblem("invalid_request", "name must be at most 200 characters", "pull", CLOUDFLARE), { field: "name", text: "Use 200 characters or fewer." });
+  assert.deepEqual(apiProblem("invalid_request", "group must be at most 64 characters", "pull", CLOUDFLARE), { field: "group", text: "Use 64 characters or fewer." });
+  assert.deepEqual(apiProblem("invalid_request", "group must contain a visible character", "pull", CLOUDFLARE).field, "group");
+  assert.deepEqual(apiProblem("invalid_request", "url must be at most 2048 characters", "pull", CLOUDFLARE).field, "url");
+  assert.deepEqual(apiProblem("invalid_request", "url must use http or https", "pull", CLOUDFLARE), { field: "url", text: "Start the address with http:// or https://." });
+  assert.deepEqual(apiProblem("invalid_request", "interval_seconds must be at least 60 on Cloudflare", "pull", CLOUDFLARE), { field: "every", text: "Check every 1 minute or more here." });
+  assert.deepEqual(apiProblem("invalid_request", "interval_seconds must be at least 10 on Docker/Node", "push", CLOUDFLARE), { field: "pushEvery", text: `Expect a push every 10${NBSP}seconds or more here.` });
+  assert.deepEqual(apiProblem("invalid_request", "timeout_ms must be an integer between 1 and 8000", "pull", CLOUDFLARE), { field: "timeout", text: "Give up after 1 to 8 seconds here." });
+  assert.deepEqual(apiProblem("invalid_request", "notify_telegram_thread_id must be a number", "pull", CLOUDFLARE).field, "thread");
+  assert.deepEqual(apiProblem("invalid_request", "notify_telegram_bot_token is required when notify_type is telegram", "pull", CLOUDFLARE), { field: "bot", text: "Paste the bot token BotFather gave you." });
+  assert.deepEqual(apiProblem("invalid_request", "notify_webhook_url is refused: private-network and local hosts cannot be checked from Cloudflare", "pull", CLOUDFLARE), { field: "hook", text: "Cloudflare cannot reach addresses on a private network. Use a public address, or run Canary on Docker." });
+  assert.deepEqual(apiProblem("invalid_request", "notify_webhook_url is refused: only http and https URLs are checked", "pull", CLOUDFLARE).field, "hook");
+  assert.deepEqual(apiProblem("push_token_in_use", "push_token is already in use", "push", CLOUDFLARE).field, "token");
+  assert.deepEqual(apiProblem("invalid_request", "pull monitors need a url", "pull", CLOUDFLARE).field, "url");
+  // Nothing names a field: the notice.
+  const budget = apiProblem("over_budget", "Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run 41 per minute.", "pull", CLOUDFLARE);
+  assert.equal(budget.field, undefined);
+  assert.match(budget.text, /This would take web checks to 41 a minute/);
+  const unknown = apiProblem("invalid_request", "no fields to update", "pull", CLOUDFLARE);
+  assert.equal(unknown.field, undefined);
+  assert.match(unknown.text, /Canary answered/);
 });
 
 test("refused saves are said in the page's words", () => {
@@ -377,4 +549,62 @@ test("the public page paths the gate lets through are exactly the files the page
     "status/fonts/GeistMono.woff2",
   ]);
   for (const f of PUBLIC_PAGE_FILES) assert.ok(files.includes(f), f);
+});
+
+test("copying: clipboard first, then a temporary selected field, then asking the person to copy", async () => {
+  const calls: string[] = [];
+  const area = {
+    value: "",
+    style: {} as Record<string, string>,
+    tabIndex: 0,
+    setAttribute() {},
+    focus: () => calls.push("focus"),
+    select: () => calls.push("select"),
+    setSelectionRange() {},
+    remove: () => calls.push("remove"),
+  };
+  const doc = {
+    copyOk: true,
+    createElement: () => area,
+    body: { appendChild: () => calls.push("append") },
+    execCommand: (command: string) => {
+      calls.push(command);
+      return doc.copyOk;
+    },
+  };
+  const nav: { clipboard?: { writeText(text: string): Promise<void> } } = {
+    clipboard: {
+      writeText: async () => {
+        throw new Error("not allowed on plain http");
+      },
+    },
+  };
+  const originalNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true });
+  Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
+  try {
+    // The clipboard API refuses (plain http): the temporary field is selected and copied.
+    assert.equal(await copyText("curl with token"), "selected");
+    assert.equal(area.value, "curl with token");
+    assert.deepEqual(calls, ["append", "focus", "select", "copy", "remove"]);
+    // The old copy command fails too: the caller must show the text.
+    calls.length = 0;
+    doc.copyOk = false;
+    assert.equal(await copyText("curl with token"), "manual");
+    assert.deepEqual(calls, ["append", "focus", "select", "copy", "remove"]);
+    // Where the clipboard API works it is used, and no field is made.
+    calls.length = 0;
+    let copied = "";
+    nav.clipboard = { writeText: async (t) => void (copied = t) };
+    assert.equal(await copyText("via clipboard"), "clipboard");
+    assert.equal(copied, "via clipboard");
+    assert.deepEqual(calls, []);
+    // No clipboard API at all (an older browser on plain http) still falls back.
+    delete nav.clipboard;
+    doc.copyOk = true;
+    assert.equal(await copyText("again"), "selected");
+  } finally {
+    delete (globalThis as { document?: unknown }).document;
+    if (originalNav) Object.defineProperty(globalThis, "navigator", originalNav);
+  }
 });

@@ -109,8 +109,9 @@ function table(list: PublicMonitor[], stale: boolean): HTMLElement {
   return el("section", { class: `cn-table-card cn-table-card-top${stale ? " cn-is-stale" : ""}`, "aria-label": "Services" }, el("table", { class: "cn-table cn-table-rows" }, head, body));
 }
 
-function show(nodes: HTMLElement[], mood: Mood): void {
-  brand.replaceChildren(bird(mood === "nodata" ? "healthy" : mood, true, false), "Status");
+function show(nodes: HTMLElement[]): void {
+  // The small bird in the header stays green on the public page; the large bird carries the state.
+  brand.replaceChildren(bird("healthy", true, false), "Status");
   root.replaceChildren(...nodes);
   root.setAttribute("aria-busy", "false");
 }
@@ -120,20 +121,17 @@ async function load(): Promise<void> {
     const response = await fetch("/api/status", { cache: "no-store", signal: AbortSignal.timeout(20_000) });
     if (response.status === 404) {
       last = undefined;
-      show([hero("nodata", "No status", "This Canary does not publish a status page.", "", "Grey outline of a canary: no status")], "nodata");
+      show([hero("nodata", "No status", "This Canary does not publish a status page.", "", "Grey outline of a canary: no status")]);
       return;
     }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const body = (await response.json()) as { monitors?: PublicMonitor[] };
     last = { monitors: Array.isArray(body.monitors) ? body.monitors : [], at: Date.now() };
     const h = headline(last.monitors);
-    show([hero(h.mood, h.title, h.lead, "Updated less than a minute ago"), ...(last.monitors.length ? [table(last.monitors, false)] : [])], h.mood);
+    show([hero(h.mood, h.title, h.lead, "Updated less than a minute ago"), ...(last.monitors.length ? [table(last.monitors, false)] : [])]);
   } catch {
     const lead = "The status could not be loaded. This page tries again every minute.";
-    show(
-      [hero("nodata", "No status", lead, last ? `Last update ${clock(last.at)}` : "", "Grey outline of a canary: no status"), ...(last?.monitors.length ? [table(last.monitors, true)] : [])],
-      "nodata",
-    );
+    show([hero("nodata", "No status", lead, last ? `Last update ${clock(last.at)}` : "", "Grey outline of a canary: no status"), ...(last?.monitors.length ? [table(last.monitors, true)] : [])]);
   }
 }
 

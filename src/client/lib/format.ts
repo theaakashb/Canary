@@ -7,8 +7,11 @@ export function thousands(n: number): string {
   return (n < 0 ? "-" : "") + grouped + (part ? `.${part}` : "");
 }
 
+/** A non-breaking space: a number and its unit never break apart across lines. */
+export const NBSP = "\u00a0";
+
 export function ms(n: number): string {
-  return `${thousands(Math.round(n))} ms`;
+  return `${thousands(Math.round(n))}${NBSP}ms`;
 }
 
 /**
@@ -51,13 +54,13 @@ export function sharesLabel(s: Shares): string {
 /** A length of time: "40 s", "12 min", "1 h 5 min", "2 d 3 h". */
 export function duration(milliseconds: number): string {
   const s = Math.max(0, Math.round(milliseconds / 1000));
-  if (s < 60) return `${s} s`;
+  if (s < 60) return `${s}${NBSP}s`;
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m} min`;
+  if (m < 60) return `${m}${NBSP}min`;
   const h = Math.floor(m / 60);
-  if (h < 24) return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
+  if (h < 24) return m % 60 ? `${h}${NBSP}h ${m % 60}${NBSP}min` : `${h}${NBSP}h`;
   const d = Math.floor(h / 24);
-  return h % 24 ? `${d} d ${h % 24} h` : `${d} d`;
+  return h % 24 ? `${d}${NBSP}d ${h % 24}${NBSP}h` : `${d}${NBSP}d`;
 }
 
 /** How a configured interval reads in a sentence: "minute", "15 minutes", "day". */
@@ -66,7 +69,7 @@ export function every(seconds: number): string {
   for (const [size, word] of units) {
     if (seconds % size === 0) {
       const n = seconds / size;
-      return n === 1 ? word : `${thousands(n)} ${word}s`;
+      return n === 1 ? word : `${thousands(n)}${NBSP}${word}s`;
     }
   }
   return `${seconds} seconds`;

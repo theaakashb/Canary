@@ -46,14 +46,18 @@ before(async () => {
   await writeFile(join(staticRoot, "status", "app.js"), "/* public page script */");
   await writeFile(join(staticRoot, "status", "shared.js"), "/* shared script */");
   await writeFile(join(staticRoot, "status", "fonts", "Geist.woff2"), "wOF2");
+  await mkdir(join(staticRoot, "assets"), { recursive: true });
+  await writeFile(join(staticRoot, "assets", "index-abc123.js"), "/* hashed admin script */");
 });
 
-/** The public page's built files, as the Cloudflare asset store would answer them. */
-const PUBLIC_ASSETS: Record<string, [string, string]> = {
-  "/status": ["<html>public page</html>", "text/html; charset=utf-8"],
-  "/status/app.js": ["/* public page script */", "text/javascript"],
-  "/status/shared.js": ["/* shared script */", "text/javascript"],
-  "/status/fonts/Geist.woff2": ["wOF2", "font/woff2"],
+/** The page's built files, as the Cloudflare asset store would answer them: [body, type, etag]. */
+const PUBLIC_ASSETS: Record<string, [string, string, string]> = {
+  "/status": ["<html>public page</html>", "text/html; charset=utf-8", '"etag-status"'],
+  "/status/app.js": ["/* public page script */", "text/javascript", '"etag-app"'],
+  "/status/shared.js": ["/* shared script */", "text/javascript", '"etag-shared"'],
+  "/status/fonts/Geist.woff2": ["wOF2", "font/woff2", '"etag-font"'],
+  "/assets/index-abc123.js": ["/* hashed admin script */", "text/javascript", '"etag-admin"'],
+  "/": ["<h1>Canary</h1>", "text/html; charset=utf-8", '"etag-index"'],
 };
 
 after(async () => {
@@ -121,9 +125,14 @@ function cloudflareCaller(adapter: DbAdapter): GateCaller {
     ADMIN_TOKEN,
     ASSETS: {
       // Unknown paths fall back to the admin page, like single-page-application handling.
+      // Like the real asset store, an If-None-Match that matches the ETag answers 304,
+      // and the store sets its own Cache-Control, which the Worker replaces.
       fetch: async (request: Request) => {
-        const [body, type] = PUBLIC_ASSETS[new URL(request.url).pathname] ?? ["<h1>Canary</h1>", "text/html"];
-        return new Response(body, { status: 200, headers: { "content-type": type } });
+        const [body, type, etag] = PUBLIC_ASSETS[new URL(request.url).pathname] ?? ["<h1>Canary</h1>", "text/html; charset=utf-8", '"etag-index"'];
+        if (request.headers.get("If-None-Match") === etag) {
+          return new Response(null, { status: 304, headers: { etag, "cache-control": "public, max-age=0, must-revalidate" } });
+        }
+        return new Response(body, { status: 200, headers: { "content-type": type, etag, "cache-control": "public, max-age=0, must-revalidate" } });
       },
     },
   } as unknown as Env;
@@ -245,6 +254,32 @@ both("public status paths pass the gate only while visible, and only as exact GE
   // The API keeps its own headers: no page policy, and no-store.
   const api = await callGate(backend, adapter, "/api/v1/monitors", { as: "allowed", headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
   assert.equal(api.headers.get("cache-control"), "no-store");
+  // Fixed file names are always revalidated; a hashed script may be kept for ever.
+  for (const path of ["/", "/monitors/some-id", "/status", "/status/app.js", "/status/shared.js", "/status/fonts/Geist.woff2"]) {
+    const response = await callGate(backend, adapter, path, { as: "allowed" });
+    assert.equal(response.status, 200, `cache ${path}`);
+    assert.equal(response.headers.get("cache-control"), "no-cache", `cache ${path}`);
+  }
+  const hashed = await callGate(backend, adapter, "/assets/index-abc123.js", { as: "allowed" });
+  assert.equal(hashed.status, 200);
+  assert.equal(hashed.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  // On Cloudflare, a returning browser asks with If-None-Match and the asset
+  // store answers 304: it passes with the same headers and access rules, for
+  // every page and file the page loads.
+  if (backend.name === "d1") {
+    for (const path of ["/", "/status", "/status/app.js", "/status/shared.js", "/status/fonts/Geist.woff2", "/assets/index-abc123.js"]) {
+      const first = await callGate(backend, adapter, path, { as: "allowed" });
+      const etag = first.headers.get("etag");
+      assert.ok(etag, `etag ${path}`);
+      const again = await callGate(backend, adapter, path, { as: "allowed", headers: { "If-None-Match": etag } });
+      assert.equal(again.status, 304, `304 ${path}`);
+      assert.equal(await again.text(), "", `304 body ${path}`);
+      assert.equal(again.headers.get("etag"), etag, `304 etag ${path}`);
+      assert.match(again.headers.get("content-security-policy") ?? "", /default-src 'self'/, `304 policy ${path}`);
+      assert.equal(again.headers.get("x-content-type-options"), "nosniff", `304 nosniff ${path}`);
+      assert.equal(again.headers.get("cache-control"), path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache", `304 cache ${path}`);
+    }
+  }
 
   // Exact paths only: no trailing slash, prefix, encoding or case bypass.
   const bypasses = [
@@ -325,6 +360,9 @@ both("public status paths pass the gate only while visible, and only as exact GE
     const response = await callGate(backend, adapter, path);
     assert.equal(response.status, 403, `off again ${path}`);
   }
+  // A conditional request from a browser that is not allowed is refused too.
+  const off304 = await callGate(backend, adapter, "/status/app.js", { headers: { "If-None-Match": '"etag-app"' } });
+  assert.equal(off304.status, 403, "conditional outsider refused");
 });
 
 both("reading visibility failures refuse public paths and return 503 to allowed clients", async (backend) => {

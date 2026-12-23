@@ -2,17 +2,18 @@
 
 import { useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText } from "../lib/api.ts";
-import { every as everyText } from "../lib/format.ts";
+import { every as everyText, sentence, when } from "../lib/format.ts";
 import {
   EVERY_UNITS,
   FIELD_ORDER,
   GRACE_UNITS,
   PUSH_UNITS,
   SLOW_UNITS,
+  TIMEOUT_UNITS,
+  apiProblem,
   buildBody,
   emptyForm,
   formFrom,
-  saveProblem,
   type FormValues,
   type Problems,
 } from "../lib/form.ts";
@@ -26,7 +27,10 @@ import { HowToPush } from "./side.tsx";
 const SAVED = "Saved. Type a new one to replace it.";
 
 export function EditPage({ data, actions, existing, kind }: { data: Data; actions: Actions; existing?: ApiMonitor; kind: "pull" | "push" }) {
-  const [v, setV] = useState<FormValues>(() => (existing ? formFrom(existing) : emptyForm(kind)));
+  // The values the form opened with: an edit compares against these, so a
+  // field nobody touched is never sent, even after a refresh changes the monitor.
+  const [initial] = useState<FormValues>(() => (existing ? formFrom(existing) : emptyForm(kind)));
+  const [v, setV] = useState<FormValues>(initial);
   const [problems, setProblems] = useState<Problems>({});
   const [formProblem, setFormProblem] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -39,21 +43,24 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   const groupNames = [...new Set(data.monitors!.map((m) => m.group).filter((g): g is string => !!g))].sort();
   const set = <K extends keyof FormValues>(key: K, value: FormValues[K]) => setV((old) => ({ ...old, [key]: value }));
   const minText = inst ? (inst.min_interval_seconds === 60 ? "1 minute" : everyText(inst.min_interval_seconds)) : undefined;
-  const maxTimeout = inst ? Math.floor(inst.max_timeout_ms / 1000) : undefined;
+  const maxTimeout = inst ? inst.max_timeout_ms / 1000 : undefined;
   const cloudflare = inst?.platform === "cloudflare";
   const back = existing ? `/monitors/${encodeURIComponent(existing.id)}` : "/";
 
   async function save(e: Event) {
     e.preventDefault();
-    const built = buildBody(v, { existing, installation: inst, groups });
+    const built = buildBody(v, { existing, initial: existing ? initial : undefined, installation: inst, groups });
+    const showField = (field: string) => {
+      // The field may sit in the closed "More options".
+      const el = document.getElementById(`f-${field}`);
+      el?.closest("details")?.setAttribute("open", "");
+      el?.focus();
+    };
     if ("problems" in built) {
       setProblems(built.problems);
       setFormProblem(undefined);
       const first = FIELD_ORDER.find((f) => built.problems[f]);
-      // The field may sit in the closed "More options".
-      const el = first ? document.getElementById(`f-${first}`) : null;
-      el?.closest("details")?.setAttribute("open", "");
-      el?.focus();
+      if (first) showField(first);
       return;
     }
     setProblems({});
@@ -68,8 +75,24 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
       actions.navigate(`/monitors/${encodeURIComponent(saved.id)}`);
       actions.say(existing ? "Saved." : `Added ${saved.name}.`);
     } catch (error) {
-      setFormProblem(error instanceof ApiError ? (error.status === 0 ? problemText(error) : saveProblem(error.code, error.message)) : problemText(error));
-      requestAnimationFrame(() => notice.current?.focus());
+      if (error instanceof ApiError && error.status === 401) {
+        // The session ended: keep the form as it is, sign in again in a dialog, then Save again.
+        actions.sessionExpired();
+      } else if (error instanceof ApiError && error.status !== 0) {
+        // A problem the API pins to a field goes to that field; anything else goes to the notice.
+        const found = apiProblem(error.code, error.message, v.kind, inst);
+        if (found.field && document.getElementById(`f-${found.field}`)) {
+          setProblems({ [found.field]: found.text });
+          setFormProblem(undefined);
+          showField(found.field);
+        } else {
+          setFormProblem(found.text);
+          requestAnimationFrame(() => notice.current?.focus());
+        }
+      } else {
+        setFormProblem(problemText(error));
+        requestAnimationFrame(() => notice.current?.focus());
+      }
     } finally {
       setBusy(false);
     }
@@ -84,7 +107,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
       actions.navigate("/");
       actions.say(`Deleted ${existing.name}.`);
     } catch (error) {
-      setDeleteProblem(problemText(error));
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else setDeleteProblem(problemText(error));
       setBusy(false);
     }
   }
@@ -95,7 +119,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
       await api.testAlert(existing.id);
       setTested({ ok: true, text: "Test sent." });
     } catch (error) {
-      setTested({ ok: false, text: problemText(error) });
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else setTested({ ok: false, text: problemText(error) });
     }
   }
 
@@ -177,14 +202,14 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                     onChange={(x) => set("method", x)}
                   />
                   <TextField id="f-expected" label="Expected answer" inputMode="numeric" placeholder="Any 2xx" value={v.expected} onInput={(x) => set("expected", x)} problem={p.expected} hint="Leave empty for any success (200 to 299)." />
-                  <UnitField id="f-timeout" label="Give up after" value={v.timeout} units={["seconds"]} max={maxTimeout} onInput={(x) => set("timeout", x)} problem={p.timeout} hint={maxTimeout ? `${maxTimeout} seconds at most here.` : undefined} />
+                  <UnitField id="f-timeout" label="Give up after" value={v.timeout} units={TIMEOUT_UNITS} onInput={(x) => set("timeout", x)} problem={p.timeout} hint={maxTimeout ? `${maxTimeout} seconds at most here.` : undefined} />
                 </div>
                 <Switch label="Follow redirects" note={cloudflare ? "Up to 3 hops. Counts as 4 checks toward the limit." : "Up to 3 hops."} checked={v.follow} onChange={(x) => set("follow", x)} />
                 <Switch
                   label="Accept unverified certificates"
                   note={inst?.unverified_certificates === false ? "Only on Docker. Cloudflare always verifies certificates." : "For self-signed certificates on your own network. Anyone who can intercept the connection can then answer for the host."}
                   checked={v.ignoreTls}
-                  disabled={inst?.unverified_certificates === false}
+                  disabled={inst?.unverified_certificates === false && !v.ignoreTls}
                   onChange={(x) => set("ignoreTls", x)}
                 />
               </div>
@@ -197,7 +222,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
               <UnitField id="f-grace" label="Wait this much longer" value={v.grace} units={GRACE_UNITS} onInput={(x) => set("grace", x)} problem={p.grace} hint="After that, a missing push counts as down." />
             </div>
             {existing ? (
-              <HowToPush token={existing.push_token} />
+              <HowToPush token={existing.push_token} edit />
             ) : (
               <TextField
                 id="f-token"
@@ -218,7 +243,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
         <legend>Alerts</legend>
         {existing?.alert_failure ? (
           <Notice lead="Alert failed." problem>
-            {existing.alert_failure.error}
+            {`${sentence(existing.alert_failure.error)} Last given up at ${when(existing.alert_failure.at, data.now)}. ${existing.alert_failure.alerts} alert${existing.alert_failure.alerts === 1 ? " was" : "s were"} dropped.`}
           </Notice>
         ) : null}
         <Seg

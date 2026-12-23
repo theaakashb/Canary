@@ -3,8 +3,9 @@
 // focus goes back to the monitor's row.
 
 import type { JSX } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText } from "../lib/api.ts";
+import { copyText } from "../lib/copy.ts";
 import { clock, duration, every, ms, pct, sentence, thousands, when } from "../lib/format.ts";
 import {
   KIND_NAME,
@@ -101,21 +102,26 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   const [said, setSaid] = useState<{ ok: boolean; text: string }>();
   const [busy, setBusy] = useState(false);
 
+  // Reload with the monitor list, so the changes and the down time stay right
+  // while the side page is open; the figures on screen stay until the new ones arrive.
   useEffect(() => {
     let live = true;
     api.uptime(m.id).then(
       (value) => live && setExtra({ state: "ok", value }),
       (error: unknown) => {
         if (!live) return;
-        // An older Canary has no such route: leave the parts out.
-        if (error instanceof ApiError && error.status === 404 && error.code !== "not_found") setExtra({ state: "absent" });
-        else setExtra({ state: "failed", text: problemText(error) });
+        setExtra((old) => {
+          if (old.state === "ok") return old;
+          // An older Canary has no such route: leave the parts out.
+          if (error instanceof ApiError && error.status === 404 && error.code !== "not_found") return { state: "absent" };
+          return { state: "failed", text: problemText(error) };
+        });
       },
     );
     return () => {
       live = false;
     };
-  }, [m.id]);
+  }, [m.id, data.updatedAt]);
 
   const changes = extra.state === "ok" ? extra.value.changes : undefined;
   const last = m.results.at(-1);
@@ -235,7 +241,6 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
                 where(m)
               )}
             </p>
-            {m.group ? <p class="cn-label">{m.group}</p> : null}
           </div>
         </div>
         <button type="button" class="cn-btn cn-btn-outline cn-btn-icon" aria-label="Close" data-close onClick={close}>
@@ -372,30 +377,40 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 
       {push ? <HowToPush token={m.push_token} /> : null}
 
-      {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} /> : null}
+      {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} maintenance={m.pause_reason !== undefined} /> : null}
     </>
   );
 }
 
-/** How a sender pushes. The token is copied, never shown. */
-export function HowToPush({ token }: { token: string | null }) {
-  const [copied, setCopied] = useState<string>();
+/**
+ * How a sender pushes. The token is copied, never shown: over plain http,
+ * where the browser has no clipboard API, the copy uses a temporary selected
+ * field and the old copy command; if that fails too, the command is shown
+ * once in a selectable field with a Hide button.
+ */
+export function HowToPush({ token, edit = false }: { token: string | null; edit?: boolean }) {
+  const [said, setSaid] = useState<string>();
+  const [revealed, setRevealed] = useState(false);
+  const id = useId();
   const base = `${location.origin}/api/push`;
   // Built from parts so the example is never taken for a leaked credential by secret scanners.
   const header = "Authorization";
   const shown = `curl -X POST ${base} \\\n  -H "${header}: Bearer YOUR-PUSH-TOKEN"`;
+  const command = token ? shown.replace("YOUR-PUSH-TOKEN", token) : "";
   async function copy() {
     if (!token) return;
-    try {
-      await navigator.clipboard.writeText(shown.replace("YOUR-PUSH-TOKEN", token));
-      setCopied("Copied, with the token.");
-    } catch {
-      setCopied("This browser did not allow copying.");
+    const result = await copyText(command);
+    if (result === "manual") {
+      setSaid(undefined);
+      setRevealed(true);
+    } else {
+      setRevealed(false);
+      setSaid("Copied, with the token.");
     }
   }
   return (
     <section class="cn-section">
-      <h3 class="cn-caption">How to push</h3>
+      {edit ? <span class="cn-field-name">How to push</span> : <h3 class="cn-caption">How to push</h3>}
       <pre class="cn-code" tabIndex={0} aria-label="Push command">
         {shown}
       </pre>
@@ -404,9 +419,39 @@ export function HowToPush({ token }: { token: string | null }) {
           Copy with token
         </button>
         <span class="cn-hint" role="status">
-          {copied ?? ""}
+          {said ?? ""}
         </span>
       </div>
+      {revealed ? (
+        <>
+          <div class="cn-field">
+            <label for={`${id}-cmd`}>Command with your token</label>
+            <textarea
+              class="cn-input cn-mono cn-reveal"
+              id={`${id}-cmd`}
+              readOnly
+              rows={2}
+              value={command}
+              onFocus={(e) => e.currentTarget.select()}
+              onClick={(e) => e.currentTarget.select()}
+            />
+            <p class="cn-hint">This browser did not let the page copy. The command is selected: copy it by hand, then press Hide.</p>
+          </div>
+          <div class="cn-row-actions">
+            <button
+              type="button"
+              class="cn-btn cn-btn-outline"
+              onClick={() => {
+                setRevealed(false);
+                setSaid(undefined);
+              }}
+            >
+              Hide
+            </button>
+          </div>
+        </>
+      ) : null}
+      {edit ? <p class="cn-hint">A sub-check is not a push. The sender must also push the monitor itself.</p> : null}
     </section>
   );
 }

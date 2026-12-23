@@ -54,7 +54,7 @@ const CHOICES: { value: PauseChoice; word: string; note?: string }[] = [
 ];
 
 /** Pause one or more monitors: for a set time, or until resumed. */
-export function PauseDialog({ targets, onClose, onChanged }: { targets: ApiMonitor[]; onClose(): void; onChanged(changed: ApiMonitor[]): void }) {
+export function PauseDialog({ targets, onClose, onChanged, maintenance = false }: { targets: ApiMonitor[]; onClose(): void; onChanged(changed: ApiMonitor[]): void; maintenance?: boolean }) {
   const id = useId();
   const [choice, setChoice] = useState<PauseChoice>("1h");
   const [custom, setCustom] = useState<Amount>({ n: "2", unit: "hours" });
@@ -140,6 +140,7 @@ export function PauseDialog({ targets, onClose, onChanged }: { targets: ApiMonit
             {fieldProblem ? <p class="cn-error" id={`${id}-e`}>{fieldProblem}</p> : <p class="cn-hint">{ends("custom") ?? ""}</p>}
           </div>
         ) : null}
+        {maintenance ? <p class="cn-hint">For work you plan ahead, use a maintenance window.</p> : null}
         <div class="cn-row-actions">
           <button type="button" class="cn-btn cn-btn-text" onClick={onClose}>
             Cancel

@@ -26,7 +26,7 @@ export function createNodeApp(staticRoot: string = DEFAULT_STATIC_ROOT): Hono {
   // Every page and file of the page carries the page headers.
   nodeApp.use("/*", async (c, next) => {
     await next();
-    if (!isApiPath(c.req.path)) c.res = withPageHeaders(c.res);
+    if (!isApiPath(c.req.path)) c.res = withPageHeaders(c.res, c.req.path);
   });
   // The public page's paths pass the gate: serve only its own files there,
   // never the admin page that unknown paths fall back to.

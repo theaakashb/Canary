@@ -12,7 +12,7 @@ import { AlertsPage, SettingsPage } from "./pages.tsx";
 import { EditPage } from "./edit.tsx";
 import { MonitorsPage } from "./overview.tsx";
 import { Bird, Notice } from "./parts.tsx";
-import { SignIn } from "./signin.tsx";
+import { SignIn, SignInDialog } from "./signin.tsx";
 
 /** About once a minute while the page is visible: well inside the free database limits. */
 const REFRESH_MS = 60_000;
@@ -38,6 +38,8 @@ export interface Actions {
   say(text: string): void;
   signOut(): Promise<void>;
   loadInstallation(): void;
+  /** The session ended: sign in again over the open form, keeping what was typed. */
+  sessionExpired(): void;
 }
 
 type Auth = "unknown" | "in" | "out" | "unset";
@@ -56,8 +58,11 @@ export function App() {
   const [auth, setAuth] = useState<Auth>("unknown");
   const [data, setData] = useState<Omit<Data, "now">>({});
   const [flash, setFlash] = useState<{ text: string; path: string }>();
+  const [expired, setExpired] = useState(false);
   const busy = useRef(false);
   const now = useNow();
+  const routeRef = useRef(route);
+  routeRef.current = route;
 
   const refresh = useCallback(async () => {
     if (busy.current) return;
@@ -67,8 +72,11 @@ export function App() {
       setAuth("in");
       setData((d) => ({ ...d, monitors, updatedAt: Date.now(), error: undefined }));
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) setAuth("out");
-      else if (error instanceof ApiError && error.code === "admin_disabled") setAuth("unset");
+      if (error instanceof ApiError && error.status === 401) {
+        // A refresh never replaces an open form: sign in again in a dialog over it.
+        if (isFormPage(routeRef.current)) setExpired(true);
+        else setAuth("out");
+      } else if (error instanceof ApiError && error.code === "admin_disabled") setAuth("unset");
       else setData((d) => ({ ...d, error: error instanceof ApiError ? error : new ApiError(0, "offline", String(error)) }));
     } finally {
       busy.current = false;
@@ -168,6 +176,7 @@ export function App() {
       }
     },
     loadInstallation,
+    sessionExpired: () => setExpired(true),
   };
 
   useEffect(() => {
@@ -189,8 +198,26 @@ export function App() {
         <div class="cn-live" role="status">{flash && flash.path === location.pathname ? <Notice lead={flash.text} /> : null}</div>
         <Screen route={route} data={full} actions={actions} />
       </main>
+      {expired && auth === "in" ? (
+        <SignInDialog
+          onClose={() => setExpired(false)}
+          onUnset={() => {
+            setExpired(false);
+            setAuth("unset");
+          }}
+          onIn={() => {
+            setExpired(false);
+            void refresh();
+          }}
+        />
+      ) : null}
     </div>
   );
+}
+
+/** Screens that hold a form with typed changes: a refresh must not replace them. */
+function isFormPage(route: Route): boolean {
+  return route.page === "add" || route.page === "edit" || route.page === "settings";
 }
 
 function Screen({ route, data, actions }: { route: Route; data: Data; actions: Actions }) {

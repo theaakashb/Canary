@@ -57,14 +57,25 @@ export function Fig({ text }: { text: string }) {
   );
 }
 
-/** Thirty days as dots, oldest left. */
+/**
+ * Thirty days as dots, oldest left. A day with downtime gets a ring (also
+ * today when it was down earlier and is up now), a day without data a short
+ * flat dash, and today, when degraded or down right now, a larger filled dot.
+ */
 export function Days({ dots }: { dots: DayDots }) {
-  const ring = dots.past.map((d) => `M${1.4 + 14 * d} 6a4.6 4.6 0 1 0 9.2 0a4.6 4.6 0 1 0 -9.2 0`).join("");
+  const x = (i: number) => 6 + 14 * i;
+  const nodata = new Set(dots.nodata);
+  const data = Array.from({ length: 30 }, (_, i) => i).filter((i) => !nodata.has(i));
+  // A zero-length segment with round ends is a dot; a short line is the flat dash.
+  const base = data.map((i) => `M${x(i)} 6h0`).join("");
+  const dash = dots.nodata.map((i) => `M${x(i) - 4} 6h8`).join("");
+  const ring = dots.rings.map((i) => `M${x(i) - 4.6} 6a4.6 4.6 0 1 0 9.2 0a4.6 4.6 0 1 0 -9.2 0`).join("");
   return (
     <svg class="cn-days" viewBox="0 0 420 12" role="img" aria-label={dayDotsLabel(dots)}>
-      <path class="cn-days-base" d="M6 6H412.1" stroke-width="8" stroke-linecap="round" stroke-dasharray="0 14" />
+      {base ? <path class="cn-days-base" d={base} stroke-width="8" stroke-linecap="round" /> : null}
+      {dash ? <path class="cn-days-none" d={dash} stroke-width="2" stroke-linecap="round" /> : null}
       {ring ? <path class="cn-days-past" stroke-width="1.8" d={ring} /> : null}
-      {dots.today ? <path class={`cn-days-today cn-is-${dots.today}`} d="M406 6a6 6 0 1 0 12 0a6 6 0 1 0 -12 0" /> : null}
+      {dots.today ? <path class={`cn-days-today cn-is-${dots.today}`} d={`M${x(29) - 6} 6a6 6 0 1 0 12 0a6 6 0 1 0 -12 0`} /> : null}
     </svg>
   );
 }

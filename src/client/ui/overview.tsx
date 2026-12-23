@@ -164,7 +164,7 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
     <>
       {head}
       {overall ? (
-        <section class={`cn-metrics${lost ? " cn-is-stale" : ""}`} aria-label="Last 30 days, all monitors">
+        <section class="cn-metrics" aria-label="Last 30 days, all monitors">
           {(["healthy", "degraded", "down"] as const).map((mood, i) => (
             <div class="cn-metric" key={mood}>
               <div class="cn-metric-label">
@@ -206,6 +206,7 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
           targets={pausing}
           onClose={() => setPausing(undefined)}
           onChanged={(changed) => changed.forEach(actions.put)}
+          maintenance={monitors.some((m) => m.pause_reason !== undefined)}
         />
       ) : null}
       {side}

@@ -1,7 +1,7 @@
 // Alerts and Settings.
 
 import { useEffect, useState } from "preact/hooks";
-import { api, problemText } from "../lib/api.ts";
+import { api, ApiError, problemText } from "../lib/api.ts";
 import { every, meter, sentence, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
 import type { ApiMeter, ApiMonitor, Visibility } from "../lib/types.ts";
@@ -181,7 +181,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
         const s = await api.saveSettings(vis);
         setSaved(s.visibility);
       } catch (error) {
-        setProblem(problemText(error));
+        if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+        else setProblem(problemText(error));
         setBusy(false);
         return;
       }

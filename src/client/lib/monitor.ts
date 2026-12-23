@@ -52,25 +52,28 @@ function latest(m: ApiMonitor) {
 /**
  * When the monitor stopped being healthy, if Canary's data says so: the
  * newest change to its current state, the start of the run of failed results,
- * or a push deadline that passed. Undefined when it cannot be told.
+ * or a push deadline that passed. The newest of those that the data gives
+ * wins, so a stale list of changes cannot stretch a new failure into an old
+ * one. Undefined when it cannot be told.
  */
-export function badSince(m: ApiMonitor, kind: Kind, changes?: readonly ApiChange[]): number | undefined {
+export function badSince(m: ApiMonitor, kind: Kind, changes?: readonly ApiChange[], now?: number): number | undefined {
   if (!isBad(kind)) return undefined;
-  if (changes?.length && changes[0].to === kind) return changes[0].at;
+  const known: number[] = [];
+  if (changes?.length && changes[0].to === kind) known.push(changes[0].at);
   const rs = m.results;
   const last = latest(m);
   if (last && last.status === kind) {
     let i = rs.length - 1;
     while (i > 0 && rs[i - 1].status === kind) i--;
     // A run that fills all 60 results began before them: unknown.
-    if (i === 0 && rs.length >= 60) return undefined;
-    return rs[i].at;
+    if (!(i === 0 && rs.length >= 60)) known.push(rs[i].at);
   }
-  if (kind === "down" && m.type === "push" && last) {
+  // A missed push: down since the deadline that passed after the last push of its own.
+  if (kind === "down" && m.type === "push" && last && last.status !== "down") {
     const due = last.at + (m.interval_seconds + m.grace_seconds) * 1000;
-    return due;
+    if (now === undefined || due <= now) known.push(due);
   }
-  return undefined;
+  return known.length ? Math.max(...known) : undefined;
 }
 
 /** The one detail after the state word: "1,840 ms", "12 min", "48 min left", "until 03:00". */
@@ -83,7 +86,7 @@ export function detail(m: ApiMonitor, kind: Kind, now: number, changes?: readonl
     return undefined;
   }
   if (kind === "down") {
-    const since = badSince(m, kind, changes);
+    const since = badSince(m, kind, changes, now);
     return since !== undefined && since <= now ? duration(now - since) : undefined;
   }
   if (kind === "paused" && m.paused_until !== null && m.paused_until > now) {
@@ -115,29 +118,52 @@ export function uptimeOf(m: ApiMonitor): Shares | null | undefined {
 }
 
 export interface DayDots {
-  /** Indexes 0 (oldest) to 28 (yesterday) of the days with downtime. */
-  past: number[];
+  /** Days (0 oldest to 29, today) drawn as a ring: downtime on a past day, or earlier today when the monitor is up again now. */
+  rings: number[];
+  /** Days without data, drawn as a short flat dash. */
+  nodata: number[];
+  /** Today is degraded or down right now: a larger filled dot. */
   today?: "degraded" | "down";
 }
 
 export function dayDots(days: readonly (ApiFigure | null)[], kind: Kind): DayDots {
-  const past: number[] = [];
-  days.slice(0, -1).forEach((d, i) => {
-    if (d && d.down_ms > 0) past.push(i + 30 - days.length);
+  const offset = 30 - days.length;
+  const rings: number[] = [];
+  const nodata: number[] = [];
+  days.forEach((d, i) => {
+    if (!d) nodata.push(i + offset);
+    else if (d.down_ms > 0 && (i < days.length - 1 || !isBad(kind))) rings.push(i + offset);
   });
-  return { past, today: isBad(kind) ? kind : undefined };
+  return isBad(kind) ? { rings, nodata, today: kind } : { rings, nodata };
 }
 
+/**
+ * The dots in words: "Down on 2 earlier days, no data on 3 days, down earlier
+ * today" or "No earlier downtime".
+ */
 export function dayDotsLabel(d: DayDots): string {
-  const n = d.past.length;
-  return (n ? `Down on ${n} earlier day${n > 1 ? "s" : ""}` : "No earlier downtime") + (d.today ? `, ${d.today} today` : "");
+  const today = 29;
+  const earlier = d.rings.filter((i) => i < today).length;
+  const ringToday = d.rings.includes(today);
+  const parts: string[] = [];
+  if (earlier) parts.push(`down on ${earlier} earlier day${earlier > 1 ? "s" : ""}`);
+  if (d.nodata.length) parts.push(`no data on ${d.nodata.length} day${d.nodata.length > 1 ? "s" : ""}`);
+  if (d.today) parts.push(`${d.today} today`);
+  else if (ringToday) parts.push("down earlier today");
+  if (!parts.length) return "No earlier downtime";
+  const text = parts.join(", ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-/** Union of several monitors' days with downtime, and the worst state today. */
+/**
+ * Several monitors as one group: a day has a ring when any has downtime (or
+ * was down earlier today), and no data only when none had data that day.
+ */
 export function mergeDots(list: readonly DayDots[]): DayDots {
-  const past = [...new Set(list.flatMap((d) => d.past))].sort((a, b) => a - b);
+  const rings = [...new Set(list.flatMap((d) => d.rings))].sort((a, b) => a - b);
+  const nodata = list.length ? list[0].nodata.filter((i) => list.every((d) => d.nodata.includes(i))) : [];
   const today = list.some((d) => d.today === "down") ? "down" : list.some((d) => d.today === "degraded") ? "degraded" : undefined;
-  return { past, today };
+  return today ? { rings, nodata, today } : { rings, nodata };
 }
 
 // ------------------------------------------------------------------ the list
