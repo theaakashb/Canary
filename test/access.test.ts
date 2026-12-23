@@ -130,6 +130,60 @@ describe("hostname cache", () => {
     assert.equal(calls, 2);
   });
 
+  test("a late failed or partial lookup does not replace an unexpired answer", async () => {
+    let now = 0;
+    const pending: ((result: { addresses: string[]; complete: boolean } | Error) => void)[] = [];
+    const lookup: Lookup = () =>
+      new Promise((resolve, reject) => {
+        pending.push((result) => (result instanceof Error ? reject(result) : resolve(result)));
+      });
+    const cache = new HostnameCache(lookup, { ttlMs: 60_000, failureTtlMs: 10_000, now: () => now });
+    const slowFailure = cache.addresses("home.example.com");
+    const slowPartial = cache.addresses("home.example.com");
+    const success = cache.addresses("home.example.com");
+    assert.equal(pending.length, 3);
+    pending[2]({ addresses: ["192.0.2.10"], complete: true });
+    assert.deepEqual((await success).map(formatAddress), ["192.0.2.10"]);
+    now = 3_000;
+    pending[0](new Error("timed out"));
+    pending[1]({ addresses: ["2001:db8::1"], complete: false });
+    // The late results get the cached answer, and the cache keeps it.
+    assert.deepEqual((await slowFailure).map(formatAddress), ["192.0.2.10"]);
+    assert.deepEqual((await slowPartial).map(formatAddress), ["192.0.2.10"]);
+    assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["192.0.2.10"]);
+    assert.equal(pending.length, 3);
+  });
+
+  test("a late full answer replaces a failure, but not a newer full answer", async () => {
+    let now = 0;
+    const pending: ((result: { addresses: string[]; complete: boolean } | Error) => void)[] = [];
+    const lookup: Lookup = () =>
+      new Promise((resolve, reject) => {
+        pending.push((result) => (result instanceof Error ? reject(result) : resolve(result)));
+      });
+    const cache = new HostnameCache(lookup, { ttlMs: 60_000, failureTtlMs: 10_000, now: () => now });
+    // A fast failure, then a slow success: the success replaces the failure.
+    const slow = cache.addresses("home.example.com");
+    const fast = cache.addresses("home.example.com");
+    pending[1](new Error("timed out"));
+    assert.deepEqual(await fast, []);
+    pending[0]({ addresses: ["192.0.2.10"], complete: true });
+    assert.deepEqual((await slow).map(formatAddress), ["192.0.2.10"]);
+    assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["192.0.2.10"]);
+    assert.equal(pending.length, 2);
+    // After expiry, an older lookup's answer landing after a newer one's is dropped.
+    now = 61_000;
+    const older = cache.addresses("home.example.com");
+    now = 62_000;
+    const newer = cache.addresses("home.example.com");
+    pending[3]({ addresses: ["192.0.2.12"], complete: true });
+    assert.deepEqual((await newer).map(formatAddress), ["192.0.2.12"]);
+    pending[2]({ addresses: ["192.0.2.11"], complete: true });
+    assert.deepEqual((await older).map(formatAddress), ["192.0.2.12"]);
+    assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["192.0.2.12"]);
+    assert.equal(pending.length, 4);
+  });
+
   test("a partly failed lookup is cached only as briefly as a failed one", async () => {
     let now = 0;
     let calls = 0;
@@ -194,10 +248,13 @@ describe("Cloudflare gate", () => {
           ],
         });
       }
+      // Like the real service, leave out Answer when there are no records.
       const records = DNS[name]?.[type] ?? [];
       const body = {
         Status: DNS[name] ? 0 : 3,
-        Answer: records.map((data) => ({ name, type: type === "A" ? 1 : 28, TTL: 60, data })),
+        ...(records.length > 0
+          ? { Answer: records.map((data) => ({ name, type: type === "A" ? 1 : 28, TTL: 60, data })) }
+          : {}),
       };
       return Response.json(body);
     };

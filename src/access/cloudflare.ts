@@ -26,7 +26,11 @@ export const dohLookup = async (hostname: string, timeoutMs = 3000): Promise<Loo
       const body: unknown = await response.json();
       if (typeof body !== "object" || body === null) return { records: [], ok: false };
       const { Status, Answer } = body as { Status?: unknown; Answer?: unknown };
-      if (Status !== 0 || !Array.isArray(Answer)) return { records: [], ok: false };
+      if (Status !== 0) return { records: [], ok: false };
+      // A successful reply leaves out Answer when the name has no records of
+      // this type: that is an empty result, not a failure.
+      if (Answer === undefined) return { records: [], ok: true };
+      if (!Array.isArray(Answer)) return { records: [], ok: false };
       const wanted = type === "A" ? 1 : 28;
       const records = Answer.flatMap((record: unknown) => {
         if (typeof record !== "object" || record === null) return [];

@@ -69,14 +69,19 @@ export function parseClientList(
  * cache is cold, because on Workers a pending lookup belongs to the request
  * that started it and never settles if that request is cancelled. A partly
  * failed lookup is cached as briefly as a failed one, because the missing
- * family may be someone's only address.
+ * family may be someone's only address. Because lookups overlap, a result
+ * that finishes late never replaces an entry that has not expired, unless it
+ * is a full answer and the entry is not a newer full answer.
  */
 export class HostnameCache {
   readonly #lookup: Lookup;
   readonly #ttlMs: number;
   readonly #failureTtlMs: number;
   readonly #now: () => number;
-  readonly #entries = new Map<string, { expires: number; addresses: Address[] }>();
+  readonly #entries = new Map<
+    string,
+    { expires: number; addresses: Address[]; full: boolean; started: number }
+  >();
 
   constructor(
     lookup: Lookup,
@@ -96,6 +101,7 @@ export class HostnameCache {
   }
 
   async #resolve(hostname: string): Promise<Address[]> {
+    const started = this.#now();
     let addresses: Address[] = [];
     let complete = false;
     try {
@@ -105,8 +111,16 @@ export class HostnameCache {
     } catch {
       // A failed lookup matches nothing and is cached briefly.
     }
-    const ttl = complete && addresses.length > 0 ? this.#ttlMs : this.#failureTtlMs;
-    this.#entries.set(hostname, { expires: this.#now() + ttl, addresses });
+    const full = complete && addresses.length > 0;
+    const now = this.#now();
+    const current = this.#entries.get(hostname);
+    // Keep an unexpired entry over a failed or partial result, and over a
+    // full answer from a lookup that started before it.
+    if (current && current.expires > now && (!full || (current.full && current.started > started))) {
+      return current.addresses;
+    }
+    const ttl = full ? this.#ttlMs : this.#failureTtlMs;
+    this.#entries.set(hostname, { expires: now + ttl, addresses, full, started });
     return addresses;
   }
 }
