@@ -1,6 +1,6 @@
 // Settings stored in the `settings` key-value table (migration 0002).
 
-import type { DbAdapter } from "../db/types.ts";
+import type { DbAdapter, DbStatement } from "../db/types.ts";
 
 export const VISIBILITY_VALUES = ["off", "status", "details"] as const;
 export type Visibility = (typeof VISIBILITY_VALUES)[number];
@@ -18,12 +18,15 @@ export async function getVisibility(db: DbAdapter): Promise<Visibility> {
   return isVisibility(row?.value) ? row.value : DEFAULT_VISIBILITY;
 }
 
-export async function setVisibility(db: DbAdapter, value: Visibility): Promise<void> {
-  await db
+export function setVisibilityStatement(db: DbAdapter, value: Visibility): DbStatement {
+  return db
     .prepare(
       "INSERT INTO settings (key, value) VALUES ('visibility', ?) " +
         "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
     )
-    .bind(value)
-    .run();
+    .bind(value);
+}
+
+export async function setVisibility(db: DbAdapter, value: Visibility): Promise<void> {
+  await setVisibilityStatement(db, value).run();
 }

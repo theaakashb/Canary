@@ -540,9 +540,10 @@ both("monitor validation rejects malformed and type-mismatched fields", async (b
 
 test("the Cloudflare push limit keeps one runaway monitor and the scheduler inside the D1 write quota", () => {
   // From docs/SPEC.md: 192 x limit + 63,000 rows a day for one monitor at a
-  // 60 s interval, plus the scheduler's 2,880 rows a day.
-  const rowsPerDay = (limit: number): number => 192 * limit + 63_000 + 2_880;
-  assert.equal(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR, 177);
+  // 60 s interval, plus the scheduler's 2,880 rows a day and at most 5,760
+  // for the public status snapshot.
+  const rowsPerDay = (limit: number): number => 192 * limit + 63_000 + 2_880 + 5_760;
+  assert.equal(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR, 147);
   assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR) <= 100_000);
   assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR + 1) > 100_000);
 });
@@ -562,17 +563,17 @@ both("intervals and push limits follow the target", async (backend) => {
   if (cloudflare) {
     const tooHigh = await call(env, "POST", "/api/v1/monitors", {
       token: ADMIN_TOKEN,
-      body: { name: "Loud", type: "push", interval_seconds: 60, push_limit_per_hour: 178 },
+      body: { name: "Loud", type: "push", interval_seconds: 60, push_limit_per_hour: 148 },
     });
     assert.equal(tooHigh.status, 400);
     const text = await tooHigh.text();
-    assert.match(text, /177/);
+    assert.match(text, /147/);
     assert.match(text, /daily D1 write quota/);
     await createMonitor(env, {
       name: "At Limit",
       type: "push",
       interval_seconds: 60,
-      push_limit_per_hour: 177,
+      push_limit_per_hour: 147,
     });
   } else {
     const high = await createMonitor(env, {

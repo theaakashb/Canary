@@ -13,6 +13,16 @@ import { PUBLIC_CACHE_SECONDS } from "./public.ts";
 
 export const VISIBILITY_CACHE_TTL_MS = PUBLIC_CACHE_SECONDS * 1000;
 export const VISIBILITY_ERROR_CACHE_TTL_MS = 10_000;
+/** A visibility read that takes longer is treated as failed, so the gate refuses quickly. */
+export const VISIBILITY_READ_TIMEOUT_MS = 2_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("visibility read timed out")), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 let cache: { value: boolean; expiresAt: number } | null = null;
 
@@ -23,6 +33,7 @@ let cache: { value: boolean; expiresAt: number } | null = null;
 export async function isPublicStatusVisible(
   db: DbAdapter | undefined,
   now: number = Date.now(),
+  timeoutMs: number = VISIBILITY_READ_TIMEOUT_MS,
 ): Promise<boolean> {
   if (cache !== null && now < cache.expiresAt) return cache.value;
   if (db === undefined) {
@@ -30,7 +41,7 @@ export async function isPublicStatusVisible(
     return false;
   }
   try {
-    const visible = (await getVisibility(db)) !== "off";
+    const visible = (await withTimeout(getVisibility(db), timeoutMs)) !== "off";
     cache = { value: visible, expiresAt: now + VISIBILITY_CACHE_TTL_MS };
     return visible;
   } catch {

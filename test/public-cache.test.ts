@@ -2,30 +2,35 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import {
-  PUBLIC_FRESH_MS,
-  PUBLIC_LOAD_TIMEOUT_MS,
+  PUBLIC_CLAIM_MS,
+  PUBLIC_FAILURE_HOLD_MS,
   PUBLIC_MAX_STALENESS_MS,
-  PUBLIC_SERVER_CACHE_MS,
+  PUBLIC_MEMORY_MS,
+  PUBLIC_REBUILD_AFTER_MS,
+  PUBLIC_RECENT_MS,
   PublicStatusCache,
+  PublicUnavailable,
+  SNAPSHOT_KEY,
   resetPublicStatusCache,
-  type PublicLoader,
-  type PublicSnapshot,
+  type PublicAnswer,
+  type StoredSnapshot,
 } from "../src/api/public-cache.ts";
 import { setVisibility } from "../src/api/settings.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
-import type { DbAdapter, DbStatement } from "../src/db/types.ts";
+import type { DbAdapter, DbResult, DbStatement } from "../src/db/types.ts";
+import { DAY_MS } from "../src/state/engine.ts";
 import {
   createD1Backend,
   createSqliteBackend,
   insertMonitor,
-  recordingAdapter,
   resetBackend,
   type TestBackend,
 } from "./helpers/backends.ts";
 
 const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
-const T0 = 1_700_006_400_000;
+/** 2023-11-15 00:00 UTC. */
+const MIDNIGHT = 1_700_006_400_000;
 
 let d1: TestBackend;
 let sqlite: TestBackend;
@@ -58,7 +63,97 @@ function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
   });
 }
 
-function envFor(backend: TestBackend, db: DbAdapter): ApiBindings {
+/**
+ * Counts queries by kind and, on D1, the rows each one read (`rows_read`).
+ * `first()` is served through `all()` so its rows are counted too.
+ */
+function meteredAdapter(adapter: DbAdapter): {
+  adapter: DbAdapter;
+  rowsRead(): number;
+  queries(match: RegExp): number;
+  rowsWritten(): number;
+  reset(): void;
+} {
+  let rows = 0;
+  let written = 0;
+  const seen: string[] = [];
+  const originals = new WeakMap<DbStatement, DbStatement>();
+  const count = (sql: string, result: DbResult<unknown>): void => {
+    seen.push(sql);
+    rows += result.meta.rows_read ?? 0;
+    written += result.meta.rows_written ?? 0;
+  };
+  const wrap = (sql: string, statement: DbStatement): DbStatement => {
+    const wrapped: DbStatement = {
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: (async () => {
+        const result = await statement.all();
+        count(sql, result);
+        return result.results[0] ?? null;
+      }) as DbStatement["first"],
+      all: async <T = Record<string, unknown>>() => {
+        const result = await statement.all<T>();
+        count(sql, result);
+        return result;
+      },
+      run: async <T = Record<string, unknown>>() => {
+        const result = await statement.run<T>();
+        count(sql, result);
+        return result;
+      },
+    };
+    originals.set(wrapped, statement);
+    return wrapped;
+  };
+  return {
+    adapter: {
+      prepare: (sql: string) => wrap(sql, adapter.prepare(sql)),
+      async batch<T = unknown>(statements: DbStatement[]) {
+        const results = await adapter.batch<T>(statements.map((s) => originals.get(s) ?? s));
+        for (const result of results) count("batch", result);
+        return results;
+      },
+    },
+    rowsRead: () => rows,
+    rowsWritten: () => written,
+    queries: (match) => seen.filter((sql) => match.test(sql)).length,
+    reset() {
+      rows = 0;
+      written = 0;
+      seen.length = 0;
+    },
+  };
+}
+
+const HISTORY_QUERY = /FROM rollup_daily WHERE day </;
+const CURRENT_QUERY = /FROM monitors ORDER BY/;
+const RECENT_QUERY = /AS monitor_id,/;
+const CLAIM_QUERY = /json_set\(value, '\$\.claimed_at'|ON CONFLICT \(key\) DO NOTHING/;
+
+async function seedLarge(backend: TestBackend, monitors: number, days: number): Promise<void> {
+  for (let index = 0; index < monitors; index += 1) {
+    await insertMonitor(backend.adapter, {
+      name: `Public ${index} - Example`,
+      state: "up",
+      up_ms: 1000,
+      created_at: MIDNIGHT + index,
+    });
+  }
+  await backend.adapter
+    .prepare(
+      `INSERT INTO rollup_daily (monitor_id, day, up_ms, degraded_ms, down_ms)
+       SELECT m.id, ? - c.n * ?, 3_600_000, 0, 0
+       FROM monitors m,
+            (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < ?) SELECT n FROM c) c`.replace(
+        "3_600_000",
+        "3600000",
+      ),
+    )
+    .bind(MIDNIGHT, DAY_MS, days)
+    .run();
+}
+
+function envFor(backend: TestBackend, db: DbAdapter = backend.adapter): ApiBindings {
   return { DB: db, ADMIN_TOKEN, TARGET: backend.name === "d1" ? "cloudflare" : "node" };
 }
 
@@ -66,301 +161,341 @@ async function getStatus(env: ApiBindings, query = ""): Promise<Response> {
   return app.fetch(new Request(`https://canary.example/api/status${query}`), env);
 }
 
-async function seed(backend: TestBackend): Promise<void> {
-  for (let index = 0; index < 3; index += 1) {
-    const row = await insertMonitor(backend.adapter, { name: `Public ${index} - Example`, state: "up", up_ms: 1000 });
-    await backend.adapter
-      .prepare("INSERT INTO rollup_daily (monitor_id, day, up_ms, degraded_ms, down_ms) VALUES (?, ?, ?, 0, 0)")
-      .bind(row.id, T0 - 86_400_000, 5000)
-      .run();
-  }
+async function admin(env: ApiBindings, method: string, path: string, body?: unknown): Promise<Response> {
+  const response = await app.fetch(
+    new Request(`https://canary.example${path}`, {
+      method,
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+    env,
+  );
+  assert.ok(response.status < 300, `${method} ${path}: ${response.status} ${await response.clone().text()}`);
+  return response;
 }
 
-function maxAge(response: Response): number {
-  const match = /^public, max-age=(\d+)$/.exec(response.headers.get("cache-control") ?? "");
-  assert.ok(match, response.headers.get("cache-control") ?? "no cache-control");
-  return Number(match[1]);
+async function stored(adapter: DbAdapter): Promise<StoredSnapshot | null> {
+  const row = await adapter
+    .prepare("SELECT value FROM settings WHERE key = ?")
+    .bind(SNAPSHOT_KEY)
+    .first<{ value: string }>();
+  return row === null ? null : (JSON.parse(row.value) as StoredSnapshot);
 }
 
-both("repeated public status requests do not repeat the database reads", async (backend) => {
-  await seed(backend);
+function names(answer: PublicAnswer): string[] {
+  assert.equal(answer.kind, "ok");
+  return (answer.payload.monitors as { name: string }[]).map((monitor) => monitor.name);
+}
+
+// ------------------------------------------------------------ the bound
+
+both("a burst of 300 cold requests at 50 monitors and 400 days rebuilds once", async (backend) => {
+  await seedLarge(backend, 50, 400);
   await setVisibility(backend.adapter, "details");
-  const recorder = recordingAdapter(backend.adapter);
-  const env = envFor(backend, recorder.adapter);
+  const meter = meteredAdapter(backend.adapter);
+  const now = MIDNIGHT + 12 * 3_600_000;
 
+  // 300 concurrent requests, each in its own cold isolate, no snapshot yet.
+  // The local emulator runs them one after another, so the time limits are
+  // raised here; they are not what is measured.
+  const burst = async (at: number): Promise<PromiseSettledResult<PublicAnswer>[]> =>
+    Promise.allSettled(
+      Array.from({ length: 300 }, () =>
+        new PublicStatusCache({ now: () => at, dbTimeoutMs: 60_000, rebuildTimeoutMs: 60_000 }).get(meter.adapter, {
+          sharePending: false,
+        }),
+      ),
+    );
+  const first = await burst(now);
+  const served = first.filter((result) => result.status === "fulfilled").length;
+  assert.ok(served >= 1);
+  for (const result of first) {
+    if (result.status === "rejected") {
+      assert.ok(result.reason instanceof PublicUnavailable, String(result.reason));
+    }
+  }
+  assert.equal(meter.queries(HISTORY_QUERY), 1, "the expensive aggregation ran once");
+  assert.equal(meter.queries(CURRENT_QUERY), 1);
+  const coldRows = meter.rowsRead();
+  if (backend.name === "d1") {
+    // 300 reads of 2 rows, at most 300 claim attempts, one history scan of
+    // 20,000 rollups and one read of 50 monitors with 2 recent days each.
+    assert.ok(coldRows <= 300 * 3 + 21_000, `cold burst read ${coldRows} rows`);
+  }
+  assert.equal((await stored(backend.adapter))?.monitors.length, 50);
+
+  // The same burst after the snapshot went stale: no history scan, one rebuild,
+  // and everyone else is served the old snapshot.
+  meter.reset();
+  const later = now + PUBLIC_REBUILD_AFTER_MS + 1000;
+  const second = await burst(later);
+  assert.equal(second.filter((result) => result.status === "fulfilled").length, 300);
+  assert.equal(meter.queries(HISTORY_QUERY), 0);
+  assert.equal(meter.queries(RECENT_QUERY), 0, "recent days are kept for 10 minutes");
+  assert.equal(meter.queries(CURRENT_QUERY), 1);
+  if (backend.name === "d1") {
+    assert.ok(meter.rowsRead() <= 300 * 3 + 200, `stale burst read ${meter.rowsRead()} rows`);
+    // One claim and one snapshot write (both single-row updates).
+    assert.ok(meter.rowsWritten() <= 2, `stale burst wrote ${meter.rowsWritten()} rows`);
+  }
+});
+
+both("steady traffic over many isolates stays inside 1 million rows read a day", async (backend) => {
+  await seedLarge(backend, 50, 400);
+  await setVisibility(backend.adapter, "status");
+  const meter = meteredAdapter(backend.adapter);
+  // 100,000 requests a day is one every 864 ms. Simulate one hour across
+  // midnight, round-robin over 200 isolates, so the day change is included.
+  const isolates = Array.from({ length: 200 }, () => {
+    const clock = { now: 0 };
+    return { clock, cache: new PublicStatusCache({ now: () => clock.now }) };
+  });
+  const start = MIDNIGHT + DAY_MS - 30 * 60_000;
+  const requests = Math.floor(3_600_000 / 864);
+  let refused = 0;
+  for (let index = 0; index < requests; index += 1) {
+    const isolate = isolates[index % isolates.length];
+    isolate.clock.now = start + index * 864;
+    try {
+      await isolate.cache.get(meter.adapter, { sharePending: false });
+    } catch (error) {
+      assert.ok(error instanceof PublicUnavailable);
+      refused += 1;
+    }
+  }
+  assert.equal(refused, 0, "with traffic the snapshot never got too old to serve");
+  const rebuilds = meter.queries(CURRENT_QUERY);
+  const historyScans = meter.queries(HISTORY_QUERY);
+  assert.ok(rebuilds <= 3_600_000 / PUBLIC_REBUILD_AFTER_MS + 1, `${rebuilds} rebuilds in an hour`);
+  assert.ok(historyScans <= 2, `${historyScans} history scans (first build and the day change)`);
+  assert.ok(meter.queries(RECENT_QUERY) <= 3_600_000 / PUBLIC_RECENT_MS + 2);
+  assert.ok(meter.queries(CLAIM_QUERY) <= 3_600_000 / PUBLIC_CLAIM_MS + 1);
+  if (backend.name === "d1") {
+    const rows = meter.rowsRead();
+    // A day has 24 such hours, with the history scan at most 5 times a day
+    // (day change plus every 6 h), not 24.
+    const historyRows = 20_000 + 2_000;
+    const perDay = (rows - historyScans * historyRows) * 24 + 5 * historyRows;
+    assert.ok(perDay <= 1_000_000, `about ${perDay} rows a day (${rows} in the hour)`);
+    const writtenPerDay = meter.rowsWritten() * 24;
+    assert.ok(writtenPerDay <= 5_760 + 48, `about ${writtenPerDay} rows written a day`);
+  }
+});
+
+// ------------------------------------------------------------ freshness
+
+both("states and visibility are never served more than 60 s old", async (backend) => {
+  await seedLarge(backend, 2, 3);
+  await setVisibility(backend.adapter, "details");
+  let now = MIDNIGHT + 3_600_000;
+  const a = new PublicStatusCache({ now: () => now });
+  const b = new PublicStatusCache({ now: () => now });
+  const share = { sharePending: backend.name === "sqlite" };
+
+  const first = await a.get(backend.adapter, share);
+  assert.equal(first.kind, "ok");
+  assert.equal(a.cacheControl(first), "public, max-age=60");
+
+  // Lowering the level without the API (as another process would): the
+  // detailed answer may be served only while its age plus max-age stays
+  // within 60 s, and the next rebuild carries the new level.
+  await setVisibility(backend.adapter, "status");
+  now += PUBLIC_REBUILD_AFTER_MS - 1;
+  const stillDetailed = await a.get(backend.adapter, share);
+  const detailedAge = now - stillDetailed.builtAt;
+  assert.ok(detailedAge + Number(/max-age=(\d+)/.exec(a.cacheControl(stillDetailed))![1]) * 1000 <= PUBLIC_MAX_STALENESS_MS);
+  now += 1;
+  const lowered = await a.get(backend.adapter, share);
+  assert.equal(lowered.kind, "ok");
+  if (lowered.kind === "ok") {
+    assert.equal(lowered.payload.visibility, "status");
+    assert.deepEqual(Object.keys(lowered.payload.monitors[0] as object).sort(), ["name", "state", "uptime"]);
+  }
+
+  // A state change is in the next rebuild; a served snapshot plus its max-age
+  // never passes 60 s.
+  const base = now;
+  await backend.adapter.prepare("UPDATE monitors SET state = 'down'").run();
+  for (const step of [5_000, 10_000, 14_000, 20_000, PUBLIC_REBUILD_AFTER_MS - 1]) {
+    now = base + step;
+    const answer = await b.get(backend.adapter, share);
+    assert.equal(answer.kind, "ok");
+    const maxAge = Number(/max-age=(\d+)/.exec(b.cacheControl(answer))![1]);
+    assert.ok(now - answer.builtAt + maxAge * 1000 <= PUBLIC_MAX_STALENESS_MS, `step ${step}`);
+  }
+  now = base + PUBLIC_REBUILD_AFTER_MS;
+  const rebuilt = await b.get(backend.adapter, share);
+  assert.equal(rebuilt.kind === "ok" && (rebuilt.payload.monitors[0] as { state: string }).state, "down");
+
+  // Turning visibility off without the API: nothing is served once the
+  // snapshot is rebuilt, within 60 s in all.
+  await setVisibility(backend.adapter, "off");
+  now += PUBLIC_REBUILD_AFTER_MS;
+  assert.equal((await a.get(backend.adapter, share)).kind, "off");
+  now += PUBLIC_MEMORY_MS;
+  assert.equal((await b.get(backend.adapter, share)).kind, "off");
+});
+
+both("a request that loses the claim on a too-old snapshot is refused, not served stale", async (backend) => {
+  await seedLarge(backend, 1, 1);
+  await setVisibility(backend.adapter, "status");
+  const now = MIDNIGHT;
+  await new PublicStatusCache({ now: () => now }).get(backend.adapter, { sharePending: false });
+  // Another isolate claims at +61 s and has not finished.
+  const later = now + PUBLIC_MAX_STALENESS_MS + 1000;
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.claimed_at', ?) WHERE key = ?")
+    .bind(later, SNAPSHOT_KEY)
+    .run();
+  await assert.rejects(
+    new PublicStatusCache({ now: () => later + 1 }).get(backend.adapter, { sharePending: false }),
+    (error: unknown) => error instanceof PublicUnavailable && error.retryAfterSeconds > 0,
+  );
+  // Once the claim has run out, the next request rebuilds.
+  const answer = await new PublicStatusCache({ now: () => later + PUBLIC_CLAIM_MS }).get(backend.adapter, {
+    sharePending: false,
+  });
+  assert.equal(answer.kind, "ok");
+});
+
+// ------------------------------------------------------------ endpoint
+
+both("repeated requests in one isolate read nothing more, whatever the query string", async (backend) => {
+  await seedLarge(backend, 3, 3);
+  await setVisibility(backend.adapter, "details");
+  const meter = meteredAdapter(backend.adapter);
+  const env = envFor(backend, meter.adapter);
   const first = await getStatus(env);
   assert.equal(first.status, 200);
   const body = await first.text();
-  const reads = recorder.readCount();
-  assert.ok(reads > 0);
-  // A changing query string is served the same cached payload.
-  for (const query of ["", "?a=1", "?b=2", "?cache-bust=3", "?"]) {
+  const queries = meter.queries(/./);
+  for (const query of ["", "?a=1", "?cache-bust=3", "?"]) {
     const again = await getStatus(env, query);
     assert.equal(again.status, 200);
     assert.equal(await again.text(), body);
-    assert.ok(maxAge(again) <= 60);
   }
-  assert.equal(recorder.readCount(), reads, "served from the cache");
-
-  // The off answer is cached too.
-  await call(env, "PATCH", "/api/v1/settings", { visibility: "off" });
-  recorder.reset();
-  for (let index = 0; index < 5; index += 1) {
-    assert.equal((await getStatus(env, `?n=${index}`)).status, 404);
-  }
-  assert.equal(recorder.readCount(), 1, "one settings read for all five");
+  assert.equal(meter.queries(/./), queries, "served from the isolate's copy");
 });
 
-both("concurrent public status requests share one load on Node and not on Workers", async (backend) => {
-  await seed(backend);
+both("concurrent requests share one read on Node and each read for itself on Workers", async (backend) => {
+  await seedLarge(backend, 3, 3);
   await setVisibility(backend.adapter, "status");
-  const recorder = recordingAdapter(backend.adapter);
-  const nodeEnv: ApiBindings = { DB: recorder.adapter, ADMIN_TOKEN, TARGET: "node" };
-  const responses = await Promise.all(Array.from({ length: 10 }, (_, index) => getStatus(nodeEnv, `?${index}`)));
-  for (const response of responses) assert.equal(response.status, 200);
-  // One load is the settings read, the monitors and the daily rollups.
-  assert.equal(recorder.readCount(), 3);
-
-  // On Workers a pending load is never awaited by another request: in a cold
-  // isolate each concurrent request loads for itself.
-  resetPublicStatusCache();
-  recorder.reset();
-  const workersEnv: ApiBindings = { DB: recorder.adapter, ADMIN_TOKEN, TARGET: "cloudflare" };
-  const cold = await Promise.all(Array.from({ length: 4 }, () => getStatus(workersEnv)));
-  for (const response of cold) assert.equal(response.status, 200);
-  assert.equal(recorder.readCount(), 12);
-  // Once a payload is cached, further requests read nothing.
-  await getStatus(workersEnv);
-  assert.equal(recorder.readCount(), 12);
+  await getStatus(envFor(backend)); // build the stored snapshot
+  for (const [target, expected] of [
+    ["node", 1],
+    ["cloudflare", 10],
+  ] as const) {
+    resetPublicStatusCache();
+    const meter = meteredAdapter(backend.adapter);
+    const env: ApiBindings = { DB: meter.adapter, ADMIN_TOKEN, TARGET: target };
+    const responses = await Promise.all(Array.from({ length: 10 }, (_, i) => getStatus(env, `?${i}`)));
+    for (const response of responses) assert.equal(response.status, 200);
+    assert.equal(meter.queries(/SELECT value FROM settings WHERE key = \?/), expected, target);
+  }
 });
 
-both("a failed public status load is not cached", async (backend) => {
-  await seed(backend);
+both("monitor changes through the admin API show on the next public request", async (backend) => {
+  const env = envFor(backend);
+  await admin(env, "PATCH", "/api/v1/settings", { visibility: "status" });
+  const created = (await (
+    await admin(env, "POST", "/api/v1/monitors", { name: "First - Example", type: "push", interval_seconds: 60 })
+  ).json()) as { id: string };
+  const first = (await (await getStatus(env)).json()) as { monitors: { name: string }[] };
+  assert.deepEqual(first.monitors.map((m) => m.name), ["First - Example"]);
+
+  await admin(env, "POST", "/api/v1/monitors", { name: "Second - Example", type: "push", interval_seconds: 60 });
+  const second = (await (await getStatus(env)).json()) as { monitors: { name: string }[] };
+  assert.deepEqual(second.monitors.map((m) => m.name), ["First - Example", "Second - Example"]);
+
+  await admin(env, "PATCH", `/api/v1/monitors/${created.id}`, { name: "Renamed - Example" });
+  const renamed = (await (await getStatus(env)).json()) as { monitors: { name: string }[] };
+  assert.deepEqual(renamed.monitors.map((m) => m.name), ["Renamed - Example", "Second - Example"]);
+
+  await admin(env, "DELETE", `/api/v1/monitors/${created.id}`);
+  const deleted = (await (await getStatus(env)).json()) as { monitors: { name: string }[] };
+  assert.deepEqual(deleted.monitors.map((m) => m.name), ["Second - Example"]);
+});
+
+both("visibility changes through the API take effect at once in the same isolate", async (backend) => {
+  await seedLarge(backend, 1, 1);
+  const env = envFor(backend);
+  await admin(env, "PATCH", "/api/v1/settings", { visibility: "details" });
+  assert.equal(((await (await getStatus(env)).json()) as { visibility: string }).visibility, "details");
+  await admin(env, "PATCH", "/api/v1/settings", { visibility: "status" });
+  assert.equal(((await (await getStatus(env)).json()) as { visibility: string }).visibility, "status");
+  await admin(env, "PATCH", "/api/v1/settings", { visibility: "off" });
+  assert.equal((await getStatus(env)).status, 404);
+});
+
+both("a failed read is not cached, holds the isolate back briefly, then recovers", async (backend) => {
+  await seedLarge(backend, 2, 2);
   await setVisibility(backend.adapter, "status");
-  let failures = 1;
+  let failing = true;
+  let reads = 0;
   const flaky: DbAdapter = {
     prepare(query: string): DbStatement {
-      if (query.includes("rollup_daily") && failures > 0) {
-        failures -= 1;
-        const statement: DbStatement = {
-          bind: () => statement,
-          first: async () => {
-            throw new Error("database unavailable");
-          },
-          all: async () => {
-            throw new Error("database unavailable");
-          },
-          run: async () => {
-            throw new Error("database unavailable");
-          },
-        };
-        return statement;
+      if (query.includes("FROM monitors ORDER BY")) {
+        reads += 1;
+        if (failing) {
+          const statement: DbStatement = {
+            bind: () => statement,
+            first: async () => {
+              throw new Error("database unavailable");
+            },
+            all: async () => {
+              throw new Error("database unavailable");
+            },
+            run: async () => {
+              throw new Error("database unavailable");
+            },
+          };
+          return statement;
+        }
       }
       return backend.adapter.prepare(query);
     },
     batch: (statements) => backend.adapter.batch(statements),
   };
-  const env = envFor(backend, flaky);
-  const failed = await getStatus(env);
-  assert.equal(failed.status, 503);
-  assert.equal(failed.headers.get("cache-control"), "no-store");
-  const recovered = await getStatus(env);
-  assert.equal(recovered.status, 200);
-  assert.equal(((await recovered.json()) as { monitors: unknown[] }).monitors.length, 3);
-});
-
-async function call(env: ApiBindings, method: string, path: string, body: unknown): Promise<Response> {
-  const response = await app.fetch(
-    new Request(`https://canary.example${path}`, {
-      method,
-      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-    env,
-  );
-  assert.equal(response.status, 200, await response.clone().text());
-  return response;
-}
-
-both("a visibility change made elsewhere never serves an older, more detailed payload beyond 60 s", async (backend) => {
-  await seed(backend);
-  await setVisibility(backend.adapter, "details");
-  let now = T0;
-  // A cache in another isolate, which is not told about the change.
+  let now = MIDNIGHT;
   const cache = new PublicStatusCache({ now: () => now });
-  const share = { sharePending: backend.name === "sqlite" };
+  await assert.rejects(cache.get(flaky, { sharePending: false }), PublicUnavailable);
+  // Held back: no further reads for the hold time.
+  for (let i = 0; i < 100; i += 1) {
+    await assert.rejects(cache.get(flaky, { sharePending: false }), PublicUnavailable);
+  }
+  assert.equal(reads, 1);
+  failing = false;
+  now += PUBLIC_FAILURE_HOLD_MS + PUBLIC_CLAIM_MS;
+  const recovered = await cache.get(flaky, { sharePending: false });
+  assert.deepEqual(names(recovered), ["Public 0 - Example", "Public 1 - Example"]);
 
-  const details = await cache.get(backend.adapter, share);
-  assert.equal(details.visibility, "details");
-  assert.equal(cache.cacheControl(details), "public, max-age=60");
-
-  await setVisibility(backend.adapter, "status");
-  now = T0 + PUBLIC_FRESH_MS - 1;
-  const stale = await cache.get(backend.adapter, share);
-  assert.equal(stale.visibility, "details", "still within the fresh time");
-  const staleAge = now - stale.readAt;
-  const staleMaxAge = Number(/max-age=(\d+)/.exec(cache.cacheControl(stale))![1]);
-  assert.ok(staleAge + staleMaxAge * 1000 <= PUBLIC_MAX_STALENESS_MS, "server age plus max-age within 60 s");
-
-  now = T0 + PUBLIC_FRESH_MS;
-  const lowered = await cache.get(backend.adapter, share);
-  assert.equal(lowered.visibility, "status");
-  assert.deepEqual(Object.keys(lowered.payload!.monitors[0] as object).sort(), ["name", "state", "uptime"]);
-
-  await setVisibility(backend.adapter, "off");
-  now = T0 + 2 * PUBLIC_FRESH_MS;
-  const off = await cache.get(backend.adapter, share);
-  assert.equal(off.visibility, "off");
-  assert.equal(off.payload, null);
+  // Through the endpoint: 503 no-store with Retry-After.
+  failing = true;
+  resetPublicStatusCache();
+  await flaky.prepare("UPDATE settings SET value = json_set(value, '$.dirty', 1, '$.claimed_at', 0) WHERE key = ?")
+    .bind(SNAPSHOT_KEY)
+    .run();
+  const refused = await getStatus(envFor(backend, flaky));
+  assert.equal(refused.status, 503);
+  assert.equal(refused.headers.get("cache-control"), "no-store");
+  assert.ok(Number(refused.headers.get("retry-after")) > 0);
 });
 
-both("changing visibility through the API takes effect at once in the same isolate", async (backend) => {
-  await seed(backend);
-  const env = envFor(backend, backend.adapter);
-  await call(env, "PATCH", "/api/v1/settings", { visibility: "details" });
-  const details = (await (await getStatus(env)).json()) as { visibility: string };
-  assert.equal(details.visibility, "details");
-  await call(env, "PATCH", "/api/v1/settings", { visibility: "status" });
-  const status = (await (await getStatus(env)).json()) as { visibility: string };
-  assert.equal(status.visibility, "status");
-  await call(env, "PATCH", "/api/v1/settings", { visibility: "off" });
-  assert.equal((await getStatus(env)).status, 404);
-});
-
-// ----------------------------------------------------- cache logic, no database
-
-function deferredLoader(): {
-  load: PublicLoader;
-  calls(): number;
-  resolve(index: number, visibility?: "status" | "details"): void;
-} {
-  const pending: ((value: Omit<PublicSnapshot, "readAt">) => void)[] = [];
-  return {
-    load: () =>
-      new Promise((resolve) => {
-        pending.push(resolve);
-      }),
-    calls: () => pending.length,
-    resolve(index, visibility = "status") {
-      pending[index]({ visibility, payload: { visibility, monitors: [] } });
+test("a hung database is refused within the time limit", async () => {
+  const hung: DbAdapter = {
+    prepare(): DbStatement {
+      const statement: DbStatement = {
+        bind: () => statement,
+        first: () => new Promise(() => {}),
+        all: () => new Promise(() => {}),
+        run: () => new Promise(() => {}),
+      };
+      return statement;
     },
+    batch: () => new Promise(() => {}),
   };
-}
-
-const NO_DB = {} as DbAdapter;
-
-test("on Workers a refresh is never shared, and the previous payload covers it within 30 s", async () => {
-  let now = T0;
-  const loader = deferredLoader();
-  const cache = new PublicStatusCache({ load: loader.load, now: () => now });
-  const workers = { sharePending: false };
-
-  // A cold isolate: each request does its own load, none waits for another.
-  const first = cache.get(NO_DB, workers);
-  const second = cache.get(NO_DB, workers);
-  assert.equal(loader.calls(), 2);
-  loader.resolve(1);
-  assert.equal((await second).visibility, "status", "the second request did not wait for the first");
-  loader.resolve(0);
-  await first;
-
-  // Fresh: no load.
-  now = T0 + PUBLIC_FRESH_MS - 1;
-  await cache.get(NO_DB, workers);
-  assert.equal(loader.calls(), 2);
-
-  // Past the fresh time: one request refreshes; others meanwhile get the
-  // previous payload instead of starting more loads.
-  now = T0 + PUBLIC_FRESH_MS;
-  const refresh = cache.get(NO_DB, workers);
-  assert.equal(loader.calls(), 3);
-  for (let index = 0; index < 5; index += 1) {
-    const served = await cache.get(NO_DB, workers);
-    assert.equal(served.readAt, T0);
-  }
-  assert.equal(loader.calls(), 3);
-
-  // Never older than 30 s, even while the refresh is still running.
-  now = T0 + PUBLIC_SERVER_CACHE_MS;
-  const ownLoad = cache.get(NO_DB, workers);
-  assert.equal(loader.calls(), 4);
-  loader.resolve(3, "details");
-  assert.equal((await ownLoad).readAt, now);
-  loader.resolve(2);
-  assert.equal((await refresh).readAt, T0 + PUBLIC_FRESH_MS);
-  // The older refresh finishing late does not replace the newer payload.
-  assert.equal((await cache.get(NO_DB, workers)).visibility, "details");
-});
-
-test("on Workers a refresh left hanging stops holding other requests back after its timeout", async () => {
-  let now = T0;
-  const loader = deferredLoader();
-  const cache = new PublicStatusCache({ load: loader.load, now: () => now });
-  const workers = { sharePending: false };
-  const first = cache.get(NO_DB, workers);
-  loader.resolve(0);
-  await first;
-  now = T0 + PUBLIC_FRESH_MS;
-  void cache.get(NO_DB, workers); // never settles, like a cancelled request
-  assert.equal(loader.calls(), 2);
-  now = T0 + PUBLIC_FRESH_MS + PUBLIC_LOAD_TIMEOUT_MS - 1;
-  await cache.get(NO_DB, workers);
-  assert.equal(loader.calls(), 2, "the previous payload covers the refresh");
-  now = T0 + PUBLIC_FRESH_MS + PUBLIC_LOAD_TIMEOUT_MS;
-  void cache.get(NO_DB, workers);
-  assert.equal(loader.calls(), 3, "after the timeout a request loads again");
-});
-
-test("on Node concurrent requests share one in-flight load, and a reset starts a new one", async () => {
-  const now = T0;
-  const loader = deferredLoader();
-  const cache = new PublicStatusCache({ load: loader.load, now: () => now });
-  const node = { sharePending: true };
-  const requests = [cache.get(NO_DB, node), cache.get(NO_DB, node), cache.get(NO_DB, node)];
-  assert.equal(loader.calls(), 1);
-
-  // A settings change while the load is in flight: later requests do not join
-  // the old load, and the old load does not fill the cache.
-  cache.reset();
-  const afterReset = cache.get(NO_DB, node);
-  assert.equal(loader.calls(), 2);
-  loader.resolve(1, "status");
-  assert.equal((await afterReset).visibility, "status");
-  // The load from before the change finishes last and must not replace it.
-  loader.resolve(0, "details");
-  for (const request of requests) assert.equal((await request).visibility, "details");
-  assert.equal((await cache.get(NO_DB, node)).visibility, "status");
-  assert.equal(loader.calls(), 2);
-});
-
-test("a failed load is never cached and the next request loads again", async () => {
-  let calls = 0;
-  const cache = new PublicStatusCache({
-    now: () => T0,
-    load: async () => {
-      calls += 1;
-      if (calls === 1) throw new Error("database unavailable");
-      return { visibility: "status", payload: { visibility: "status", monitors: [] } };
-    },
-  });
-  for (const sharePending of [true, false]) {
-    calls = 0;
-    cache.reset();
-    await assert.rejects(cache.get(NO_DB, { sharePending }));
-    assert.equal((await cache.get(NO_DB, { sharePending })).visibility, "status");
-    assert.equal(calls, 2);
-  }
-});
-
-test("max-age plus the payload's age stays within 60 s", () => {
-  let now = T0;
-  const cache = new PublicStatusCache({ now: () => now });
-  const snapshot: PublicSnapshot = { visibility: "status", payload: null, readAt: T0 };
-  for (const age of [0, 1, 999, 1000, 19_999, 29_999, 30_000, 59_999, 60_000, 90_000]) {
-    now = T0 + age;
-    const seconds = Number(/max-age=(\d+)/.exec(cache.cacheControl(snapshot))![1]);
-    assert.ok(age + seconds * 1000 <= Math.max(PUBLIC_MAX_STALENESS_MS, age), `age ${age}`);
-  }
-  assert.equal(PUBLIC_MAX_STALENESS_MS, 60_000);
-  assert.ok(PUBLIC_FRESH_MS < PUBLIC_SERVER_CACHE_MS && PUBLIC_SERVER_CACHE_MS <= PUBLIC_MAX_STALENESS_MS);
+  const cache = new PublicStatusCache({ dbTimeoutMs: 50 });
+  const started = Date.now();
+  await assert.rejects(cache.get(hung, { sharePending: false }), PublicUnavailable);
+  assert.ok(Date.now() - started < 1000);
 });

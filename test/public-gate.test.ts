@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
+import { cloudflareGate } from "../src/access/cloudflare.ts";
 import { nodeGatePolicy, withNodeGate } from "../src/access/node.ts";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
@@ -374,4 +375,53 @@ both("with both routes mounted, push stays outside the gate and everything else 
     const response = await callGate(backend, backend.adapter, path, { method });
     assert.equal(response.status, 403, `outsider ${method} ${path}`);
   }
+});
+
+test("the Cloudflare gate refuses public paths when the visibility check throws or rejects", async () => {
+  for (const publicStatusVisible of [
+    (): Promise<boolean> => {
+      throw new Error("database unavailable");
+    },
+    () => Promise.reject(new Error("database unavailable")),
+  ]) {
+    for (const path of ["/api/status", "/status", "/status/app.js", "/status/app.css"]) {
+      const refused = await cloudflareGate(
+        new Request(`https://canary.example${path}`, { headers: { "CF-Connecting-IP": OUTSIDER } }),
+        ALLOWED_CLIENT,
+        { publicStatusVisible },
+      );
+      assert.ok(refused !== null, path);
+      assert.equal(refused.status, 403, path);
+    }
+  }
+  // The same check that answers true lets an outsider through.
+  const passed = await cloudflareGate(
+    new Request("https://canary.example/api/status", { headers: { "CF-Connecting-IP": OUTSIDER } }),
+    ALLOWED_CLIENT,
+    { publicStatusVisible: async () => true },
+  );
+  assert.equal(passed, null);
+});
+
+test("a hung visibility read is refused within its time limit", async () => {
+  const hung: DbAdapter = {
+    prepare(): DbStatement {
+      const statement: DbStatement = {
+        bind: () => statement,
+        first: () => new Promise(() => {}),
+        all: () => new Promise(() => {}),
+        run: () => new Promise(() => {}),
+      };
+      return statement;
+    },
+    batch: () => new Promise(() => {}),
+  };
+  resetVisibilityCache();
+  const started = Date.now();
+  assert.equal(await isPublicStatusVisible(hung, Date.now(), 50), false);
+  assert.ok(Date.now() - started < 1000);
+  // The failure is cached briefly like any failed read.
+  assert.equal(await isPublicStatusVisible(hung, Date.now(), 50), false);
+  assert.ok(Date.now() - started < 1000);
+  resetVisibilityCache();
 });

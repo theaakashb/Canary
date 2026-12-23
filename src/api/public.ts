@@ -39,7 +39,7 @@ interface PublicRow {
   down_ms: number;
 }
 
-interface RollupTotals {
+export interface RollupTotals {
   up_ms: number;
   degraded_ms: number;
   down_ms: number;
@@ -61,33 +61,86 @@ function shares(up: number, degraded: number, down: number): PublicUptime {
 }
 
 /**
- * Read every monitor's public fields. Uptime comes from the daily rollups and
- * the open hour's counters in the monitor row, which is what the write budget
- * allows the overview to read.
+ * Daily rollup totals per monitor for days before `beforeDay`. This scans
+ * every daily rollup, so the public snapshot runs it rarely (see
+ * public-cache.ts); the recent days are read per monitor by
+ * `loadPublicMonitors`.
  */
-export async function loadPublicMonitors(db: DbAdapter): Promise<PublicMonitor[]> {
-  const rowsResult = await db
+export async function loadDailyHistory(
+  db: DbAdapter,
+  beforeDay: number,
+): Promise<Record<string, RollupTotals>> {
+  const result = await db
+    .prepare(
+      `SELECT monitor_id, SUM(up_ms) AS up_ms, SUM(degraded_ms) AS degraded_ms, SUM(down_ms) AS down_ms
+       FROM rollup_daily WHERE day < ? GROUP BY monitor_id`,
+    )
+    .bind(beforeDay)
+    .all<{ monitor_id: string } & RollupTotals>();
+  const history: Record<string, RollupTotals> = {};
+  for (const row of result.results) {
+    history[row.monitor_id] = {
+      up_ms: Number(row.up_ms ?? 0),
+      degraded_ms: Number(row.degraded_ms ?? 0),
+      down_ms: Number(row.down_ms ?? 0),
+    };
+  }
+  return history;
+}
+
+/**
+ * Daily rollup totals per monitor from `fromDay` on, read through the
+ * (monitor_id, day) key, so only those rows are read.
+ */
+export async function loadRecentDaily(db: DbAdapter, fromDay: number): Promise<Record<string, RollupTotals>> {
+  const result = await db
+    .prepare(
+      // Correlated per monitor, so each lookup uses the (monitor_id, day)
+      // key; a plain join here is planned as a scan of every rollup.
+      `SELECT m.id AS monitor_id,
+              (SELECT SUM(d.up_ms) FROM rollup_daily d WHERE d.monitor_id = m.id AND d.day >= ?1) AS up_ms,
+              (SELECT SUM(d.degraded_ms) FROM rollup_daily d WHERE d.monitor_id = m.id AND d.day >= ?1) AS degraded_ms,
+              (SELECT SUM(d.down_ms) FROM rollup_daily d WHERE d.monitor_id = m.id AND d.day >= ?1) AS down_ms
+       FROM monitors m`,
+    )
+    .bind(fromDay)
+    .all<{ monitor_id: string } & RollupTotals>();
+  const recent: Record<string, RollupTotals> = {};
+  for (const row of result.results) {
+    recent[row.monitor_id] = {
+      up_ms: Number(row.up_ms ?? 0),
+      degraded_ms: Number(row.degraded_ms ?? 0),
+      down_ms: Number(row.down_ms ?? 0),
+    };
+  }
+  return recent;
+}
+
+/**
+ * Every monitor's public fields, from the monitor rows only. Uptime adds the
+ * open hour's counters in the row to the daily totals passed in.
+ */
+export async function loadPublicMonitors(
+  db: DbAdapter,
+  ...totals: Readonly<Record<string, RollupTotals>>[]
+): Promise<PublicMonitor[]> {
+  const result = await db
     .prepare(
       `SELECT id, name, state, own_message, subchecks, up_ms, degraded_ms, down_ms
        FROM monitors ORDER BY created_at ASC, id ASC`,
     )
     .all<PublicRow>();
-  const dailyResult = await db
-    .prepare(
-      `SELECT monitor_id, SUM(up_ms) AS up_ms, SUM(degraded_ms) AS degraded_ms, SUM(down_ms) AS down_ms
-       FROM rollup_daily GROUP BY monitor_id`,
-    )
-    .all<{ monitor_id: string } & RollupTotals>();
-  const daily = new Map<string, RollupTotals>();
-  for (const row of dailyResult.results) {
-    daily.set(row.monitor_id, {
-      up_ms: Number(row.up_ms ?? 0),
-      degraded_ms: Number(row.degraded_ms ?? 0),
-      down_ms: Number(row.down_ms ?? 0),
-    });
-  }
-  return rowsResult.results.map((row) => {
-    const past = daily.get(row.id) ?? { up_ms: 0, degraded_ms: 0, down_ms: 0 };
+  return result.results.map((row) => {
+    let up = row.up_ms;
+    let degraded = row.degraded_ms;
+    let down = row.down_ms;
+    for (const part of totals) {
+      const entry = part[row.id];
+      if (entry === undefined) continue;
+      up += entry.up_ms;
+      degraded += entry.degraded_ms;
+      down += entry.down_ms;
+    }
     const checks: PublicCheck[] = parseSubchecks(row.subchecks).map((check) => ({
       name: check.name,
       state: check.state,
@@ -96,7 +149,7 @@ export async function loadPublicMonitors(db: DbAdapter): Promise<PublicMonitor[]
     return {
       name: row.name,
       state: row.state,
-      uptime: shares(past.up_ms + row.up_ms, past.degraded_ms + row.degraded_ms, past.down_ms + row.down_ms),
+      uptime: shares(up, degraded, down),
       message: row.state === null ? null : row.own_message,
       checks,
     };

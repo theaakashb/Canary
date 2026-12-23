@@ -25,10 +25,13 @@ export const CLOUDFLARE_TOTAL_PER_MINUTE = 50;
  *   closing:     5 rows an hour
  *   per hour:    8 x limit + 2,625; per day: 192 x limit + 63,000
  *   scheduler:   2,880 rows a day (two rows per one-minute tick)
+ *   public:      5,760 rows a day at most for the public status snapshot (a
+ *                claim at most every 15 s, each followed by at most one
+ *                snapshot write, successful writes at most every 30 s)
  *
- * 177 gives 96,984 + 2,880 = 99,864 rows a day; 178 gives 100,056.
+ * 147 gives 91,224 + 2,880 + 5,760 = 99,864 rows a day; 148 gives 100,056.
  */
-export const CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR = 177;
+export const CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR = 147;
 /** On Docker there is no D1 quota; cap at one written push per second. */
 export const NODE_MAX_PUSH_LIMIT_PER_HOUR = 86_400;
 

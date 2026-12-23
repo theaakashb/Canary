@@ -27,8 +27,13 @@ import {
   parseUpdateBody,
   updateMonitorRow,
 } from "./monitors.ts";
-import { publicStatusCache, resetPublicStatusCache } from "./public-cache.ts";
-import { getVisibility, isVisibility, setVisibility } from "./settings.ts";
+import {
+  PublicUnavailable,
+  markPublicSnapshotDirty,
+  publicStatusCache,
+  resetPublicStatusCache,
+} from "./public-cache.ts";
+import { getVisibility, isVisibility, setVisibilityStatement } from "./settings.ts";
 import { resetVisibilityCache } from "./visibility.ts";
 import type { ApiBindings, ApiEnv } from "./types.ts";
 
@@ -130,7 +135,12 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   if (!isVisibility(fields.visibility)) {
     return errorResponse(c, 400, "invalid_request", "visibility must be 'off', 'status' or 'details'");
   }
-  await setVisibility(c.env.DB!, fields.visibility);
+  // The visibility and the stored public snapshot's copy change together, so
+  // turning visibility off or down applies to the next public request.
+  await c.env.DB!.batch([
+    setVisibilityStatement(c.env.DB!, fields.visibility),
+    markPublicSnapshotDirty(c.env.DB!, fields.visibility),
+  ]);
   resetVisibilityCache();
   resetPublicStatusCache();
   return c.json({ visibility: fields.visibility }, 200, { "Cache-Control": "no-store" });
@@ -397,16 +407,22 @@ async function publicStatus(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
   try {
-    // Served from the per-isolate cache; the query string is ignored.
-    const snapshot = await publicStatusCache.get(c.env.DB!, { sharePending: c.env.TARGET === "node" });
-    const cacheControl = publicStatusCache.cacheControl(snapshot);
-    if (snapshot.payload === null) {
+    // One stored snapshot for the whole deployment, read through a short
+    // per-isolate copy; the query string is ignored. See public-cache.ts.
+    const answer = await publicStatusCache.get(c.env.DB!, { sharePending: c.env.TARGET === "node" });
+    const cacheControl = publicStatusCache.cacheControl(answer);
+    if (answer.kind === "off") {
       return c.json({ error: "not_found" }, 404, { "Cache-Control": cacheControl });
     }
-    return c.json(snapshot.payload, 200, { "Cache-Control": cacheControl });
-  } catch {
-    // A failed read is refused, never treated as visible, and not cached.
-    return errorResponse(c, 503, "unavailable", "Public status is temporarily unavailable");
+    return c.json(answer.payload, 200, { "Cache-Control": cacheControl });
+  } catch (error) {
+    // A failed or busy read is refused, never treated as visible, and not cached.
+    const retryAfter = error instanceof PublicUnavailable ? error.retryAfterSeconds : 5;
+    return c.json(
+      { error: "unavailable", message: "Public status is temporarily unavailable" },
+      503,
+      { "Cache-Control": "no-store", "Retry-After": String(retryAfter) },
+    );
   }
 }
 
@@ -419,11 +435,20 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
   // middleware that guards every other /api/v1 route.
   v1.post("/session", signIn);
   v1.use("*", requireAdmin);
-  // A change made through the admin API shows on the public endpoint at once
-  // in this process or isolate; other isolates follow within the cache time.
+  // A change made through the admin API shows on the public endpoint at the
+  // next request: this isolate forgets its copy, and a monitor change marks
+  // the stored snapshot for a rebuild (one row written per change).
   v1.use("*", async (c, next) => {
     await next();
-    if (c.req.method !== "GET") resetPublicStatusCache();
+    if (c.req.method === "GET") return;
+    resetPublicStatusCache();
+    if (c.res.status < 400 && c.req.path.startsWith("/api/v1/monitors") && c.env.DB !== undefined) {
+      try {
+        await markPublicSnapshotDirty(c.env.DB).run();
+      } catch (error) {
+        console.error("Canary: could not mark the public snapshot for a rebuild", error instanceof Error ? error.message : error);
+      }
+    }
   });
   v1.delete("/session", signOut);
   v1.get("/monitors", listMonitors);
