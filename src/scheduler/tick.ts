@@ -51,9 +51,9 @@ export interface TickOptions {
   /** Wall clock for the deadline and latencies. Defaults to `Date.now`. */
   clock?: () => number;
   /**
-   * Wall time the host clock stepped forward over since the previous tick,
-   * found by the Node timer comparing wall and monotonic time. Treated as a
-   * not-running window, so deadlines in it are not reported as missed.
+   * Wall interval the host clock stepped forward over since the previous
+   * tick, found by the Node timer comparing wall and monotonic time. On Node
+   * it runs the clock repair, moving deadlines by at most this step size.
    */
   clockStep?: { from: number; to: number } | null;
   /** Defaults to the adapter's target, or `cloudflare` when it has none. */
@@ -305,9 +305,10 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       const all = await adapter.prepare("SELECT * FROM monitors ORDER BY id").all<MonitorRecord>();
       const resetRows = all.results.map((row) => ({ ...row }));
       const resetMap = new Map(resetRows.map((row) => [row.id, row]));
+      const stepMs = clockForward ? Math.max(0, (options.clockStep?.to ?? startedAt) - (options.clockStep?.from ?? startedAt)) : 0;
       const resetRequests: OperationRequest[] = resetRows.map((row) => ({
         monitorId: row.id,
-        operation: { kind: "clock_reset" as const, at: startedAt, forward: clockForward },
+        operation: { kind: "clock_reset" as const, at: startedAt, forward: clockForward, stepMs },
       }));
       const resetStatements = [finishStatement(adapter, startedAt, leaseId, context.pendingOutage ?? null, true)];
       if (lastRunAt === null || hourStart(lastRunAt) !== hourStart(startedAt)) {
@@ -327,8 +328,6 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       }
       return report;
     }
-    const engineContext = context;
-
     const plan = planChecks([...rows.values()], startedAt, limits);
     report.due = plan.checks.length + plan.deferred.length;
     report.deferred = plan.deferred.length;
@@ -365,7 +364,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
             input: { status: result.status, message: result.message, at: startedAt, latencyMs: result.latencyMs, checkedKey: key },
           },
         });
-      } else if (isEvaluationDue(row, startedAt, engineContext)) {
+      } else if (isEvaluationDue(row, startedAt, context)) {
         evaluations.push(row);
       }
     }
@@ -391,14 +390,14 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
 
     // A gap that some monitors still have to close stays recorded, so they
     // get it on later ticks after the last-run time has moved on.
-    const outage = contextOutage(engineContext, startedAt);
+    const outage = contextOutage(context, startedAt);
     const open = outage !== null && waiting.some((row) => row.evaluated_at !== null && row.evaluated_at < outage.to);
     const extraStatements = [finishStatement(adapter, startedAt, leaseId, open ? outage : null)];
     if (lastRunAt === null || hourStart(lastRunAt) !== hourStart(startedAt)) {
       extraStatements.push(...retentionStatements(adapter, startedAt, rows.size));
       report.retention = true;
     }
-    const outcomes: MutationOutcome[] = await commitOperations(adapter, requests, engineContext, {
+    const outcomes: MutationOutcome[] = await commitOperations(adapter, requests, context, {
       rows: writeRows,
       extraStatements,
     });

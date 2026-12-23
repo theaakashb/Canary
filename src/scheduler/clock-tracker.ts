@@ -42,6 +42,14 @@ export function updateClockTracker(
   tracker.active = step;
 }
 
+/** A failed tick did not apply the step; keep the previous tick's clocks. */
+export function restoreClockTracker(lastWall: number | undefined, lastMono: number | undefined): void {
+  if (tracker === null) return;
+  tracker.lastWall = lastWall;
+  tracker.lastMono = lastMono;
+  tracker.active = null;
+}
+
 /** The tick has applied the step; pushes from now on see repaired rows. */
 export function clearActiveClockStep(): void {
   if (tracker !== null) tracker.active = null;

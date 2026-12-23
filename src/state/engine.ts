@@ -240,7 +240,7 @@ export type MonitorOperation =
       onlyIfDue?: boolean;
     }
   | { kind: "reschedule"; at: number; interval_seconds: number; grace_seconds: number }
-  | { kind: "clock_reset"; at: number; forward?: boolean };
+  | { kind: "clock_reset"; at: number; forward?: boolean; stepMs?: number };
 
 export interface OperationRequest {
   monitorId: string;
@@ -1109,16 +1109,20 @@ function planReschedule(
 }
 
 /**
- * One-time repair after the host clock was set back. Stored times after `at`
- * came from the wrong clock: clamp them to `at`, restart hour counters that
- * belong to a future hour in the hour of `at`, and give pending deadlines and
- * sub-check TTLs one full period or TTL from `at`. States, events and alerts
- * are left alone, and a paused monitor stays paused with its `paused_until`.
+ * One-time repair after the host clock stepped. Stored times after `at` are
+ * clamped, future hour counters restart in the hour of `at`, and pending
+ * deadlines and sub-check TTLs are repaired: on a forward step they move by
+ * at most `stepMs` (never a fresh period) unless the stored time was already
+ * past before the step; on a step back they stay unless the stored push time
+ * is impossible under the corrected clock. A deadline or expiry that was
+ * already past is recorded as usual. Paused monitors keep their `paused_until`.
  */
-function planClockReset(row: MonitorRecord, at: number, forward = false): MonitorPlan {
+function planClockReset(row: MonitorRecord, at: number, forward = false, stepMs = 0): MonitorPlan {
   const draft = createDraft(row);
   const next = draft.row;
   const hour = hourStart(at);
+  const step = Math.max(0, stepMs);
+  const ownAtImpossible = next.own_at !== null && next.own_at > at;
   if (forward) {
     if (next.evaluated_at !== null) next.evaluated_at = at;
   } else if (next.evaluated_at !== null && next.evaluated_at > at) {
@@ -1140,17 +1144,40 @@ function planClockReset(row: MonitorRecord, at: number, forward = false): Monito
       check.rows_hour_start = hour;
       check.rows_hour_count = 0;
     }
+    const updatedImpossible = check.updated_at > at;
     if (check.updated_at > at) check.updated_at = at;
     if (check.ttl_seconds !== null && check.expires_at !== null) {
       const expired = check.state === "degraded" && check.message === "expired";
-      check.expires_at = expired ? Math.min(check.expires_at, at) : at + check.ttl_seconds * 1000;
+      const ttl = check.ttl_seconds * 1000;
+      const old = check.expires_at;
+      if (expired) {
+        check.expires_at = Math.min(old, at);
+      } else if (forward && old <= at - step) {
+        applyTransition(draft, { kind: "expiry", at: old, name: check.name }, at);
+      } else if (!forward && old <= at) {
+        applyTransition(draft, { kind: "expiry", at: old, name: check.name }, at);
+      } else if (forward) {
+        check.expires_at = Math.min(old + step, at + ttl);
+      } else if (updatedImpossible) {
+        check.expires_at = at + ttl;
+      }
     }
   }
   if (next.deadline_at !== null) {
     if (next.type === "push" && next.own_state === "down") {
       if (next.deadline_at > at) next.deadline_at = at;
     } else {
-      next.deadline_at = at + periodMs(next);
+      const period = periodMs(next);
+      const old = next.deadline_at;
+      if (forward && old <= at - step) {
+        applyTransition(draft, { kind: "deadline", at: old }, at);
+      } else if (!forward && old <= at) {
+        applyTransition(draft, { kind: "deadline", at: old }, at);
+      } else if (forward) {
+        next.deadline_at = Math.min(old + step, at + period);
+      } else if (ownAtImpossible) {
+        next.deadline_at = at + period;
+      }
     }
   }
   return { kind: "write", write: draft };
@@ -1182,7 +1209,7 @@ export function planOperation(
   else if (operation.kind === "pull") plan = planPullResult(row, operation.input, context);
   else if (operation.kind === "set_paused") plan = planSetPaused(row, operation, context);
   else if (operation.kind === "reschedule") plan = planReschedule(row, operation, context);
-  else if (operation.kind === "clock_reset") plan = planClockReset(row, operation.at, operation.forward ?? false);
+  else if (operation.kind === "clock_reset") plan = planClockReset(row, operation.at, operation.forward ?? false, operation.stepMs ?? 0);
   else plan = planEvaluation(row, operation.at, context);
   if (plan.kind === "write") {
     plan.write.row.rev = crypto.randomUUID();

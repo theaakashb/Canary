@@ -672,7 +672,7 @@ test("the Node timer passes a forward step to the tick at 200 s and 230 s behind
         assert.equal(report.clockReset, 0);
         if (downAt === null && (await getMonitor(adapter, dying.id)).state === "down") downAt = elapsed;
       }
-      assert.equal(downAt, 70 * SEC);
+      assert.ok(downAt !== null && downAt <= 70 * SEC, `down at ${downAt}`);
       assert.equal((await getAlerts(adapter, healthy.id)).length, 0);
       assert.equal((await getAlerts(adapter, dying.id)).length, 1);
     } finally {
@@ -700,10 +700,10 @@ test("a sender that died during the wrong time is reported one period after corr
   assert.equal(correction.clockReset, 1);
   const row = await getMonitor(adapter, monitor.id);
   assert.equal(row.evaluated_at, now);
-  assert.equal(row.deadline_at, now + 70 * SEC);
-  await runTick(adapter, { limits: NODE_LIMITS, now: now + 70 * SEC });
-  assert.equal((await getMonitor(adapter, monitor.id)).state, "down");
+  assert.equal(row.state, "down", "a deadline already past before the step is reported at once");
   assert.equal((await getAlerts(adapter, monitor.id)).length, 1);
+  await runTick(adapter, { limits: NODE_LIMITS, now: now + 70 * SEC });
+  assert.equal((await getAlerts(adapter, monitor.id)).length, 1, "no second alert");
 });
 
 test("a blocked event loop reports a dead sender as main does; a suspended machine reports within one period", async () => {
@@ -982,6 +982,293 @@ test("daily sender behind by 5 to 65 min and 6 h, with and without restart", asy
   }
 });
 
+// ------------------------------------------------- repeated clock steps
+
+test("a dead daily sender is reported although the clock steps 5 s forward every day", async () => {
+  const adapter = sqlite.adapter;
+  const start = 1_700_006_400_000;
+  const monitor = await insertPush(adapter, "repeat-daily", { interval_seconds: 86_400, grace_seconds: 1800 });
+  const clock = { now: start };
+  const send = pusher(adapter, clock);
+  await send(monitor.push_token!, "?msg=last");
+  let downAt: number | null = null;
+  let steps = 0;
+  for (let minute = 0; minute <= 7 * 1440; minute++) {
+    const now = start + minute * 60_000;
+    const step = minute % 1440 === 720 ? { from: now - 5_000, to: now } : null;
+    if (step) steps += 5_000;
+    await runTick(adapter, { limits: NODE_LIMITS, now, clockStep: step });
+    if (downAt === null && (await getMonitor(adapter, "repeat-daily")).state === "down") downAt = now;
+  }
+  assert.ok(downAt !== null);
+  assert.ok(downAt <= start + (86_400 + 1800) * 1000 + steps + 60_000);
+});
+
+interface RepeatCase {
+  id: string;
+  intervalSeconds: number;
+  graceSeconds: number;
+  stepMs: number;
+  stepEveryMs: number;
+  tickMs: number;
+  runMs: number;
+}
+
+test("repeated small forward steps do not keep a dead sender up for good", async () => {
+  const cases: RepeatCase[] = [
+    { id: "rep-1min", intervalSeconds: 60, graceSeconds: 10, stepMs: 5_000, stepEveryMs: 30_000, tickMs: 10_000, runMs: 5 * MIN },
+    { id: "rep-5min", intervalSeconds: 300, graceSeconds: 30, stepMs: 5_000, stepEveryMs: 2 * MIN, tickMs: 10_000, runMs: 20 * MIN },
+    { id: "rep-hourly", intervalSeconds: 3600, graceSeconds: 300, stepMs: 1_500, stepEveryMs: 30 * MIN, tickMs: 60_000, runMs: 3 * HOUR_MS },
+    { id: "rep-daily", intervalSeconds: 86_400, graceSeconds: 1800, stepMs: 5_000, stepEveryMs: 24 * HOUR_MS, tickMs: 60_000, runMs: 4 * DAY },
+    { id: "rep-weekly", intervalSeconds: 604_800, graceSeconds: 3600, stepMs: 5_000, stepEveryMs: 24 * HOUR_MS, tickMs: 120 * SEC, runMs: 12 * DAY },
+  ];
+  for (const item of cases) {
+    await resetSqlite();
+    const start = H;
+    const monitor = await insertPush(sqlite.adapter, item.id, {
+      interval_seconds: item.intervalSeconds,
+      grace_seconds: item.graceSeconds,
+    });
+    const clock = { now: start };
+    const send = pusher(sqlite.adapter, clock);
+    await send(monitor.push_token!, "?msg=last");
+    let downAt: number | null = null;
+    let stepTotal = 0;
+    let stepTotalAtDown = 0;
+    for (let now = start; now <= start + item.runMs; now += item.tickMs) {
+      const isStep = now > start && (now - start) % item.stepEveryMs === 0;
+      const step = isStep ? { from: now - item.stepMs, to: now } : null;
+      if (step) stepTotal += item.stepMs;
+      await runTick(sqlite.adapter, { limits: NODE_LIMITS, now, clockStep: step });
+      if (downAt === null && (await getMonitor(sqlite.adapter, item.id)).state === "down") {
+        downAt = now;
+        stepTotalAtDown = stepTotal;
+      }
+    }
+    const mainDeadline = start + (item.intervalSeconds + item.graceSeconds) * 1000;
+    assert.ok(downAt !== null, `${item.id} was reported`);
+    assert.ok(
+      downAt <= mainDeadline + stepTotalAtDown + item.tickMs,
+      `${item.id}: ${downAt - mainDeadline} ms after main, steps ${stepTotalAtDown}`,
+    );
+  }
+});
+
+test("repeated small forward steps do not keep a dead sub-check up for good", async () => {
+  const adapter = sqlite.adapter;
+  const start = H;
+  const monitor = await insertPush(adapter, "rep-subcheck", { interval_seconds: 86_400, grace_seconds: 0 });
+  const clock = { now: start };
+  const send = pusher(adapter, clock);
+  await send(monitor.push_token!, "?msg=last");
+  await send(monitor.push_token!, "?check=db&ttl=60&msg=last");
+  let degradedAt: number | null = null;
+  let stepTotal = 0;
+  let stepTotalAtDegraded = 0;
+  for (let now = start; now <= start + 5 * MIN; now += 5 * SEC) {
+    const isStep = now > start && (now - start) % 20_000 === 0;
+    const step = isStep ? { from: now - 5_000, to: now } : null;
+    if (step) stepTotal += 5_000;
+    await runTick(adapter, { limits: NODE_LIMITS, now, clockStep: step });
+    const row = await getMonitor(adapter, monitor.id);
+    if (degradedAt === null && parseSubchecks(row)[0]?.state === "degraded") {
+      degradedAt = now;
+      stepTotalAtDegraded = stepTotal;
+    }
+  }
+  assert.ok(degradedAt !== null);
+  assert.ok(degradedAt <= start + 60 * SEC + stepTotalAtDegraded + 5 * SEC);
+});
+
+test("repeated small steps back do not keep a dead sender up for good", async () => {
+  const adapter = sqlite.adapter;
+  const start = H;
+  // A weekly job with the clock gaining 120 s a day and being set back once a
+  // day: seven backward repairs happen while its deadline is pending.
+  const weekly = await insertPush(adapter, "repeat-back-weekly", { interval_seconds: 604_800, grace_seconds: 3600 });
+  const clock = { now: start };
+  const send = pusher(adapter, clock);
+  await send(weekly.push_token!, "?msg=last");
+  let weeklyDown: number | null = null;
+  for (let elapsed = 0; elapsed <= 8 * DAY; elapsed += 120 * SEC) {
+    const minute = elapsed / MIN;
+    const drift = 120_000 * ((minute % 1440) / 1440);
+    await runTick(adapter, { limits: NODE_LIMITS, now: start + elapsed + drift });
+    if (weeklyDown === null && (await getMonitor(adapter, weekly.id)).state === "down") {
+      weeklyDown = start + elapsed;
+    }
+  }
+  assert.ok(weeklyDown !== null);
+  assert.ok(weeklyDown <= start + (604_800 + 3600) * 1000 + 5 * MIN);
+
+  await resetSqlite();
+  // An hourly job with a 20 s step back every hour: a small step back must
+  // not keep it up either.
+  const hourly = await insertPush(adapter, "repeat-back-hourly", { interval_seconds: 3600, grace_seconds: 300 });
+  const clock2 = { now: start };
+  const send2 = pusher(adapter, clock2);
+  await send2(hourly.push_token!, "?msg=last");
+  let hourlyDown: number | null = null;
+  for (let elapsed = 0; elapsed <= 3 * HOUR_MS; elapsed += 10 * SEC) {
+    const hours = Math.floor(elapsed / HOUR_MS);
+    const now = start + elapsed - hours * 20 * SEC;
+    await runTick(adapter, { limits: NODE_LIMITS, now });
+    if (hourlyDown === null && (await getMonitor(adapter, hourly.id)).state === "down") {
+      hourlyDown = start + elapsed;
+    }
+  }
+  assert.ok(hourlyDown !== null);
+  assert.ok(hourlyDown <= start + (3600 + 300) * 1000 + 2 * MIN);
+});
+
+test("a forward step is retried if its repair tick fails", async () => {
+  const adapter = sqlite.adapter;
+  const t0 = H + 10 * MIN;
+  const monitor = await insertPush(adapter, "retry-step", { interval_seconds: 3600, grace_seconds: 300 });
+  const clock = { now: t0 };
+  const send = pusher(adapter, clock);
+  await send(monitor.push_token!, "?msg=start");
+  let failNext = false;
+  const wrapped: DbAdapter = {
+    ...(adapter.target === undefined ? {} : { target: adapter.target }),
+    prepare: (query: string) => adapter.prepare(query),
+    async batch<T = unknown>(statements: DbStatement[]): Promise<DbResult<T>[]> {
+      if (failNext) {
+        failNext = false;
+        throw new Error("write failed");
+      }
+      return adapter.batch<T>(statements);
+    },
+  };
+  const wall = { now: t0 };
+  const mono = { now: 0 };
+  const reports: TickReport[] = [];
+  const errors: unknown[] = [];
+  let waiter: ((report: TickReport) => void) | undefined;
+  const scheduler = startNodeScheduler(wrapped, {
+    periodMs: 40,
+    limits: NODE_LIMITS,
+    clock: () => wall.now,
+    monotonic: () => mono.now,
+    onTick: (report) => {
+      reports.push(report);
+      waiter?.(report);
+      waiter = undefined;
+    },
+    onError: (error) => {
+      errors.push(error);
+      waiter?.(undefined as never);
+      waiter = undefined;
+    },
+  });
+  const next = (): Promise<TickReport | undefined> =>
+    new Promise((resolve) => {
+      waiter = resolve as (report: TickReport) => void;
+    });
+  try {
+    await next();
+    const behind = t0 - 30 * MIN;
+    wall.now = behind;
+    mono.now = 1000;
+    await next();
+    // Correction: fail this repair tick once.
+    wall.now = t0;
+    mono.now = 2000;
+    failNext = true;
+    await next();
+    assert.equal(errors.length, 1);
+    const retried = await next();
+    assert.equal(retried?.clockReset, 1);
+    for (let elapsed = 10 * SEC; elapsed <= 60 * SEC; elapsed += 10 * SEC) {
+      wall.now = t0 + elapsed;
+      mono.now = 2000 + elapsed;
+      clock.now = wall.now;
+      if (elapsed % (20 * SEC) === 0) await send(monitor.push_token!, `?msg=keep-${elapsed}`);
+      await next();
+    }
+    assert.equal((await getAlerts(adapter, monitor.id)).length, 0);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
+// ------------------------------------------------------------- boot case
+
+test("a board starting months behind reports the dead within one period after the step forward", async () => {
+  const adapter = sqlite.adapter;
+  const realNow = H + 90 * MIN;
+  const behindMs = 90 * DAY;
+  for (const cut of [false, true]) {
+    for (const runBehindMs of [10 * SEC, 10 * MIN]) {
+      await resetSqlite();
+      const preCut = realNow - 30 * SEC;
+      const up = await insertPush(adapter, "boot-up", { interval_seconds: 60, grace_seconds: 10 });
+      const down = await insertPush(adapter, "boot-down", { interval_seconds: 60, grace_seconds: 10 });
+      const dead = await insertPush(adapter, "boot-dead", { interval_seconds: 900, grace_seconds: 0 });
+      for (const monitor of [up, dead]) {
+        await adapter
+          .prepare(
+            `UPDATE monitors SET own_state='up', state='up', last_state='up', own_at=?, deadline_at=?,
+               evaluated_at=?, open_hour=? WHERE id=?`,
+          )
+          .bind(preCut, preCut + 70 * SEC, preCut, Math.floor(preCut / HOUR_MS) * HOUR_MS, monitor.id)
+          .run();
+      }
+      await adapter
+        .prepare(
+          `UPDATE monitors SET own_state='down', state='down', last_state='down', own_message='broken',
+             own_at=?, deadline_at=?, evaluated_at=?, open_hour=? WHERE id=?`,
+        )
+        .bind(preCut, preCut + 70 * SEC, preCut, Math.floor(preCut / HOUR_MS) * HOUR_MS, down.id)
+        .run();
+      await adapter
+        .prepare("UPDATE scheduler_state SET last_run_at = ?, lease_id = NULL, lease_until = 0 WHERE id = 1")
+        .bind(realNow - 10 * SEC)
+        .run();
+      const clock = { now: realNow - behindMs };
+      const send = pusher(adapter, clock);
+      let leaseCut = false;
+      const runBehindTick = async (real: number): Promise<void> => {
+        if (cut && !leaseCut && real >= realNow) {
+          leaseCut = true;
+          await adapter
+            .prepare("UPDATE scheduler_state SET lease_id='killed', lease_until=? WHERE id=1")
+            .bind(real - behindMs + NODE_LIMITS.leaseMs)
+            .run();
+          return;
+        }
+        clock.now = real - behindMs;
+        if ((real - realNow) % (30 * SEC) === 0) await send(up.push_token!, `?msg=${real}`);
+        await runTick(adapter, { limits: NODE_LIMITS, now: clock.now });
+      };
+      for (let real = realNow; real < realNow + runBehindMs; real += 10 * SEC) {
+        await runBehindTick(real);
+      }
+      const correction = realNow + runBehindMs;
+      clock.now = correction;
+      await send(up.push_token!, "?msg=corrected");
+      await runTick(adapter, {
+        limits: NODE_LIMITS,
+        now: correction,
+        clockStep: { from: correction - behindMs, to: correction },
+      });
+      for (let real = correction + 10 * SEC; real <= correction + 900 * SEC; real += 10 * SEC) {
+        clock.now = real;
+        if ((real - correction) % (30 * SEC) === 0) await send(up.push_token!, `?msg=${real}`);
+        await runTick(adapter, { limits: NODE_LIMITS, now: real });
+      }
+      assert.equal((await getMonitor(adapter, up.id)).state, "up", `up ${cut} ${runBehindMs}`);
+      assert.equal((await getAlerts(adapter, up.id)).length, 0, `up alerts ${cut} ${runBehindMs}`);
+      assert.equal((await getMonitor(adapter, down.id)).state, "down", `down ${cut} ${runBehindMs}`);
+      assert.equal((await getAlerts(adapter, down.id)).length, 0, `down alerts ${cut} ${runBehindMs}`);
+      assert.equal((await getMonitor(adapter, dead.id)).state, "down", `dead ${cut} ${runBehindMs}`);
+      const alerts = await getAlerts(adapter, dead.id);
+      assert.equal(alerts.length, 1, `dead alerts ${cut} ${runBehindMs}`);
+      assert.ok((alerts[0].created_at ?? 0) <= correction + 900 * SEC + 10 * SEC);
+    }
+  }
+});
+
 // ------------------------------------------------------------ normal clock
 
 function mulberry32(seed: number): () => number {
@@ -1005,16 +1292,18 @@ test("normal clock seeded random run with pauses, edits and a gap matches main [
   await insertMonitor(adapter, {
     id: "seed-pull",
     type: "pull",
-    url: targetUrl,
+    url: "https://example.invalid/health",
     interval_seconds: 60,
     grace_seconds: 10,
     timeout_ms: 2000,
     ...WEBHOOK,
   });
+  let pullStatus = 200;
+  const fetch: FetchLike = async () => new Response(pullStatus === 200 ? "ok" : "down", { status: pullStatus });
 
   for (let step = 1; step <= 40; step++) {
     clock.now += 10 * SEC;
-    if (step % 7 === 0) targetStatus = rng() < 0.35 ? 500 : 200;
+    if (step % 7 === 0) pullStatus = rng() < 0.35 ? 500 : 200;
     if (step % 5 === 0) {
       const status = rng() < 0.15 ? "down" : rng() < 0.2 ? "degraded" : "up";
       await send(pushMon.push_token!, `?status=${status}&msg=m${step}`);
@@ -1040,7 +1329,7 @@ test("normal clock seeded random run with pauses, edits and a gap matches main [
       );
     }
     if (step === 22) clock.now += 5 * MIN;
-    const report = await runTick(adapter, { limits: NODE_LIMITS, now: clock.now });
+    const report = await runTick(adapter, { limits: NODE_LIMITS, now: clock.now, fetch });
     assert.equal(report.clockReset, 0);
   }
 

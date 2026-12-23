@@ -7,6 +7,7 @@ import { NODE_LIMITS, NODE_TICK_MS, type TickLimits } from "./limits.ts";
 import {
   CLOCK_STEP_MS,
   clearActiveClockStep,
+  restoreClockTracker,
   startClockTracker,
   stopClockTracker,
   updateClockTracker,
@@ -63,6 +64,8 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
     if (controller.signal.aborted) return;
     const started = wall();
     const mono = monotonic();
+    const previousWall = lastWall;
+    const previousMono = lastMono;
     // Wall time advancing more than monotonic time between tick starts is a
     // step forward; the extra wall interval did not actually elapse.
     let clockStep: { from: number; to: number } | null = null;
@@ -76,6 +79,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
     lastWall = started;
     lastMono = mono;
     updateClockTracker(started, mono, clockStep);
+    let succeeded = false;
     running = runScheduledTick(adapter, {
       limits,
       alertLimits: options.alertLimits ?? NODE_ALERT_LIMITS,
@@ -90,10 +94,21 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       clockStep,
       alertNow: null,
     })
-      .then((report) => options.onTick?.(report.tick, report), onError)
+      .then((report) => {
+        succeeded = true;
+        options.onTick?.(report.tick, report);
+      }, onError)
       .finally(() => {
         running = undefined;
-        clearActiveClockStep();
+        if (!succeeded) {
+          // The repair did not land: compare from the previous tick again so
+          // the next tick sees the same step.
+          lastWall = previousWall;
+          lastMono = previousMono;
+          restoreClockTracker(previousWall, previousMono);
+        } else {
+          clearActiveClockStep();
+        }
         if (controller.signal.aborted) return;
         const wait = Math.max(0, started + periodMs - wall());
         timer = setTimeout(tick, Math.min(periodMs, wait));
