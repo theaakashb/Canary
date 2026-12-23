@@ -22,22 +22,27 @@ Both targets share the UI (Vite SPA), schema, API and state logic. `DbAdapter` i
 
 - `up`, `degraded`, `down`. A monitor with no data yet, or a paused one, is shown as "no data"; that is not a fourth state and does not count towards uptime.
 - A monitor's state is the worst of its own result and its live sub-checks.
-- **Push:** `GET|POST /api/push/<token>?status=up|degraded|down&msg=&ping=&check=<name>&ttl=<seconds>`. Missing `status` means `up`. An unknown `status` is rejected with 400. `msg` is cut to 512 characters.
+- **Push:** `GET|POST /api/push/<token>?status=up|degraded|down&msg=&ping=&check=<name>&ttl=<seconds>`. Missing `status` means `up`. An unknown `status` is rejected with 400. `msg` is cut to 512 Unicode characters, never through one. `ping` is an optional latency in milliseconds, stored with the result; a negative or non-numeric value is rejected with 400.
 - **Sub-checks:** `check=<name>` updates only that sub-check. Names are 1 to 64 characters from `A-Z a-z 0-9 . _ -` and space, at most 20 per monitor; anything else gets 400. Without `ttl` a sub-check never expires and keeps its state until pushed again or deleted. With `ttl`, when the time passes without a push it becomes `degraded` with the message "expired".
+- **Before the first push:** a monitor shows "no data" until it has a result of its own, whatever its sub-checks say. A sub-check that is `down` before then raises no event or alert, and the push response says that the monitor itself has not been pushed yet.
 - **Missed push:** a push monitor with no push of its own within interval + grace becomes `down` **(default)**. A sub-check push does not count: senders must also push the monitor itself, without `check=`. The UI and docs say so next to every sub-check example.
-- **Pull:** HTTP(S). Unexpected status, timeout or network error is a failure. A success slower than the latency threshold is `degraded`. `down` needs 2 consecutive failures **(default)**. Redirects are not followed unless enabled on the monitor **(default)**, because each hop uses the subrequest budget.
+- **Pull:** HTTP(S). Unexpected status, timeout or network error is a failure. A success slower than the latency threshold is `degraded`. `down` needs 2 consecutive failures **(default)**: the first failure keeps the current state and raises no event or alert, and the recent results record it as a failure, not as a slow success. Redirects are not followed unless enabled on the monitor **(default)**, because each hop uses the subrequest budget.
 - **Uptime:** three time-weighted shares, `up`, `degraded` and `down`, of the time with data. Never folded into one number without showing the split.
 
 ### Counting time
 
 Each monitor stores `evaluated_at`. An evaluation credits the seconds since then to the state the monitor was in, splits them at hour boundaries, and moves `evaluated_at` forward. The number of results does not matter, so 1-minute and 15-minute monitors weigh the same.
 
-- A state is credited at most until its deadline (interval + grace). For a push monitor, time after the deadline is `down`. If Canary itself was not running, the time after the deadline is "no data".
-- A monitor is evaluated on a result, a push deadline, a sub-check expiry, or the end of an hour, so a monitor that stays quietly `down` still accrues time.
+- A state is credited until its deadline (interval + grace, or a sub-check's TTL), however long ago the last evaluation was. After the deadline, pull time is "no data"; push time is `down`, except where Canary itself was not running, where it is "no data".
+- "Not running" comes from the scheduler, not from the monitor row: the scheduler stores the time of its last run (one row written per tick), and every evaluation gets that time. If it is more than 120 s ago, Canary was not running from then until now.
+- After a gap, a push monitor whose deadline passed while Canary was not running goes to "no data", without an event or alert, and gets one interval + grace from the time Canary is back before the push counts as missed. A sub-check whose TTL ran out in the gap gets its TTL again from then. A sender that never stopped therefore sees no `down` and "recovered" pair. A monitor whose deadline had already passed before the gap stays `down`, and its time in the gap is "no data".
+- A monitor is evaluated on a result, a push deadline, a sub-check expiry, or the end of an hour, so a monitor that stays quietly `down` still accrues time. The first tick after a gap evaluates every monitor, so the gap is closed before the stored last-run time moves on.
 
 ### Concurrent results
 
 D1 has no interactive transactions, so each monitor row has a random `rev`. A write reads the row, computes the new one, and updates it only where `rev` is unchanged. Rollup, event and alert inserts are in the same `batch()` and apply only if the row now holds this write's own new `rev`; a counter would not do, because a competing write could reach the same number. A lost race is read again and recomputed, three times at most, then a push gets 503 and a pull result is dropped until the next check.
+
+Computing a monitor's new row and its statements is separate from reading and committing, so one read and one `batch()` cover every monitor in a tick. `rev` still guards each monitor on its own: only the monitors that lost their race are read again and retried.
 
 ## Cloudflare Free budget
 
@@ -60,11 +65,11 @@ So there is no raw heartbeat table, on either target:
 - When the hour ends, its counters go to `rollup_hourly` (kept 7 days) and `rollup_daily` (kept 1 year).
 - State changes go to `events` (kept 90 days).
 
-That is about 1,540 rows a day for a monitor checked every minute, or about 65 monitors at the quota. **Supported budget: 50 results per minute in total, pull and push, of which at most 40 are pull.** A sub-check push counts as one. The API refuses pull configurations over budget and says why.
+That is about 1,540 rows a day for a monitor checked every minute. The scheduler's last-run time adds a fixed 1,440 rows a day (one per tick), which leaves room for about 64 such monitors at the quota. Closing a gap after Canary was not running costs one row per monitor. **Supported budget: 50 results per minute in total, pull and push, of which at most 40 are pull.** A sub-check push counts as one. The API refuses pull configurations over budget and says why.
 
 Trade-off: past the last 60 results, there are hourly figures and state changes but no individual checks. For a 1-minute monitor that is one hour of per-check bars. The UI shows those, then hourly bars for 7 days, then daily bars.
 
-**Runaway senders.** A push with the same `status` and `msg` as the last one, within 30 s, returns 200 and writes nothing. Beyond that, each monitor accepts 120 written pushes an hour **(default, adjustable per monitor)**, then returns 429 with `Retry-After` and writes nothing. Refused pushes still use the account's daily Worker requests and D1 reads.
+**Runaway senders.** A push identical to the last written one returns 200 and writes nothing, but only if it would change neither the stored state nor a TTL. For a push to the monitor itself, "identical" means the same `status` and `msg` within the smaller of 30 s and the monitor's grace, so a dropped push cannot cause a missed push for a sender that keeps to its interval. A sub-check push without `ttl` is dropped when it repeats that sub-check's `status` and `msg` within 30 s. A sub-check push with `ttl` is never dropped as a duplicate. Beyond that, each monitor accepts 120 written pushes an hour **(default, adjustable per monitor)**, then returns 429 with `Retry-After` and writes nothing. Refused pushes still use the account's daily Worker requests and D1 reads.
 
 When the write quota runs out, D1 rejects queries until 00:00 UTC and Canary is blind. The outbound self-heartbeat is therefore sent only after the tick's database write succeeds, so an outside service notices.
 
@@ -79,7 +84,7 @@ When the write quota runs out, D1 rejects queries until 00:00 UTC and Canary is 
 
 ## Alerts
 
-- Telegram and a generic JSON webhook, sent on state changes. Configurable per monitor. Messages name both states: `down` to `degraded` is "partially recovered, still degraded", and only a change to `up` is "recovered".
+- Telegram and a generic JSON webhook, sent on state changes. Configurable per monitor. A monitor's first known state alerts only when it is `down`. Messages name both states: `down` to `degraded` is "partially recovered, still degraded", and only a change to `up` is "recovered".
 - Alerts are stored before sending and retried on later ticks, so a failed send is not lost. On Cloudflare a tick sends at most 9, oldest first, plus the self-heartbeat; the rest wait for the next tick. Alerts can therefore arrive a minute or more after the change.
 - Optional outbound self-heartbeat URL.
 
