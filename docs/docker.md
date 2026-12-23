@@ -7,6 +7,11 @@ host.
 Canary does not manage HTTPS certificates. To reach it from outside your
 network, put a reverse proxy in front; see [HTTPS](#https) below.
 
+**Not tested with Docker yet.** The Docker and Compose commands on this page
+come from the `Dockerfile` and from the checks that build and start the image;
+nobody has run the whole page on a real Docker host. The backup script is
+tested with stand-ins for `docker` and `sudo`.
+
 ## 1. Get the image
 
 Clone the repository and build the image on the machine that will run it:
@@ -21,30 +26,42 @@ How much memory the build needs is not measured.
 
 ### A machine with little memory
 
-Build the image on another machine, copy it over, and load it. The image runs
-on 64-bit Intel/AMD (`amd64`) and 64-bit ARM (`arm64`) machines, such as a
-Raspberry Pi 4 or 5 running a 64-bit system. 32-bit ARM is not supported.
+Build the image on another machine, copy it over, and load it. The base
+images exist for 64-bit Intel/AMD (`amd64`) and 64-bit ARM (`arm64`), such as
+a Raspberry Pi 4 or 5 running a 64-bit system; 32-bit ARM is not supported.
+Only `amd64` has been built and run so far: `arm64` is untested.
 
-On the machine that builds, pick the line for the CPU of the machine that will
-run Canary:
+On the machine that builds, get the code:
 
 ```sh
 git clone https://github.com/theaakashb/Canary.git
 cd Canary
-# For a 64-bit ARM board:
+```
+
+Then run the one block that matches the machine that will run Canary. For a
+64-bit ARM board:
+
+```sh
 docker buildx build --platform linux/arm64 -t canary --load .
-# For an Intel/AMD machine:
+docker save canary | gzip > canary-image.tar.gz
+```
+
+For an Intel/AMD machine:
+
+```sh
 docker buildx build --platform linux/amd64 -t canary --load .
 docker save canary | gzip > canary-image.tar.gz
 ```
 
-Building for another CPU type needs QEMU emulation: Docker Desktop includes it;
-on Docker Engine for Linux, install it as described in Docker's
+Building for another CPU type runs under emulation and is slower. If the build
+says the platform is not supported, set up emulation as described in Docker's
 [multi-platform build](https://docs.docker.com/build/building/multi-platform/)
-documentation. The build is slower under emulation.
+documentation.
 
-Copy `canary-image.tar.gz` and `compose.example.yml` into a new folder on the
-machine that will run Canary, then, in that folder:
+Make a new folder on the machine that will run Canary and copy three files
+into it: `canary-image.tar.gz`, `compose.example.yml`, and
+`scripts/docker-data.sh` into a `scripts` folder inside it. Then, in that
+folder:
 
 ```sh
 gunzip -c canary-image.tar.gz | docker load
@@ -65,18 +82,21 @@ cp compose.example.yml compose.yaml
 mkdir -p canary-data
 touch .env
 chmod 600 .env
-printf 'ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env
+grep -q '^ADMIN_TOKEN=.' .env || printf 'ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env
 ```
+
+Running these lines again keeps the token you have.
 
 The token is never shown on screen or saved in your shell history. It is the
 admin API password: never put it in a URL, never commit `.env`, and keep a copy
 in your password manager.
 
-On Linux, make the data folder writable by the container's `node` user (uid
-1000):
+On Linux, give the data folder to the container's `node` user (uid 1000), and
+close it to everyone else: the database holds your alert secrets.
 
 ```sh
 sudo chown 1000:1000 canary-data
+sudo chmod 700 canary-data
 ```
 
 Start Canary and check that it is running:
@@ -147,8 +167,10 @@ API from another device. Use the API from the host itself, or set up
   [Push checks](push.md).
 - **Alert secrets**: the Telegram bot token and the webhook URL are
   write-only. The API never returns them, only whether each is set.
-- **`.env` and backups** hold these secrets. Keep them private. They are
-  excluded from the image build by `.dockerignore`.
+- **`.env`, `canary-data` and backups** hold these secrets. `.env` is readable
+  only by you (mode 600), and `canary-data` and its backups only by the
+  container's user (mode 700). All three are excluded from the image build by
+  `.dockerignore`.
 
 ## Data folder and backup
 
@@ -157,57 +179,61 @@ Canary keeps everything in `/data` inside the container, which is
 `canary.db-wal` and `canary.db-shm` next to it while Canary runs. Never copy
 the database while Canary is running.
 
-To back up, stop Canary, copy the folder to a new name with the date and time,
-and start Canary again:
+`scripts/docker-data.sh` backs up and restores this folder. Run it in the
+folder that holds `compose.yaml`. It stops Canary while it copies, checks that
+the copy is complete, and always starts Canary again or says how to.
+
+To back up:
 
 ```sh
-docker compose stop canary
-sudo cp -a canary-data "canary-data-backup-$(date +%Y%m%d-%H%M%S)"
-docker compose start canary
+sh scripts/docker-data.sh backup
 ```
 
-`sudo cp -a` keeps the files owned by the container's user, so a backup can be
-restored as it is.
+It prints `Backup saved in canary-data-backup-` followed by the date and time.
+If the copy fails, for example because the disk is full, it prints
+`BACKUP FAILED` and keeps no backup.
 
-To restore, first list your backups:
+To restore, run it with no name first to list your backups, then with the one
+you want:
 
 ```sh
-ls -d canary-data-backup-*
+sh scripts/docker-data.sh restore
+sh scripts/docker-data.sh restore canary-data-backup-20260101-120000
 ```
 
-Set `BACKUP` to the backup you want, then run the restore. It checks that the
-backup holds a database before it touches anything, moves the current data
-aside to a new name instead of deleting it, and copies the backup in:
-
-```sh
-BACKUP=canary-data-backup-20260101-120000
-test -f "$BACKUP/canary.db" \
-  && docker compose stop canary \
-  && mv canary-data "canary-data-before-restore-$(date +%Y%m%d-%H%M%S)" \
-  && sudo cp -a "$BACKUP" canary-data \
-  && docker compose start canary
-```
-
-Replace `canary-data-backup-20260101-120000` with your backup's name. If the
-backup name is wrong, nothing happens. Once Canary works again, you can delete
-the `canary-data-before-restore-...` folder yourself.
+Replace `canary-data-backup-20260101-120000` with a name from the list. The
+restore first checks that the backup holds a complete Canary database and
+copies it; only then does it stop Canary, move the current data aside to
+`canary-data-before-restore-...`, and put the copy in place. If anything goes
+wrong, nothing is deleted and it says what to do; you can run it again. Delete
+the `canary-data-before-restore-...` folder only once your monitors are there
+again.
 
 ## Update
 
-Back up first. Then rebuild the image from the new code and replace the
-container:
+Back up first, and keep the current image under a second name so you can go
+back. Then rebuild the image from the new code and replace the container:
 
 ```sh
+sh scripts/docker-data.sh backup
+docker tag canary canary:before-update
 git pull
 docker compose build
 docker compose up -d
 ```
 
-Database migrations run by themselves when the new container starts. An
-older image may not work with a migrated database, so to go back to an older
-version, restore the backup you made before the update. On a machine that loads
-the image from elsewhere, load the new image and run `docker compose up -d`
-without `build`.
+Database migrations run by themselves when the new container starts, and an
+older image may not work with a migrated database. To go back, put the old
+image back under its name, then restore the backup you made before the update:
+
+```sh
+docker tag canary:before-update canary
+sh scripts/docker-data.sh restore canary-data-backup-20260101-120000
+```
+
+The restore starts a new container from the old image on the old data. On a
+machine that loads the image from elsewhere, tag the current image the same
+way, load the new image, and run `docker compose up -d` without `build`.
 
 ## HTTPS
 
@@ -216,21 +242,38 @@ the host in front of the container: it terminates HTTPS and forwards requests to
 `http://127.0.0.1:3000`. The proxy must set or append `X-Forwarded-For` (see
 [Access](access.md#cloudflare-tunnel-to-the-docker-container) for nginx).
 
-Canary must trust the proxy, and only the proxy:
+**Until `TRUSTED_PROXIES` is set, a proxy that sends no `X-Forwarded-For`
+lets everyone in**: Canary cannot tell its requests from the host's own, which
+the default list allows. So trust the proxy's address first, and start the
+proxy only after that:
 
 1. Keep the port line at `127.0.0.1:3000:3000`.
-2. Open Canary through the proxy. While no proxy is trusted, Canary answers
-   with a 403 page: "This request was forwarded by `172.18.0.1`, which is not a
-   trusted proxy". That is the address Canary sees for your proxy, usually
-   Docker's gateway rather than `127.0.0.1`.
+2. Find the address Canary sees for requests from the host, usually Docker's
+   gateway rather than `127.0.0.1`:
+
+   ```sh
+   curl -s -H 'X-Forwarded-For: 192.0.2.1' http://127.0.0.1:3000/api/health
+   ```
+
+   The answer is a 403 page: "This request was forwarded by
+   `172.18.0.1`, which is not a trusted proxy".
 3. Put exactly that address in `.env`, for example
    `TRUSTED_PROXIES=172.18.0.1`, and run `docker compose up -d`.
-4. Visitors are now checked by their own address against `ALLOWED_CLIENTS`.
-   Direct requests from the host to `http://127.0.0.1:3000` are refused from
-   now on, the health request included, because they come from the trusted
-   address without `X-Forwarded-For`. Use the proxy's HTTPS address instead,
-   also as `CANARY_URL` in [First steps with the API](first-steps.md). The
+4. Check that requests from the host without `X-Forwarded-For` are now
+   refused; this prints `403`:
+
+   ```sh
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/health
+   ```
+
+   A proxy that forgets the header is now refused instead of let in. The
    container's own health check keeps working.
+5. Start the proxy, pointing at `http://127.0.0.1:3000`, and open Canary
+   through it. A 403 page that names `X-Forwarded-For` means the proxy does
+   not send it: fix the proxy.
+6. Visitors are now checked by their own address against `ALLOWED_CLIENTS`.
+   Use the proxy's HTTPS address for the API, also as `CANARY_URL` in
+   [First steps with the API](first-steps.md).
 
 **Trusting too much lets visitors pick their address.** Any program that
 connects from a trusted address can send its own `X-Forwarded-For` and get past
@@ -238,7 +281,7 @@ connects from a trusted address can send its own `X-Forwarded-For` and get past
 host that can connect to the published port, so keep the port on `127.0.0.1`.
 Never trust a whole range such as `172.16.0.0/12`: every container on the host
 would be trusted too. If you recreate the Compose network
-(`docker compose down`), check step 2 again, because the gateway can change.
+(`docker compose down`), repeat steps 2 to 4, because the gateway can change.
 
 ## Self-signed certificates
 

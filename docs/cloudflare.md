@@ -8,6 +8,10 @@ always verifies certificates.
 You need a Cloudflare account (the Free plan is enough) and a GitHub account
 with a fork of this repository.
 
+**Not tested on Cloudflare yet.** The steps come from Cloudflare's
+documentation, the `cf` command-line tool and the deploy script; nobody has
+followed them on a new account.
+
 ## 1. Make an admin token
 
 On your computer, print a random token:
@@ -34,7 +38,15 @@ means nobody. Use your home dynamic-DNS name, such as `home.example.com`, or
 
 ## 3. Deploy
 
-Push to `main` in your fork, or retry the build in the dashboard.
+Connecting the fork may not start a build. To start one, retry the build in
+the dashboard, or push a commit to `main` of your fork. In a clone of a fresh
+fork with nothing to change, an empty commit does it:
+
+```sh
+git commit --allow-empty -m "Deploy Canary"
+git push
+```
+
 `npm run deploy:production` creates the D1 database `canary` if it does not
 exist yet, applies the files in `migrations/`, and deploys the Worker with its
 every-minute cron trigger. If a migration fails, nothing is deployed. See

@@ -13,7 +13,7 @@ On Docker, in the folder that holds `.env`:
 
 ```sh
 export CANARY_URL=http://127.0.0.1:3000
-export ADMIN_TOKEN="$(sed -n 's/^ADMIN_TOKEN=//p' .env)"
+export ADMIN_TOKEN="$(sed -n 's/^ADMIN_TOKEN=\(..*\)/\1/p' .env | tail -n 1)"
 ```
 
 On Cloudflare, use your Worker's address, and paste the token when `read`
@@ -25,7 +25,9 @@ read -rs ADMIN_TOKEN && export ADMIN_TOKEN
 ```
 
 Replace `your-subdomain` with yours, or use your custom domain. The token goes
-in the `Authorization` header only, never in a URL. Check that the server
+in the `Authorization` header only, never in a URL. While a `curl` command
+runs, other users of the same machine can see its header in the process list,
+so run these commands on a machine only you use. Check that the server
 answers:
 
 ```sh
