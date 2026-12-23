@@ -2,7 +2,7 @@ import { cloudflareGate } from "./access/cloudflare.ts";
 import { isPublicStatusPagePath, publicStatusPageNotFound } from "./access/gate.ts";
 import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app } from "./app.ts";
-import { publicPageFile, withPageHeaders } from "./page-headers.ts";
+import { assetNotFound, isHashedAssetPath, publicPageFile, withPageHeaders } from "./page-headers.ts";
 import { CLOUDFLARE_ALERT_LIMITS } from "./alerts/limits.ts";
 import { runScheduledTick } from "./alerts/run.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS } from "./scheduler/limits.ts";
@@ -29,6 +29,12 @@ export default {
       return app.fetch(request, env, ctx);
     }
     const asset = await env.ASSETS.fetch(request);
+    // A hashed file that is missing (or that the asset store answers with the
+    // admin page's HTML) is a 404, never a page that could be kept for a year.
+    if (isHashedAssetPath(pathname) && asset.status !== 304 && (!asset.ok || /text\/html/i.test(asset.headers.get("Content-Type") ?? ""))) {
+      await asset.body?.cancel();
+      return assetNotFound();
+    }
     // The public page's paths pass the gate: serve only its own files there,
     // never the admin page that unknown paths fall back to. A 304 Not Modified
     // is the asset store's answer to a returning browser and passes like a 200.

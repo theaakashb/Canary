@@ -9,16 +9,37 @@ import { pauseSeconds, type Amount, type PauseChoice, type Unit } from "../lib/f
 import type { ApiMonitor } from "../lib/types.ts";
 import { Notice } from "./parts.tsx";
 
+// The last control focused outside any dialog. A button that was clicked and
+// then disabled (Save while saving) loses focus to the body, so the element
+// focused at mount is not always the one to return to.
+let lastFocused: HTMLElement | null = null;
+if (typeof document !== "undefined") {
+  document.addEventListener(
+    "focusin",
+    (e) => {
+      const t = e.target;
+      if (t instanceof HTMLElement && !t.closest("dialog")) lastFocused = t;
+    },
+    true,
+  );
+}
+
 /** A modal dialog that opens when shown and gives focus back to where it was when it closes. */
 export function Modal({ titleId, onClose, children }: { titleId: string; onClose(): void; children: ComponentChildren }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    const back = document.activeElement as HTMLElement | null;
+    const now = document.activeElement;
+    const back = now instanceof HTMLElement && now !== document.body ? now : lastFocused;
     ref.current?.showModal();
     return () => {
-      requestAnimationFrame(() => {
-        if (back?.isConnected) back.focus();
-      });
+      // After the dialog is gone from the page, put focus back where it was; retry a
+      // few frames in case that control was disabled or redrawn while saving.
+      let tries = 0;
+      const restore = () => {
+        if (back?.isConnected && !back.hasAttribute("disabled")) back.focus();
+        if (document.activeElement !== back && tries++ < 10) requestAnimationFrame(restore);
+      };
+      requestAnimationFrame(restore);
     };
   }, []);
   return (

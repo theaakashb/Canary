@@ -19,14 +19,21 @@ interface Area {
 interface CopyDocument {
   createElement(tag: "textarea"): Area;
   body: { appendChild(node: Area): void };
+  /** The element that really has focus; a field inside an inert page behind a modal dialog cannot get it. */
+  activeElement?: unknown;
   execCommand?(command: string): boolean;
+}
+
+/** Where the temporary field is put: an open modal dialog when there is one, else the page body. */
+export interface CopyContainer {
+  appendChild(node: Area): void;
 }
 
 interface CopyNavigator {
   clipboard?: { writeText(text: string): Promise<void> };
 }
 
-export async function copyText(text: string): Promise<CopyResult> {
+export async function copyText(text: string, container?: CopyContainer): Promise<CopyResult> {
   const nav = (globalThis as unknown as { navigator?: CopyNavigator }).navigator;
   try {
     if (nav?.clipboard?.writeText) {
@@ -48,10 +55,13 @@ export async function copyText(text: string): Promise<CopyResult> {
     area.style.position = "fixed";
     area.style.top = "0";
     area.style.left = "-9999px";
-    doc.body.appendChild(area);
+    (container ?? doc.body).appendChild(area);
     area.focus();
     area.select();
     area.setSelectionRange(0, text.length);
+    // Only a field that really has focus is copied: inside an open modal dialog
+    // it does, while a field put in the page behind the dialog cannot take focus.
+    if (doc.activeElement !== area) return "manual";
     const ok = typeof doc.execCommand === "function" && doc.execCommand("copy");
     return ok ? "selected" : "manual";
   } catch {

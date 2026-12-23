@@ -263,6 +263,13 @@ both("public status paths pass the gate only while visible, and only as exact GE
   const hashed = await callGate(backend, adapter, "/assets/index-abc123.js", { as: "allowed" });
   assert.equal(hashed.status, 200);
   assert.equal(hashed.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  // A hashed file that does not exist is a 404 and is never cached, not the admin page kept for a year.
+  for (const path of ["/assets/index-missing.js", "/assets/other-12345678.css"]) {
+    const missing = await callGate(backend, adapter, path, { as: "allowed" });
+    assert.equal(missing.status, 404, `missing asset ${path}`);
+    assert.equal(missing.headers.get("cache-control"), "no-store", `missing asset cache ${path}`);
+    assert.ok(!(await missing.text()).includes("<h1>Canary</h1>"), `missing asset ${path} served the admin page`);
+  }
   // On Cloudflare, a returning browser asks with If-None-Match and the asset
   // store answers 304: it passes with the same headers and access rules, for
   // every page and file the page loads.

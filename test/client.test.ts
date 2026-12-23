@@ -8,7 +8,7 @@ import { copyText } from "../src/client/lib/copy.ts";
 import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, toMsAmount, addressProblem, PUSH_UNITS, TIMEOUT_UNITS } from "../src/client/lib/form.ts";
 import { ago, duration, every, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
-import { href, parseRoute } from "../src/client/lib/route.ts";
+import { href, onUnauthorized, parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
 
 const NOW = new Date(2026, 11, 23, 10, 13, 0).getTime();
@@ -471,6 +471,42 @@ test("telegram settings: topic ID and silent are sent when changed, and saved se
   assert.deepEqual(newHook.body, { notify_webhook_url: "https://hooks.example.com/x" });
 });
 
+test("changing the grace time or slow-after sends that field on its own", () => {
+  const push = monitor({ type: "push", url: null, interval_seconds: 60, grace_seconds: 0, push_token: "tok", notify_type: null });
+  const grace = edit(push, (v) => ({ ...v, grace: { n: "2", unit: "minutes" } }), { ...CLOUDFLARE, min_interval_seconds: 10 });
+  assert.ok("body" in grace);
+  assert.deepEqual(grace.body, { grace_seconds: 120 });
+  const graceSeconds = edit(push, (v) => ({ ...v, grace: { n: "30", unit: "seconds" } }), { ...CLOUDFLARE, min_interval_seconds: 10 });
+  assert.ok("body" in graceSeconds);
+  assert.deepEqual(graceSeconds.body, { grace_seconds: 30 });
+  const pull = monitor({ latency_threshold_ms: 800 });
+  const slow = edit(pull, (v) => ({ ...v, slow: { n: "500", unit: "milliseconds" } }));
+  assert.ok("body" in slow);
+  assert.deepEqual(slow.body, { latency_threshold_ms: 500 });
+  const slowSeconds = edit(pull, (v) => ({ ...v, slow: { n: "2", unit: "seconds" } }));
+  assert.ok("body" in slowSeconds);
+  assert.deepEqual(slowSeconds.body, { latency_threshold_ms: 2000 });
+  const slowCleared = edit(pull, (v) => ({ ...v, slow: { n: "", unit: "milliseconds" } }));
+  assert.ok("body" in slowCleared);
+  assert.deepEqual(slowCleared.body, { latency_threshold_ms: null });
+});
+
+test("a 401 shows the sign-in page when signed out, and the dialog only over a form already open", () => {
+  const routes = [parseRoute("/"), parseRoute("/settings"), parseRoute("/add"), parseRoute("/add", "?type=push"), parseRoute("/monitors/abc/edit"), parseRoute("/alerts"), parseRoute("/monitors/abc")];
+  for (const route of routes) {
+    // Opening or reloading any address while signed out: the sign-in page, then the page asked for.
+    assert.equal(onUnauthorized(route, false), "sign-in-page", `signed out ${JSON.stringify(route)}`);
+  }
+  // Signed in and on a form: the dialog over it, keeping what was typed.
+  for (const route of [parseRoute("/settings"), parseRoute("/add"), parseRoute("/monitors/abc/edit")]) {
+    assert.equal(onUnauthorized(route, true), "sign-in-dialog", `signed in ${JSON.stringify(route)}`);
+  }
+  // Signed in on a list or a side page: the sign-in page.
+  for (const route of [parseRoute("/"), parseRoute("/alerts"), parseRoute("/monitors/abc")]) {
+    assert.equal(onUnauthorized(route, true), "sign-in-page", `signed in ${JSON.stringify(route)}`);
+  }
+});
+
 test("refused saves go to the field the API names, otherwise to the notice", () => {
   assert.deepEqual(apiProblem("invalid_request", "name must be at most 200 characters", "pull", CLOUDFLARE), { field: "name", text: "Use 200 characters or fewer." });
   assert.deepEqual(apiProblem("invalid_request", "group must be at most 64 characters", "pull", CLOUDFLARE), { field: "group", text: "Use 64 characters or fewer." });
@@ -553,18 +589,29 @@ test("the public page paths the gate lets through are exactly the files the page
 
 test("copying: clipboard first, then a temporary selected field, then asking the person to copy", async () => {
   const calls: string[] = [];
+  const clear = () => {
+    calls.length = 0;
+  };
   const area = {
     value: "",
     style: {} as Record<string, string>,
     tabIndex: 0,
     setAttribute() {},
-    focus: () => calls.push("focus"),
+    focus: () => {
+      calls.push("focus");
+      doc.activeElement = area;
+    },
     select: () => calls.push("select"),
     setSelectionRange() {},
-    remove: () => calls.push("remove"),
+    remove: () => {
+      calls.push("remove");
+      if (doc.activeElement === area) doc.activeElement = undefined;
+    },
   };
-  const doc = {
+  const doc: { copyOk: boolean; activeElement?: unknown; canFocus: boolean; createElement: () => typeof area; body: { appendChild: () => void }; execCommand: (command: string) => boolean } = {
     copyOk: true,
+    canFocus: true,
+    activeElement: undefined,
     createElement: () => area,
     body: { appendChild: () => calls.push("append") },
     execCommand: (command: string) => {
@@ -588,21 +635,37 @@ test("copying: clipboard first, then a temporary selected field, then asking the
     assert.equal(area.value, "curl with token");
     assert.deepEqual(calls, ["append", "focus", "select", "copy", "remove"]);
     // The old copy command fails too: the caller must show the text.
-    calls.length = 0;
+    clear();
     doc.copyOk = false;
     assert.equal(await copyText("curl with token"), "manual");
     assert.deepEqual(calls, ["append", "focus", "select", "copy", "remove"]);
     // Where the clipboard API works it is used, and no field is made.
-    calls.length = 0;
+    clear();
     let copied = "";
     nav.clipboard = { writeText: async (t) => void (copied = t) };
     assert.equal(await copyText("via clipboard"), "clipboard");
     assert.equal(copied, "via clipboard");
-    assert.deepEqual(calls, []);
+    assert.equal(calls.length, 0);
     // No clipboard API at all (an older browser on plain http) still falls back.
     delete nav.clipboard;
     doc.copyOk = true;
     assert.equal(await copyText("again"), "selected");
+    // A field that cannot take focus (put outside an open modal dialog) is not copied:
+    // the caller must show the text instead of claiming success.
+    clear();
+    area.focus = () => calls.push("focus");
+    assert.equal(await copyText("blocked"), "manual");
+    assert.ok(!calls.includes("copy"), "no copy command runs on a field that has no focus");
+    // Inside an open dialog the field is put there and takes focus.
+    clear();
+    const inside: string[] = [];
+    area.focus = () => {
+      calls.push("focus");
+      doc.activeElement = area;
+    };
+    assert.equal(await copyText("in dialog", { appendChild: () => inside.push("append") }), "selected");
+    assert.deepEqual(inside, ["append"]);
+    assert.ok(calls.includes("copy"));
   } finally {
     delete (globalThis as { document?: unknown }).document;
     if (originalNav) Object.defineProperty(globalThis, "navigator", originalNav);

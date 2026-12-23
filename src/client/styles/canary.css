@@ -308,9 +308,10 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   .cn-page { padding: 12px 16px 32px; gap: 16px; }
   /* Links and "Add monitor" line up with the page margins: no negative margin on the row,
      the first link flush left, and the button at the right edge of the content column. */
+  /* Links line up with the page margins (the first link's box starts at the left
+     margin, the button ends at the right one) and every link keeps room for its ring. */
   .cn-nav { width: 100%; margin: 0; flex-wrap: nowrap; overflow-x: auto; }
   .cn-nav a { flex: none; padding: 0 12px; }
-  .cn-nav a:first-child { padding-left: 0; }
   .cn-head .cn-btn-primary { position: absolute; top: 0; right: 0; }
   .cn-head { position: relative; }
   .cn-hero-bird { width: 120px; }

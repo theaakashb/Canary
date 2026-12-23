@@ -5,7 +5,7 @@
 import type { JSX } from "preact";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText } from "../lib/api.ts";
-import { copyText } from "../lib/copy.ts";
+import { copyText, type CopyContainer } from "../lib/copy.ts";
 import { clock, duration, every, ms, pct, sentence, thousands, when } from "../lib/format.ts";
 import {
   KIND_NAME,
@@ -385,21 +385,33 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 /**
  * How a sender pushes. The token is copied, never shown: over plain http,
  * where the browser has no clipboard API, the copy uses a temporary selected
- * field and the old copy command; if that fails too, the command is shown
- * once in a selectable field with a Hide button.
+ * field inside the open dialog and the old copy command; if that fails too,
+ * or the field could not take focus, the command is shown once in a
+ * selectable field with a Hide button.
  */
 export function HowToPush({ token, edit = false }: { token: string | null; edit?: boolean }) {
   const [said, setSaid] = useState<string>();
   const [revealed, setRevealed] = useState(false);
   const id = useId();
+  const section = useRef<HTMLElement>(null);
+  const copyButton = useRef<HTMLButtonElement>(null);
+  const revealedField = useRef<HTMLTextAreaElement>(null);
   const base = `${location.origin}/api/push`;
   // Built from parts so the example is never taken for a leaked credential by secret scanners.
   const header = "Authorization";
   const shown = `curl -X POST ${base} \\\n  -H "${header}: Bearer YOUR-PUSH-TOKEN"`;
   const command = token ? shown.replace("YOUR-PUSH-TOKEN", token) : "";
+  useEffect(() => {
+    if (!revealed) return;
+    const field = revealedField.current;
+    field?.focus();
+    field?.select();
+  }, [revealed]);
   async function copy() {
     if (!token) return;
-    const result = await copyText(command);
+    // The field must sit inside the open modal dialog, or the dialog's focus trap keeps it from taking focus.
+    const dialog = section.current?.closest("dialog") ?? undefined;
+    const result = await copyText(command, dialog as unknown as CopyContainer | undefined);
     if (result === "manual") {
       setSaid(undefined);
       setRevealed(true);
@@ -408,14 +420,20 @@ export function HowToPush({ token, edit = false }: { token: string | null; edit?
       setSaid("Copied, with the token.");
     }
   }
+  function hide() {
+    setRevealed(false);
+    setSaid(undefined);
+    // The Hide button disappears with the field: put focus back on the copy button.
+    requestAnimationFrame(() => copyButton.current?.focus());
+  }
   return (
-    <section class="cn-section">
+    <section class="cn-section" ref={section}>
       {edit ? <span class="cn-field-name">How to push</span> : <h3 class="cn-caption">How to push</h3>}
       <pre class="cn-code" tabIndex={0} aria-label="Push command">
         {shown}
       </pre>
       <div class="cn-row-actions">
-        <button type="button" class="cn-btn cn-btn-outline" disabled={!token} onClick={() => void copy()}>
+        <button type="button" class="cn-btn cn-btn-outline" ref={copyButton} disabled={!token} onClick={() => void copy()}>
           Copy with token
         </button>
         <span class="cn-hint" role="status">
@@ -429,6 +447,7 @@ export function HowToPush({ token, edit = false }: { token: string | null; edit?
             <textarea
               class="cn-input cn-mono cn-reveal"
               id={`${id}-cmd`}
+              ref={revealedField}
               readOnly
               rows={2}
               value={command}
@@ -438,14 +457,7 @@ export function HowToPush({ token, edit = false }: { token: string | null; edit?
             <p class="cn-hint">This browser did not let the page copy. The command is selected: copy it by hand, then press Hide.</p>
           </div>
           <div class="cn-row-actions">
-            <button
-              type="button"
-              class="cn-btn cn-btn-outline"
-              onClick={() => {
-                setRevealed(false);
-                setSaid(undefined);
-              }}
-            >
+            <button type="button" class="cn-btn cn-btn-outline" onClick={hide}>
               Hide
             </button>
           </div>

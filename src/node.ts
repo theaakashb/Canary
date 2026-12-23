@@ -8,7 +8,7 @@ import { adminTokenProblemMessage, checkAdminToken } from "./api/auth.ts";
 import type { ApiBindings } from "./api/types.ts";
 import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app as apiApp } from "./app.ts";
-import { publicPageFile, withPageHeaders } from "./page-headers.ts";
+import { assetNotFound, isHashedAssetPath, publicPageFile, withPageHeaders } from "./page-headers.ts";
 import { applyMigrations } from "./db/schema.ts";
 import { createSqliteAdapter, type SqliteAdapter } from "./db/sqlite.ts";
 import { startNodeScheduler, type NodeScheduler } from "./scheduler/node-timer.ts";
@@ -23,10 +23,17 @@ function isApiPath(path: string): boolean {
 export function createNodeApp(staticRoot: string = DEFAULT_STATIC_ROOT): Hono {
   const nodeApp = new Hono();
   nodeApp.route("/", apiApp);
-  // Every page and file of the page carries the page headers.
+  // Every page and file of the page carries the page headers. A hashed file
+  // that is missing is a 404, never the admin page's HTML (which the deep-link
+  // fallback would answer), so it is never kept for a year.
   nodeApp.use("/*", async (c, next) => {
     await next();
-    if (!isApiPath(c.req.path)) c.res = withPageHeaders(c.res, c.req.path);
+    if (isApiPath(c.req.path)) return;
+    if (isHashedAssetPath(c.req.path) && (c.res.status === 404 || /text\/html/i.test(c.res.headers.get("content-type") ?? ""))) {
+      c.res = assetNotFound();
+      return;
+    }
+    c.res = withPageHeaders(c.res, c.req.path);
   });
   // The public page's paths pass the gate: serve only its own files there,
   // never the admin page that unknown paths fall back to.

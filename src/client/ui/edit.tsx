@@ -39,7 +39,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   const [tested, setTested] = useState<{ ok: boolean; text: string }>();
   const notice = useRef<HTMLDivElement>(null);
   const inst = data.installation ?? undefined;
-  const groups = data.monitors!.some((m) => m.group !== undefined);
+  // The API that reports the installation also has groups, so the first monitor can have one too.
+  const groups = data.installation !== null && data.installation !== undefined ? true : data.monitors!.some((m) => m.group !== undefined);
   const groupNames = [...new Set(data.monitors!.map((m) => m.group).filter((g): g is string => !!g))].sort();
   const set = <K extends keyof FormValues>(key: K, value: FormValues[K]) => setV((old) => ({ ...old, [key]: value }));
   const minText = inst ? (inst.min_interval_seconds === 60 ? "1 minute" : everyText(inst.min_interval_seconds)) : undefined;

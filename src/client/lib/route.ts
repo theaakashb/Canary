@@ -47,6 +47,22 @@ export function href(route: Route): string {
   }
 }
 
+/** Screens that hold a form with typed changes: a refresh must not replace them. */
+export function isFormPage(route: Route): boolean {
+  return route.page === "add" || route.page === "edit" || route.page === "settings";
+}
+
+export type SessionAction = "sign-in-page" | "sign-in-dialog";
+
+/**
+ * What a 401 does. Only a form that is already open (the person is signed in
+ * and has it on screen) gets the sign-in dialog over it; opening or reloading
+ * any address while signed out shows the sign-in page, then the page asked for.
+ */
+export function onUnauthorized(route: Route, signedIn: boolean): SessionAction {
+  return signedIn && isFormPage(route) ? "sign-in-dialog" : "sign-in-page";
+}
+
 /** Which header link is the current page. */
 export function section(route: Route): "monitors" | "alerts" | "settings" | undefined {
   if (route.page === "monitors") return "monitors";

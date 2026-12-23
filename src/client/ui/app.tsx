@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError } from "../lib/api.ts";
 import type { Mood } from "../lib/bird.ts";
 import { hero } from "../lib/monitor.ts";
-import { href, parseRoute, section, type Route } from "../lib/route.ts";
+import { href, onUnauthorized, parseRoute, section, type Route } from "../lib/route.ts";
 import type { ApiInstallation, ApiMonitor } from "../lib/types.ts";
 import { AlertsPage, SettingsPage } from "./pages.tsx";
 import { EditPage } from "./edit.tsx";
@@ -63,19 +63,27 @@ export function App() {
   const now = useNow();
   const routeRef = useRef(route);
   routeRef.current = route;
+  const authRef = useRef(auth);
+  authRef.current = auth;
+  // Set when the person closes the sign-in dialog with Cancel: refreshes then
+  // stay quiet instead of reopening it over the form every minute.
+  const dismissed = useRef(false);
 
   const refresh = useCallback(async () => {
     if (busy.current) return;
     busy.current = true;
     try {
       const monitors = await api.monitors();
+      dismissed.current = false;
       setAuth("in");
       setData((d) => ({ ...d, monitors, updatedAt: Date.now(), error: undefined }));
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
-        // A refresh never replaces an open form: sign in again in a dialog over it.
-        if (isFormPage(routeRef.current)) setExpired(true);
-        else setAuth("out");
+        // A refresh never replaces an open form: sign in again in a dialog over
+        // it. On any address opened or reloaded while signed out, show the sign-in page.
+        if (onUnauthorized(routeRef.current, authRef.current === "in") === "sign-in-dialog") {
+          if (!dismissed.current) setExpired(true);
+        } else setAuth("out");
       } else if (error instanceof ApiError && error.code === "admin_disabled") setAuth("unset");
       else setData((d) => ({ ...d, error: error instanceof ApiError ? error : new ApiError(0, "offline", String(error)) }));
     } finally {
@@ -176,7 +184,10 @@ export function App() {
       }
     },
     loadInstallation,
-    sessionExpired: () => setExpired(true),
+    sessionExpired: () => {
+      dismissed.current = false;
+      setExpired(true);
+    },
   };
 
   useEffect(() => {
@@ -200,12 +211,17 @@ export function App() {
       </main>
       {expired && auth === "in" ? (
         <SignInDialog
-          onClose={() => setExpired(false)}
+          onClose={() => {
+            dismissed.current = true;
+            setExpired(false);
+          }}
           onUnset={() => {
+            dismissed.current = false;
             setExpired(false);
             setAuth("unset");
           }}
           onIn={() => {
+            dismissed.current = false;
             setExpired(false);
             void refresh();
           }}
@@ -215,10 +231,6 @@ export function App() {
   );
 }
 
-/** Screens that hold a form with typed changes: a refresh must not replace them. */
-function isFormPage(route: Route): boolean {
-  return route.page === "add" || route.page === "edit" || route.page === "settings";
-}
 
 function Screen({ route, data, actions }: { route: Route; data: Data; actions: Actions }) {
   if (!data.monitors) return <Waiting data={data} actions={actions} />;
