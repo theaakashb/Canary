@@ -9,6 +9,7 @@ import {
   SCHEDULER_SCHEMA_SQL,
   ALERTS_SCHEMA_SQL,
   MIGRATIONS,
+  IGNORE_TLS_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
   applyMigrations,
@@ -19,7 +20,7 @@ import type { DbAdapter } from "../src/db/types.ts";
 import { startServer } from "../src/node.ts";
 import { createD1Backend } from "./helpers/backends.ts";
 
-const ALL_IDS = ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0005_alerts"];
+const ALL_IDS = ["0001_init", "0002_settings", "0003_timed_pause", "0004_scheduler", "0005_alerts", "0006_ignore_tls"];
 
 test("the migration files match the shared schema SQL", async () => {
   const dir = join(import.meta.dirname, "..", "migrations");
@@ -33,6 +34,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(scheduler.trim(), SCHEDULER_SCHEMA_SQL.trim());
   const alerts = await readFile(join(dir, "0005_alerts.sql"), "utf8");
   assert.equal(alerts.trim(), ALERTS_SCHEMA_SQL.trim());
+  const ignoreTls = await readFile(join(dir, "0006_ignore_tls.sql"), "utf8");
+  assert.equal(ignoreTls.trim(), IGNORE_TLS_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
     ALL_IDS,
@@ -230,7 +233,7 @@ for (const backend of ["sqlite", "d1"] as const) {
           .prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, next_attempt_at) VALUES ('m', 'up', 'down', 'x', 1, 1)")
           .run();
       await insertAlert();
-      assert.deepEqual(await applyMigrations(adapter), ["0005_alerts"]);
+      assert.deepEqual(await applyMigrations(adapter), ["0005_alerts", "0006_ignore_tls"]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");
       // The previous version only inserts alerts, the same statement as the
@@ -246,3 +249,41 @@ for (const backend of ["sqlite", "d1"] as const) {
     }
   });
 }
+
+test("0005 applies after 0006 on D1, keeping stored alerts unsent", async () => {
+  const d1 = await createD1Backend({ migrate: false });
+  try {
+    await applyMigrations(d1.adapter, MIGRATIONS.filter((m) => m.id !== "0005_alerts"));
+    await d1.adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES ('m', 'Watchdog - Example', 'push', 60, 'r', 0, 0)").run();
+    await d1.adapter.prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, next_attempt_at) VALUES ('m', 'up', 'down', 'x', 1, 1)").run();
+    assert.deepEqual(await applyMigrations(d1.adapter), ["0005_alerts"]);
+    assert.deepEqual(await alertSchema(d1.adapter), { index: false, status: true });
+    const row = await d1.adapter.prepare("SELECT sent_at FROM alerts").first<{ sent_at: number | null }>();
+    assert.equal(row?.sent_at, 0);
+  } finally {
+    await d1.close();
+  }
+});
+
+test("0005 applies after 0006, as on production, which has 0006 without 0005", async () => {
+  const withoutFive = MIGRATIONS.filter((m) => m.id !== "0005_alerts");
+  const later = createSqliteAdapter(":memory:");
+  const together = createSqliteAdapter(":memory:");
+  try {
+    // 0006 first, then 0005 lands with this version.
+    await applyMigrations(later, withoutFive);
+    assert.deepEqual(await applyMigrations(later), ["0005_alerts"]);
+    // Both in order on a new database.
+    assert.deepEqual((await applyMigrations(together)).slice(-2), ["0005_alerts", "0006_ignore_tls"]);
+    for (const adapter of [later, together]) {
+      const column = await adapter
+        .prepare("SELECT dflt_value, \"notnull\" AS not_null FROM pragma_table_info('monitors') WHERE name = 'ignore_tls'")
+        .first<{ dflt_value: string; not_null: number }>();
+      assert.deepEqual({ ...column }, { dflt_value: "0", not_null: 1 });
+      assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
+    }
+  } finally {
+    later.close();
+    together.close();
+  }
+});

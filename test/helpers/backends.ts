@@ -235,6 +235,7 @@ export async function insertMonitor(
     timeout_ms: 8000,
     latency_threshold_ms: null,
     follow_redirects: 0,
+    ignore_tls: 0,
     push_token: null,
     notify_type: null,
     notify_webhook_url: null,

@@ -42,6 +42,7 @@ const CREATE_FIELDS = new Set([
   "timeout_ms",
   "latency_threshold_ms",
   "follow_redirects",
+  "ignore_tls",
   "push_limit_per_hour",
   "notify_type",
   "notify_webhook_url",
@@ -66,6 +67,7 @@ export interface MonitorConfig {
   timeout_ms: number;
   latency_threshold_ms: number | null;
   follow_redirects: number;
+  ignore_tls: number;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url: string | null;
   notify_telegram_bot_token: string | null;
@@ -252,6 +254,7 @@ function validateCrossFields(config: MonitorConfig): string | null {
       return "latency_threshold_ms is only allowed for pull monitors";
     }
     if (config.follow_redirects !== 0) return "follow_redirects is only allowed for pull monitors";
+    if (config.ignore_tls !== 0) return "ignore_tls is only allowed for pull monitors";
     if (config.method !== "GET") return "method is only configurable for pull monitors";
   } else if (config.url === null) {
     return "pull monitors need a url";
@@ -270,6 +273,14 @@ function validateCrossFields(config: MonitorConfig): string | null {
   }
   return null;
 }
+
+/**
+ * Why `ignore_tls` is refused on Cloudflare: a Worker's outbound requests to
+ * hosts outside its zone always use Full (strict) TLS, with no per-request way
+ * to skip certificate verification.
+ */
+export const IGNORE_TLS_CLOUDFLARE_MESSAGE =
+  "ignore_tls is not available on Cloudflare: Workers always verify the certificates of outbound requests. Run the Docker/Node target to check a host with a self-signed certificate";
 
 function applyFields(
   base: MonitorConfig,
@@ -300,6 +311,7 @@ function applyFields(
     apply("timeout_ms", (value) => parseTimeout(value, limits), (value) => (config.timeout_ms = value)),
     apply("latency_threshold_ms", parseLatencyThreshold, (value) => (config.latency_threshold_ms = value)),
     apply("follow_redirects", (value) => parseBoolean(value, "follow_redirects"), (value) => (config.follow_redirects = value ? 1 : 0)),
+    apply("ignore_tls", (value) => parseBoolean(value, "ignore_tls"), (value) => (config.ignore_tls = value ? 1 : 0)),
     apply("push_limit_per_hour", (value) => parsePushLimit(value, limits), (value) => (config.push_limit_per_hour = value)),
     apply("notify_type", parseNotifyType, (value) => (config.notify_type = value)),
     apply("notify_webhook_url", (value) => parseNullableUrl(value, "notify_webhook_url"), (value) => (config.notify_webhook_url = value)),
@@ -322,6 +334,11 @@ function applyFields(
 
   const crossError = validateCrossFields(config);
   if (crossError !== null) return fail(crossError);
+  // Only a request that turns it on is refused, so a row that already has it
+  // (moved from Docker/Node) can still be renamed, paused or switched off.
+  if (has("ignore_tls") && body.ignore_tls === true && limits.target === "cloudflare") {
+    return fail(IGNORE_TLS_CLOUDFLARE_MESSAGE);
+  }
   if (Object.keys(body).some((key) => key.startsWith("notify_"))) {
     const channelError = channelSettingsError(config, limits);
     if (channelError !== null) return fail(channelError);
@@ -354,6 +371,7 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
   timeout_ms: 8000,
   latency_threshold_ms: null,
   follow_redirects: 0,
+  ignore_tls: 0,
   notify_type: null,
   notify_webhook_url: null,
   notify_telegram_bot_token: null,
@@ -424,6 +442,7 @@ export function parseUpdateBody(
     timeout_ms: existing.timeout_ms,
     latency_threshold_ms: existing.latency_threshold_ms,
     follow_redirects: existing.follow_redirects,
+    ignore_tls: existing.ignore_tls,
     notify_type: existing.notify_type,
     notify_webhook_url: existing.notify_webhook_url,
     notify_telegram_bot_token: existing.notify_telegram_bot_token,
@@ -462,6 +481,8 @@ export interface AdminMonitor {
   timeout_ms: number;
   latency_threshold_ms: number | null;
   follow_redirects: boolean;
+  /** The check skips TLS certificate verification for the monitor's own host. */
+  ignore_tls: boolean;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url_set: boolean;
@@ -505,6 +526,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     timeout_ms: row.timeout_ms,
     latency_threshold_ms: row.latency_threshold_ms,
     follow_redirects: row.follow_redirects !== 0,
+    ignore_tls: row.ignore_tls !== 0,
     push_token: row.push_token,
     notify_type: row.notify_type,
     notify_webhook_url_set: row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
@@ -584,12 +606,12 @@ export async function insertMonitorRow(
     .prepare(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
-         url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects,
+         url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
          push_token,
          notify_type, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, push_limit_per_hour, rev, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -603,6 +625,7 @@ export async function insertMonitorRow(
       config.timeout_ms,
       config.latency_threshold_ms,
       config.follow_redirects,
+      config.ignore_tls,
       pushToken,
       config.notify_type,
       config.notify_webhook_url,
@@ -638,7 +661,7 @@ export function updateMonitorStatement(
       `UPDATE monitors SET
          name = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?,
-         latency_threshold_ms = ?, follow_redirects = ?,
+         latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?,
          notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -655,6 +678,7 @@ export function updateMonitorStatement(
       config.timeout_ms,
       config.latency_threshold_ms,
       config.follow_redirects,
+      config.ignore_tls,
       config.notify_type,
       config.notify_webhook_url,
       config.notify_telegram_bot_token,
@@ -693,7 +717,8 @@ export async function updateMonitorRow(
     config.expected_status !== row.expected_status ||
     config.timeout_ms !== row.timeout_ms ||
     config.latency_threshold_ms !== row.latency_threshold_ms ||
-    config.follow_redirects !== row.follow_redirects;
+    config.follow_redirects !== row.follow_redirects ||
+    config.ignore_tls !== row.ignore_tls;
   if (!timingChanged) {
     const result = await updateMonitorStatement(
       db,

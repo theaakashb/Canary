@@ -29,6 +29,58 @@ Each check sends one request to the monitor's URL and records a result:
   follows at most 3 redirects; a fourth is a failure.
 - The timeout covers the whole check, redirects included, and starts when the
   check itself starts, not when it was queued.
+- A request that fails without a response stores "network error" and the
+  cause. On **Docker / Node** the common causes use a short fixed message,
+  such as "connection refused", "connection closed", "TLS error",
+  "certificate error", "invalid HTTP response" or "could not resolve the
+  name", the same whether or not the monitor verifies certificates; a rarer
+  cause shows as "network error" with its error code, such as
+  `network error (ERR_SOMETHING)`, without addresses. On **Cloudflare** the
+  runtime's own error text is stored, cut to 200 characters.
+- Certificates are verified. A self-signed, expired or wrongly named
+  certificate is a failure, unless the monitor sets `ignore_tls` (Docker /
+  Node only, see below).
+
+## Self-signed certificates (Docker / Node only)
+
+A pull monitor with `ignore_tls: true` accepts a certificate Canary cannot
+verify, such as a self-signed one on a router or NAS. It is off by default and
+applies to that one monitor only.
+
+**The risk.** With verification off, Canary cannot tell the real host from
+anyone who can intercept the connection on the way to it. `up` then only means
+"something answered at that address", and an expired certificate or one for
+the wrong name goes unnoticed too. Turn it on only for hosts you control on a
+network you trust, and prefer a valid certificate where you can.
+
+What it does and does not change:
+
+- Only that monitor's own requests skip verification, and only to the host
+  named in its URL (any port). A redirect to a different host is verified as
+  usual, so a self-signed host cannot vouch for another one.
+- Each unverified request opens its own connection, closed once the headers
+  arrive. It is never reused, by that monitor or any other; monitors without
+  the setting never share a connection with it.
+- Alerts, other monitors and everything else always verify. Nothing
+  process-wide is switched off.
+- Address checks, redirects, methods and the timeout work as for every check.
+  Two things differ: proxy settings from the environment (such as
+  `HTTPS_PROXY`) are not used, the request always connects directly, and the
+  ports `fetch` refuses to call (such as 6000) are not refused.
+- The admin API shows `ignore_tls` on the monitor. The public status endpoint
+  does not return it, stored messages never name it, and the common failure
+  messages read the same with or without it. That does not hide it
+  completely: a rare failure may read differently, and a monitor that is
+  `up` on a host known to have a self-signed certificate gives it away.
+- Changing the monitor's URL keeps the setting. Switch it off when the new
+  host has a valid certificate.
+
+On **Cloudflare** it is not available: a Worker always verifies the
+certificates of the hosts it calls, with no per-request way to skip that, so
+the API refuses a request that sets `ignore_tls: true`. A monitor moved from
+Docker / Node that still has it can be renamed, paused or switched off, but its
+checks fail with "this check is not supported on this target" until it is
+switched off. Run the Docker / Node target to check such hosts.
 
 ## Which URLs are checked
 

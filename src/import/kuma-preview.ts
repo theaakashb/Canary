@@ -888,9 +888,13 @@ function buildMonitorPreview(
     gaps.push(`maxredirects ${maxRedirects} is not imported; Canary follows at most ${limits.maxRedirects} redirect hops.`);
   }
   const ignoreTls = lenientBoolean(raw.ignoreTls);
-  if (ignoreTls === true) {
+  if (ignoreTls === true && limits.target === "node") {
     warnings.push(
-      "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary does not support that yet, so a self-signed or invalid certificate will show as down. The plan marks it with ignoreTls.",
+      "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); it is imported with ignore_tls, so Canary does not verify its certificate either.",
+    );
+  } else if (ignoreTls === true) {
+    warnings.push(
+      `This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary cannot skip certificate verification on ${limits.targetLabel}, so a self-signed or invalid certificate will show as down. Only the Docker/Node target can import it with ignore_tls. The plan marks it with ignoreTls.`,
     );
   } else if (ignoreTls === null && raw.ignoreTls !== null && raw.ignoreTls !== undefined) {
     return skip("ignore_tls could not be read.", name);
@@ -956,6 +960,7 @@ function buildMonitorPreview(
     timeout_ms: effectiveTimeoutMs(timeout, raw.interval, limits, changes),
     follow_redirects: followRedirects,
   };
+  if (ignoreTls === true && limits.target === "node") draft.ignore_tls = true;
   applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);
   return finish("create", name, sourceType, null, draft);
 }

@@ -2,6 +2,7 @@ import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "./http-check.ts";
 import { NODE_ALERT_LIMITS, type AlertLimits } from "../alerts/limits.ts";
 import { runScheduledTick, type ScheduledTickReport } from "../alerts/run.ts";
+import { insecureFetch } from "./insecure-fetch.ts";
 import { NODE_LIMITS, NODE_TICK_MS, type TickLimits } from "./limits.ts";
 import type { TickReport } from "./tick.ts";
 
@@ -21,6 +22,8 @@ export interface NodeSchedulerOptions {
   heartbeatUrl?: string;
   telegramApi?: string;
   fetch?: FetchLike;
+  /** For monitors with `ignore_tls`; defaults to `insecureFetch`. Never used for alerts or the heartbeat. */
+  insecureFetch?: FetchLike;
   onTick?: (report: TickReport, sent: ScheduledTickReport) => void;
   onError?: (error: unknown) => void;
 }
@@ -50,6 +53,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       heartbeatUrl: options.heartbeatUrl,
       telegramApi: options.telegramApi,
       fetch: options.fetch,
+      insecureFetch: options.insecureFetch ?? insecureFetch,
       signal: controller.signal,
     })
       .then((report) => options.onTick?.(report.tick, report), onError)

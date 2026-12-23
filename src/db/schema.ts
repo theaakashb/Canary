@@ -213,6 +213,18 @@ CREATE TABLE IF NOT EXISTS alert_status (
 );
 `;
 
+/**
+ * `migrations/0006_ignore_tls.sql`; a test asserts the two stay identical.
+ * Numbered 0006 and recorded by id, so it applies with or without 0005.
+ */
+export const IGNORE_TLS_SCHEMA_SQL = `-- Migration number: 0006
+-- Per-monitor switch to skip TLS certificate verification, off by default.
+-- Only the Docker/Node target honours it; the API refuses it on Cloudflare.
+-- Written only when a monitor is created or changed, never per check.
+
+ALTER TABLE monitors ADD COLUMN ignore_tls INTEGER NOT NULL DEFAULT 0;
+`;
+
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -231,6 +243,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0003_timed_pause", sql: TIMED_PAUSE_SCHEMA_SQL },
   { id: "0004_scheduler", sql: SCHEDULER_SCHEMA_SQL },
   { id: "0005_alerts", sql: ALERTS_SCHEMA_SQL },
+  { id: "0006_ignore_tls", sql: IGNORE_TLS_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */
