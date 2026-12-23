@@ -778,6 +778,10 @@ function buildMonitorPreview(
     draft.grace_seconds = retriesInfo.grace;
     kumaAlertAfterSeconds = retriesInfo.kumaAlertAfter;
     applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);
+    // A push monitor without a first push has no deadline (docs/push.md).
+    warnings.push(
+      "Until its sender pushes to Canary for the first time, this monitor shows no data and raises no alert, even if the sender has stopped. Point the sender at Canary and check that the monitor shows a state.",
+    );
     return finish("create", name, sourceType, null, draft);
   }
 

@@ -624,6 +624,10 @@ describe("Cloudflare gate", () => {
       "/api/PUSH/token",
       "/api/push/token%2Fextra",
       "/api/push/token/../api/v1/monitors",
+      // Dot segments that leave the push prefix: these reach the admin API.
+      "/api/push/../v1/monitors",
+      "/api/push/%2e%2e/v1/monitors",
+      "/api/push/token/../../v1/monitors",
     ]) {
       assert.equal(await status(undefined, "203.0.113.5", path), 403, path);
     }
@@ -869,6 +873,10 @@ describe("Node gate", () => {
       "/api/PUSH/token",
       "/api/push/token%2Fextra",
       "/api/push/token/../api/v1/monitors",
+      // Dot segments that leave the push prefix: these reach the admin API.
+      "/api/push/../v1/monitors",
+      "/api/push/%2e%2e/v1/monitors",
+      "/api/push/token/../../v1/monitors",
     ]) {
       assert.ok(!(await nodeAllowed({}, "203.0.113.5", {}, path)), path);
     }

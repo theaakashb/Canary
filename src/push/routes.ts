@@ -70,19 +70,14 @@ function parsePushQuery(params: URLSearchParams): ParsedPush | ParseFailure {
     return { error: "unknown status" };
   }
 
+  // Read as Uptime Kuma does (`parseFloat(request.query.ping) || null` in its
+  // server/routers/api-router.js): the leading number counts, so `12ms`,
+  // `12s` and `12,5` are 12. A ping never refuses the push: one that gives no
+  // usable latency (`N/A`, negative, infinite) stores none, so a healthy
+  // sender cannot go down over it.
   const pingRaw = params.get("ping");
-  let latencyMs: number | null = null;
-  if (pingRaw !== null && pingRaw !== "") {
-    const trimmed = pingRaw.trim();
-    // Uptime Kuma parses ping with parseFloat(), so a sender that writes
-    // `ping=12ms` was accepted there. Accept one optional `ms` suffix.
-    const numberText = /ms$/i.test(trimmed) ? trimmed.slice(0, -2).trim() : trimmed;
-    const value = Number(numberText);
-    if (trimmed === "" || numberText === "" || !Number.isFinite(value) || value < 0) {
-      return { error: "ping must be a non-negative number" };
-    }
-    latencyMs = value;
-  }
+  const ping = pingRaw === null ? Number.NaN : Number.parseFloat(pingRaw);
+  const latencyMs = Number.isFinite(ping) && ping >= 0 ? ping : null;
 
   const checkRaw = params.get("check");
   const check = checkRaw === null ? undefined : checkRaw;

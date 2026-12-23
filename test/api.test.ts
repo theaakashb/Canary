@@ -604,6 +604,22 @@ both("a push monitor can be created with its own push token", async (backend) =>
     .bind(token)
     .all<{ id: string }>();
   assert.equal(rows.results.length, 1);
+  // The token is found taken before the create is tried: no insert is attempted.
+  const prepared: string[] = [];
+  const watching: DbAdapter = {
+    prepare(query: string): DbStatement {
+      prepared.push(query);
+      return backend.adapter.prepare(query);
+    },
+    batch: (statements) => backend.adapter.batch(statements),
+  };
+  const checked = await call({ ...env, DB: watching }, "POST", "/api/v1/monitors", {
+    token: ADMIN_TOKEN,
+    body: { name: "Watchdog - Duplicate", type: "push", interval_seconds: 60, push_token: token },
+  });
+  assert.equal(checked.status, 409);
+  assert.ok(prepared.some((query) => query.includes("SELECT 1 AS found FROM monitors")), "the token is looked up");
+  assert.ok(!prepared.some((query) => /INSERT INTO monitors/i.test(query)), "no insert is tried");
 
   // Two creates racing: one wins, the other gets the same generic 409. The
   // unique constraint decides when both pass the existence check.
