@@ -8,6 +8,8 @@ dist-node/
 .env*
 !.env.example
 *.log
-canary.db*
+*.db
+*.db-wal
+*.db-shm
 data/
 .DS_Store

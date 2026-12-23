@@ -74,6 +74,7 @@ Docker commands are in [CONTRIBUTING.md](CONTRIBUTING.md#running-locally).
 - [Configuration](docs/configuration.md) — every setting that exists today
 - [Access](docs/access.md) — who can reach Canary, by network
 - [API and public status](docs/api.md) — admin token, endpoints, limits and public visibility
+- [Push checks](docs/push.md) — push heartbeats, sub-checks, TTL and limits
 - [Specification](docs/SPEC.md) — the v1 design reference
 
 ## Contributing
