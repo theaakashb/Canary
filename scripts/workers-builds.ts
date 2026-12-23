@@ -3,173 +3,155 @@
 //   node scripts/workers-builds.ts production   (after the build command `npx cf build`)
 //   node scripts/workers-builds.ts preview      (builds by itself)
 //
-// Both apply the files in migrations/ to the D1 database that the build bound,
-// and deploy only if every migration succeeded. The database name comes from
-// the Build Output, so it is always the one the deployed Worker will use. A
-// database that does not exist yet is created first, so the first run works.
-// See docs/deploy.md.
+// Both find the D1 database the build binds (creating it on the first run),
+// apply the files in migrations/ to it, write its ID into the Build Output and
+// deploy only if every migration is recorded as applied. See docs/deploy.md.
 
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export type Target = "production" | "preview";
 
-export interface CfResult {
-  status: number;
-  stdout: string;
-}
-
-/** Runs `cf` with the given arguments. `capture` returns stdout instead of printing it. */
-export type CfRunner = (
-  args: string[],
-  options?: { env?: NodeJS.ProcessEnv; capture?: boolean },
-) => CfResult;
-
-export interface DeployOptions {
-  cf: CfRunner;
-  /** Project root, holding `migrations/` and `.cloudflare/output/`. */
-  root?: string;
-  env?: NodeJS.ProcessEnv;
-  log?: (message: string) => void;
-}
-
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const WORKER_CONFIG = join(".cloudflare", "output", "v1", "workers", "default", "worker.config.json");
 
 /** Environment variables through which `cf` reports Preview URLs to Workers Builds. */
-export const REPORT_FILE_VARIABLES = [
-  "WRANGLER_OUTPUT_FILE_PATH",
-  "WRANGLER_OUTPUT_FILE_DIRECTORY",
-] as const;
+const REPORT_FILE_VARIABLES = ["WRANGLER_OUTPUT_FILE_PATH", "WRANGLER_OUTPUT_FILE_DIRECTORY"];
 
-/** Set to `true` as a build variable to let Workers Builds show Preview URLs. */
-export const REPORT_PREVIEW_URL_VARIABLE = "CANARY_REPORT_PREVIEW_URL";
-
-interface BuildOutput {
-  isPreview: boolean;
-  database: { id?: string; name?: string };
+interface D1Binding {
+  type: "d1";
+  id?: string;
+  name?: string;
 }
 
-/** Reads what the last `cf build` produced: its kind and the `DB` binding. */
-export function readBuildOutput(root: string): BuildOutput {
-  const outputDir = join(root, ".cloudflare", "output", "v1");
-  const read = (file: string): unknown => {
-    try {
-      return JSON.parse(readFileSync(join(outputDir, file), "utf8"));
-    } catch (error) {
-      throw new Error(`No usable Build Output at ${outputDir}: run the build first.`, {
-        cause: error,
-      });
-    }
-  };
-  const config = read("config.json") as { buildContext?: { isPreview?: unknown } };
-  const worker = read(join("workers", "default", "worker.config.json")) as {
-    env?: Record<string, { type?: unknown; id?: unknown; name?: unknown }>;
-  };
-  const binding = worker.env?.DB;
-  if (binding?.type !== "d1") throw new Error("The Build Output has no D1 binding named DB.");
-  const id = typeof binding.id === "string" && binding.id !== "" ? binding.id : undefined;
-  const name = typeof binding.name === "string" && binding.name !== "" ? binding.name : undefined;
-  if (!id && !name) throw new Error("The DB binding in the Build Output has neither an id nor a name.");
-  return { isPreview: config.buildContext?.isPreview === true, database: { id, name } };
+const log = (message: string) => console.error(message);
+
+/** Runs the project's own `cf` with stdin closed, so it never prompts. */
+function cf(args: string[], options: { capture?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(join(ROOT, "node_modules", ".bin", "cf"), args, {
+      cwd: ROOT,
+      env: options.env ?? process.env,
+      stdio: ["ignore", options.capture ? "pipe" : "inherit", "inherit"],
+    });
+    let stdout = "";
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`cf ${args.join(" ")} failed with exit code ${code}.`));
+    });
+  });
 }
 
-function check(result: CfResult, args: string[]): CfResult {
-  if (result.status !== 0) {
-    throw new Error(`cf ${args.join(" ")} failed with exit code ${result.status}.`);
-  }
-  return result;
-}
-
-function findDatabase(cf: CfRunner, name: string): string | undefined {
-  const args = ["d1", "list", "--name", name, "--fields", "uuid,name"];
-  const { stdout } = check(cf(args, { capture: true }), args);
-  const parsed: unknown = JSON.parse(stdout);
+/** A JSON list printed by `cf`, either bare or in an API envelope. */
+function parseList(stdout: string, command: string): unknown[] {
+  const parsed: unknown = JSON.parse(stdout.trim() || "[]");
   const list = Array.isArray(parsed) ? parsed : (parsed as { result?: unknown }).result;
-  if (!Array.isArray(list)) throw new Error("cf d1 list returned no list.");
-  // `--name` searches; only an exact match is this database.
-  const match = list.find(
-    (entry: { name?: unknown; uuid?: unknown }) => entry.name === name && typeof entry.uuid === "string",
-  ) as { uuid: string } | undefined;
-  return match?.uuid;
+  if (!Array.isArray(list)) throw new Error(`${command} did not print a list.`);
+  return list;
 }
 
-/** The ID of the database called `name`, created when it does not exist yet. */
-export function resolveDatabase(cf: CfRunner, name: string, log: (message: string) => void): string {
-  const existing = findDatabase(cf, name);
-  if (existing) return existing;
+function readJson(path: string): Record<string, unknown> {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(`No usable Build Output at ${path}: run the build first.`, { cause: error });
+  }
+}
+
+async function findDatabase(name: string): Promise<string | undefined> {
+  const stdout = await cf(["d1", "list", "--name", name, "--fields", "uuid,name"], { capture: true });
+  // `--name` searches, so "canary" also finds "canary-preview": only an exact name counts.
+  const match = parseList(stdout, "cf d1 list").find(
+    (entry) => (entry as { name?: unknown }).name === name,
+  ) as { uuid?: unknown } | undefined;
+  return typeof match?.uuid === "string" && match.uuid !== "" ? match.uuid : undefined;
+}
+
+async function createDatabase(name: string): Promise<string> {
   log(`D1 database "${name}" does not exist yet; creating it.`);
-  const args = ["d1", "create", "--name", name];
-  const created = cf(args, { capture: true });
-  if (created.status === 0) {
-    const parsed = JSON.parse(created.stdout) as { uuid?: unknown; result?: { uuid?: unknown } };
-    const uuid = parsed.result?.uuid ?? parsed.uuid;
-    if (typeof uuid === "string" && uuid !== "") return uuid;
-  }
-  // Another build may have created it at the same moment.
-  const raced = findDatabase(cf, name);
-  if (raced) return raced;
-  throw new Error(`Could not create D1 database "${name}" (cf d1 create exit code ${created.status}).`);
+  const parsed = JSON.parse(await cf(["d1", "create", "--name", name], { capture: true })) as {
+    uuid?: unknown;
+    result?: { uuid?: unknown };
+  };
+  const uuid = parsed.result?.uuid ?? parsed.uuid;
+  if (typeof uuid !== "string" || uuid === "") throw new Error(`cf d1 create printed no ID for "${name}".`);
+  return uuid;
 }
 
-/** The environment for `cf previews deploy`: without the report file, unless opted in. */
-export function previewEnv(env: NodeJS.ProcessEnv): { env: NodeJS.ProcessEnv; report: boolean } {
-  const report = env[REPORT_PREVIEW_URL_VARIABLE] === "true";
-  if (report) return { env, report };
-  const quiet = { ...env };
-  for (const name of REPORT_FILE_VARIABLES) delete quiet[name];
-  return { env: quiet, report };
+/** The production database's ID, if it exists, from the config evaluated for production. */
+async function productionDatabase(): Promise<{ id?: string; name?: string }> {
+  const { default: config } = (await import(pathToFileURL(join(ROOT, "cloudflare.config.ts")).href)) as {
+    default: (context: { isPreview: boolean; mode: string }) => { worker: { env: Record<string, D1Binding> } };
+  };
+  const binding = config({ isPreview: false, mode: "production" }).worker.env.DB;
+  if (binding.id) return { id: binding.id, name: binding.name };
+  return { id: binding.name ? await findDatabase(binding.name) : undefined, name: binding.name };
 }
 
-export function deploy(target: Target, options: DeployOptions): void {
-  const { cf, root = ROOT, env = process.env, log = (message) => console.error(message) } = options;
+export async function deploy(target: Target): Promise<void> {
+  const env = process.env;
   const isPreview = target === "preview";
-
   if (isPreview) {
-    // `cf build` makes Preview Build Output when this flag is set; `cf
-    // previews deploy` sets the same flag when it builds by itself.
-    const args = ["build"];
-    check(cf(args, { env: { ...env, CLOUDFLARE_PREVIEW_BUILD: "true" } }), args);
+    // With this flag `cf build` writes Preview Build Output; `cf previews
+    // deploy` sets the same flag when it builds by itself.
+    await cf(["build"], { env: { ...env, CLOUDFLARE_PREVIEW_BUILD: "true" } });
   }
 
-  const output = readBuildOutput(root);
-  if (output.isPreview !== isPreview) {
+  const outputDir = join(ROOT, ".cloudflare", "output", "v1");
+  const buildContext = readJson(join(outputDir, "config.json")).buildContext as { isPreview?: unknown } | undefined;
+  if ((buildContext?.isPreview === true) !== isPreview) {
     throw new Error(
-      `The Build Output is a ${output.isPreview ? "Preview" : "production"} build; refusing to deploy it as ${target}.`,
+      `The Build Output is a ${isPreview ? "production" : "Preview"} build; refusing to deploy it as ${target}.`,
     );
   }
+  const workerConfigPath = join(ROOT, WORKER_CONFIG);
+  const workerConfig = readJson(workerConfigPath) as { env?: Record<string, D1Binding> };
+  const binding = workerConfig.env?.DB;
+  if (binding?.type !== "d1" || (!binding.id && !binding.name)) {
+    throw new Error("The Build Output has no D1 binding named DB.");
+  }
+  const name = binding.name ?? (binding.id as string);
+  const id = binding.id ?? (await findDatabase(name)) ?? (await createDatabase(name));
 
-  const { id, name } = output.database;
-  const databaseId = id ?? resolveDatabase(cf, name as string, log);
-  log(`Applying migrations to D1 database "${name ?? databaseId}".`);
-  const migrate = ["d1", "migrations", "apply", databaseId, "--dir", join(root, "migrations")];
-  check(cf(migrate, { env }), migrate);
+  if (isPreview) {
+    const production = await productionDatabase();
+    if (production.id === id || (binding.name !== undefined && production.name === binding.name)) {
+      throw new Error(`The Preview's database "${name}" is the production database; refusing to deploy.`);
+    }
+  }
+
+  log(`Applying migrations to D1 database "${name}".`);
+  const migrationsDir = join(ROOT, "migrations");
+  await cf(["d1", "migrations", "apply", id, "--dir", migrationsDir], { env });
+  // `apply` can exit 0 when D1 reports a statement as failed; trust only the record.
+  const pending = parseList(
+    await cf(["d1", "migrations", "list", id, "--dir", migrationsDir], { capture: true, env }),
+    "cf d1 migrations list",
+  );
+  if (pending.length > 0) {
+    throw new Error(`Migrations not applied: ${pending.map((entry) => JSON.stringify(entry)).join(", ")}.`);
+  }
+
+  // `cf previews deploy` drops a D1 binding that has a name but no ID, and
+  // `cf deploy` would look the name up again: give both the ID.
+  workerConfig.env = { ...workerConfig.env, DB: { ...binding, id } };
+  writeFileSync(workerConfigPath, JSON.stringify(workerConfig));
 
   if (!isPreview) {
-    const args = ["deploy", "--prebuilt"];
-    check(cf(args, { env }), args);
+    await cf(["deploy", "--prebuilt"], { env });
     return;
   }
-  const preview = previewEnv(env);
-  const args = ["previews", "deploy", "--prebuilt", ...(preview.report ? [] : ["--quiet"])];
-  check(cf(args, { env: preview.env }), args);
-  if (!preview.report) {
-    log(`Preview deployed. Its URL is not reported here; find it under the Worker's Previews in the dashboard.`);
-  }
+  // Without the report file Workers Builds gets no Preview URL to post on the
+  // pull request, and --quiet leaves the result with the URL out of the log.
+  const quiet = { ...env };
+  for (const variable of REPORT_FILE_VARIABLES) delete quiet[variable];
+  await cf(["previews", "deploy", "--prebuilt", "--quiet"], { env: quiet });
+  log("Preview deployed. Find its URL under the Worker's Previews in the Cloudflare dashboard.");
 }
-
-/** Runs the project's own `cf`, never prompting: stdin is closed. */
-export const runCf: CfRunner = (args, options = {}) => {
-  const result = spawnSync(join(ROOT, "node_modules", ".bin", "cf"), args, {
-    cwd: ROOT,
-    env: options.env ?? process.env,
-    stdio: ["ignore", options.capture ? "pipe" : "inherit", "inherit"],
-    encoding: "utf8",
-  });
-  if (result.error) throw result.error;
-  return { status: result.status ?? 1, stdout: result.stdout ?? "" };
-};
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const target = process.argv[2];
@@ -177,10 +159,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.error("Usage: node scripts/workers-builds.ts production|preview");
     process.exit(2);
   }
-  try {
-    deploy(target, { cf: runCf });
-  } catch (error) {
+  deploy(target).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);
-  }
+  });
 }

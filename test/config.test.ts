@@ -17,5 +17,7 @@ test("cloudflare config declares the scaffold targets", () => {
 test("Worker Previews bind their own database, never production's", () => {
   const preview = config({ isPreview: true, mode: "production" }).worker;
   assert.deepEqual(preview.env.DB, { type: "d1", name: "canary-preview" });
+  // cf previews deploy refuses Build Output with triggers.
+  assert.deepEqual(preview.triggers, []);
   assert.deepEqual(preview.env.ALLOWED_CLIENTS, { type: "secret" });
 });

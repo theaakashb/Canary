@@ -1,182 +1,254 @@
+// End-to-end tests of scripts/workers-builds.ts: the real script and the real
+// `cf` 1.3.0, talking to a fake Cloudflare API on localhost with a fake token,
+// an empty HOME (so no auth profile is read) and telemetry off.
+
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { cp, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { deploy, type CfResult, type CfRunner } from "../scripts/workers-builds.ts";
+import { startFakeApi, type FakeApi } from "./helpers/fake-cloudflare-api.ts";
 
 const repoRoot = join(import.meta.dirname, "..");
-const PROD_ID = "11111111-1111-4111-8111-111111111111";
-const PREVIEW_ID = "22222222-2222-4222-8222-222222222222";
+const ACCOUNT = "0123456789abcdef0123456789abcdef";
 
-let root: string;
+let work: string;
+let project: string;
+let productionOutput: string;
+
+/** Environment for `cf`: no credentials beyond a fake token, nothing from the real HOME. */
+function cfEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const home = join(work, "home");
+  return {
+    PATH: process.env.PATH,
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, ".config"),
+    CI: "1",
+    DO_NOT_TRACK: "1",
+    CF_SEND_TELEMETRY: "false",
+    ...extra,
+  };
+}
 
 before(async () => {
-  root = await mkdtemp(join(tmpdir(), "canary-builds-"));
+  work = await mkdtemp(join(tmpdir(), "canary-builds-"));
+  await mkdir(join(work, "home", ".config"), { recursive: true });
+  // A copy of the project, so that the script's root and the Build Output
+  // are in the copy. Sources and dependencies are linked.
+  project = join(work, "project");
+  await mkdir(join(project, "scripts"), { recursive: true });
+  await cp(join(repoRoot, "scripts", "workers-builds.ts"), join(project, "scripts", "workers-builds.ts"));
+  for (const file of ["cloudflare.config.ts", "index.html", "vite.config.ts", "package.json", "package-lock.json"]) {
+    await cp(join(repoRoot, file), join(project, file));
+  }
+  for (const entry of ["node_modules", "src"]) await symlink(join(repoRoot, entry), join(project, entry));
+  const build = spawnSync(join(project, "node_modules", ".bin", "cf"), ["build"], {
+    cwd: project,
+    env: cfEnv(),
+    encoding: "utf8",
+  });
+  assert.equal(build.status, 0, build.stderr);
+  productionOutput = join(work, "production-output");
+  await cp(join(project, ".cloudflare", "output"), productionOutput, { recursive: true });
 });
 
 after(async () => {
-  await rm(root, { recursive: true, force: true });
+  await rm(work, { recursive: true, force: true });
 });
 
-/** Writes Build Output as `cf build` does (synchronously, as the fake build must). */
-function writeBuildOutput(isPreview: boolean, db: Record<string, string>): void {
-  const dir = join(root, ".cloudflare", "output", "v1");
-  mkdirSync(join(dir, "workers", "default"), { recursive: true });
-  writeFileSync(join(dir, "config.json"), JSON.stringify({ buildContext: { isPreview, mode: "production" } }));
-  writeFileSync(
-    join(dir, "workers", "default", "worker.config.json"),
-    JSON.stringify({ name: "canary", env: { ASSETS: { type: "assets" }, DB: { type: "d1", ...db } } }),
-  );
+async function resetProject(): Promise<void> {
+  await rm(join(project, ".cloudflare", "output"), { recursive: true, force: true });
+  await cp(productionOutput, join(project, ".cloudflare", "output"), { recursive: true });
+  await rm(join(project, "migrations"), { recursive: true, force: true });
+  await cp(join(repoRoot, "migrations"), join(project, "migrations"), { recursive: true });
 }
 
-interface Call {
-  args: string[];
-  env?: NodeJS.ProcessEnv;
+interface Run {
+  status: number | null;
+  output: string;
+  reportFile: string;
 }
 
-/** A fake `cf` holding a list of databases; `fail` makes a command exit 1. */
-function fakeCf(databases: { uuid: string; name: string }[], fail: (args: string[]) => boolean = () => false) {
-  const calls: Call[] = [];
-  const cf: CfRunner = (args, options = {}) => {
-    calls.push({ args, env: options.env });
-    const ok = (stdout = ""): CfResult => ({ status: 0, stdout });
-    if (fail(args)) return { status: 1, stdout: "" };
-    const [group, command] = args;
-    if (group === "d1" && command === "list") {
-      const name = args[args.indexOf("--name") + 1];
-      return ok(JSON.stringify(databases.filter((db) => db.name.includes(name))));
-    }
-    if (group === "d1" && command === "create") {
-      const name = args[args.indexOf("--name") + 1];
-      const uuid = name === "canary" ? PROD_ID : PREVIEW_ID;
-      databases.push({ uuid, name });
-      return ok(JSON.stringify({ result: { uuid, name }, success: true }));
-    }
-    if (group === "build") {
-      const isPreview = options.env?.CLOUDFLARE_PREVIEW_BUILD === "true";
-      writeBuildOutput(isPreview, { name: isPreview ? "canary-preview" : "canary" });
-    }
-    return ok();
-  };
-  return { cf, calls, commands: () => calls.map((call) => call.args.slice(0, 3).join(" ")) };
-}
-
-const quiet = () => {};
-
-test("production migrates the existing database, then deploys the prebuilt output", async () => {
-  writeBuildOutput(false, { name: "canary" });
-  const { cf, calls, commands } = fakeCf([
-    { uuid: PREVIEW_ID, name: "canary-preview" },
-    { uuid: PROD_ID, name: "canary" },
-  ]);
-  deploy("production", { cf, root, env: {}, log: quiet });
-  assert.deepEqual(commands(), ["d1 list --name", "d1 migrations apply", "deploy --prebuilt"]);
-  assert.deepEqual(calls[1].args, ["d1", "migrations", "apply", PROD_ID, "--dir", join(root, "migrations")]);
-});
-
-test("the first run creates the database before migrating it", async () => {
-  writeBuildOutput(false, { name: "canary" });
-  // A search for "canary" also finds "canary-preview"; only an exact name counts.
-  const { cf, calls, commands } = fakeCf([{ uuid: PREVIEW_ID, name: "canary-preview" }]);
-  deploy("production", { cf, root, env: {}, log: quiet });
-  assert.deepEqual(commands(), ["d1 list --name", "d1 create --name", "d1 migrations apply", "deploy --prebuilt"]);
-  assert.equal(calls[2].args[3], PROD_ID);
-});
-
-test("a database another build created at the same moment is used", async () => {
-  writeBuildOutput(false, { name: "canary" });
-  const databases: { uuid: string; name: string }[] = [];
-  const { cf, calls, commands } = fakeCf(databases, (args) => {
-    if (args[1] !== "create") return false;
-    databases.push({ uuid: PROD_ID, name: "canary" });
-    return true;
+/** Runs the script in the project copy against `api`, as Workers Builds would. */
+async function runScript(target: string, api: FakeApi): Promise<Run> {
+  const reportFile = join(work, `report-${Date.now()}.json`);
+  const child = spawn(process.execPath, [join(project, "scripts", "workers-builds.ts"), target], {
+    cwd: project,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: cfEnv({
+      CLOUDFLARE_API_TOKEN: "fake-token-for-a-local-fake-api",
+      CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+      CLOUDFLARE_API_BASE_URL: api.url,
+      WORKERS_CI_BRANCH: "feature-x",
+      WRANGLER_OUTPUT_FILE_PATH: reportFile,
+    }),
   });
-  deploy("production", { cf, root, env: {}, log: quiet });
-  assert.deepEqual(commands(), [
-    "d1 list --name",
-    "d1 create --name",
-    "d1 list --name",
-    "d1 migrations apply",
-    "deploy --prebuilt",
-  ]);
-  assert.equal(calls[3].args[3], PROD_ID);
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
+  return { status, output, reportFile };
+}
+
+const migrationFiles = async () =>
+  (await readdir(join(repoRoot, "migrations"))).filter((file) => file.endsWith(".sql")).sort();
+
+function applied(api: FakeApi, name: string): string[] {
+  const db = api.databases.find((entry) => entry.name === name);
+  if (!db) return [];
+  const table = db.sqlite.prepare("SELECT name FROM sqlite_master WHERE name = 'd1_migrations'").get();
+  if (!table) return [];
+  return db.sqlite.prepare("SELECT name FROM d1_migrations ORDER BY id").all().map((row) => String(row.name));
+}
+
+/** The metadata of the upload that deploys: a Worker version or a Preview deployment. */
+function uploadedMetadata(api: FakeApi, pathEnd: RegExp): Record<string, unknown> | undefined {
+  const upload = api.requests.find((request) => request.method === "POST" && pathEnd.test(request.path));
+  if (!upload) return undefined;
+  const start = upload.body.indexOf("{", upload.body.indexOf('name="metadata"'));
+  const end = upload.body.indexOf("\r\n--", start);
+  return JSON.parse(upload.body.slice(start, end)) as Record<string, unknown>;
+}
+
+const WORKER_VERSION = /\/workers\/scripts\/canary\/versions$/;
+const PREVIEW_DEPLOYMENT = /\/previews\/[^/]+\/deployments$/;
+
+const TIMEOUT = { timeout: 180_000 };
+
+test("production, first run: creates the database, migrates it, deploys with its ID", TIMEOUT, async () => {
+  await resetProject();
+  const api = await startFakeApi();
+  try {
+    const run = await runScript("production", api);
+    assert.equal(run.status, 0, run.output);
+    const db = api.databases.find((entry) => entry.name === "canary");
+    assert.ok(db, "the production database was created");
+    assert.deepEqual(applied(api, "canary"), await migrationFiles());
+    const metadata = uploadedMetadata(api, WORKER_VERSION) as { bindings: { name: string; database_id?: string }[] };
+    assert.equal(metadata.bindings.find((binding) => binding.name === "DB")?.database_id, db.uuid);
+    assert.ok(api.requests.some((request) => request.method === "PUT" && request.path.endsWith("/schedules")));
+    assert.deepEqual(api.unhandled, []);
+
+    // A second run applies nothing and creates nothing.
+    await resetProject();
+    const before = api.requests.length;
+    const again = await runScript("production", api);
+    assert.equal(again.status, 0, again.output);
+    assert.equal(api.databases.length, 1);
+    assert.deepEqual(applied(api, "canary"), await migrationFiles());
+    const creates = api.requests
+      .slice(before)
+      .filter((request) => request.method === "POST" && request.path.endsWith("/d1/database"));
+    assert.deepEqual(creates, []);
+  } finally {
+    await api.close();
+  }
 });
 
-test("a failed migration stops before the deploy", async () => {
-  writeBuildOutput(false, { name: "canary" });
-  const { cf, commands } = fakeCf([{ uuid: PROD_ID, name: "canary" }], (args) => args[1] === "migrations");
-  assert.throws(() => deploy("production", { cf, root, env: {}, log: quiet }), /migrations apply/);
-  assert.deepEqual(commands(), ["d1 list --name", "d1 migrations apply"]);
+test("preview: builds a Preview, migrates only canary-preview, sends its ID and reports no URL", TIMEOUT, async () => {
+  await resetProject();
+  const api = await startFakeApi();
+  try {
+    const production = api.addDatabase("canary");
+    const run = await runScript("preview", api);
+    assert.equal(run.status, 0, run.output);
+    const preview = api.databases.find((entry) => entry.name === "canary-preview");
+    assert.ok(preview, "the Preview database was created");
+    assert.notEqual(preview.uuid, production.uuid);
+    assert.deepEqual(applied(api, "canary-preview"), await migrationFiles());
+    assert.deepEqual(applied(api, "canary"), []);
+    assert.ok(!api.requests.some((request) => request.path.includes(`/d1/database/${production.uuid}/`)));
+
+    const metadata = uploadedMetadata(api, PREVIEW_DEPLOYMENT) as {
+      env: Record<string, { type: string; database_id?: string }>;
+    };
+    assert.ok(metadata, run.output);
+    assert.deepEqual(metadata.env.DB, { type: "d1", database_id: preview.uuid, database_name: "canary-preview" });
+    assert.ok(!api.requests.some((request) => request.path.endsWith("/schedules")));
+
+    assert.equal(existsSync(run.reportFile), false, "no report file for Workers Builds");
+    assert.doesNotMatch(run.output, /workers\.dev/);
+    assert.deepEqual(api.unhandled, []);
+  } finally {
+    await api.close();
+  }
 });
 
-test("a database bound by id is migrated without a lookup", async () => {
-  writeBuildOutput(false, { id: PROD_ID });
-  const { cf, commands } = fakeCf([]);
-  deploy("production", { cf, root, env: {}, log: quiet });
-  assert.deepEqual(commands(), ["d1 migrations apply", "deploy --prebuilt"]);
+test("a failing migration stops before the deploy and is not recorded", TIMEOUT, async () => {
+  await resetProject();
+  await writeFile(join(project, "migrations", "9999_broken.sql"), "INSERT INTO table_that_does_not_exist VALUES (1);\n");
+  const api = await startFakeApi();
+  try {
+    const run = await runScript("production", api);
+    assert.notEqual(run.status, 0, run.output);
+    assert.deepEqual(applied(api, "canary"), await migrationFiles());
+    assert.equal(uploadedMetadata(api, WORKER_VERSION), undefined);
+  } finally {
+    await api.close();
+  }
 });
 
-test("production refuses Preview Build Output, and preview refuses production output", async () => {
-  writeBuildOutput(true, { name: "canary-preview" });
-  const prod = fakeCf([]);
-  assert.throws(() => deploy("production", { cf: prod.cf, root, env: {}, log: quiet }), /Preview build/);
-  assert.deepEqual(prod.calls, []);
-
-  // A preview whose build somehow produced production output must not migrate "canary".
-  const preview = fakeCf([], () => false);
-  const cf: CfRunner = (args, options) =>
-    args[0] === "build" ? { status: 0, stdout: "" } : preview.cf(args, options);
-  writeBuildOutput(false, { name: "canary" });
-  assert.throws(() => deploy("preview", { cf, root, env: {}, log: quiet }), /production build/);
-  assert.deepEqual(preview.calls, []);
+test("a migration D1 reports as failed (200, success: false) stops the deploy", TIMEOUT, async () => {
+  await resetProject();
+  await writeFile(join(project, "migrations", "9999_reported.sql"), "CREATE TABLE IF NOT EXISTS reported (id TEXT);\n");
+  const api = await startFakeApi();
+  api.reportFailureFor = "CREATE TABLE IF NOT EXISTS reported";
+  try {
+    const run = await runScript("production", api);
+    assert.notEqual(run.status, 0, run.output);
+    assert.match(run.output, /Migrations not applied/);
+    assert.equal(uploadedMetadata(api, WORKER_VERSION), undefined);
+  } finally {
+    await api.close();
+  }
 });
 
-test("preview builds as a Preview, migrates the preview database and keeps its URL off the pull request", async () => {
-  const env = {
-    PATH: "/usr/bin",
-    WRANGLER_OUTPUT_FILE_PATH: "/tmp/report.json",
-    WRANGLER_OUTPUT_FILE_DIRECTORY: "/tmp/reports",
-  };
-  const { cf, calls, commands } = fakeCf([{ uuid: PROD_ID, name: "canary" }]);
-  deploy("preview", { cf, root, env, log: quiet });
-  assert.deepEqual(commands(), [
-    "build",
-    "d1 list --name",
-    "d1 create --name",
-    "d1 migrations apply",
-    "previews deploy --prebuilt",
-  ]);
-  assert.equal(calls[0].env?.CLOUDFLARE_PREVIEW_BUILD, "true");
-  assert.equal(calls[1].args[3], "canary-preview");
-  assert.equal(calls[3].args[3], PREVIEW_ID);
-  const last = calls[4];
-  assert.ok(last.args.includes("--quiet"));
-  assert.equal(last.env?.WRANGLER_OUTPUT_FILE_PATH, undefined);
-  assert.equal(last.env?.WRANGLER_OUTPUT_FILE_DIRECTORY, undefined);
-  assert.equal(last.env?.PATH, "/usr/bin");
+test("a Preview whose database is the production database is refused", TIMEOUT, async () => {
+  await resetProject();
+  const api = await startFakeApi();
+  try {
+    const production = api.addDatabase("canary");
+    api.addDatabase("canary-preview", production.uuid);
+    const run = await runScript("preview", api);
+    assert.notEqual(run.status, 0, run.output);
+    assert.match(run.output, /is the production database/);
+    assert.ok(!api.requests.some((request) => request.path.includes("/query")));
+    assert.equal(uploadedMetadata(api, PREVIEW_DEPLOYMENT), undefined);
+  } finally {
+    await api.close();
+  }
 });
 
-test("CANARY_REPORT_PREVIEW_URL=true lets the preview report its URL", async () => {
-  const env = { WRANGLER_OUTPUT_FILE_PATH: "/tmp/report.json", CANARY_REPORT_PREVIEW_URL: "true" };
-  const { cf, calls } = fakeCf([{ uuid: PREVIEW_ID, name: "canary-preview" }]);
-  deploy("preview", { cf, root, env, log: quiet });
-  const last = calls.at(-1);
-  assert.deepEqual(last?.args, ["previews", "deploy", "--prebuilt"]);
-  assert.equal(last?.env?.WRANGLER_OUTPUT_FILE_PATH, "/tmp/report.json");
+test("production refuses Preview Build Output, and Build Output without DB", TIMEOUT, async () => {
+  const api = await startFakeApi();
+  try {
+    await resetProject();
+    const configPath = join(project, ".cloudflare", "output", "v1", "config.json");
+    const config = JSON.parse(await readFile(configPath, "utf8"));
+    await writeFile(configPath, JSON.stringify({ ...config, buildContext: { ...config.buildContext, isPreview: true } }));
+    const wrongKind = await runScript("production", api);
+    assert.notEqual(wrongKind.status, 0);
+    assert.match(wrongKind.output, /refusing to deploy it as production/);
+
+    await resetProject();
+    const workerPath = join(project, ".cloudflare", "output", "v1", "workers", "default", "worker.config.json");
+    const worker = JSON.parse(await readFile(workerPath, "utf8"));
+    delete worker.env.DB;
+    await writeFile(workerPath, JSON.stringify(worker));
+    const noDb = await runScript("production", api);
+    assert.notEqual(noDb.status, 0);
+    assert.match(noDb.output, /no D1 binding named DB/);
+    assert.deepEqual(api.requests, []);
+  } finally {
+    await api.close();
+  }
 });
 
-test("a failed preview build stops before any database command", async () => {
-  const { cf, commands } = fakeCf([], (args) => args[0] === "build");
-  assert.throws(() => deploy("preview", { cf, root, env: {}, log: quiet }), /cf build failed/);
-  assert.deepEqual(commands(), ["build"]);
-});
-
-test("only the Node server applies migrations itself; on D1, cf's d1_migrations ledger is the only one", async () => {
-  // src/db records migrations in its own ledger on Node. If Worker code ran it
-  // on D1 as well, the two ledgers would disagree and files would run twice.
+test("no Worker code runs src/db's migration SQL; on D1 only cf's d1_migrations records migrations", async () => {
+  // src/db runs the same SQL itself, with no record of what it ran. Worker
+  // code running it on D1 would bypass cf's d1_migrations record.
   const src = join(repoRoot, "src");
   const files = (await readdir(src, { recursive: true })).filter((file) => file.endsWith(".ts"));
   const callers = [];
@@ -187,53 +259,40 @@ test("only the Node server applies migrations itself; on D1, cf's d1_migrations 
   assert.deepEqual(callers, []);
 });
 
-/** Runs the project's real `cf` against a local D1 simulation. */
+/** Runs the project's real `cf` against its local D1 simulation. */
 function localApply(dir: string, state: string): { status: number; output: string } {
-  const result = spawnSync(
-    join(repoRoot, "node_modules", ".bin", "cf"),
-    ["d1", "migrations", "apply", PROD_ID, "--dir", dir, "--local", "--persist-to", state],
-    {
-      cwd: repoRoot,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { PATH: process.env.PATH, HOME: state, CI: "1", DO_NOT_TRACK: "1", CF_SEND_TELEMETRY: "false" },
-      timeout: 60_000,
-    },
-  );
+  const args = ["d1", "migrations", "apply", "11111111-1111-4111-8111-111111111111", "--dir", dir];
+  const result = spawnSync(join(repoRoot, "node_modules", ".bin", "cf"), [...args, "--local", "--persist-to", state], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: cfEnv(),
+    timeout: 60_000,
+  });
   return { status: result.status ?? 1, output: `${result.stdout}${result.stderr}` };
 }
 
-test("cf applies every file in migrations/ once, and stops at a failing one", { timeout: 180_000 }, async () => {
-  const work = await mkdtemp(join(tmpdir(), "canary-cf-migrations-"));
-  try {
-    const dir = join(work, "migrations");
-    const state = join(work, "state");
-    await cp(join(repoRoot, "migrations"), dir, { recursive: true });
-    const files = (await readdir(dir)).filter((file) => file.endsWith(".sql")).sort();
+test("cf's local D1 applies every file once and keeps files before a failing one", TIMEOUT, async () => {
+  const dir = join(work, "local-migrations");
+  const state = join(work, "local-state");
+  await cp(join(repoRoot, "migrations"), dir, { recursive: true });
+  const files = await migrationFiles();
 
-    const first = localApply(dir, state);
-    assert.equal(first.status, 0, first.output);
-    for (const file of files) assert.match(first.output, new RegExp(`"name": "${file}"`));
+  const first = localApply(dir, state);
+  assert.equal(first.status, 0, first.output);
+  for (const file of files) assert.match(first.output, new RegExp(`"name": "${file}"`));
 
-    const again = localApply(dir, state);
-    assert.equal(again.status, 0, again.output);
-    assert.doesNotMatch(again.output, /"name":/);
+  const again = localApply(dir, state);
+  assert.equal(again.status, 0, again.output);
+  assert.doesNotMatch(again.output, /"name":/);
 
-    // A new file is picked up without any change to the scripts; a failing one
-    // exits non-zero and is not recorded, so the next run tries it again.
-    await writeFile(join(dir, "9998_ok.sql"), "CREATE TABLE IF NOT EXISTS later_ok (id TEXT);\n");
-    await writeFile(join(dir, "9999_broken.sql"), "INSERT INTO table_that_does_not_exist VALUES (1);\n");
-    const broken = localApply(dir, state);
-    assert.notEqual(broken.status, 0, broken.output);
-    assert.match(broken.output, /About to apply 2 migration/);
-    assert.match(broken.output, /table_that_does_not_exist/);
+  await writeFile(join(dir, "9998_ok.sql"), "CREATE TABLE IF NOT EXISTS later_ok (id TEXT);\n");
+  await writeFile(join(dir, "9999_broken.sql"), "INSERT INTO table_that_does_not_exist VALUES (1);\n");
+  const broken = localApply(dir, state);
+  assert.notEqual(broken.status, 0, broken.output);
+  assert.match(broken.output, /About to apply 2 migration/);
 
-    // The good file stayed applied; only the failing one is tried again.
-    const retry = localApply(dir, state);
-    assert.notEqual(retry.status, 0, retry.output);
-    assert.match(retry.output, /About to apply 1 migration/);
-    assert.match(retry.output, /table_that_does_not_exist/);
-  } finally {
-    await rm(work, { recursive: true, force: true });
-  }
+  const retry = localApply(dir, state);
+  assert.notEqual(retry.status, 0, retry.output);
+  assert.match(retry.output, /About to apply 1 migration/);
 });

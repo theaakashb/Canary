@@ -6,7 +6,9 @@ export default defineConfig(({ isPreview }) => ({
     name: "canary",
     compatibilityDate: "2026-12-22",
     entrypoint,
-    triggers: [triggers.scheduled({ schedule: "* * * * *" })],
+    // Previews get no Cron Trigger (cf previews deploy refuses one), so a
+    // Preview never runs scheduled checks.
+    triggers: isPreview ? [] : [triggers.scheduled({ schedule: "* * * * *" })],
     assets: {
       notFoundHandling: "single-page-application",
       // Every request, assets included, passes the network gate first.

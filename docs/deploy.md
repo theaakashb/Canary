@@ -21,12 +21,16 @@ branch. Both apply the database migrations before they deploy.
    | Preview command | `npm run deploy:preview` |
    | API token | One with the permissions below |
 
+   Previews need no build command: `npm run deploy:preview` builds by itself.
    Workers Builds installs the dependencies itself. Turn on **Enable Preview
    Builds** under **Branch control** only if you want Previews; read
    [Who can run code with the build token](#who-can-run-code-with-the-build-token)
    first.
-4. Set `ALLOWED_CLIENTS` for production, as described in [Access](access.md).
-   Until it is set, Canary refuses every visitor.
+4. Set `ALLOWED_CLIENTS` for production under **Settings** > **Variables and
+   secrets** before the first production build, as described in
+   [Access](access.md). It is a required secret: while the Worker does not
+   have it, the deploy stops with "The following required secrets have not
+   been set".
 5. For Previews, set `ALLOWED_CLIENTS` again under **Settings** > **Variables
    and secrets** > **Previews Base**. Previews do not inherit production
    secrets: without it, a Preview refuses every visitor, as production does.
@@ -37,17 +41,33 @@ branch. Both apply the database migrations before they deploy.
 - `npm run deploy:production` runs after the build command. It checks that the
   build is a production build, finds the D1 database the build binds
   (`canary`), creates it if it does not exist yet, applies the files in
-  `migrations/` that it has not applied before, and then deploys the build
-  with `cf deploy --prebuilt`.
-- `npm run deploy:preview` builds a Preview itself (whatever the build command
-  did), then does the same with the Preview database, `canary-preview`, and
-  deploys with `cf previews deploy --prebuilt`.
+  `migrations/` that it has not applied before, checks that all of them are
+  recorded as applied, writes the database's ID into the build and deploys
+  it with `cf deploy --prebuilt`.
+- `npm run deploy:preview` builds a Preview itself, then does the same with
+  the Preview database, `canary-preview`, and deploys with
+  `cf previews deploy --prebuilt`. It refuses to go on if that database turns
+  out to be the production one. A Preview needs the ID in the build: without
+  it, `cf previews deploy` leaves the database binding out.
 
 If a migration fails, the command stops and nothing is deployed. The failed
 file is not recorded, so the next build tries it again; files applied before
 it stay applied. Cloudflare records applied files in the `d1_migrations` table
 of each database. New files in `migrations/` are picked up without any change
 to the commands.
+
+**The version already deployed runs on the new schema.** Migrations are
+applied before the deploy, so the old version serves requests on the migrated
+database until the deploy finishes, and keeps doing so if the deploy fails.
+Rolling the Worker back does not undo a migration either. Every migration
+must therefore work with the version that is already deployed: add tables and
+columns first, and remove or rename them only in a later release, once no
+deployed version uses them.
+
+If two production builds overlap, the slower one can fail with
+`UNIQUE constraint failed: d1_migrations.name`. The data stays correct, but if
+the newer commit is the one that fails, production stays on the older version
+until you retry that build.
 
 All Previews share `canary-preview`, and Previews get no Cron Trigger, so
 nothing runs on a schedule there. A migration from a branch stays in the
@@ -95,8 +115,7 @@ Cloudflare's documentation describes no way to turn the comment off while
 Preview builds are on. Keeping the URL off the pull request hides it but does
 not protect it: on `workers.dev` a Preview URL is
 `<branch>-canary.<your-subdomain>.workers.dev`, which anyone who knows your
-production URL can guess. `ALLOWED_CLIENTS` is what keeps visitors out. To have the URL in the comment and the log, add the build
-variable `CANARY_REPORT_PREVIEW_URL` with the value `true`.
+production URL can guess. `ALLOWED_CLIENTS` is what keeps visitors out.
 
 ## Deploy by hand
 
