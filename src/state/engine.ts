@@ -52,7 +52,12 @@ export const ROW_COST = {
   monitor: 1,
   /** The row, two indexes and the AUTOINCREMENT sequence. */
   event: 4,
-  /** The row, one index and the AUTOINCREMENT sequence. */
+  /**
+   * An alert, charged when it is raised: the row and the AUTOINCREMENT
+   * sequence (2), and its delete once delivered or given up (1). Sending is
+   * charged per monitor and tick instead (`ALERT_SEND_ROWS_PER_TICK`), since
+   * one request carries all of a monitor's waiting alerts.
+   */
   alert: 3,
   /** The row and its primary-key index when new; 1 when updated. */
   rollup: 2,
@@ -213,6 +218,11 @@ export interface EngineContext {
    * before its end still get it, also after `lastRunAt` has moved on.
    */
   pendingOutage?: { from: number; to: number } | null;
+  /**
+   * The highest `push_limit_per_hour` the target allows now. A monitor that
+   * stored a higher one (allowed by an earlier version) is held to this.
+   */
+  pushLimitCap?: number;
 }
 
 export type MonitorOperation =
@@ -302,13 +312,19 @@ export function shouldAlert(from: MonitorState | null, to: MonitorState): boolea
   return from !== null || to === "down";
 }
 
+/**
+ * The words for a change, naming both states: only a change to `up` is
+ * "recovered", and `down` to `degraded` is "partially recovered, still degraded".
+ */
+export function alertLabel(from: MonitorState | null, to: MonitorState): string {
+  if (from === null) return `no data to ${to}`;
+  if (to === "up") return `recovered (${from} to up)`;
+  if (from === "down" && to === "degraded") return "partially recovered, still degraded (down to degraded)";
+  return `${from} to ${to}`;
+}
+
 export function alertMessage(name: string, from: MonitorState | null, to: MonitorState): string {
-  if (from === null) return `${name}: no data to ${to}`;
-  if (to === "up") return `${name}: recovered (${from} to up)`;
-  if (from === "down" && to === "degraded") {
-    return `${name}: partially recovered, still degraded (down to degraded)`;
-  }
-  return `${name}: ${from} to ${to}`;
+  return `${name}: ${alertLabel(from, to)}`;
 }
 
 /**
@@ -883,7 +899,8 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
       retryAfterSeconds: Math.max(1, Math.ceil((acceptedAt - now) / 1000)),
     });
   const ownCount = row.push_hour_start === windowStart ? row.push_hour_count : 0;
-  if (check === null && ownCount >= pushAllowancePerHour(row.push_limit_per_hour, row.interval_seconds)) {
+  const limit = Math.min(row.push_limit_per_hour, context.pushLimitCap ?? Number.POSITIVE_INFINITY);
+  if (check === null && ownCount >= pushAllowancePerHour(limit, row.interval_seconds)) {
     // Above the allowance, a steady sender still lands one push per half
     // interval, so it never misses its deadline, and is told to retry then.
     const halfInterval = row.own_at === null ? null : row.own_at + row.interval_seconds * 500;

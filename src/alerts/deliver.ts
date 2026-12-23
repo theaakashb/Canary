@@ -1,0 +1,562 @@
+import type { DbAdapter, DbStatement } from "../db/types.ts";
+import type { FetchLike } from "../scheduler/http-check.ts";
+import type { MonitorRecord, MonitorState } from "../state/engine.ts";
+import { destinationOf, sendToDestination, type Destination, type SendOutcome } from "./channels.ts";
+import { alertContent, type AlertItem } from "./format.ts";
+import {
+  MAX_ATTEMPTS,
+  MAX_RETRY_AFTER_MS,
+  MAX_WAITING_PER_MONITOR,
+  RETRY_DELAYS_MS,
+  RETRY_SHARE,
+  type AlertLimits,
+} from "./limits.ts";
+
+/*
+ * Alert delivery, after a tick's write batch has succeeded.
+ *
+ * `alerts` holds the alerts waiting to be sent (`sent_at` null). Each
+ * monitor's waiting alerts form a queue in id order, and one request carries
+ * the newest `MAX_WAITING_PER_MONITOR` of them: one Telegram message or one
+ * webhook call. Older ones are trimmed: deleted and counted in
+ * `alert_status.skipped`, which the next message reports. Trimming changes
+ * nothing else.
+ *
+ * Each monitor's delivery state is explicit, in `alert_status`: a batch is
+ * open while `tried_upto` is set (the newest alert of its first send), with
+ * `attempts` and `next_attempt_at`, and `dest`, a digest of the destination it
+ * is being sent to. A batch ends only when a send is delivered or the batch
+ * is given up (after `MAX_ATTEMPTS` sends, or at once when retrying cannot
+ * help); only then do `attempts` and `tried_upto` go back. Alerts raised
+ * while a batch is open go along in its sends, and stay when it is given up.
+ * Before a send the state is claimed, guarded on the values read, so two
+ * senders never send one queue at once and a send whose tick is cut off
+ * still counts.
+ *
+ * A batch is due when its wait has ended, or earlier in three documented
+ * cases that bring the wait forward and keep the count: a send to the same
+ * destination succeeded for another monitor (`next_attempt_at` set to 0), the
+ * monitor's destination changed, or the wait is longer than any wait Canary
+ * sets (the clock went back).
+ *
+ * Order of sends: due monitors with no open batch, or a batch on a
+ * destination that is not failing, go first, oldest alert first. The rest,
+ * on a destination where some batch is waiting after a failure, get at most
+ * one send per destination a tick (an untried queue before a retry), at
+ * least `RETRY_SHARE` sends when they are due, and any the first group
+ * leaves.
+ */
+
+export interface DeliveryOptions {
+  limits: AlertLimits;
+  /** Sends allowed this time, when fewer than `limits.maxSends` (the tick's remaining subrequests). */
+  maxSends?: number;
+  /** Time used for due checks and claims. Defaults to the clock. */
+  now?: number;
+  fetch?: FetchLike;
+  signal?: AbortSignal;
+  telegramApi?: string;
+  /** Where failures are reported. Never given a secret. */
+  log?: (message: string) => void;
+}
+
+export interface DeliveryReport {
+  /** Waiting alerts read. */
+  waiting: number;
+  /** Requests made, which is also the subrequests used. */
+  subrequests: number;
+  /** Queues sent successfully, and the alerts they held. */
+  sent: number;
+  delivered: number;
+  /** Sends that failed and will be retried. */
+  retrying: number;
+  /** Batches given up. */
+  gaveUp: number;
+  /** Alerts deleted unsent because the monitor's alerts are now off. */
+  disabled: number;
+  /** Older alerts trimmed to keep a monitor's backlog bounded. */
+  compacted: number;
+  /** Queues that were due but left for a later tick. */
+  deferred: number;
+  /** Queues another sender had already claimed. */
+  lostClaims: number;
+}
+
+interface AlertRow {
+  id: number;
+  monitor_id: string;
+  from_state: MonitorState | null;
+  to_state: MonitorState;
+  created_at: number;
+  sent_at: number | null;
+}
+
+type MonitorRow = Pick<
+  MonitorRecord,
+  | "id"
+  | "name"
+  | "notify_type"
+  | "notify_webhook_url"
+  | "notify_telegram_bot_token"
+  | "notify_telegram_chat_id"
+  | "notify_telegram_thread_id"
+  | "notify_telegram_silent"
+>;
+
+interface StateRow {
+  monitor_id: string;
+  attempts: number;
+  next_attempt_at: number;
+  tried_upto: number | null;
+  dest: string | null;
+  claimed_at: number | null;
+  skipped: number;
+}
+
+interface Queue {
+  monitor: MonitorRow;
+  /** The alerts sent: the newest `MAX_WAITING_PER_MONITOR`. */
+  rows: AlertRow[];
+  lastId: number;
+  /** Older alerts trimmed this tick: deleted up to `trimTo` and counted. */
+  older: number;
+  trimTo: number;
+  destination: Destination | { error: string } | null;
+  key: string;
+  digest: string;
+  state: StateRow | null;
+  /** Whether a batch is open. */
+  open: boolean;
+  attempts: number;
+}
+
+/**
+ * How long a claim may still be sending: longer than a tick's sends and its
+ * result write on either target (10 s and 40 s of timeouts), and shorter than
+ * the shortest hold, so a batch that may still be in flight is never brought
+ * forward for another sender.
+ */
+const SEND_WINDOW_MS = 50_000;
+
+/** Longer than any wait Canary sets: a claim hold, a backoff step or a capped `Retry-After`. */
+const LONGEST_WAIT_MS = Math.max(MAX_RETRY_AFTER_MS, ...RETRY_DELAYS_MS);
+
+function destinationKey(destination: Destination | { error: string } | null): string {
+  if (destination === null || "error" in destination) return "";
+  return destination.kind === "telegram"
+    ? JSON.stringify(["telegram", destination.token, destination.chatId, destination.threadId])
+    : JSON.stringify(["webhook", destination.url]);
+}
+
+/**
+ * A short, synchronous digest of a destination (two 32-bit FNV-1a lanes):
+ * enough to notice that a monitor's destination changed. A collision would
+ * only let a new destination inherit the old one's wait.
+ */
+function digestOf(key: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x01000193 ^ 0x5bd1e995;
+  for (let index = 0; index < key.length; index++) {
+    const code = key.charCodeAt(index);
+    a = Math.imul(a ^ code, 0x01000193) >>> 0;
+    b = Math.imul(b ^ code, 0x01000193 + 2) >>> 0;
+  }
+  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
+}
+
+/**
+ * The start of the spell a recovery ends: the last change away from `up` (or
+ * the first known state) at or before it, and the states the monitor was in
+ * since then. Read through the events index.
+ */
+function spellStatement(adapter: DbAdapter, alert: AlertRow): DbStatement {
+  return adapter
+    .prepare(
+      `SELECT s.start AS start, GROUP_CONCAT(DISTINCT e.to_state) AS states
+       FROM (SELECT MAX(created_at) AS start FROM events
+             WHERE monitor_id = ? AND created_at <= ? AND (from_state IS NULL OR from_state = 'up') AND to_state <> 'up') s
+       LEFT JOIN events e
+         ON e.monitor_id = ? AND e.created_at >= s.start AND e.created_at <= ? AND e.to_state <> 'up'`,
+    )
+    .bind(alert.monitor_id, alert.created_at, alert.monitor_id, alert.created_at);
+}
+
+function isRecovery(row: AlertRow): boolean {
+  return row.to_state === "up" && row.from_state !== null;
+}
+
+async function runPool<T>(items: readonly T[], concurrency: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const runner = async (): Promise<void> => {
+    while (next < items.length) {
+      const item = items[next];
+      next += 1;
+      await work(item);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, runner));
+}
+
+/** What the result batch does for one monitor. */
+interface Finish {
+  queue: Queue;
+  /** Delete waiting alerts up to this id and count them as skipped (0: none). */
+  dropTo: number;
+  /** End the batch: delivered (every alert sent is deleted, the count told) or given up. */
+  end: "delivered" | "given_up" | null;
+  /** Not before this time (a destination's `Retry-After`). */
+  notBefore: number;
+  giveUp: { error: string; alerts: number } | null;
+  /** Bring the batch's next attempt forward: its destination answered for another monitor. */
+  bringForward: boolean;
+}
+
+function finishStatements(adapter: DbAdapter, finish: Finish, now: number): DbStatement[] {
+  const { queue } = finish;
+  const id = queue.monitor.id;
+  const delivered = finish.end === "delivered";
+  const ended = finish.end !== null;
+  const upTo = Math.max(finish.dropTo, delivered ? queue.lastId : 0);
+  const statements: DbStatement[] = [];
+  const changesState =
+    ended || finish.bringForward || finish.notBefore > 0 || finish.dropTo > 0;
+  if (changesState) {
+    statements.push(
+      adapter
+        .prepare(
+          // The skipped count is taken from the rows deleted in the same batch.
+          `INSERT INTO alert_status (monitor_id, skipped, failed_at, failed_alerts, error)
+           SELECT ?, (SELECT COUNT(*) FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?), ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
+           ON CONFLICT (monitor_id) DO UPDATE SET
+             skipped = CASE WHEN ? THEN 0 ELSE alert_status.skipped + excluded.skipped END,
+             attempts = CASE WHEN ? THEN 0 ELSE alert_status.attempts END,
+             tried_upto = CASE WHEN ? THEN NULL ELSE alert_status.tried_upto END,
+             next_attempt_at = CASE
+               WHEN ? THEN 0
+               WHEN ? AND alert_status.tried_upto IS NOT NULL AND alert_status.next_attempt_at = ? THEN 0
+               ELSE MAX(alert_status.next_attempt_at, ?) END,
+             failed_at = COALESCE(excluded.failed_at, alert_status.failed_at),
+             failed_alerts = CASE WHEN excluded.failed_at IS NULL THEN alert_status.failed_alerts ELSE excluded.failed_alerts END,
+             error = COALESCE(excluded.error, alert_status.error)`,
+        )
+        .bind(
+          id,
+          id,
+          delivered ? 0 : finish.dropTo,
+          finish.giveUp ? now : null,
+          finish.giveUp?.alerts ?? 0,
+          finish.giveUp?.error ?? null,
+          id,
+          delivered ? 1 : 0,
+          ended ? 1 : 0,
+          ended ? 1 : 0,
+          ended ? 1 : 0,
+          finish.bringForward ? 1 : 0,
+          queue.state?.next_attempt_at ?? 0,
+          finish.notBefore,
+        ),
+    );
+  }
+  if (upTo > 0) {
+    // Ids only grow, so an alert raised after the read is never deleted here.
+    statements.push(
+      adapter.prepare("DELETE FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?").bind(id, upTo),
+    );
+  }
+  return statements;
+}
+
+/** Since when a queue has been waiting for its send: the end of its wait, or its oldest alert. */
+function dueSince(queue: Queue): number {
+  return queue.open ? queue.state!.next_attempt_at : queue.rows[0].created_at;
+}
+
+/** Whether `a` goes before `b` for a failing destination's one send: untried first, then due longest. */
+function before(a: Queue, b: Queue): boolean {
+  if (a.open !== b.open) return !a.open;
+  return dueSince(a) < dueSince(b);
+}
+
+/** Send what is waiting. Database errors are thrown; send errors are handled and reported. */
+export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions): Promise<DeliveryReport> {
+  const limits = options.limits;
+  const now = options.now ?? Date.now();
+  const log = options.log ?? ((message: string) => console.warn(message));
+  const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
+  const maxSends = Math.max(0, Math.min(limits.maxSends, options.maxSends ?? limits.maxSends));
+  const report: DeliveryReport = {
+    waiting: 0,
+    subrequests: 0,
+    sent: 0,
+    delivered: 0,
+    retrying: 0,
+    gaveUp: 0,
+    disabled: 0,
+    compacted: 0,
+    deferred: 0,
+    lostClaims: 0,
+  };
+
+  // A plain scan: about one row read per stored alert. Trimming keeps that to
+  // about `MAX_WAITING_PER_MONITOR` per monitor.
+  const scanned = await adapter
+    .prepare("SELECT id, monitor_id, from_state, to_state, created_at, sent_at FROM alerts ORDER BY id")
+    .all<AlertRow>();
+  const retired = scanned.results.filter((row) => row.sent_at !== null).length;
+  const waitingRows = scanned.results.filter((row) => row.sent_at === null);
+  report.waiting = waitingRows.length;
+  const finish: DbStatement[] = [];
+  // Alerts stored before delivery existed are marked never to be sent (0005);
+  // the first sender that sees them deletes them, 1 row each, once.
+  if (retired > 0) finish.push(adapter.prepare("DELETE FROM alerts WHERE sent_at IS NOT NULL"));
+  if (report.waiting === 0) {
+    if (finish.length > 0) await adapter.batch(finish);
+    return report;
+  }
+
+  const [monitorRows, stateRows] = await adapter.batch<Record<string, unknown>>([
+    adapter.prepare(
+      `SELECT id, name, notify_type, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
+              notify_telegram_thread_id, notify_telegram_silent FROM monitors`,
+    ),
+    adapter.prepare("SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped FROM alert_status"),
+  ]);
+  const monitors = new Map<string, MonitorRow>();
+  for (const row of (monitorRows?.results ?? []) as unknown as MonitorRow[]) monitors.set(row.id, row);
+  const states = new Map<string, StateRow>();
+  for (const row of (stateRows?.results ?? []) as unknown as StateRow[]) states.set(row.monitor_id, row);
+
+  const byMonitor = new Map<string, AlertRow[]>();
+  for (const row of waitingRows) {
+    if (!monitors.has(row.monitor_id)) continue;
+    const list = byMonitor.get(row.monitor_id);
+    if (list) list.push(row);
+    else byMonitor.set(row.monitor_id, [row]);
+  }
+  const digests = new Map<string, string>();
+  const queues: Queue[] = [];
+  for (const [monitorId, all] of byMonitor) {
+    const monitor = monitors.get(monitorId)!;
+    const rows = all.slice(-MAX_WAITING_PER_MONITOR);
+    const destination = destinationOf(monitor);
+    const key = destinationKey(destination);
+    if (key !== "" && !digests.has(key)) digests.set(key, digestOf(key));
+    const state = states.get(monitorId) ?? null;
+    const open = state !== null && state.tried_upto !== null;
+    queues.push({
+      monitor,
+      rows,
+      lastId: rows[rows.length - 1].id,
+      older: all.length - rows.length,
+      trimTo: rows[0].id - 1,
+      destination,
+      key,
+      digest: digests.get(key) ?? "",
+      state,
+      open,
+      attempts: open ? state.attempts : 0,
+    });
+  }
+  // Ordered by the oldest alert sent.
+  queues.sort((a, b) => a.rows[0].id - b.rows[0].id);
+
+  const finishes = new Map<Queue, Finish>();
+  const finishOf = (queue: Queue): Finish => {
+    let entry = finishes.get(queue);
+    if (!entry) {
+      entry = { queue, dropTo: 0, end: null, notBefore: 0, giveUp: null, bringForward: false };
+      finishes.set(queue, entry);
+    }
+    return entry;
+  };
+  const giveUp = (queue: Queue, error: string): void => {
+    // The batch: up to its first send, or everything read when it never had one.
+    const batchTo = queue.open ? (queue.state!.tried_upto ?? queue.lastId) : queue.lastId;
+    const entry = finishOf(queue);
+    entry.dropTo = Math.max(entry.dropTo, batchTo);
+    entry.end = "given_up";
+    // The alerts its last send carried (or would have): never 0. Earlier ones
+    // trimmed from the batch are in the skipped count already.
+    entry.giveUp = { error, alerts: queue.rows.length };
+    report.gaveUp += 1;
+    log(`alerts for monitor ${queue.monitor.id} given up after ${queue.attempts} attempts: ${error}`);
+  };
+
+  /** Whether a queue may be sent now, and whether only through a documented reset. */
+  const isDue = (queue: Queue): boolean => {
+    if (!queue.open) return true;
+    const state = queue.state!;
+    if (state.next_attempt_at <= now) return true; // includes a reset to 0
+    if (state.next_attempt_at - now > LONGEST_WAIT_MS) return true; // the clock went back
+    return state.dest !== queue.digest; // a new destination starts without the old wait
+  };
+
+  // Destinations where a batch is waiting after a failure (not brought forward).
+  const failing = new Set<string>();
+  for (const queue of queues) {
+    if (queue.open && queue.attempts > 0 && queue.state!.next_attempt_at > 0 && queue.state!.dest === queue.digest) {
+      failing.add(queue.key);
+    }
+  }
+
+  const first: Queue[] = [];
+  const perDestination = new Map<string, Queue>();
+  for (const queue of queues) {
+    if (queue.older > 0) {
+      finishOf(queue).dropTo = queue.trimTo;
+      report.compacted += queue.older;
+    }
+    if (queue.destination === null) {
+      // Alerts were turned off after these were raised.
+      finishOf(queue).end = "delivered";
+      report.disabled += queue.rows.length + queue.older;
+      continue;
+    }
+    if (!isDue(queue)) continue;
+    if ("error" in queue.destination) {
+      giveUp(queue, queue.destination.error);
+      continue;
+    }
+    if (queue.open && queue.attempts >= MAX_ATTEMPTS) {
+      // The last attempt was claimed but its tick never recorded the answer.
+      giveUp(queue, `no answer recorded for attempt ${queue.attempts}`);
+      continue;
+    }
+    if (!failing.has(queue.key)) {
+      first.push(queue);
+      continue;
+    }
+    // One send a tick per failing destination: an untried queue before a
+    // retry, then the one that has been due longest.
+    const current = perDestination.get(queue.key);
+    if (current === undefined || before(queue, current)) {
+      if (current !== undefined) report.deferred += 1;
+      perDestination.set(queue.key, queue);
+    } else report.deferred += 1;
+  }
+  const retries = [...perDestination.values()].sort((a, b) => dueSince(a) - dueSince(b));
+  // First sends first, but retries keep a small share when they are due.
+  const retrySlots = Math.min(retries.length, RETRY_SHARE, maxSends);
+  const firstTaken = first.slice(0, maxSends - retrySlots);
+  const retriesTaken = retries.slice(0, maxSends - firstTaken.length);
+  const chosen = [...firstTaken, ...first.slice(firstTaken.length, maxSends - retriesTaken.length), ...retriesTaken];
+  report.deferred += first.length + retries.length - chosen.length;
+
+  // Claim the chosen queues, and read the spells their recoveries end, in one batch.
+  const statements: DbStatement[] = [];
+  for (const queue of chosen) {
+    const attempts = queue.attempts + 1;
+    const tried = queue.open ? queue.state!.tried_upto : queue.lastId;
+    const hold = now + RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)];
+    statements.push(
+      adapter
+        .prepare(
+          `INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at)
+           SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
+             -- Its oldest alert is still waiting: another sender that ended
+             -- this batch meanwhile left the same state values behind.
+             AND EXISTS (SELECT 1 FROM alerts WHERE id = ? AND sent_at IS NULL)
+           ON CONFLICT (monitor_id) DO UPDATE SET
+             attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
+             tried_upto = excluded.tried_upto, dest = excluded.dest, claimed_at = excluded.claimed_at
+           WHERE alert_status.attempts IS ? AND alert_status.tried_upto IS ? AND alert_status.next_attempt_at IS ?`,
+        )
+        .bind(
+          queue.monitor.id,
+          attempts,
+          hold,
+          tried,
+          queue.digest,
+          now,
+          queue.monitor.id,
+          queue.rows[0].id,
+          queue.state?.attempts ?? 0,
+          queue.state?.tried_upto ?? null,
+          queue.state?.next_attempt_at ?? 0,
+        ),
+    );
+  }
+  const recoveries = chosen.flatMap((queue) => queue.rows.filter(isRecovery));
+  for (const alert of recoveries) statements.push(spellStatement(adapter, alert));
+  const results = statements.length > 0 ? await adapter.batch<Record<string, unknown>>(statements) : [];
+  const spells = new Map<number, AlertItem["spell"]>();
+  recoveries.forEach((alert, index) => {
+    const row = results[chosen.length + index]?.results[0] as { start: number | null; states: string | null } | undefined;
+    if (!row || row.start === null || row.start === undefined) return;
+    const found = (row.states ?? "").split(",").filter((state): state is MonitorState => state === "down" || state === "degraded");
+    spells.set(alert.id, { ms: alert.created_at - row.start, states: found.length > 0 ? found : ["down"] });
+  });
+  const claimed = chosen.filter((queue, index) => {
+    const won = (results[index]?.meta.changes ?? 0) === 1;
+    if (!won) report.lostClaims += 1;
+    return won;
+  });
+
+  const outcomes = new Map<Queue, SendOutcome>();
+  await runPool(claimed, limits.concurrency, async (queue) => {
+    const items: AlertItem[] = queue.rows.map((row) => ({
+      id: row.id,
+      from_state: row.from_state,
+      to_state: row.to_state,
+      created_at: row.created_at,
+      spell: spells.get(row.id) ?? null,
+    }));
+    const skipped = (queue.state?.skipped ?? 0) + queue.older;
+    const content = alertContent({ id: queue.monitor.id, name: queue.monitor.name }, items, skipped);
+    const outcome = await sendToDestination(queue.destination as Destination, content, {
+      fetch: doFetch,
+      timeoutMs: limits.timeoutMs,
+      allowPrivateTargets: limits.allowPrivateTargets,
+      telegramApi: options.telegramApi,
+      signal: options.signal,
+    });
+    report.subrequests += outcome.subrequests;
+    outcomes.set(queue, outcome);
+  });
+
+  const answered = new Set<string>();
+  for (const queue of claimed) {
+    const outcome = outcomes.get(queue);
+    if (!outcome) continue;
+    const attempt = queue.attempts + 1;
+    queue.attempts = attempt;
+    queue.open = true;
+    if (outcome.ok) {
+      finishOf(queue).end = "delivered";
+      report.sent += 1;
+      report.delivered += queue.rows.length;
+      answered.add(queue.key);
+      continue;
+    }
+    if (outcome.permanent || attempt >= MAX_ATTEMPTS) {
+      if (queue.state === null || queue.state.tried_upto === null) queue.state = { ...(queue.state ?? emptyState(queue)), tried_upto: queue.lastId };
+      giveUp(queue, outcome.error);
+      continue;
+    }
+    report.retrying += 1;
+    log(`alerts for monitor ${queue.monitor.id} failed on attempt ${attempt} of ${MAX_ATTEMPTS}: ${outcome.error}`);
+    const hold = now + RETRY_DELAYS_MS[Math.min(attempt - 1, RETRY_DELAYS_MS.length - 1)];
+    if (outcome.retryAfterMs !== undefined && now + outcome.retryAfterMs > hold) {
+      finishOf(queue).notBefore = now + outcome.retryAfterMs;
+    }
+  }
+  // A destination that answered: other batches waiting on it may go at once.
+  // Their attempts are kept, so each still has at most `MAX_ATTEMPTS` sends.
+  // Not a batch that may still be in flight for another sender: its claim
+  // must be at least `SEND_WINDOW_MS` old.
+  const chosenSet = new Set(chosen);
+  for (const queue of queues) {
+    if (chosenSet.has(queue) || !queue.open || !answered.has(queue.key) || queue.state!.dest !== queue.digest) continue;
+    const state = queue.state!;
+    if (state.next_attempt_at > 0 && now - (state.claimed_at ?? 0) >= SEND_WINDOW_MS) finishOf(queue).bringForward = true;
+  }
+
+  for (const entry of finishes.values()) finish.push(...finishStatements(adapter, entry, now));
+  if (finish.length > 0) await adapter.batch(finish);
+  return report;
+}
+
+function emptyState(queue: Queue): StateRow {
+  return { monitor_id: queue.monitor.id, attempts: 0, next_attempt_at: 0, tried_upto: null, dest: null, claimed_at: null, skipped: 0 };
+}

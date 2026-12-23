@@ -50,6 +50,7 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `DELETE` | `/api/v1/monitors/:id` | Delete a monitor and its rollups, events and alerts. 204, or 404. |
 | `POST` | `/api/v1/monitors/:id/pause` | Pause one monitor. Optional `{"duration_seconds": n}` for a timed pause. |
 | `POST` | `/api/v1/monitors/:id/resume` | Resume one monitor. |
+| `POST` | `/api/v1/monitors/:id/test-alert` | Send a test alert through the monitor's notification channel. See [Test alerts](#test-alerts). |
 | `POST` | `/api/v1/monitors/pause` | Pause every monitor, with the same optional duration body. |
 | `POST` | `/api/v1/monitors/resume` | Resume every monitor. |
 | `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details"}`. |
@@ -75,7 +76,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
 | `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Changing `url` keeps it: switch it off when the new host has a valid certificate. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
-| `push_limit_per_hour` | `120` | 1 to 138 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
+| `push_limit_per_hour` | `120` | 1 to 120 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
 | `notify_webhook_url` | `null` | Write-only secret. Required when `notify_type` is `webhook`. |
@@ -94,7 +95,7 @@ Unknown fields are refused with 400. A created push monitor gets a random `push_
 ### Limits
 
 - **Intervals:** under 60 s is refused on Cloudflare and under 10 s on Docker/Node, with a message naming the target.
-- **Push limit:** `push_limit_per_hour` above 138 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
+- **Push limit:** `push_limit_per_hour` above 120 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
 - **Pull budget (Cloudflare only):** at most 40 pull checks per minute and 50 results per minute in total (pull and push). A create, change, resume or resume-all that would exceed either is refused with 400 `over_budget` and the reason. Paused monitors are left out, except timed pauses, which resume by themselves and still count. Docker has no such budget.
 
 Example: create a pull monitor:
@@ -105,6 +106,24 @@ curl -X POST https://canary.example.com/api/v1/monitors \
   -H "Content-Type: application/json" \
   -d '{"name":"API - Example","type":"pull","interval_seconds":60,"url":"https://example.com/health"}'
 ```
+
+## Test alerts
+
+`POST /api/v1/monitors/:id/test-alert` sends one test message through the monitor's stored channel: a Telegram message, or a webhook call with `"event": "test"`. It needs the admin token or a session cookie (with a matching `Origin`), like every other admin route. No body.
+
+| Status | Body | When |
+|---|---|---|
+| `200` | `{"ok": true}` | The destination accepted it. |
+| `429` | `{"error": "rate_limited", ...}` with `Retry-After` | A test was sent for this monitor in the last 30 seconds. Nothing is sent. |
+| `502` | `{"error": "delivery_failed", "message": ...}` | The destination refused it, did not answer within the alert timeout (5 s on Cloudflare, 10 s on Docker), or its address is not allowed (on Cloudflare, a webhook at a private-network or local address). |
+| `409` | `{"error": "not_configured" \| "invalid_settings", ...}` | The monitor has no channel, or its settings cannot be used (for example a bot token that is not one). Nothing is sent. |
+| `404` | `{"error": "not_found", ...}` | No such monitor. |
+
+The message says what went wrong in Canary's own words with the HTTP status, and Telegram's description with the token removed; it never contains the bot token or the webhook URL. A test makes one request, never follows redirects, and on Cloudflare uses one subrequest of its own request. The rate limit is stored in the database (1 row written per test), so every Worker isolate shares it. A test alert changes nothing else.
+
+### Last delivery failure
+
+Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch ms>, "alerts": <alerts its last refused send carried, at least 1>, "error": <message>}` for the last time Canary gave up delivering its alerts (after 5 attempts over about 15 minutes, or at once when retrying cannot help). It stays until the next give-up replaces it, and holds no secret.
 
 ## Pausing
 

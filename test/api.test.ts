@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import { createSessionValue, SESSION_COOKIE_NAME } from "../src/api/auth.ts";
-import { CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR } from "../src/api/limits.ts";
+import {
+  CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR,
+  CLOUDFLARE_ROW_RESERVE_PER_DAY,
+  cloudflareRunawayRowsPerDay,
+} from "../src/api/limits.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
+import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
 import worker from "../src/cloudflare.ts";
 import type { DbAdapter, DbStatement } from "../src/db/types.ts";
 import { applyPush, evaluateMonitor, resumeDueMonitors } from "../src/state/engine.ts";
@@ -342,7 +347,7 @@ both("cookie requests that change data need a matching Origin", async (backend) 
 
 both("monitor CRUD round trip and secrets are never returned", async (backend) => {
   const env = envFor(backend);
-  const botToken = "telegram-secret-bot-token-xyz";
+  const botToken = "222222:telegram-secret-bot-token-xyz";
   const webhookUrl = "https://hooks.example.invalid/secret-path";
   const created = await call(env, "POST", "/api/v1/monitors", {
     token: ADMIN_TOKEN,
@@ -407,12 +412,12 @@ both("monitor CRUD round trip and secrets are never returned", async (backend) =
   // A new secret replaces it, still never returned.
   const rotated = await call(env, "PATCH", `/api/v1/monitors/${id}`, {
     token: ADMIN_TOKEN,
-    body: { notify_telegram_bot_token: "rotated-secret-token" },
+    body: { notify_telegram_bot_token: "333333:rotated-secret-token-000000" },
   });
   assert.equal(rotated.status, 200);
-  assert.ok(!(await rotated.text()).includes("rotated-secret-token"));
+  assert.ok(!(await rotated.text()).includes("333333:rotated-secret-token-000000"));
   row = await getMonitor(backend.adapter, id);
-  assert.equal(row.notify_telegram_bot_token, "rotated-secret-token");
+  assert.equal(row.notify_telegram_bot_token, "333333:rotated-secret-token-000000");
 
   // Switching to webhook and then clearing notifications.
   const webhook = await call(env, "PATCH", `/api/v1/monitors/${id}`, {
@@ -681,14 +686,18 @@ both("a push monitor can be created with its own push token", async (backend) =>
 
 // -------------------------------------------------------------------- limits
 
-test("the Cloudflare push limit keeps one runaway monitor and the scheduler inside the D1 write quota", () => {
-  // From docs/SPEC.md: 192 x limit + 63,000 rows a day for one monitor at a
-  // 60 s interval, plus the scheduler's 2,880 rows a day, retention's 1,680
-  // and at most 5,765 for the public status snapshot.
-  const rowsPerDay = (limit: number): number => 192 * limit + 63_000 + 2_880 + 1_680 + 5_765;
-  assert.equal(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR, 138);
-  assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR) <= 100_000);
-  assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR + 1) > 100_000);
+test("the Cloudflare push limit keeps one runaway monitor and the reserve inside the D1 write quota", () => {
+  // From docs/SPEC.md: 192 x limit + 65,880 rows a day for one monitor at a
+  // 60 s interval, sending its alerts included, plus the scheduler's 2,880
+  // rows a day, retention's 1,680 and at most 5,765 for the public snapshot.
+  const rowsPerDay = (limit: number): number => 192 * limit + 65_880 + 2_880 + 1_680 + 5_765;
+  for (const limit of [120, 121, 200]) assert.equal(cloudflareRunawayRowsPerDay(limit), rowsPerDay(limit));
+  assert.equal(cloudflareRunawayRowsPerDay(1), rowsPerDay(120), "the 60 s floor of 120 pushes");
+  assert.equal(CLOUDFLARE_ROW_RESERVE_PER_DAY, 700);
+  assert.equal(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR, 120);
+  assert.equal(rowsPerDay(120), 99_245);
+  assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR) + CLOUDFLARE_ROW_RESERVE_PER_DAY <= 100_000);
+  assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR + 1) + CLOUDFLARE_ROW_RESERVE_PER_DAY > 100_000);
 });
 
 both("intervals and push limits follow the target", async (backend) => {
@@ -706,17 +715,17 @@ both("intervals and push limits follow the target", async (backend) => {
   if (cloudflare) {
     const tooHigh = await call(env, "POST", "/api/v1/monitors", {
       token: ADMIN_TOKEN,
-      body: { name: "Loud", type: "push", interval_seconds: 60, push_limit_per_hour: 139 },
+      body: { name: "Loud", type: "push", interval_seconds: 60, push_limit_per_hour: 121 },
     });
     assert.equal(tooHigh.status, 400);
     const text = await tooHigh.text();
-    assert.match(text, /138/);
+    assert.match(text, /120/);
     assert.match(text, /daily D1 write quota/);
     await createMonitor(env, {
       name: "At Limit",
       type: "push",
       interval_seconds: 60,
-      push_limit_per_hour: 138,
+      push_limit_per_hour: 120,
     });
   } else {
     const high = await createMonitor(env, {
@@ -879,7 +888,7 @@ both("the public status endpoint is off by default and shows exact fields per le
     interval_seconds: 60,
     grace_seconds: 10,
     notify_type: "telegram",
-    notify_telegram_bot_token: "public-test-bot-secret",
+    notify_telegram_bot_token: "444444:public-test-bot-secret-00000",
     notify_telegram_chat_id: "999",
   });
   const id = monitor.id as string;
@@ -951,7 +960,7 @@ both("the public status endpoint is off by default and shows exact fields per le
   });
   assert.ok(!statusText.includes("https://"), "no target URLs");
   assert.ok(!statusText.includes(pushToken), "no push token");
-  assert.ok(!statusText.includes("public-test-bot-secret"), "no notification secret");
+  assert.ok(!statusText.includes("444444:public-test-bot-secret-00000"), "no notification secret");
   assert.ok(!statusText.includes("main ok"));
   assert.ok(!statusText.includes("slow check"));
   assert.ok(!statusText.includes("API Health"));
@@ -977,7 +986,7 @@ both("the public status endpoint is off by default and shows exact fields per le
       },
     ],
   });
-  for (const secret of [pushToken, "public-test-bot-secret", "notify_telegram", "url", "https://"]) {
+  for (const secret of [pushToken, "444444:public-test-bot-secret-00000", "notify_telegram", "url", "https://"]) {
     assert.ok(!detailsText.includes(secret), `details leaked ${secret}`);
   }
 
@@ -1496,4 +1505,170 @@ both("the API allows the scheduler's check timeout on each target", async (backe
   });
   assert.equal(over.status, 400);
   assert.match(await over.text(), new RegExp(String(max)));
+});
+
+// -------------------------------------------------------------------- test alerts
+
+const BOT_TOKEN = "123456:TEST-not-a-real-token-0000000000";
+
+/** Send Telegram's API calls to the fake server for the length of `fn`. */
+async function withFakeTelegram<T>(fake: FakeAlerts, fn: () => Promise<T>): Promise<T> {
+  const real = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    return real(url.startsWith("https://api.telegram.org/") ? url.replace("https://api.telegram.org", fake.base) : input, init);
+  }) as typeof fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
+both("a signed-in admin can send a test alert; it is rate limited and never shows the secret", async (backend) => {
+  const fake = await startFakeAlerts();
+  try {
+    const env = envFor(backend);
+    const signIn = await call(env, "POST", "/api/v1/session", { body: { token: ADMIN_TOKEN }, origin: ORIGIN });
+    assert.equal(signIn.status, 200);
+    const session = sessionFrom(signIn).value;
+    const monitor = await createMonitor(env, {
+      name: "Watchdog - Example",
+      type: "push",
+      interval_seconds: 60,
+      notify_type: "telegram",
+      notify_telegram_bot_token: BOT_TOKEN,
+      notify_telegram_chat_id: "ok",
+    });
+    const path = `/api/v1/monitors/${String(monitor.id)}/test-alert`;
+    // Unauthenticated, and a cookie without a matching Origin, are refused before anything is sent.
+    assert.equal((await call(env, "POST", path)).status, 401);
+    assert.equal((await call(env, "POST", path, { cookie: session })).status, 403);
+    assert.equal(fake.requests.length, 0);
+
+    // A test alert is no monitor change: the public snapshot is not marked for a rebuild.
+    await backend.adapter
+      .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('public_snapshot', '{\"dirty\":0}')")
+      .run();
+    const sent = await withFakeTelegram(fake, () => call(env, "POST", path, { cookie: session, origin: ORIGIN }));
+    assert.equal(sent.status, 200);
+    const snapshot = await backend.adapter.prepare("SELECT value FROM settings WHERE key = 'public_snapshot'").first<{ value: string }>();
+    assert.equal(JSON.parse(snapshot?.value ?? "{}").dirty, 0);
+    assert.deepEqual(await sent.json(), { ok: true });
+    assert.equal(sent.headers.get("cache-control"), "no-store");
+    assert.equal(fake.telegram().length, 1);
+    assert.match(String(fake.telegram()[0].text), /Test alert from Canary/);
+
+    const limited = await withFakeTelegram(fake, () => call(env, "POST", path, { cookie: session, origin: ORIGIN }));
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get("retry-after")) >= 1);
+    assert.equal(fake.telegram().length, 1, "a refused test sends nothing");
+
+    // A failure names the error, not the token.
+    const failing = await createMonitor(env, {
+      name: "Failing",
+      type: "push",
+      interval_seconds: 60,
+      notify_type: "telegram",
+      notify_telegram_bot_token: BOT_TOKEN,
+      notify_telegram_chat_id: "echo",
+    });
+    const failed = await withFakeTelegram(fake, () =>
+      call(env, "POST", `/api/v1/monitors/${String(failing.id)}/test-alert`, { token: ADMIN_TOKEN }),
+    );
+    assert.equal(failed.status, 502);
+    const text = await failed.text();
+    assert.match(text, /delivery_failed/);
+    assert.match(text, /\[secret\]/);
+    assert.doesNotMatch(text, /TEST-not-a-real-token/);
+
+    // No channel, and no monitor.
+    const plain = await createMonitor(env, { name: "Plain", type: "push", interval_seconds: 60 });
+    assert.equal((await call(env, "POST", `/api/v1/monitors/${String(plain.id)}/test-alert`, { token: ADMIN_TOKEN })).status, 409);
+    assert.equal((await call(env, "POST", "/api/v1/monitors/nope/test-alert", { token: ADMIN_TOKEN })).status, 404);
+
+  } finally {
+    await fake.close();
+  }
+});
+
+both("on Cloudflare a test webhook to a private address is refused without a request; on Docker it is sent", async (backend) => {
+  const fake = await startFakeAlerts();
+  try {
+    const env = envFor(backend);
+    const monitor = await createMonitor(env, {
+      name: "Hook",
+      type: "push",
+      interval_seconds: 60,
+      notify_type: "webhook",
+      notify_webhook_url: "https://example.invalid/hook",
+    });
+    // Stored directly: the API itself refuses a private address on Cloudflare,
+    // and an earlier version may have stored one.
+    await backend.adapter
+      .prepare("UPDATE monitors SET notify_webhook_url = ? WHERE id = ?")
+      .bind(fake.url("/hook/ok?secret=hook-secret"), String(monitor.id))
+      .run();
+    const response = await call(env, "POST", `/api/v1/monitors/${String(monitor.id)}/test-alert`, { token: ADMIN_TOKEN });
+    const text = await response.text();
+    assert.doesNotMatch(text, /hook-secret|127\.0\.0\.1/);
+    if (backend.name === "d1") {
+      assert.equal(response.status, 502);
+      assert.match(text, /webhook URL refused/);
+      assert.equal(fake.requests.length, 0);
+    } else {
+      assert.equal(response.status, 200);
+      assert.equal(fake.hooks()[0].event, "test");
+    }
+  } finally {
+    await fake.close();
+  }
+});
+
+both("the monitor answer shows the last given-up delivery, without secrets", async (backend) => {
+  const env = envFor(backend);
+  const monitor = await createMonitor(env, {
+    name: "Hook",
+    type: "push",
+    interval_seconds: 60,
+    notify_type: "webhook",
+    notify_webhook_url: "https://example.invalid/hook?secret=hook-secret",
+  });
+  const id = String(monitor.id);
+  assert.equal(monitor.alert_failure, null);
+  await backend.adapter
+    .prepare("INSERT INTO alert_status (monitor_id, failed_at, failed_alerts, error) VALUES (?, 1700000000000, 3, 'webhook answered HTTP 500')")
+    .bind(id)
+    .run();
+  const one = (await (await call(env, "GET", `/api/v1/monitors/${id}`, { token: ADMIN_TOKEN })).json()) as Record<string, unknown>;
+  assert.deepEqual(one.alert_failure, { at: 1700000000000, alerts: 3, error: "webhook answered HTTP 500" });
+  const list = (await (await call(env, "GET", "/api/v1/monitors", { token: ADMIN_TOKEN })).json()) as { monitors: Record<string, unknown>[] };
+  assert.deepEqual(list.monitors[0].alert_failure, one.alert_failure);
+  assert.doesNotMatch(JSON.stringify([one, list]), /hook-secret/);
+});
+
+both("channel settings that delivery would always refuse are refused by the API", async (backend) => {
+  const env = envFor(backend);
+  const base = { name: "Channel", type: "push", interval_seconds: 60 };
+  const refused = async (body: Record<string, unknown>, pattern: RegExp): Promise<void> => {
+    const response = await call(env, "POST", "/api/v1/monitors", { token: ADMIN_TOKEN, body: { ...base, ...body } });
+    const text = await response.text();
+    assert.equal(response.status, 400, text);
+    assert.match(text, pattern);
+    assert.doesNotMatch(text, /hook-secret|TEST-not-a-real/);
+  };
+  await refused({ notify_type: "telegram", notify_telegram_bot_token: ` ${BOT_TOKEN}`, notify_telegram_chat_id: "1" }, /not a bot token/);
+  await refused({ notify_type: "telegram", notify_telegram_bot_token: "123:abc/../getMe", notify_telegram_chat_id: "1" }, /not a bot token/);
+  await refused({ notify_type: "telegram", notify_telegram_bot_token: BOT_TOKEN, notify_telegram_chat_id: "1", notify_telegram_thread_id: "general" }, /thread is not a number/);
+  await refused({ notify_type: "webhook", notify_webhook_url: "https://user:hook-secret@example.invalid/hook" }, /credentials/);
+  const local = { notify_type: "webhook", notify_webhook_url: "http://127.0.0.1:9/hook?secret=hook-secret" };
+  if (backend.name === "d1") await refused(local, /private-network/);
+  else await createMonitor(env, { ...base, name: "Local hook", ...local });
+  // A valid channel is accepted, and an edit that breaks it is refused.
+  const ok = await createMonitor(env, { ...base, notify_type: "telegram", notify_telegram_bot_token: BOT_TOKEN, notify_telegram_chat_id: "1" });
+  const patch = await call(env, "PATCH", `/api/v1/monitors/${String(ok.id)}`, {
+    token: ADMIN_TOKEN,
+    body: { notify_telegram_bot_token: "not-a-token" },
+  });
+  assert.equal(patch.status, 400);
 });

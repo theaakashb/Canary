@@ -425,3 +425,44 @@ test("the public status endpoint does not reveal ignore_tls", async () => {
   assert.match(text, /Router - Example/);
   assert.doesNotMatch(text, /ignore_tls|certificate|tls/i);
 });
+
+test("through the Node timer, alerts and the heartbeat never use the insecure fetcher", async () => {
+  // A pull monitor with ignore_tls on the self-signed host, alerting to a
+  // webhook on that same host, and a heartbeat there too.
+  await insertMonitor(sqlite.adapter, {
+    ...pullSeed("checked", `${target.base}/ok`, true),
+    notify_type: "webhook",
+    notify_webhook_url: `${target.base}/hook`,
+  });
+  await sqlite.adapter
+    .prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, next_attempt_at) VALUES ('checked', 'up', 'down', 'x', 1, 1)")
+    .run();
+  const insecureUrls: string[] = [];
+  const logs: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (message: string) => void logs.push(String(message));
+  let sent: import("../src/alerts/run.ts").ScheduledTickReport | undefined;
+  try {
+    const scheduler = startNodeScheduler(sqlite.adapter, {
+      limits: NODE,
+      periodMs: 60_000,
+      heartbeatUrl: `${target.base}/ok?beat=1`,
+      insecureFetch: (input, init) => {
+        insecureUrls.push(input);
+        return insecureFetch(input, init);
+      },
+      onTick: (_tick, report) => (sent ??= report),
+    });
+    for (let waited = 0; sent === undefined && waited < 10_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+    await scheduler.stop();
+  } finally {
+    console.warn = realWarn;
+  }
+  // The check went through the insecure fetcher and is up.
+  assert.deepEqual(insecureUrls, [`${target.base}/ok`]);
+  assert.equal(lastResult(await getMonitor(sqlite.adapter, "checked"))?.status, "up");
+  // The alert and the heartbeat were verified, so the self-signed host was refused.
+  assert.equal(sent?.alerts?.sent, 0);
+  assert.equal(sent?.alerts?.retrying, 1);
+  assert.equal(sent?.heartbeat?.ok, false);
+});

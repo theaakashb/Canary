@@ -2,6 +2,8 @@
 // resumed, or when a pull configuration is checked against the budget.
 
 import { CLOUDFLARE_LIMITS, NODE_LIMITS, checkSubrequestCost } from "../scheduler/limits.ts";
+import { ALERT_SEND_ROWS_PER_TICK } from "../alerts/limits.ts";
+import { ROW_COST, SUBCHECK_LIMIT, SUBCHECK_ROWS_PER_HOUR } from "../state/engine.ts";
 import type { ApiTarget } from "./types.ts";
 
 export const CLOUDFLARE_MIN_INTERVAL_SECONDS = 60;
@@ -18,25 +20,39 @@ export const CLOUDFLARE_PULL_PER_MINUTE = 40;
 /** Results per minute allowed in total (pull and push) on Cloudflare. */
 export const CLOUDFLARE_TOTAL_PER_MINUTE = 50;
 
+/** Rows a day kept free on Cloudflare for every monitor but one runaway. */
+export const CLOUDFLARE_ROW_RESERVE_PER_DAY = 700;
+
 /**
- * The largest `push_limit_per_hour` that keeps one runaway push monitor inside
- * Cloudflare's 100,000 D1 rows written per day, from the cost table in
- * docs/SPEC.md:
+ * D1 rows written in a day on Cloudflare with one runaway push monitor at
+ * `limit`, from the cost table in docs/SPEC.md, at a 60 s interval:
  *
- *   own pushes:  (limit + 120) x 8 rows an hour (120 written every 30 s after
- *                the allowance)
- *   sub-checks:  1,660 rows an hour (budget 1,500 plus 20 expiries x 8)
+ *   own pushes:  (limit + 120) state changes an hour, each 1 + 4 + 3 rows
+ *                (monitor row, event, alert)
+ *   sub-checks:  the 1,500-row budget plus 20 expiries of 8 rows
  *   closing:     5 rows an hour
- *   per hour:    8 x limit + 2,625; per day: 192 x limit + 63,000
- *   scheduler:   2,880 rows a day (two rows per one-minute tick)
- *   retention:   1,680 rows a day at most (docs/SPEC.md)
- *   public:      5,765 rows a day at most for the public status snapshot (a
- *                claim at most every 15 s, each followed by at most one
- *                snapshot write, successful writes at most every 30 s)
+ *   sending:     a claim and one more write a tick for its alerts, 120 an hour
+ *   fixed:       the scheduler's 2,880 a day, retention's 1,680 and the public
+ *                status snapshot's 5,765
  *
- * 138 gives 89,496 + 2,880 + 1,680 + 5,765 = 99,821 rows a day; 139 gives 100,013.
+ * 192 x limit + 76,205 a day. A limit below 120 does not lower it at a 60 s
+ * interval, where 2 x 60 pushes an hour are always allowed.
  */
-export const CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR = 138;
+export function cloudflareRunawayRowsPerDay(limit: number): number {
+  const change = ROW_COST.monitor + ROW_COST.event + ROW_COST.alert;
+  const ownPushes = (Math.max(limit, 120) + 120) * change;
+  const subchecks = SUBCHECK_ROWS_PER_HOUR + SUBCHECK_LIMIT * change;
+  const closing = ROW_COST.monitor + 2 * ROW_COST.rollup;
+  const sending = 60 * ALERT_SEND_ROWS_PER_TICK;
+  return 24 * (ownPushes + subchecks + closing + sending) + 2_880 + 1_680 + 5_765;
+}
+
+/**
+ * The largest `push_limit_per_hour` that keeps one runaway push monitor and
+ * the reserve inside Cloudflare's 100,000 D1 rows written per day: 120 gives
+ * 99,245 (755 left); 121 gives 99,437 (563 left, under the 700 reserve).
+ */
+export const CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR = 120;
 /** On Docker there is no D1 quota; cap at one written push per second. */
 export const NODE_MAX_PUSH_LIMIT_PER_HOUR = 86_400;
 

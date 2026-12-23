@@ -1,0 +1,130 @@
+import { alertLabel, type MonitorState } from "../state/engine.ts";
+
+/** Code points of a monitor name shown in a message, at most. */
+export const NAME_LIMIT = 128;
+/** Changes listed in one Telegram message, at most; earlier ones are counted. */
+export const TELEGRAM_LINES = 10;
+/** Telegram's limit for a message's text, in UTF-16 code units. */
+export const TELEGRAM_TEXT_LIMIT = 4096;
+
+/** One waiting alert, as delivery reads it. */
+export interface AlertItem {
+  id: number;
+  from_state: MonitorState | null;
+  to_state: MonitorState;
+  created_at: number;
+  /** For a recovery: how long the monitor was not `up`, and in which states. */
+  spell?: { ms: number; states: MonitorState[] } | null;
+}
+
+/** What one request says, built once and sent as Telegram text or webhook JSON. */
+export interface AlertContent {
+  text: string;
+  payload: Record<string, unknown>;
+}
+
+// Control, format (bidi overrides, zero-width) and line or paragraph separators.
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu;
+
+/**
+ * Untrusted text made safe to show on one line: control, format and
+ * separator characters become a space, so a name cannot fake further lines
+ * or reverse the text around it, then it is cut to `limit` code points,
+ * never through one.
+ */
+export function safeLine(text: string, limit: number): string {
+  const flat = text.replace(UNSAFE, " ").replace(/\s+/g, " ").trim();
+  const points = Array.from(flat);
+  return points.length > limit ? `${points.slice(0, limit - 1).join("")}…` : flat;
+}
+
+/** Cut text to at most `limit` UTF-16 code units, never through a code point. */
+export function cutUnits(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  let end = limit - 1;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return `${text.slice(0, end)}…`;
+}
+
+/** A duration in words: "45 s", "12 min", "3 h 5 min", "2 d 4 h". */
+export function formatDuration(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds} s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 === 0 ? `${hours} h` : `${hours} h ${minutes % 60} min`;
+  const days = Math.floor(hours / 24);
+  return hours % 24 === 0 ? `${days} d` : `${days} d ${hours % 24} h`;
+}
+
+/**
+ * The words for one alert: the spec's label, and for a recovery the time
+ * since the monitor stopped being up. That is time on the clock since the
+ * change, not measured downtime: a pause or a time Canary was not running in
+ * between is included, and the words say "since", not "for".
+ */
+export function alertText(alert: AlertItem): string {
+  const label = alertLabel(alert.from_state, alert.to_state);
+  if (!alert.spell) return label;
+  const states = alert.spell.states.length === 1 ? alert.spell.states[0] : "down or degraded";
+  return `${label}, ${formatDuration(alert.spell.ms)} after it went ${states}`;
+}
+
+function utc(ms: number): string {
+  return `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+/**
+ * One request's content for a monitor's waiting alerts, oldest first.
+ * Telegram gets plain text (no parse mode, so a name cannot inject Markdown
+ * or HTML) with the last `TELEGRAM_LINES` changes; a webhook gets every
+ * change as JSON, where the name is data. `skipped` counts earlier changes
+ * that were dropped without being delivered, and both say so.
+ */
+export function alertContent(
+  monitor: { id: string; name: string },
+  alerts: readonly AlertItem[],
+  skipped = 0,
+): AlertContent {
+  const name = safeLine(monitor.name, NAME_LIMIT) || monitor.id;
+  const shown = alerts.slice(-TELEGRAM_LINES);
+  const lines = [name];
+  if (skipped > 0) lines.push(`(${skipped} earlier ${skipped === 1 ? "change was" : "changes were"} dropped unsent)`);
+  if (alerts.length > shown.length) lines.push(`(${alerts.length - shown.length} earlier changes not shown)`);
+  for (const alert of shown) lines.push(`${alertText(alert)}, ${utc(alert.created_at)}`);
+  const last = alerts[alerts.length - 1];
+  return {
+    text: cutUnits(lines.join("\n"), TELEGRAM_TEXT_LIMIT),
+    payload: {
+      event: "state_change",
+      monitor: { id: monitor.id, name: monitor.name },
+      state: last?.to_state ?? null,
+      skipped,
+      alerts: alerts.map((alert) => ({
+        id: alert.id,
+        from: alert.from_state,
+        to: alert.to_state,
+        at: new Date(alert.created_at).toISOString(),
+        text: alertText(alert),
+        since_change_seconds: alert.spell ? Math.round(alert.spell.ms / 1000) : null,
+      })),
+    },
+  };
+}
+
+/** The content of a test alert. */
+export function testContent(monitor: { id: string; name: string }, at: number): AlertContent {
+  const name = safeLine(monitor.name, NAME_LIMIT) || monitor.id;
+  return {
+    text: `${name}\nTest alert from Canary, ${utc(at)}. Alerts for this monitor arrive here.`,
+    payload: {
+      event: "test",
+      monitor: { id: monitor.id, name: monitor.name },
+      state: null,
+      alerts: [],
+      at: new Date(at).toISOString(),
+    },
+  };
+}

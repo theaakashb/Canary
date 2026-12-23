@@ -1505,7 +1505,7 @@ both("a TTL expiry is charged to the sub-check budget", async (adapter) => {
   await push(adapter, monitor.id, H + 1 * SEC, { check: "db", ttlSeconds: 5 });
   const pushed = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
   assert.equal(pushed.rows_hour_count, 1);
-  // The expiry writes the monitor row, an event and an alert: 8 rows on D1.
+  // The expiry writes the monitor row, an event and an alert: 8 rows charged.
   await evaluateMonitor(adapter, monitor.id, H + 10 * SEC, RUNNING);
   const expired = parseSubchecks(await getMonitor(adapter, monitor.id))[0];
   assert.deepEqual([expired.message, expired.rows_hour_count], ["expired", 1 + 8]);

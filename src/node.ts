@@ -159,7 +159,7 @@ async function main(): Promise<void> {
   const database = openNodeDatabase(databasePathFromEnv());
   await database.ready;
   const server = startServer({ database });
-  const scheduler = startNodeScheduler(database.db!);
+  const scheduler = startNodeScheduler(database.db!, { heartbeatUrl: process.env.HEARTBEAT_URL });
   installShutdownHandlers(server, scheduler, database.db!);
 }
 

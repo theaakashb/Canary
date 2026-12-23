@@ -1,0 +1,257 @@
+import type { FetchLike } from "../scheduler/http-check.ts";
+import { checkTarget } from "../scheduler/target.ts";
+import type { MonitorRecord } from "../state/engine.ts";
+import type { AlertContent } from "./format.ts";
+import { safeLine } from "./format.ts";
+import { MAX_RETRY_AFTER_MS } from "./limits.ts";
+
+export const TELEGRAM_API = "https://api.telegram.org";
+const USER_AGENT = "Canary uptime monitor";
+/** Bytes of a Telegram answer read, at most; its answers are small JSON. */
+const TELEGRAM_BODY_LIMIT = 16 * 1024;
+const ERROR_LIMIT = 200;
+/** A bot token: the bot's number, a colon and the secret part. Anything else could change the API path. */
+const BOT_TOKEN = /^\d{1,20}:[A-Za-z0-9_-]{20,100}$/;
+const THREAD_ID = /^\d{1,20}$/;
+
+export type Destination =
+  | { kind: "telegram"; token: string; chatId: string; threadId: number | null; silent: boolean }
+  | { kind: "webhook"; url: string };
+
+export type SendOutcome =
+  | { ok: true; subrequests: number }
+  | {
+      ok: false;
+      subrequests: number;
+      /** Retrying cannot help: bad settings, a refused address, or an answer that says so. */
+      permanent: boolean;
+      /** Safe to log, store and return: never holds the token or the webhook URL. */
+      error: string;
+      /** How long the destination asked us to wait, when it did. */
+      retryAfterMs?: number;
+    };
+
+export interface SendOptions {
+  fetch: FetchLike;
+  timeoutMs: number;
+  allowPrivateTargets: boolean;
+  /** Telegram's API origin; tests point it at a fake server. */
+  telegramApi?: string;
+  signal?: AbortSignal;
+}
+
+type NotifySettings = Pick<
+  MonitorRecord,
+  | "notify_type"
+  | "notify_webhook_url"
+  | "notify_telegram_bot_token"
+  | "notify_telegram_chat_id"
+  | "notify_telegram_thread_id"
+  | "notify_telegram_silent"
+>;
+
+/**
+ * Where a monitor's alerts go: null when alerts are off, or the reason its
+ * settings cannot be used. The reason never quotes a secret.
+ */
+export function destinationOf(row: NotifySettings): Destination | { error: string } | null {
+  if (row.notify_type === "telegram") {
+    const token = row.notify_telegram_bot_token ?? "";
+    const chatId = (row.notify_telegram_chat_id ?? "").trim();
+    const thread = (row.notify_telegram_thread_id ?? "").trim();
+    if (!BOT_TOKEN.test(token)) return { error: "the Telegram bot token is missing or not a bot token" };
+    if (chatId === "" || chatId.length > 128) return { error: "the Telegram chat is missing" };
+    if (thread !== "" && !THREAD_ID.test(thread)) return { error: "the Telegram thread is not a number" };
+    return {
+      kind: "telegram",
+      token,
+      chatId,
+      threadId: thread === "" ? null : Number(thread),
+      silent: Boolean(row.notify_telegram_silent),
+    };
+  }
+  if (row.notify_type === "webhook") {
+    const url = row.notify_webhook_url ?? "";
+    if (url === "") return { error: "the webhook URL is missing" };
+    return { kind: "webhook", url };
+  }
+  return null;
+}
+
+/** Remove every secret of the destination from text that may come back from it. */
+function scrub(text: string, destination: Destination): string {
+  const secrets = destination.kind === "telegram" ? [destination.token] : [destination.url];
+  let clean = text;
+  for (const secret of secrets) {
+    if (secret.length > 0) clean = clean.split(secret).join("[secret]");
+  }
+  return safeLine(clean, ERROR_LIMIT);
+}
+
+/** `Retry-After` in seconds, or Telegram's `retry_after`; dates are not used by either. */
+function retryAfterMs(seconds: unknown): number | undefined {
+  const value = typeof seconds === "string" ? Number(seconds.trim()) : seconds;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.min(Math.ceil(value) * 1000, MAX_RETRY_AFTER_MS);
+}
+
+async function discard(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Already gone.
+  }
+}
+
+/** Read at most `limit` bytes of a body as text; the rest is cancelled. */
+async function readLimited(response: Response, limit: number): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size < limit) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const bytes = new Uint8Array(Math.min(size, limit));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const part = chunk.subarray(0, Math.min(chunk.byteLength, bytes.byteLength - offset));
+    bytes.set(part, offset);
+    offset += part.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+/** A fetch error described without its message, which could name the URL. */
+function networkError(error: unknown): string {
+  const cause = error instanceof Error ? (error.cause as { code?: unknown } | undefined) : undefined;
+  const code = typeof cause?.code === "string" && /^[A-Z0-9_]{1,40}$/.test(cause.code) ? ` (${cause.code})` : "";
+  return `network error${code}`;
+}
+
+/** Run `request` with its own timeout, also stopped by `signal`. */
+async function withTimeout<T>(
+  options: Pick<SendOptions, "timeoutMs" | "signal">,
+  request: (signal: AbortSignal) => Promise<T>,
+): Promise<{ value: T } | { error: string }> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, options.timeoutMs);
+  const stop = (): void => controller.abort();
+  options.signal?.addEventListener("abort", stop, { once: true });
+  try {
+    if (options.signal?.aborted) return { error: "stopped before sending" };
+    return { value: await request(controller.signal) };
+  } catch (error) {
+    if (timedOut) return { error: `timeout after ${options.timeoutMs} ms` };
+    if (options.signal?.aborted) return { error: "stopped while sending" };
+    return { error: networkError(error) };
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", stop);
+  }
+}
+
+function failure(subrequests: number, permanent: boolean, error: string, retryAfter?: number): SendOutcome {
+  return retryAfter === undefined
+    ? { ok: false, subrequests, permanent, error }
+    : { ok: false, subrequests, permanent, error, retryAfterMs: retryAfter };
+}
+
+/** Whether an HTTP status means a retry could succeed. */
+function retryable(status: number): boolean {
+  return status >= 500 || status === 408 || status === 429;
+}
+
+async function sendTelegram(
+  destination: Extract<Destination, { kind: "telegram" }>,
+  content: AlertContent,
+  options: SendOptions,
+): Promise<SendOutcome> {
+  const body: Record<string, unknown> = {
+    chat_id: destination.chatId,
+    text: content.text,
+    // Plain text: no parse mode, so nothing in it is read as Markdown or HTML.
+    link_preview_options: { is_disabled: true },
+    disable_notification: destination.silent,
+  };
+  if (destination.threadId !== null) body.message_thread_id = destination.threadId;
+  const api = options.telegramApi ?? TELEGRAM_API;
+  const answer = await withTimeout(options, async (signal) => {
+    const response = await options.fetch(`${api}/bot${destination.token}/sendMessage`, {
+      method: "POST",
+      redirect: "manual",
+      cache: "no-store",
+      signal,
+      headers: { "content-type": "application/json", "user-agent": USER_AGENT },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, text: await readLimited(response, TELEGRAM_BODY_LIMIT) };
+  });
+  if ("error" in answer) return failure(1, false, answer.error);
+  const { status, text } = answer.value;
+  let parsed: { ok?: unknown; description?: unknown; parameters?: { retry_after?: unknown } } = {};
+  try {
+    parsed = JSON.parse(text) as typeof parsed;
+  } catch {
+    // Not JSON: judged by the status alone.
+  }
+  if (status === 200 && parsed.ok === true) return { ok: true, subrequests: 1 };
+  const description = typeof parsed.description === "string" ? `: ${parsed.description}` : "";
+  const error = scrub(`Telegram answered HTTP ${status}${description}`, destination);
+  // A 4xx says the request itself is wrong; any other answer without `"ok": true` may pass later.
+  return failure(1, status >= 400 && !retryable(status), error, retryAfterMs(parsed.parameters?.retry_after));
+}
+
+async function sendWebhook(
+  destination: Extract<Destination, { kind: "webhook" }>,
+  content: AlertContent,
+  options: SendOptions,
+): Promise<SendOutcome> {
+  const target = checkTarget(destination.url, options.allowPrivateTargets);
+  if (!target.ok) return failure(0, true, `webhook URL refused: ${target.reason}`);
+  const answer = await withTimeout(options, async (signal) => {
+    const response = await options.fetch(target.url.href, {
+      method: "POST",
+      // Alerts never follow redirects: each hop would be another subrequest,
+      // and the target could move the request somewhere it may not go.
+      redirect: "manual",
+      cache: "no-store",
+      signal,
+      headers: { "content-type": "application/json", "user-agent": USER_AGENT },
+      body: JSON.stringify(content.payload),
+    });
+    await discard(response);
+    return { status: response.status, retryAfter: response.headers.get("retry-after") };
+  });
+  if ("error" in answer) return failure(1, false, answer.error);
+  const { status, retryAfter } = answer.value;
+  if (status >= 200 && status <= 299) return { ok: true, subrequests: 1 };
+  if (status >= 300 && status <= 399) return failure(1, true, `webhook answered HTTP ${status}; redirects are not followed`);
+  return failure(1, !retryable(status), `webhook answered HTTP ${status}`, retryAfterMs(retryAfter ?? undefined));
+}
+
+/** Send one request with `content` to `destination`. Never throws. */
+export async function sendToDestination(
+  destination: Destination,
+  content: AlertContent,
+  options: SendOptions,
+): Promise<SendOutcome> {
+  try {
+    return destination.kind === "telegram"
+      ? await sendTelegram(destination, content, options)
+      : await sendWebhook(destination, content, options);
+  } catch {
+    return failure(1, false, "unexpected error while sending");
+  }
+}

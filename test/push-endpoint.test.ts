@@ -799,3 +799,27 @@ both("a written push writes the monitor row, and a repeat writes one row", async
   assert.equal(recorder.rowsWritten(), 1);
   assert.equal((await getMonitor(adapter, monitor.id)).own_state, "up");
 });
+
+// ------------------------------------------------------- push limit cap
+
+both("on Cloudflare a stored push limit above today's cap is held to the cap; on Docker it is kept", async (adapter) => {
+  // An earlier version allowed 138; today's Cloudflare cap is 120.
+  await insertMonitor(adapter, { push_token: TOKEN, interval_seconds: 60, grace_seconds: 10, push_limit_per_hour: 138 });
+  let at = 1_700_006_400_000;
+  const clocked = clockedApp(() => at);
+  const pushAll = async (target: Record<string, unknown>): Promise<number[]> => {
+    const statuses: number[] = [];
+    for (let n = 0; n < 125; n++) {
+      at += 1000;
+      const response = await clocked.request(pathFor(TOKEN, `?msg=${n}`), undefined, { DB: adapter, ...target });
+      statuses.push(response.status);
+    }
+    return statuses;
+  };
+  const cloudflare = await pushAll({});
+  // 120 written, then refused until half an interval has passed.
+  assert.equal(cloudflare.indexOf(429), 120);
+  at += 3_600_000;
+  const node = await pushAll({ TARGET: "node" });
+  assert.equal(node.indexOf(429), -1);
+});
