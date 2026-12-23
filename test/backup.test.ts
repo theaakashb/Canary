@@ -316,6 +316,17 @@ test("a restore refuses while a starting Canary holds a database that is still e
   assert.equal(statSync(paths.database).size, 0, "the check leaves an empty file empty");
 });
 
+test("a restore over an empty database keeps a WAL that still holds data", () => {
+  const path = backup(paths, at(0));
+  truncateSync(paths.database, 0);
+  const wal = Buffer.alloc(4096, 7);
+  writeFileSync(`${paths.database}-wal`, wal);
+  const { replaced } = restore(paths, path, { now: at(10) });
+  assert.ok(replaced !== null);
+  assert.deepEqual(readFileSync(join(replaced, "canary.db-wal")), wal);
+  assert.equal(marker(paths.database), "first");
+});
+
 test("a restore also moves a leftover rollback journal aside", () => {
   const path = backup(paths, at(0));
   // A first byte of 0 is not a hot journal, so SQLite leaves the file alone.

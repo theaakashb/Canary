@@ -206,8 +206,8 @@ docker compose run --rm canary node dist-node/backup.js restore
 Then restore the one you want and start Canary again:
 
 ```sh
-docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db
-docker compose up -d
+docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db \
+  && docker compose up -d
 ```
 
 Replace `canary-20260101-120000.db` with a name from the list. The tool first
@@ -228,13 +228,15 @@ again:
 
 ```sh
 docker compose stop canary
-sudo mkdir canary-data/moved-by-hand
-sudo mv canary-data/canary.db canary-data/canary.db-wal canary-data/moved-by-hand/
-docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db
-docker compose up -d
+sudo mkdir canary-data/moved-by-hand \
+  && sudo mv canary-data/canary.db canary-data/canary.db-wal canary-data/moved-by-hand/
+docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db \
+  && docker compose up -d
 ```
 
-`mv` names a `-wal` file that is not there, and says so; that is fine. Read
+`mv` names a `-wal` file that is not there, and says so; that is fine. If the
+restore fails, for example because of a wrong name, run only the last command
+again: your database is already safe in `moved-by-hand`. Read
 errors usually mean the card or disk is failing: copy `canary-data/backups/`
 elsewhere at once, and move Canary to a new one soon.
 
@@ -257,10 +259,10 @@ container starts, and an older image may not work with a migrated database. To
 go back, restore the backup made before the update, then start the old image:
 
 ```sh
-docker compose stop canary
-docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db
-docker tag canary:before-update canary
-docker compose up -d --force-recreate
+docker compose stop canary \
+  && docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db \
+  && docker tag canary:before-update canary \
+  && docker compose up -d --force-recreate
 ```
 
 If the first command of the update says `Cannot find module`, your image is
@@ -268,23 +270,29 @@ older than the backup tool, and nothing else ran. Copy the data folder while
 Canary is stopped instead, then run the rest of the update:
 
 ```sh
-docker compose stop canary
-sudo cp -a canary-data canary-data-before-update
-docker tag canary canary:before-update \
+test ! -e canary-data-before-update \
+  && docker compose stop canary \
+  && sudo cp -a canary-data canary-data-before-update \
+  && docker tag canary canary:before-update \
   && git pull \
   && docker compose build \
   && docker compose up -d
 ```
 
+It does nothing if `canary-data-before-update` already exists: move or rename
+that folder first. If a later step fails, `docker compose up -d` starts Canary
+again.
+
 To go back from that copy, put it in place of the data folder, then start the
 old image:
 
 ```sh
-docker compose stop canary
-sudo mv canary-data canary-data-after-update
-sudo mv canary-data-before-update canary-data
-docker tag canary:before-update canary
-docker compose up -d --force-recreate
+test -e canary-data-before-update && test ! -e canary-data-after-update \
+  && docker compose stop canary \
+  && sudo mv canary-data canary-data-after-update \
+  && sudo mv canary-data-before-update canary-data \
+  && docker tag canary:before-update canary \
+  && docker compose up -d --force-recreate
 ```
 
 On a machine that loads the image from elsewhere, tag the current image the

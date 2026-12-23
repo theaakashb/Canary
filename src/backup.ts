@@ -131,6 +131,10 @@ export function inUse(database: string): boolean {
     if (!existsSync(database)) return false;
     // A starting Canary can hold the file while it is still empty.
     const empty = statSync(database).size === 0;
+    // Opening an empty file makes SQLite delete its WAL. A running Canary never
+    // has this pair: it writes the file's first page before the WAL.
+    const wal = `${database}-wal`;
+    if (empty && existsSync(wal) && statSync(wal).size > 0) return false;
     db = new DatabaseSync(database);
     db.exec("PRAGMA busy_timeout = 0");
     db.exec("PRAGMA locking_mode = EXCLUSIVE");
