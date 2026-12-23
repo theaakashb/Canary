@@ -2,7 +2,7 @@
 // wording, and the form's checks and request body. Pure, so the time zone
 // arithmetic and the refusals are tested without a browser.
 
-import { duration } from "./format.ts";
+import { NBSP, duration } from "./format.ts";
 import { type Amount, type Problems, type Unit, amountSeconds, toAmount } from "./form.ts";
 import type { ApiMaintenanceWindow, ApiMonitor } from "./types.ts";
 
@@ -235,6 +235,16 @@ export function monitorsPhrase(w: ApiMaintenanceWindow, monitors: readonly ApiMo
   return names.length ? names.join(", ") : "No monitors left";
 }
 
+/** A window lasting a day or more states its length: 48 h, 36 h, 7 d. */
+export function lengthPhrase(seconds: number): string {
+  if (seconds % 3600 === 0) {
+    const hours = seconds / 3600;
+    if (hours >= 168 && hours % 24 === 0) return `${hours / 24}${NBSP}d`;
+    return `${hours}${NBSP}h`;
+  }
+  return duration(seconds * 1000);
+}
+
 /** The wall clock of an instant in a time zone: "23:00". */
 function zoneClock(tz: string, t: number): string {
   const p = zoneParts(tz, t);
@@ -284,7 +294,9 @@ export function describePlan(w: ApiMaintenanceWindow, monitors: readonly ApiMoni
     const tz = w.timezone;
     const current: Occurrence | null = w.current && w.current.ends_at > now ? { start: w.current.starts_at, end: w.current.ends_at } : null;
     const occ = current ?? nextOccurrence(w, now);
-    if (occ) when = `${zoneClock(tz, occ.start)} to ${zoneClock(tz, occ.end)}`;
+    const length = w.duration_seconds ?? 0;
+    if (occ && length >= 86_400) when = `${zoneClock(tz, occ.start)}, for ${lengthPhrase(length)}`;
+    else if (occ) when = `${zoneClock(tz, occ.start)} to ${zoneClock(tz, occ.end)}`;
     else if (w.local_start) when = w.local_start;
     if (!sameZone(tz, readerZone, now)) zone = zoneName(tz);
   }
@@ -363,115 +375,204 @@ function inputTime(text: string): number | null {
 export interface WindowBuildContext {
   /** The values the form opened with. Present for an edit: only fields that differ are sent and checked. */
   initial?: WindowForm;
+  /** The stored window being edited: its exact starts_at and ends_at, which the form shows only to the minute. */
+  existing?: ApiMaintenanceWindow;
   /** The monitors that still exist: ids of deleted ones are dropped when the monitor choice is saved. */
   knownMonitorIds?: readonly string[];
 }
 
 const sortedKey = (list: readonly number[] | readonly string[]): string => [...new Set<string | number>(list)].map(String).sort().join(",");
 
-function sameAmount(a: Amount, b: Amount): boolean {
-  const sa = amountSeconds(a);
-  const sb = amountSeconds(b);
-  return sa === null && sb === null ? a.n.trim() === b.n.trim() && a.unit === b.unit : sa === sb;
+/** The complete API body a form describes, before any comparison or check. */
+interface RawWindowBody {
+  name: string;
+  monitor_ids: string[] | null;
+  mode: "once" | "repeating";
+  starts_at: number | null;
+  ends_at: number | null;
+  weekdays: number[];
+  local_start: string;
+  duration_seconds: number | null;
+  timezone: string;
 }
+
+function rawWindowBody(v: WindowForm, known?: readonly string[]): RawWindowBody {
+  const repeating = v.repeat !== "once";
+  return {
+    name: v.name.trim(),
+    monitor_ids: v.scope === "all" ? null : known ? v.monitorIds.filter((id) => known.includes(id)) : [...v.monitorIds],
+    mode: repeating ? "repeating" : "once",
+    starts_at: repeating ? null : inputTime(v.starts),
+    ends_at: repeating ? null : inputTime(v.ends),
+    weekdays: !repeating ? [] : v.repeat === "daily" ? [0, 1, 2, 3, 4, 5, 6] : [...new Set(v.weekdays)].sort((a, b) => a - b),
+    local_start: repeating ? v.at : "",
+    duration_seconds: repeating ? amountSeconds(v.length) : null,
+    timezone: repeating ? v.timezone : "",
+  };
+}
+
+function sameMonitorChoice(a: string[] | null, b: string[] | null): boolean {
+  if (a === null || b === null) return a === b;
+  return sortedKey(a) === sortedKey(b);
+}
+
+const ONCE_FIELDS = ["starts_at", "ends_at"] as const;
+const REPEATING_FIELDS = ["weekdays", "local_start", "duration_seconds", "timezone"] as const;
 
 /**
  * Check the form and build the request body for a new or changed window.
- * A new window sends every field. An edit sends only the fields that differ
- * from `ctx.initial`, and checks only those: opening and saving a window
- * without changes sends nothing, and a stored start or end that the form can
- * only show to the minute is never rewritten. Ids of deleted monitors are
- * dropped from the monitor choice; if none is left, the person is asked to choose.
+ *
+ * A new window sends every field of its mode. An edit builds the complete
+ * body from the form and the same complete body from the form as it was
+ * opened, and sends the fields that differ: opening and saving a window
+ * without changes sends nothing, switching between once, every day and every
+ * week sends what that switch changes, and a stored start or end that the
+ * form can only show to the minute is never rewritten unless it was changed.
+ * Only the fields being sent are checked.
  */
 export function buildWindowBody(v: WindowForm, ctx: WindowBuildContext = {}): { problems: WindowProblems } | { body: Record<string, unknown> } {
   const p: WindowProblems = {};
+  const cur = rawWindowBody(v, ctx.knownMonitorIds);
   const initial = ctx.initial;
   const edit = initial !== undefined;
-  const t = {
-    name: !edit || v.name.trim() !== initial.name.trim(),
-    repeat: !edit || v.repeat !== initial.repeat,
-    starts: !edit || v.starts !== initial.starts,
-    ends: !edit || v.ends !== initial.ends,
-    weekdays: !edit || sortedKey(v.weekdays) !== sortedKey(initial.weekdays),
-    at: !edit || v.at !== initial.at,
-    length: !edit || !sameAmount(v.length, initial.length),
-    timezone: !edit || v.timezone !== initial.timezone,
-    scope: !edit || v.scope !== initial.scope,
-    monitorIds: !edit || sortedKey(v.monitorIds) !== sortedKey(initial.monitorIds),
-  };
-  const body: Record<string, unknown> = {};
+  const send = new Set<keyof RawWindowBody>();
 
-  if (t.name) {
-    const name = v.name.trim();
-    if (!name) p.name = "Give the window a name.";
-    else if (name.length > 200) p.name = "Use 200 characters or fewer.";
-    else body.name = name;
-  }
-  const sendMonitors = t.scope || t.monitorIds;
-  if (sendMonitors) {
-    if (v.scope === "all") body.monitor_ids = null;
-    else {
-      const kept = ctx.knownMonitorIds ? v.monitorIds.filter((id) => ctx.knownMonitorIds!.includes(id)) : [...v.monitorIds];
-      if (kept.length === 0) {
-        p.monitors = v.monitorIds.length > 0
-          ? "The monitors this window chose were deleted. Choose at least one monitor, or pick All monitors."
-          : "Choose at least one monitor, or pick All monitors.";
-      } else body.monitor_ids = kept;
+  if (!edit) {
+    for (const key of ["name", "monitor_ids", "mode"] as const) send.add(key);
+    for (const key of cur.mode === "once" ? ONCE_FIELDS : REPEATING_FIELDS) send.add(key);
+  } else {
+    const base = rawWindowBody(initial, ctx.knownMonitorIds);
+    if (cur.name !== base.name) send.add("name");
+    if (!sameMonitorChoice(cur.monitor_ids, base.monitor_ids)) send.add("monitor_ids");
+    if (cur.mode !== base.mode) {
+      // The server clears the other mode's fields on a switch, so every field of the new mode goes.
+      send.add("mode");
+      for (const key of cur.mode === "once" ? ONCE_FIELDS : REPEATING_FIELDS) send.add(key);
+    } else if (cur.mode === "once") {
+      if (cur.starts_at !== base.starts_at) send.add("starts_at");
+      if (cur.ends_at !== base.ends_at) send.add("ends_at");
+    } else {
+      // Daily and weekly are both repeating: compare the weekdays that would be sent, not the choice's name.
+      if (sortedKey(cur.weekdays) !== sortedKey(base.weekdays)) send.add("weekdays");
+      if (cur.local_start !== base.local_start) send.add("local_start");
+      if (cur.duration_seconds !== base.duration_seconds) send.add("duration_seconds");
+      if (cur.timezone !== base.timezone) send.add("timezone");
     }
   }
 
-  const mode: "once" | "repeating" = v.repeat === "once" ? "once" : "repeating";
-  const modeChanged = !edit || mode !== (initial.repeat === "once" ? "once" : "repeating");
-  if (modeChanged) body.mode = mode;
-
-  if (v.repeat === "once") {
-    const checkStarts = !edit || modeChanged || t.starts;
-    const checkEnds = !edit || modeChanged || t.ends;
-    const starts = inputTime(v.starts);
-    const ends = inputTime(v.ends);
-    if (checkStarts) {
-      if (starts === null) p.starts = "Choose when the window starts.";
-      else body.starts_at = starts;
-    }
-    if (checkEnds) {
-      if (ends === null) p.ends = "Choose when it ends.";
-      else body.ends_at = ends;
-    }
-    // Compare against the other time only when both are part of this save or already stored.
-    const startsAt = checkStarts ? starts : inputTime(v.starts);
-    const endsAt = checkEnds ? ends : inputTime(v.ends);
-    if (startsAt !== null && endsAt !== null) {
-      if (endsAt <= startsAt) p.ends = "Ends must be after it starts.";
-      else if (endsAt - startsAt > 31_536_000_000) p.ends = "A once window can last at most 1 year.";
+  if (send.has("name")) {
+    if (!cur.name) p.name = "Give the window a name.";
+    else if (cur.name.length > 200) p.name = "Use 200 characters or fewer.";
+  }
+  if (send.has("monitor_ids") && v.scope === "some" && (cur.monitor_ids?.length ?? 0) === 0) {
+    p.monitors = v.monitorIds.length > 0
+      ? "The monitors this window chose were deleted. Choose at least one monitor, or pick All monitors."
+      : "Choose at least one monitor, or pick All monitors.";
+  }
+  if (cur.mode === "once") {
+    const checkStarts = send.has("starts_at");
+    const checkEnds = send.has("ends_at");
+    if (checkStarts && cur.starts_at === null) p.starts = "Choose when the window starts.";
+    if (checkEnds && cur.ends_at === null) p.ends = "Choose when it ends.";
+    // Only a save that sends a time is checked; an untouched stored pair is never rewritten or refused.
+    if (checkStarts || checkEnds) {
+      const starts = checkStarts ? cur.starts_at : (ctx.existing?.starts_at ?? inputTime(v.starts));
+      const ends = checkEnds ? cur.ends_at : (ctx.existing?.ends_at ?? inputTime(v.ends));
+      if (starts !== null && ends !== null) {
+        if (ends <= starts) p.ends = "Ends must be after it starts.";
+        else if (ends - starts > 31_536_000_000) p.ends = "A once window can last at most 1 year.";
+      }
     }
   } else {
-    const checkDays = !edit || modeChanged || t.weekdays;
-    const checkAt = !edit || modeChanged || t.at;
-    const checkLength = !edit || modeChanged || t.length;
-    const checkZone = !edit || modeChanged || t.timezone;
-    if (checkDays) {
-      const weekdays = v.repeat === "daily" ? [0, 1, 2, 3, 4, 5, 6] : [...new Set(v.weekdays)].sort((a, b) => a - b);
-      if (v.repeat === "weekly" && weekdays.length === 0) p.weekdays = "Choose at least one day.";
-      else body.weekdays = weekdays;
-    }
-    if (checkAt) {
-      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v.at)) p.at = "Starts at needs a time like 03:00.";
-      else body.local_start = v.at;
-    }
-    if (checkLength) {
-      const seconds = amountSeconds(v.length);
+    if (send.has("weekdays") && v.repeat === "weekly" && cur.weekdays.length === 0) p.weekdays = "Choose at least one day.";
+    if (send.has("local_start") && !/^([01]\d|2[0-3]):[0-5]\d$/.test(cur.local_start)) p.at = "Starts at needs a time like 03:00.";
+    if (send.has("duration_seconds")) {
+      const seconds = cur.duration_seconds;
       if (seconds === null || seconds <= 0) p.length = "Lasts needs a whole number above 0.";
       else if (seconds < 60) p.length = "Lasts 1 minute or more.";
       else if (seconds > 604_800) p.length = "Lasts 7 days or less.";
-      else body.duration_seconds = seconds;
     }
-    if (checkZone) {
-      if (!v.timezone || !validTimeZone(v.timezone)) p.timezone = "Choose a time zone from the list.";
-      else body.timezone = v.timezone;
+    if (send.has("timezone") && (!cur.timezone || !validTimeZone(cur.timezone))) p.timezone = "Choose a time zone from the list.";
+  }
+
+  if (Object.keys(p).length) return { problems: p };
+  const body: Record<string, unknown> = {};
+  for (const key of send) body[key] = cur[key];
+  return { body };
+}
+
+export type WindowSavePlan =
+  | { problems: WindowProblems }
+  | { request: "none" }
+  | { request: "create" | "update"; body: Record<string, unknown>; refreshMonitors: true };
+
+/**
+ * What Save does: field problems, nothing to send (the form and the window
+ * are truly equal), or a create or update request that is followed by reading
+ * the monitors again because the window may have started or ended for them.
+ */
+export function windowSavePlan(v: WindowForm, ctx: WindowBuildContext = {}): WindowSavePlan {
+  const built = buildWindowBody(v, ctx);
+  if ("problems" in built) return built;
+  if (ctx.initial !== undefined && Object.keys(built.body).length === 0) return { request: "none" };
+  return { request: ctx.initial !== undefined ? "update" : "create", body: built.body, refreshMonitors: true };
+}
+
+/** Send the planned request, then read the monitors again. Throws when the request fails. */
+export async function saveWindowRequest(
+  deps: { create(body: Record<string, unknown>): Promise<unknown>; update(body: Record<string, unknown>): Promise<unknown>; refresh(): void },
+  plan: { request: "create" | "update"; body: Record<string, unknown>; refreshMonitors: boolean },
+): Promise<void> {
+  if (plan.request === "create") await deps.create(plan.body);
+  else await deps.update(plan.body);
+  if (plan.refreshMonitors) deps.refresh();
+}
+
+const PROBLEM_FIELDS: Partial<Record<keyof WindowForm, WindowField[]>> = {
+  name: ["name"],
+  // Changing the repeat choice may resolve a schedule problem of either mode.
+  repeat: ["repeat", "starts", "ends", "weekdays", "at", "length", "timezone"],
+  // Starts and Ends are checked together: correcting either clears both messages.
+  starts: ["starts", "ends"],
+  ends: ["starts", "ends"],
+  weekdays: ["weekdays"],
+  at: ["at"],
+  length: ["length"],
+  timezone: ["timezone"],
+  scope: ["monitors"],
+  monitorIds: ["monitors"],
+};
+
+/** Change one field of the window form; problems of that field (and the ones it decides) go away at once. */
+export function changeWindowForm<K extends keyof WindowForm>(form: WindowForm, problems: WindowProblems, key: K, value: WindowForm[K]): { form: WindowForm; problems: WindowProblems } {
+  const clear = PROBLEM_FIELDS[key] ?? [];
+  let next = problems;
+  for (const field of clear) {
+    if (next[field] !== undefined) {
+      if (next === problems) next = { ...problems };
+      delete next[field];
     }
   }
-  if (Object.keys(p).length) return { problems: p };
-  return { body };
+  return { form: { ...form, [key]: value }, problems: next };
+}
+
+/**
+ * The next moment a window's status changes without any action: a running
+ * window's end, or the start of the next occurrence. The list reads the
+ * windows again then, so a start or end that passes is shown at once.
+ */
+export function nextBoundary(windows: readonly ApiMaintenanceWindow[], now: number): number | null {
+  let next: number | null = null;
+  for (const w of windows) {
+    let at: number | null = null;
+    if (w.current && w.current.ends_at > now) at = w.current.ends_at;
+    else {
+      const occ = nextOccurrence(w, now);
+      if (occ) at = occ.start;
+    }
+    if (at !== null && (next === null || at < next)) next = at;
+  }
+  return next;
 }
 
 export interface WindowApiProblem {

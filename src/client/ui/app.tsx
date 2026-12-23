@@ -3,27 +3,13 @@
 
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { api, ApiError, problemText } from "../lib/api.ts";
+import { api, problemText } from "../lib/api.ts";
+import { AppController, type AppData } from "../lib/app-state.ts";
 import type { Mood } from "../lib/bird.ts";
 import { hero } from "../lib/monitor.ts";
 import { href, parseRoute, section, type Route } from "../lib/route.ts";
-import {
-  INITIAL_MODEL,
-  INITIAL_SESSION,
-  actionExpired,
-  adminDisabled,
-  answerAccepted,
-  applySessionState,
-  dialogCancelled,
-  dialogSignedIn,
-  refreshSucceeded,
-  refreshUnauthorized,
-  signOutWith,
-  signedOut,
-  type SessionModel,
-  type SessionState,
-} from "../lib/session.ts";
-import type { ApiInstallation, ApiMonitor } from "../lib/types.ts";
+import { adminDisabled, dialogCancelled, dialogSignedIn, type SessionState } from "../lib/session.ts";
+import type { ApiMonitor } from "../lib/types.ts";
 import { AlertsPage, SettingsPage } from "./pages.tsx";
 import { EditPage } from "./edit.tsx";
 import { MaintenancePage } from "./maintenance.tsx";
@@ -34,14 +20,7 @@ import { SignIn, SignInDialog } from "./signin.tsx";
 /** About once a minute while the page is visible: well inside the free database limits. */
 const REFRESH_MS = 60_000;
 
-export interface Data {
-  monitors?: ApiMonitor[];
-  /** When the monitors were last read. */
-  updatedAt?: number;
-  /** The last read failed: lost contact (status 0) or a server error. */
-  error?: ApiError;
-  /** Facts and limits; null when this Canary does not report them. */
-  installation?: ApiInstallation | null;
+export interface Data extends AppData {
   /** Goes up each time someone signs in, so screens can load again what a 401 stopped. */
   signInTick: number;
   now: number;
@@ -73,72 +52,31 @@ function useNow(): number {
 
 export function App() {
   const [route, setRoute] = useState<Route>(() => parseRoute(location.pathname, location.search));
-  const [session, setSession] = useState<SessionState>(INITIAL_SESSION);
-  const [data, setData] = useState<Omit<Data, "now" | "signInTick">>({});
+  const [, setTick] = useState(0);
   const [signInTick, setSignInTick] = useState(0);
   const [flash, setFlash] = useState<{ text: string; path: string }>();
-  const busy = useRef(false);
-  const queued = useRef(false);
   const now = useNow();
-  const routeRef = useRef(route);
-  routeRef.current = route;
-  // Session state and the epoch its requests belong to: answers from before a
-  // sign-out are dropped, so private data never comes back on screen.
-  const modelRef = useRef<SessionModel>(INITIAL_MODEL);
+  // Session state, the epoch its requests belong to, and the monitor list live
+  // in the controller: answers from before a sign-out are dropped, a sign-out
+  // aborts the request in flight, and a refresh asked for while one runs is queued.
+  const controllerRef = useRef<AppController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = new AppController({
+      monitors: (signal) => api.monitors(signal),
+      installation: () => api.installation(),
+      signOut: () => api.signOut(),
+      describe: problemText,
+    });
+  }
+  const controller = controllerRef.current;
+  controller.onChange = () => setTick((t) => t + 1);
+  controller.setRoute(route);
+  const session = controller.model.state;
+  const data = controller.data;
 
-  const applySession = useCallback((next: SessionState) => {
-    const { model, cleared } = applySessionState(modelRef.current, next);
-    modelRef.current = model;
-    if (cleared) setData({});
-    setSession(next);
-  }, []);
-
-  const refreshRef = useRef<() => Promise<void>>(async () => {});
-  const refresh = useCallback(async () => {
-    // A refresh asked for while one is running (for example right after signing in again,
-    // while a slow answer from before is still on its way) runs as soon as it finishes.
-    if (busy.current) {
-      queued.current = true;
-      return;
-    }
-    busy.current = true;
-    const startedAt = modelRef.current.epoch;
-    try {
-      const monitors = await api.monitors();
-      // A slow answer that arrives after signing out must never bring the list back.
-      if (!answerAccepted(modelRef.current, startedAt)) return;
-      applySession(refreshSucceeded());
-      setData((d) => ({ ...d, monitors, updatedAt: Date.now(), error: undefined }));
-    } catch (error) {
-      if (!answerAccepted(modelRef.current, startedAt)) return;
-      if (error instanceof ApiError && error.status === 401) {
-        // A refresh never replaces an open form: sign in again in a dialog over
-        // it. On any address opened or reloaded while signed out, show the sign-in page.
-        applySession(refreshUnauthorized(modelRef.current.state, routeRef.current));
-      } else if (error instanceof ApiError && error.code === "admin_disabled") applySession(adminDisabled());
-      else setData((d) => ({ ...d, error: error instanceof ApiError ? error : new ApiError(0, "offline", String(error)) }));
-    } finally {
-      busy.current = false;
-      if (queued.current) {
-        queued.current = false;
-        void refreshRef.current();
-      }
-    }
-  }, [applySession]);
-  refreshRef.current = refresh;
-
-  const loadInstallation = useCallback(() => {
-    const startedAt = modelRef.current.epoch;
-    api.installation().then(
-      (installation) => {
-        if (answerAccepted(modelRef.current, startedAt)) setData((d) => ({ ...d, installation }));
-      },
-      (error: unknown) => {
-        // An older Canary has no such route: leave its parts out.
-        if (error instanceof ApiError && error.status === 404 && answerAccepted(modelRef.current, startedAt)) setData((d) => ({ ...d, installation: null }));
-      },
-    );
-  }, []);
+  const applySession = useCallback((next: SessionState) => controller.applySession(next), [controller]);
+  const refresh = useCallback(() => controller.refresh(), [controller]);
+  const loadInstallation = useCallback(() => controller.loadInstallation(), [controller]);
 
   // Read once now, then about every minute while the page is visible.
   useEffect(() => {
@@ -209,20 +147,19 @@ export function App() {
   const actions: Actions = {
     refresh,
     navigate,
-    put: (m) => setData((d) => ({ ...d, monitors: d.monitors?.some((x) => x.id === m.id) ? d.monitors.map((x) => (x.id === m.id ? m : x)) : [...(d.monitors ?? []), m] })),
-    drop: (id) => setData((d) => ({ ...d, monitors: d.monitors?.filter((x) => x.id !== id) })),
+    put: (m) => controller.put(m),
+    drop: (id) => controller.drop(id),
     // Shown on the screen that is open now, and forgotten when it changes.
     say: (text) => setFlash({ text, path: location.pathname }),
     signOut: async () => {
       // A failed sign-out stays signed in and on the page, with the reason.
-      const failed = await signOutWith(() => api.signOut(), problemText);
+      const failed = await controller.signOut();
       if (failed) return failed;
-      applySession(signedOut());
       navigate("/", true);
       return undefined;
     },
     loadInstallation,
-    sessionExpired: () => applySession(actionExpired(modelRef.current.state)),
+    sessionExpired: () => controller.sessionExpired(),
   };
 
   useEffect(() => {
@@ -264,7 +201,7 @@ export function App() {
       </main>
       {session.expired && session.auth === "in" ? (
         <SignInDialog
-          onClose={() => applySession(dialogCancelled(modelRef.current.state))}
+          onClose={() => applySession(dialogCancelled(controller.model.state))}
           onUnset={() => applySession(adminDisabled())}
           onIn={() => {
             applySession(dialogSignedIn());

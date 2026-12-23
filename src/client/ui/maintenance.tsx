@@ -6,14 +6,17 @@ import { api, ApiError, problemText } from "../lib/api.ts";
 import {
   LENGTH_UNITS,
   WINDOW_FIELD_ORDER,
-  buildWindowBody,
+  changeWindowForm,
   describePlan,
   describeStatus,
   deviceTimeZone,
   emptyWindowForm,
+  nextBoundary,
+  saveWindowRequest,
   timeZoneChoices,
   windowFormFrom,
   windowProblem,
+  windowSavePlan,
   type WindowField,
   type WindowForm,
   type WindowProblems,
@@ -54,6 +57,39 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
       live = false;
     };
   }, [tick, updatedAt]);
+
+  // A window that starts or ends while the list is open changes its row at once:
+  // read the windows again when the next start or end passes, and when the tab comes back.
+  useEffect(() => {
+    if (!windows) return;
+    let live = true;
+    const again = () => {
+      api.windows().then(
+        (list) => {
+          if (!live) return;
+          setWindows(list);
+          setLoadProblem(undefined);
+        },
+        (error: unknown) => {
+          if (!live) return;
+          if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+          else setLoadProblem(problemText(error));
+        },
+      );
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const at = nextBoundary(windows, Date.now());
+    if (at !== null) timer = setTimeout(again, Math.min(2_147_000_000, Math.max(0, at - Date.now()) + 50));
+    const onVisible = () => {
+      if (!document.hidden) again();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [windows, data.now]);
 
   if (kind) return <WindowFormPage data={data} actions={actions} kind={kind} id={id} windows={windows} loadProblem={loadProblem} />;
 
@@ -181,13 +217,12 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
     }
   }, [isEdit, existing, initial, device]);
 
-  // A problem goes away as soon as its field is corrected.
-  const clearProblem = (field: WindowField) => setProblems((old) => (old[field] ? { ...old, [field]: undefined } : old));
+  // Change one field; problems of that field (and of the ones it decides) go away at once.
   const set = <K extends keyof WindowForm>(key: K, value: WindowForm[K]) => {
-    setV((old) => (old ? { ...old, [key]: value } : old));
-    const field: Partial<Record<keyof WindowForm, WindowField>> = { name: "name", repeat: "repeat", starts: "starts", ends: "ends", weekdays: "weekdays", at: "at", length: "length", timezone: "timezone", scope: "monitors", monitorIds: "monitors" };
-    const f = field[key];
-    if (f) clearProblem(f);
+    if (!v) return;
+    const next = changeWindowForm(v, problems, key, value);
+    setV(next.form);
+    setProblems(next.problems);
   };
   const focusField = (field: WindowField) => {
     const ids: Partial<Record<WindowField, string>> = {
@@ -231,30 +266,35 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
 
   async function save(e: Event) {
     e.preventDefault();
-    const built = buildWindowBody(v!, { initial: isEdit ? initial ?? undefined : undefined, knownMonitorIds: monitors.map((m) => m.id) });
-    if ("problems" in built) {
-      setProblems(built.problems);
+    const plan = windowSavePlan(v!, {
+      initial: isEdit ? initial ?? undefined : undefined,
+      existing: existing ?? undefined,
+      knownMonitorIds: monitors.map((m) => m.id),
+    });
+    if ("problems" in plan) {
+      setProblems(plan.problems);
       setFormProblem(undefined);
-      const first = WINDOW_FIELD_ORDER.find((f) => built.problems[f]);
+      const first = WINDOW_FIELD_ORDER.find((f) => plan.problems[f]);
       if (first) focusField(first);
       return;
     }
     setProblems({});
     setFormProblem(undefined);
-    // Opening and saving a window without changes sends nothing.
-    if (isEdit && Object.keys(built.body).length === 0) {
+    // "Saved." without a request only when the form and the window are truly equal.
+    if (plan.request === "none") {
       actions.navigate("/maintenance");
       actions.say("Saved.");
       return;
     }
     setBusy(true);
     try {
-      if (isEdit) await api.updateWindow(id!, built.body);
-      else await api.createWindow(built.body);
-      // A window that started, changed or ended affects the monitors it covers: read them again.
-      void actions.refresh();
+      // The request, then the monitors read again: a window that started, changed or ended affects them.
+      await saveWindowRequest(
+        { create: (body) => api.createWindow(body), update: (body) => api.updateWindow(id!, body), refresh: () => void actions.refresh() },
+        plan,
+      );
       actions.navigate("/maintenance");
-      actions.say(isEdit ? "Saved." : `Added ${String(built.body.name)}.`);
+      actions.say(isEdit ? "Saved." : `Added ${String(plan.body.name)}.`);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         actions.sessionExpired();
