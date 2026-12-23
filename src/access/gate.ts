@@ -1,0 +1,61 @@
+// Shared parts of the network gate: which paths skip it and the 403 page.
+
+/**
+ * Push senders can be anywhere, so the push endpoint is outside the gate and
+ * relies on its token alone. Everything else is inside.
+ */
+export function isPushPath(pathname: string): boolean {
+  return pathname === "/api/push" || pathname.startsWith("/api/push/");
+}
+
+export type Refusal =
+  /** The client's address is not in `ALLOWED_CLIENTS`. */
+  | { kind: "not-allowed"; address: string }
+  /** The request carries forwarding headers but its sender is not in `TRUSTED_PROXIES`. */
+  | { kind: "untrusted-proxy"; address: string }
+  /** A trusted proxy sent no usable `X-Forwarded-For`. */
+  | { kind: "no-forwarded-address"; address: string }
+  /** The platform gave no client address. */
+  | { kind: "unknown-address" };
+
+/**
+ * The 403 page names the refused address and the setting to change, and
+ * nothing else: no list contents, no version, no other configuration.
+ */
+export function refusalResponse(refusal: Refusal): Response {
+  const body = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Access denied</title></head>
+<body>
+<h1>Access denied</h1>
+<p>${refusalMessage(refusal)}</p>
+</body>
+</html>
+`;
+  return new Response(body, {
+    status: 403,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'none'",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+function refusalMessage(refusal: Refusal): string {
+  switch (refusal.kind) {
+    case "not-allowed":
+      return `Your address <code>${escapeHtml(refusal.address)}</code> is not allowed. To let it in, add it to <code>ALLOWED_CLIENTS</code>.`;
+    case "untrusted-proxy":
+      return `This request was forwarded by <code>${escapeHtml(refusal.address)}</code>, which is not a trusted proxy. To accept requests it forwards, add it to <code>TRUSTED_PROXIES</code>.`;
+    case "no-forwarded-address":
+      return `The trusted proxy <code>${escapeHtml(refusal.address)}</code> did not send a valid <code>X-Forwarded-For</code> address. Make the proxy send it, or remove the proxy from <code>TRUSTED_PROXIES</code>.`;
+    case "unknown-address":
+      return "Canary could not tell which address this request came from. Access is set by <code>ALLOWED_CLIENTS</code>.";
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
+}

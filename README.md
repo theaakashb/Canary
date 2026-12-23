@@ -37,10 +37,11 @@ cd Canary
 npm ci
 ```
 
-Start the Cloudflare target locally with `cf dev`:
+Start the Cloudflare target locally with `cf dev`. It refuses every client
+until `ALLOWED_CLIENTS` is set, so allow your own machine:
 
 ```sh
-npm run dev
+ALLOWED_CLIENTS=127.0.0.1 npm run dev
 ```
 
 It serves the page and API at http://localhost:5173. Check the API:
@@ -70,6 +71,7 @@ Docker commands are in [CONTRIBUTING.md](CONTRIBUTING.md#running-locally).
 
 - [Documentation index](docs/README.md) — guides, and which ones are planned
 - [Configuration](docs/configuration.md) — every setting that exists today
+- [Access](docs/access.md) — who can reach Canary, by network
 - [Specification](docs/SPEC.md) — the v1 design reference
 
 ## Contributing

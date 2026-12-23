@@ -45,6 +45,8 @@ npm run dev
 
 The Vite SPA and the Hono app are served together at http://localhost:5173. `GET /api/health` returns `{"status":"ok"}`.
 
+The Cloudflare target refuses every client until `ALLOWED_CLIENTS` is set, so run it as `ALLOWED_CLIENTS=127.0.0.1 npm run dev`, or put the value in an untracked `.dev.vars` file. The Node target allows loopback and private addresses by default. See [docs/access.md](docs/access.md).
+
 Node target:
 
 ```sh
