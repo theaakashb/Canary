@@ -266,6 +266,55 @@ describe("hostname cache", () => {
     assert.equal(pending.length, 2);
   });
 
+  test("a newer partial answer does not replace an unexpired full answer", async () => {
+    let now = 0;
+    const pending: ((result: { addresses: string[]; complete: boolean } | Error) => void)[] = [];
+    const lookup: Lookup = () =>
+      new Promise((resolve, reject) => {
+        pending.push((result) => (result instanceof Error ? reject(result) : resolve(result)));
+      });
+    const cache = new HostnameCache(lookup, { ttlMs: 60_000, failureTtlMs: 10_000, now: () => now });
+    const first = cache.addresses("home.example.com");
+    now = 1_000;
+    const newer = cache.addresses("home.example.com");
+    pending[0]({ addresses: ["192.0.2.10"], complete: true }); // cached until 61 s
+    assert.deepEqual((await first).map(formatAddress), ["192.0.2.10"]);
+    pending[1]({ addresses: ["2001:db8::1"], complete: false });
+    // The newer lookup started later, but a partial answer never replaces an
+    // entry that already has addresses, and must not shorten its expiry.
+    assert.deepEqual((await newer).map(formatAddress), ["192.0.2.10"]);
+    assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["192.0.2.10"]);
+    assert.equal(pending.length, 2);
+    now = 61_001;
+    const next = cache.addresses("home.example.com");
+    assert.equal(pending.length, 3, "the entry still expires 60 s after it was cached");
+    pending[2]({ addresses: ["192.0.2.11"], complete: true });
+    assert.deepEqual((await next).map(formatAddress), ["192.0.2.11"]);
+  });
+
+  test("a late failure does not renew a cached failure's 10 s", async () => {
+    let now = 0;
+    const pending: ((result: { addresses: string[]; complete: boolean } | Error) => void)[] = [];
+    const lookup: Lookup = () =>
+      new Promise((resolve, reject) => {
+        pending.push((result) => (result instanceof Error ? reject(result) : resolve(result)));
+      });
+    const cache = new HostnameCache(lookup, { ttlMs: 60_000, failureTtlMs: 10_000, now: () => now });
+    const first = cache.addresses("home.example.com");
+    const overlapping = cache.addresses("home.example.com");
+    pending[0](new Error("SERVFAIL")); // cached until 10 s
+    assert.deepEqual(await first, []);
+    now = 5_000;
+    pending[1](new Error("timed out"));
+    // The entry is kept with its original 10 s expiry, not renewed to 15 s.
+    assert.deepEqual(await overlapping, []);
+    now = 10_001;
+    const next = cache.addresses("home.example.com");
+    assert.equal(pending.length, 3, "the failure expired at 10 s, not 15 s");
+    pending[2]({ addresses: ["192.0.2.10"], complete: true });
+    assert.deepEqual((await next).map(formatAddress), ["192.0.2.10"]);
+  });
+
   test("with sharePending, concurrent requests share one lookup", async () => {
     let calls = 0;
     const pending: ((result: { addresses: string[]; complete: boolean }) => void)[] = [];
@@ -491,6 +540,46 @@ describe("Cloudflare gate", () => {
     }
   });
 
+  test("a pending DoH lookup is not shared between requests", { timeout: 2000 }, async () => {
+    const saved = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const name = url.searchParams.get("name") ?? "";
+      const type = url.searchParams.get("type") as "A" | "AAAA";
+      calls++;
+      if (calls <= 2) return new Promise<Response>(() => {});
+      return Promise.resolve(
+        Response.json({
+          Status: 0,
+          Answer: [{ name, type: type === "A" ? 1 : 28, TTL: 60, data: "198.51.100.20" }],
+        }),
+      );
+    };
+    try {
+      // The first request's lookup never settles, as one left pending by a
+      // cancelled Workers request would not. The second must start its own
+      // lookup rather than wait for the first.
+      void checkCloudflareRequest(
+        new Request("https://canary.example.com/api/health", {
+          headers: { "CF-Connecting-IP": "198.51.100.20" },
+        }),
+        "independent.example.com",
+      );
+      assert.equal(calls, 2, "the first request started its lookup");
+      const refusal = await checkCloudflareRequest(
+        new Request("https://canary.example.com/api/health", {
+          headers: { "CF-Connecting-IP": "198.51.100.20" },
+        }),
+        "independent.example.com",
+      );
+      assert.equal(refusal, null);
+      assert.equal(calls, 4);
+    } finally {
+      globalThis.fetch = saved;
+    }
+  });
+
   test("0.0.0.0/0 matches IPv4 only, not IPv6", async () => {
     assert.equal(await status("0.0.0.0/0", "203.0.113.1"), 200);
     assert.equal(await status("0.0.0.0/0", "2001:db8::1"), 403);
@@ -710,6 +799,17 @@ describe("Node gate", () => {
     );
     assert.deepEqual(refusal, { kind: "not-allowed", address: "198.51.100.20" });
     assert.ok(Date.now() - started >= 40, "waited for the timeout");
+  });
+
+  test("the default policy shares one pending lookup", async () => {
+    const { hostnames } = nodeGatePolicy({ ALLOWED_CLIENTS: "localhost" });
+    const first = hostnames.addresses("localhost");
+    const second = hostnames.addresses("localhost");
+    // Both start on a cold cache. With sharing they wait on the same lookup
+    // and receive its one result; without it each lookup makes its own.
+    const [a, b] = await Promise.all([first, second]);
+    assert.ok(a.length > 0, "localhost resolved");
+    assert.equal(a, b, "both requests share one lookup");
   });
 
   test("0.0.0.0/0 matches IPv4 only, not IPv6", async () => {
