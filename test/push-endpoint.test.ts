@@ -165,6 +165,8 @@ both("ping is read as Uptime Kuma's parseFloat reads it, and never refuses the p
     ["?status=up&msg=n&ping=-1", null],
     ["?status=up&msg=o&ping=-1ms", null],
     ["?status=up&msg=p&ping=Infinity", null],
+    ["?status=up&msg=r&ping=100000000000", 100_000_000_000],
+    ["?status=up&msg=s&ping=100000000001", null],
     ["?status=up&msg=q&ping=1e400", null],
   ] as [string, number | null][]) {
     const response = await call(app, adapter, pathFor(TOKEN, query));

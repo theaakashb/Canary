@@ -22,7 +22,7 @@ Canary generates a random token for each push monitor. When creating a push moni
 |---|---|
 | `status` | `up`, `degraded` or `down`. Missing or empty means `up`, as in Uptime Kuma. Anything else is rejected with 400. |
 | `msg` | Optional message. Cut to 512 Unicode characters, never in the middle of a character. |
-| `ping` | Optional latency in milliseconds, stored with the result. Read as Uptime Kuma reads it, with `parseFloat`: the leading number counts, so `ping=12ms`, `ping=12s` and `ping=12,5` store 12. A value that gives no usable latency (empty, `N/A`, negative or infinite) stores none. A `ping` never refuses the push. |
+| `ping` | Optional latency in milliseconds, stored with the result. Read as Uptime Kuma reads it, with `parseFloat`: the leading number counts, so `ping=12ms`, `ping=12s` and `ping=12,5` store 12. A value that gives no usable latency (empty, `N/A`, negative or above 100,000,000,000) stores none. A `ping` never refuses the push. |
 | `check` | Optional sub-check name. Updates only that sub-check. Names are 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `-` and space; a monitor has at most 20 sub-checks. Anything else is rejected with 400. |
 | `ttl` | Optional lifetime in seconds for a sub-check; a positive integer. Without `ttl` the sub-check never expires. With `ttl`, when the time passes without another push the sub-check becomes `degraded` with the message `expired`. |
 
