@@ -8,7 +8,7 @@ The design reference is [SPEC.md](SPEC.md). The network gate runs in front of th
 
 Set `ADMIN_TOKEN` as a Worker secret on Cloudflare or an environment variable on Node and Docker. It must be **at least 32 characters** with no whitespace.
 
-- When the token is unset, shorter than 32 characters, or contains whitespace, every `/api/v1` route answers 503 with `admin_disabled` and the Node server logs why. `/api/health` still answers: 200 `{"status":"ok"}` while the scheduler's last tick is at most 4 minutes old (on Node, also in the first 4 minutes after start), otherwise 503 `{"status":"unavailable"}`. It needs no token and says nothing else.
+- When the token is unset, shorter than 32 characters, or contains whitespace, every `/api/v1` route answers 503 with `admin_disabled` and the Node server logs why. `/api/health` still answers: 200 `{"status":"ok"}` while the scheduler's last tick is at most 4 minutes old and no more than 5 minutes in the future (on Node, also in the first 60 seconds after start, unless a tick has failed since then), otherwise 503 `{"status":"unavailable"}`. It needs no token and says nothing else.
 - Send it as `Authorization: Bearer <token>`. Comparison is constant-time.
 - The token is never returned by any endpoint. Rotating it invalidates all session cookies.
 
@@ -56,6 +56,12 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `GET` | `/api/v1/installation` | The installation's facts and limits. See [Installation](#installation). |
 | `POST` | `/api/v1/monitors/pause` | Pause every monitor, with the same optional duration body. |
 | `POST` | `/api/v1/monitors/resume` | Resume every monitor. |
+| `GET` | `/api/v1/maintenance-windows` | List maintenance windows: `{"windows": [...]}`. |
+| `POST` | `/api/v1/maintenance-windows` | Create a maintenance window. Returns 201 and the window. |
+| `GET` | `/api/v1/maintenance-windows/:id` | One maintenance window, or 404. |
+| `PATCH` | `/api/v1/maintenance-windows/:id` | Change the fields given; others are kept. |
+| `DELETE` | `/api/v1/maintenance-windows/:id` | Delete a maintenance window. 204, or 404. |
+| `POST` | `/api/v1/maintenance-windows/:id/end` | End the window's current occurrence early. 409 `not_active` when none is active. |
 | `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null}`. |
 | `PATCH` | `/api/v1/settings` | Set `visibility`, `standby_for`, or both. |
 | `GET` | `/api/status` | Public, read-only status endpoint. |
@@ -89,6 +95,8 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `notify_telegram_silent` | `false` | Boolean. |
 | `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
 | `group` | `null` | Optional group name for the admin list; `null` or empty is no group. White space is trimmed and each run of it becomes one space; at most 64 characters; control and format characters are refused, except the zero-width joiner that emoji use; text that is not valid Unicode, or has no visible character, is refused too. If another monitor's group matches ignoring case, its spelling is used (`"web"` joins `"Web"`), so the answer shows the stored spelling. Omitted on `PATCH` keeps it. Never public. |
+
+Monitor answers also include `pause_reason`: `"manual"`, `"maintenance"` or `null` (unpaused), and `maintenance`: `null`, or `{"id", "name", "ends_at"}` for the active maintenance window covering the monitor.
 
 Unknown fields are refused with 400. A created push monitor gets a random `push_token` unless you supply one (which must be random too), returned in the admin API so you can configure the sender; it is never public and never logged. A `push_token` already in use is refused with 409 `push_token_in_use`, without naming the monitor that has it. `push_token` cannot be changed on `PATCH`. Pull monitors have `push_token: null`.
 
@@ -189,6 +197,43 @@ Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `t
 
 Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied), then moves a pending deadline to one full new interval plus grace from the change, so the change itself never causes a missed push and a shorter interval takes effect at once.
 
+## Maintenance windows
+
+A maintenance window is a planned pause for all monitors (`monitor_ids: null`) or chosen ones. A monitor under an active window is paused like a timed pause: it is not checked, no alert is raised, and the time shows "no data" without counting against uptime. The window stops the clock: afterwards a push monitor, or a sub-check with a `ttl`, has the time it had left when the window began, so a dead sender is still reported, later by the windows' length. What a sender pushes during the window is remembered (the push answers `state: null`) and takes effect at the window's end: the monitor's state is what it last said, with a full interval + grace (or `ttl`) from the end, and a recovery or a `down` alert is raised then, once, if that differs from the state before the window. This also holds for a monitor first pushed inside a window. If Canary was off when a window began or ended, the next tick does the right thing. Overlapping windows count as one until the last one ends.
+
+A window is `mode: "once"` or `"repeating"`:
+
+```sh
+# Once: from epoch ms starts_at to ends_at.
+curl -X POST https://canary.example.com/api/v1/maintenance-windows \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"Release - Example","monitor_ids":null,"mode":"once","starts_at":1700000000000,"ends_at":1700003600000}'
+
+# Repeating: local wall-clock start on chosen weekdays, lasting duration_seconds.
+curl -X POST https://canary.example.com/api/v1/maintenance-windows \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"Nightly backup - Example","monitor_ids":["<monitor-id>"],"mode":"repeating","weekdays":[0,1,2,3,4,5,6],"local_start":"23:00","duration_seconds":7200,"timezone":"Europe/Berlin"}'
+```
+
+| Field | Notes |
+|---|---|
+| `name` | 1 to 200 characters. |
+| `monitor_ids` | `null` for every monitor, or a non-empty array of existing monitor ids. A monitor deleted later is ignored. |
+| `mode` | `once` or `repeating`. |
+| `starts_at`, `ends_at` | Once only: epoch milliseconds, `ends_at` after `starts_at`, at most one year long. |
+| `weekdays` | Repeating only: non-empty array of numbers, 0 = Sunday to 6 = Saturday. |
+| `local_start` | Repeating only: `HH:MM` in 24-hour local time. |
+| `duration_seconds` | Repeating only: 60 to 604,800 (one week). |
+| `timezone` | Repeating only: an IANA time zone name such as `Europe/Berlin` or `UTC`. |
+
+At most **20** windows that have not ended can be stored, and 40 in all; a once window is deleted a day after it ended. A create, or an edit that would make more than 20 windows not ended, answers 400. Unknown fields, wrong mode fields and unknown monitor ids sent in a request answer 400; ids of monitors deleted later are ignored and do not block an edit. `timezone` is stored as given.
+
+Daylight-saving changes: a local start time that occurs twice (fall back) uses the first, earlier instant; one that does not occur (spring forward) moves forward by the gap (for example 02:30 becomes 03:30). The duration is real elapsed time, so a window can cross a daylight-saving change.
+
+A window answer has the stored fields plus `current`: `{"starts_at", "ends_at"}` of the occurrence active now, or `null`. For a once window `ends_at` is also the stored end. `POST /api/v1/maintenance-windows/:id/end` ends the occurrence active now early: for a once window `ends_at` becomes now; for a repeating window every occurrence that has already started ends now, and future occurrences are unchanged. The early end stays in force after any edit; after a change of schedule, an occurrence that starts later than the early end is active. Ending when no occurrence is active answers 409 `not_active`.
+
+**Manual pause and resume.** A manual pause always wins: a manual open-ended or timed pause is never changed by a window starting or ending, and a manual pause made during a window survives the window's end. A manual timed pause that ends during a window becomes a maintenance pause until the window ends. A manual resume during a window clears a manual pause but the monitor stays paused for maintenance until the window ends, and it is checked against the pull budget like any resume. `PATCH {"paused": true}` and `{"paused": false}` behave exactly like the pause and resume routes. Pausing, resuming, changing or deleting a window takes effect on the covered monitors at once.
+
 ## Public visibility
 
 Visibility is one setting for the whole instance, `off` by default:
@@ -196,10 +241,11 @@ Visibility is one setting for the whole instance, `off` by default:
 | Value | Public response |
 |---|---|
 | `off` | 404 `{"error":"not_found"}`, no monitor data |
-| `status` | `{"visibility":"status","monitors":[{"name","state","uptime":{"up","degraded","down"}}]}` |
+| `status` | `{"visibility":"status","monitors":[{"name","state","uptime":{"up","degraded","down"},"maintenance":null\|{"ends_at"}}]}` |
 | `details` | The same, plus `message` and `checks: [{"name","state","message"}]` per monitor |
 
-- `state` is `up`, `degraded`, `down` or `null` (no data, or paused).
+- `state` is `up`, `degraded`, `down` or `null` (no data, paused, or under maintenance).
+- `maintenance` is `null`, or `{"ends_at": <epoch ms>}` while an active maintenance window covers the monitor. The window's name is never public, at either visibility level.
 - `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters, each between 0 and 1; all are 0 when there is no data.
 - Target URLs, push tokens, notification settings and the last 60 results are never public. The public endpoint does not return `ignore_tls`, and stored messages never name it, and the common failure messages read the same whether a check verified the certificate or not; someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`. At `status` level, messages and check names are not public either.
 
@@ -214,7 +260,7 @@ curl https://canary.example.com/api/status
 
 The answer comes from one stored snapshot that is rebuilt at most every 30 seconds for the whole deployment, whatever the query string, and `Cache-Control: public, max-age=N` gives the browser what is left of 60 seconds, so an answer is at most 65 seconds old: 60 seconds, plus up to 5 seconds allowed for overlapping requests. Changing visibility through the API, including turning it `off` or from `details` to `status`, applies to the next request on the server instance that handled the change; other instances follow within 5 seconds, and browsers within what is left of their 60 seconds, so the total stays within the same 65 seconds. Other monitor changes through the API behave the same. Uptime figures can lag by up to 10 minutes. While the snapshot is being rebuilt and no copy under 60 seconds old exists, or after a database failure, the endpoint answers 503 with `no-store` and `Retry-After`; nothing is cached then. The network gate's exemption for outsiders follows the same 60-second limit, and a visibility read that fails or takes more than 2 seconds refuses outsiders.
 
-When visibility is `status` or `details`, the network gate lets anyone read the public status page paths `/status`, `/status/app.js`, `/status/app.css` and the endpoint `/api/status`, as exact `GET` paths only. The public page itself is not built yet, so its three paths answer 404 for now. Everything else, including the admin UI, sign-in and every other `/api/v1` route, stays behind the gate. While visibility is `off`, the gate applies as usual and outsiders cannot tell the page exists. See [Access](access.md).
+When visibility is `status` or `details`, the network gate lets anyone read the public status page `/status`, its own files (`/status/app.js`, `/status/shared.js`, `/status/app.css` and its three fonts under `/status/fonts/`) and the endpoint `/api/status`, as exact `GET` paths only. Everything else, including the admin UI, sign-in and every other `/api/v1` route, stays behind the gate. While visibility is `off`, the gate applies as usual and outsiders cannot tell the page exists. See [Access](access.md).
 
 ## Backup mode
 

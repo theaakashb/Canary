@@ -1,6 +1,5 @@
 import { cloudflare } from "@cloudflare/vite-plugin";
-import { defineConfig } from "vite";
+import { defineConfig, mergeConfig } from "vite";
+import { clientBuild } from "./vite.client.ts";
 
-export default defineConfig({
-  plugins: [cloudflare()],
-});
+export default defineConfig(mergeConfig(clientBuild(), { plugins: [cloudflare()] }));

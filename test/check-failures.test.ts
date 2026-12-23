@@ -82,6 +82,7 @@ function row(url: string, ignoreTls: boolean, timeoutMs: number): MonitorRecord 
     paused: 0,
     paused_until: null,
     up_since: null,
+    pause_reason: null,
     state: null,
     last_state: null,
     own_state: null,

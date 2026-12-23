@@ -1,8 +1,9 @@
 # First steps with the API
 
-There is no dashboard yet and no Uptime Kuma import page yet: today you create
-and manage monitors with the admin API. This page walks through the first
-monitors and an alert destination. Every field and endpoint is listed in
+Canary's own address is the dashboard: open it, sign in with your admin
+token, and add a monitor there. This page walks through the same first steps
+with the admin API, for automation or for scripting your set-up. There is no
+Uptime Kuma import page yet. Every field and endpoint is listed in
 [API and public status](api.md).
 
 Set two shell variables first: your Canary address and the admin token. The
@@ -163,5 +164,4 @@ curl -sS "$CANARY_URL/api/v1/monitors" \
 
 This returns every monitor with its state, settings and `alert_failure` (the
 last delivery failure, if any). To pause or delete a monitor, see the endpoints
-in [API and public status](api.md#endpoints). There is no dashboard or import
-page to do it for you yet.
+in [API and public status](api.md#endpoints), or use the dashboard.

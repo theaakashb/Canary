@@ -56,6 +56,7 @@ export async function resetBackend(adapter: DbAdapter): Promise<void> {
     adapter.prepare("DELETE FROM events"),
     adapter.prepare("DELETE FROM rollup_daily"),
     adapter.prepare("DELETE FROM rollup_hourly"),
+    adapter.prepare("DELETE FROM maintenance_windows"),
     adapter.prepare("DELETE FROM monitors"),
   ]);
 }
@@ -248,6 +249,7 @@ export async function insertMonitor(
     paused: 0,
     paused_until: null,
     up_since: null,
+    pause_reason: null,
     state: null,
     last_state: null,
     own_state: null,

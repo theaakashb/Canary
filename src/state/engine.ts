@@ -144,6 +144,12 @@ export interface MonitorRecord {
    * no extra write.
    */
   up_since: number | null;
+  /**
+   * Why the monitor is paused: `manual` (also NULL, for rows from before
+   * maintenance windows) or `maintenance` (set by an active window). NULL
+   * while unpaused. A manual pause is never undone by a window ending.
+   */
+  pause_reason: "manual" | "maintenance" | null;
   state: MonitorState | null;
   /**
    * The last effective state the monitor had, kept while `state` is no data
@@ -253,6 +259,14 @@ export type MonitorOperation =
       keepOpenEnded?: boolean;
       /** Resume only if the timed pause has ended at `at` (the automatic resume). */
       onlyIfDue?: boolean;
+      /** Resume only if the pause was set by a maintenance window. */
+      onlyIfMaintenance?: boolean;
+      /** Why this pause is set; defaults to `manual`. */
+      reason?: "manual" | "maintenance";
+      /** A maintenance pause: when its window began, where the clock stops. */
+      from?: number;
+      /** A maintenance pause may replace a manual pause that is not due (an explicit resume). */
+      overrideManual?: boolean;
     }
   | { kind: "reschedule"; at: number; interval_seconds: number; grace_seconds: number };
 
@@ -307,6 +321,16 @@ export function effectiveState(
 ): MonitorState | null {
   if (ownState === null) return null;
   return worstState([ownState, ...subchecks.map((check) => check.state)]);
+}
+
+/**
+ * The words for the state a monitor now has: the message of the sub-check
+ * that is worst, or the monitor's own message.
+ */
+function effectiveMessage(row: MonitorRecord, subchecks: readonly SubCheck[]): string {
+  const state = effectiveState(row.own_state, subchecks);
+  const worst = subchecks.find((check) => check.state === state);
+  return (worst !== undefined && state !== row.own_state ? worst.message : row.own_message) || state || "";
 }
 
 /**
@@ -880,7 +904,7 @@ function isDuplicatePush(
 function planPush(row: MonitorRecord, input: PushInput, context: EngineContext): MonitorPlan {
   const invalid = validatePush(input);
   if (invalid !== null) return skip(invalidOutcome(invalid));
-  if (row.paused) return skip(baseOutcome(row));
+  if (row.paused) return planPushDuringWindow(row, input, context);
 
   const now = input.at;
   const message = truncateMessage(input.message);
@@ -975,6 +999,55 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
   return { kind: "write", write: draft };
 }
 
+/**
+ * A push during a maintenance window is remembered and takes effect when the
+ * window ends: it stores what the sender said, as a normal push does, while
+ * the monitor stays paused (`state` null), with no event, alert or uptime.
+ * Only the first push in a window and any that changes the stored status are
+ * written, within the usual hourly limits.
+ */
+function planPushDuringWindow(row: MonitorRecord, input: PushInput, context: EngineContext): MonitorPlan {
+  const stopped = row.evaluated_at;
+  if (row.pause_reason !== "maintenance" || stopped === null || input.at < stopped) return skip(baseOutcome(row));
+  const draft = createDraft(row);
+  const message = truncateMessage(input.message);
+  const now = input.at;
+  const windowStart = Math.max(hourStart(now), row.push_hour_start);
+  if (input.check === undefined) {
+    if (row.own_at !== null && row.own_at >= stopped && row.own_state === input.status) return skip(baseOutcome(row));
+    const count = row.push_hour_start === windowStart ? row.push_hour_count : 0;
+    const limit = Math.min(row.push_limit_per_hour, context.pushLimitCap ?? Number.POSITIVE_INFINITY);
+    if (count >= pushAllowancePerHour(limit, row.interval_seconds)) return skip(baseOutcome(row));
+    Object.assign(draft.row, { own_state: input.status, own_message: message, own_at: now, fail_count: 0 });
+    Object.assign(draft.row, { push_hour_start: windowStart, push_hour_count: count + 1 });
+    draft.results.push({ at: now, status: input.status, message, latency_ms: input.latencyMs ?? null });
+    trimResults(draft.results);
+  } else {
+    const index = draft.subchecks.findIndex((item) => item.name === input.check);
+    const entry = draft.subchecks[index];
+    if (entry !== undefined && entry.updated_at >= stopped && entry.state === input.status) return skip(baseOutcome(row));
+    if (entry === undefined && draft.subchecks.length >= SUBCHECK_LIMIT) return skip(invalidOutcome("too many sub-checks"));
+    if (subcheckRowsUsed(draft.subchecks, windowStart) + ROW_COST.monitor > subcheckRowsPerHour(row.interval_seconds)) {
+      return skip(baseOutcome(row));
+    }
+    const ttl = input.ttlSeconds ?? null;
+    const next: SubCheck = {
+      name: input.check,
+      state: input.status,
+      message,
+      updated_at: now,
+      ttl_seconds: ttl,
+      expires_at: ttl === null ? null : now + ttl * 1000,
+      rows_hour_start: entry?.rows_hour_start,
+      rows_hour_count: entry?.rows_hour_count,
+    };
+    chargeSubcheck(next, windowStart, ROW_COST.monitor);
+    if (entry === undefined) draft.subchecks.push(next);
+    else draft.subchecks[index] = next;
+  }
+  return { kind: "write", write: draft };
+}
+
 function planPullResult(row: MonitorRecord, input: PullResultInput, context: EngineContext): MonitorPlan {
   if (!isState(input.status)) return skip(invalidOutcome("unknown status"));
   if (row.paused) return skip(baseOutcome(row));
@@ -1030,29 +1103,72 @@ function planSetPaused(
 ): MonitorPlan {
   const { paused, at } = operation;
   const until = operation.until ?? null;
+  const reason = operation.reason ?? "manual";
+  const currentReason = row.pause_reason === "maintenance" ? "maintenance" : "manual";
   if (paused && until !== null && (!Number.isSafeInteger(until) || until <= at)) {
     return skip(invalidOutcome("pause end must be in the future"));
   }
   if (!paused && operation.onlyIfDue) {
     // The row may have changed since the due ids were selected: a pause that
-    // was extended or made open-ended is not resumed.
-    if (row.paused === 0 || row.paused_until === null || row.paused_until > at) return skip(baseOutcome(row));
-  }
-  if ((row.paused !== 0) === paused) {
-    if (paused && row.paused_until === null && until !== null && operation.keepOpenEnded) {
+    // was extended, made open-ended or set by a maintenance window is not
+    // resumed here.
+    if (row.paused === 0 || row.paused_until === null || row.paused_until > at || currentReason === "maintenance") {
       return skip(baseOutcome(row));
     }
-    // A pause can change its end time, or between timed and open-ended.
-    if (paused && (row.paused_until ?? null) !== until) {
-      const draft = createDraft(row);
-      draft.row.paused_until = until;
-      return { kind: "write", write: draft };
+  }
+  // A maintenance pause never replaces a manual pause that has not ended,
+  // also when the owner paused while a tick or reconcile was computing.
+  if (
+    paused &&
+    reason === "maintenance" &&
+    row.paused !== 0 &&
+    currentReason === "manual" &&
+    (row.paused_until === null || row.paused_until > at) &&
+    !operation.overrideManual
+  ) {
+    return skip(baseOutcome(row));
+  }
+  if (!paused && operation.onlyIfMaintenance) {
+    // A manual pause made since the window ended wins.
+    if (row.paused === 0 || currentReason !== "maintenance") return skip(baseOutcome(row));
+  }
+  if ((row.paused !== 0) === paused) {
+    if (paused) {
+      // A timed pause-all leaves an open-ended manual pause as it is; a
+      // maintenance pause is not open-ended, so a manual pause replaces it.
+      if (currentReason === "manual" && row.paused_until === null && until !== null && operation.keepOpenEnded) {
+        return skip(baseOutcome(row));
+      }
+      // A pause can change its end time, its reason, or between timed and
+      // open-ended. While paused, none of that credits time.
+      if ((row.paused_until ?? null) !== until || currentReason !== reason) {
+        const draft = createDraft(row);
+        draft.row.paused_until = until;
+        draft.row.pause_reason = reason;
+        return { kind: "write", write: draft };
+      }
     }
     return skip(baseOutcome(row));
   }
   const draft = createDraft(row);
   if (paused) {
     draft.row.paused_until = until;
+    draft.row.pause_reason = reason;
+    if (reason === "maintenance" && draft.row.evaluated_at !== null) {
+      // A window stops the clock at its start: what happened before it is
+      // evaluated as usual, and the deadline and TTLs are kept, so the time
+      // they had left is restored when the window ends.
+      const stop = Math.max(draft.row.evaluated_at, Math.min(operation.from ?? at, at));
+      // A gap shorter than the outage limit at the window's start can still be
+      // an outage at `at`: judge it there, limited to the stop.
+      const outage = contextOutage(context, at);
+      const pending = outage !== null && outage.from < stop ? { from: outage.from, to: Math.min(outage.to, stop) } : null;
+      advance(draft, stop, pending !== null ? { ...context, pendingOutage: pending } : context);
+      draft.row.evaluated_at = stop;
+      draft.row.paused = 1;
+      draft.row.state = null;
+      return { kind: "write", write: draft };
+    }
     if (draft.row.evaluated_at === null) {
       draft.row.evaluated_at = at;
       draft.row.open_hour = hourStart(at);
@@ -1085,16 +1201,34 @@ function planSetPaused(
     draft.row.state = null;
     draft.row.deadline_at = null;
   } else {
+    const stopped = draft.row.evaluated_at ?? at;
+    const window = currentReason === "maintenance";
+    const shift = at - stopped;
     draft.row.paused = 0;
     draft.row.paused_until = null;
+    draft.row.pause_reason = null;
     draft.row.evaluated_at = at;
-    draft.row.deadline_at = draft.row.own_state === null ? null : at + periodMs(draft.row);
+    // A push monitor that was ever pushed has a deadline (rule B), decided by
+    // `own_at`: after an outage `own_state` is null with a deadline pending.
+    // A window stops the clock: a pending deadline moves by the window's
+    // length, unless the sender pushed in it, which starts a full period.
+    const lived = draft.row.own_at !== null && draft.row.own_at >= stopped;
+    const deadline = draft.row.deadline_at;
+    if ((draft.row.type === "push" ? draft.row.own_at : draft.row.own_state) === null) draft.row.deadline_at = null;
+    else if (!window || lived || deadline === null || draft.row.type === "pull") draft.row.deadline_at = at + periodMs(draft.row);
+    else if (deadline > stopped) draft.row.deadline_at = deadline + shift;
     for (const check of draft.subchecks) {
-      if (check.ttl_seconds !== null && check.expires_at !== null && check.expires_at <= at) {
-        check.expires_at = at + check.ttl_seconds * 1000;
-      }
+      if (check.ttl_seconds === null || check.expires_at === null) continue;
+      if (window && check.updated_at >= stopped) check.expires_at = at + check.ttl_seconds * 1000;
+      else if (window && check.expires_at > stopped) check.expires_at += shift;
+      else if (!window && check.expires_at <= at) check.expires_at = at + check.ttl_seconds * 1000;
     }
-    draft.row.state = effectiveState(draft.row.own_state, draft.subchecks);
+    const next = effectiveState(draft.row.own_state, draft.subchecks);
+    // A change remembered while paused (in a window, also one the owner
+    // paused by hand in) is recorded now, once; an ordinary pause and resume
+    // has nothing to record.
+    recordStateChange(draft, null, next, effectiveMessage(draft.row, draft.subchecks), at, at);
+    draft.row.state = next;
   }
   return { kind: "write", write: draft };
 }
@@ -1118,6 +1252,9 @@ function planReschedule(
   draft.row.grace_seconds = operation.grace_seconds;
   if (!row.paused && draft.row.deadline_at !== null && draft.row.deadline_at > operation.at) {
     draft.row.deadline_at = operation.at + periodMs(draft.row);
+  } else if (row.pause_reason === "maintenance" && row.evaluated_at !== null && (row.deadline_at ?? 0) > row.evaluated_at) {
+    // In a window the clock stopped at `evaluated_at`: one new period from there.
+    draft.row.deadline_at = row.evaluated_at + periodMs(draft.row);
   }
   return { kind: "write", write: draft };
 }
@@ -1166,7 +1303,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
            state = ?, last_state = ?, own_state = ?, own_message = ?, own_at = ?, fail_count = ?,
            subchecks = ?, results = ?, evaluated_at = ?, deadline_at = ?,
            open_hour = ?, up_ms = ?, degraded_ms = ?, down_ms = ?,
-           push_hour_start = ?, push_hour_count = ?, paused = ?, paused_until = ?,
+           push_hour_start = ?, push_hour_count = ?, paused = ?, paused_until = ?, pause_reason = ?,
            interval_seconds = ?, grace_seconds = ?, up_since = ?, rev = ?, updated_at = ?
          WHERE id = ? AND rev = ?`,
       )
@@ -1189,6 +1326,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
         row.push_hour_count,
         row.paused,
         row.paused_until ?? null,
+        row.pause_reason ?? null,
         row.interval_seconds,
         row.grace_seconds,
         row.up_since ?? null,
@@ -1461,7 +1599,10 @@ export async function setMonitorPaused(
 export async function dueResumeIds(adapter: DbAdapter, now: number): Promise<string[]> {
   const result = await adapter
     .prepare(
-      "SELECT id FROM monitors WHERE paused = 1 AND paused_until IS NOT NULL AND paused_until <= ? ORDER BY id",
+      `SELECT id FROM monitors
+       WHERE paused = 1 AND paused_until IS NOT NULL AND paused_until <= ?
+         AND (pause_reason IS NULL OR pause_reason <> 'maintenance')
+       ORDER BY id`,
     )
     .bind(now)
     .all<{ id: string }>();

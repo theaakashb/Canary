@@ -236,7 +236,7 @@ async function rebuild(
       history,
       recent_built_at: recentFresh ? base.recent_built_at : now,
       recent,
-      monitors: await loadPublicMonitors(db, history, recent),
+      monitors: await loadPublicMonitors(db, now, history, recent),
     };
   }
   // Written only while this request still holds its claim and no admin change
