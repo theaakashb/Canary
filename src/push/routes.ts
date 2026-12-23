@@ -8,11 +8,13 @@ import { CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR } from "../api/limits.ts";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
 import {
   applyPush,
+  commitOperations,
   isValidSubCheckName,
   type MonitorState,
   type MutationOutcome,
   type PushInput,
 } from "../state/engine.ts";
+import { activeMaintenanceFor, maintenancePause, readMaintenanceWindows } from "../state/maintenance.ts";
 
 export interface PushBindings {
   DB: DbAdapter;
@@ -146,12 +148,24 @@ export function createPushRoutes(options: PushRouteOptions = {}): Hono<{ Binding
     const parsed = parsePushQuery(new URL(c.req.url).searchParams);
     if ("error" in parsed) return errorResponse(c, 400, parsed.error);
 
+    const at = now();
     const context = {
       ...(await readSchedulerContext(adapter)),
       // On Cloudflare a push limit stored above today's cap is held to it.
       pushLimitCap: c.env.TARGET === "node" ? undefined : CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR,
     };
-    const outcome = await applyPush(adapter, monitor.id, { ...parsed.input, at: now() }, context);
+    // With windows stored, the monitor's pause is brought in line first, also
+    // before the next tick does it: under a window the push is only a sign of
+    // life, and after one it counts at once. No windows: no extra query.
+    const windows = await readMaintenanceWindows(adapter, false);
+    if (windows.length > 0) {
+      const window = activeMaintenanceFor(windows, monitor.id, at);
+      const operation = window !== null
+        ? maintenancePause(window, at)
+        : { kind: "set_paused" as const, paused: false, at, onlyIfMaintenance: true };
+      await commitOperations(adapter, [{ monitorId: monitor.id, operation }], context);
+    }
+    const outcome = await applyPush(adapter, monitor.id, { ...parsed.input, at }, context);
 
     if (!outcome.ok) {
       switch (outcome.reason) {

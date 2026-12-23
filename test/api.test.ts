@@ -130,6 +130,12 @@ both("every /api/v1 route rejects a missing or wrong token", async (backend) => 
     ["DELETE", "/api/v1/monitors/some-id"],
     ["POST", "/api/v1/monitors/some-id/pause"],
     ["POST", "/api/v1/monitors/some-id/resume"],
+    ["GET", "/api/v1/maintenance-windows"],
+    ["POST", "/api/v1/maintenance-windows"],
+    ["GET", "/api/v1/maintenance-windows/some-id"],
+    ["PATCH", "/api/v1/maintenance-windows/some-id"],
+    ["DELETE", "/api/v1/maintenance-windows/some-id"],
+    ["POST", "/api/v1/maintenance-windows/some-id/end"],
     ["GET", "/api/v1/settings"],
     ["PATCH", "/api/v1/settings"],
     ["POST", "/api/v1/session"],
@@ -971,6 +977,7 @@ both("the public status endpoint is off by default and shows exact fields per le
         name: "Watchdog - Public",
         state: "degraded",
         uptime: { up: 4000 / 5100, degraded: 200 / 5100, down: 900 / 5100 },
+        maintenance: null,
       },
     ],
   });
@@ -999,6 +1006,7 @@ both("the public status endpoint is off by default and shows exact fields per le
         uptime: { up: 4000 / 5100, degraded: 200 / 5100, down: 900 / 5100 },
         message: "main ok",
         checks: [{ name: "API Health", state: "degraded", message: "slow check" }],
+        maintenance: null,
       },
     ],
   });
@@ -1038,6 +1046,7 @@ both("paused and no-data monitors show a null state publicly", async (backend) =
         uptime: { up: 0, degraded: 0, down: 0 },
         message: null,
         checks: [],
+        maintenance: null,
       },
     ],
   });

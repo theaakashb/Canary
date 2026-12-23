@@ -311,7 +311,12 @@ both("states and visibility are never served more than 60 s old", async (backend
   assert.equal(lowered.kind, "ok");
   if (lowered.kind === "ok") {
     assert.equal(lowered.payload.visibility, "status");
-    assert.deepEqual(Object.keys(lowered.payload.monitors[0] as object).sort(), ["name", "state", "uptime"]);
+    assert.deepEqual(Object.keys(lowered.payload.monitors[0] as object).sort(), [
+      "maintenance",
+      "name",
+      "state",
+      "uptime",
+    ]);
   }
 
   // A state change is in the next rebuild; a served snapshot plus its max-age

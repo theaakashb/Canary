@@ -506,3 +506,22 @@ both("pausing uses a gap the scheduler has not closed yet, after its last run mo
   const row = await getMonitor(adapter, monitor.id);
   assert.equal(row.down_ms, (30 * 60 - 70 + 60) * SEC);
 });
+
+both("a manual pause after an outage keeps the pending deadline, so a dead sender is still reported", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { id: "pause-after-gap", ...WEBHOOK });
+  await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H }, RUNNING);
+  // Canary was off from 30 s to 10 min, over the deadline at 70 s: no data,
+  // and a fresh deadline from 10 min.
+  await evaluateMonitor(adapter, monitor.id, H + 600 * SEC, { lastRunAt: H + 30 * SEC });
+  let row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.own_state, null);
+  assert.equal(row.deadline_at, H + 670 * SEC);
+  await setMonitorPaused(adapter, monitor.id, true, H + 610 * SEC, RUNNING);
+  await setMonitorPaused(adapter, monitor.id, false, H + 620 * SEC, RUNNING);
+  row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.deadline_at, H + 690 * SEC, "a pushed monitor resumes with a deadline");
+  await evaluateMonitor(adapter, monitor.id, H + 700 * SEC, RUNNING);
+  row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.state, "down");
+  assert.equal((await getAlerts(adapter, monitor.id)).length, 1, "up to down");
+});
