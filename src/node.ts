@@ -106,6 +106,7 @@ export function startServer(options: {
       ...bindings,
       DB: db,
       ADMIN_TOKEN: process.env.ADMIN_TOKEN,
+      HEARTBEAT_URL: process.env.HEARTBEAT_URL,
       TARGET: "node",
     };
     return nodeApp.fetch(request, env);

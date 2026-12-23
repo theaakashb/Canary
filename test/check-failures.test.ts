@@ -70,6 +70,7 @@ function row(url: string, ignoreTls: boolean, timeoutMs: number): MonitorRecord 
     latency_threshold_ms: null,
     follow_redirects: 0,
     ignore_tls: ignoreTls ? 1 : 0,
+    group_name: null,
     push_token: null,
     notify_type: null,
     notify_webhook_url: null,

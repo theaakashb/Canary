@@ -9,6 +9,8 @@ export interface ApiBindings {
   ADMIN_TOKEN?: string;
   /** Set by the Node entrypoint; defaults to the Cloudflare target when absent. */
   TARGET?: ApiTarget;
+  /** The self-heartbeat's URL. The API only says whether it is set, never what it is. */
+  HEARTBEAT_URL?: string;
 }
 
 export type AdminAuthVia = "bearer" | "cookie";
