@@ -19,6 +19,8 @@ Node, not Bun: `cf` cannot load `cloudflare.config.ts` on Bun, and Node 24 has S
 
 Both targets share the UI (Vite SPA), schema, API and state logic. `DbAdapter` is the small part of the D1 interface we use (`prepare`, `bind`, `first`, `all`, `run`, `batch`). D1 satisfies it directly; `node:sqlite` gets a thin wrapper that sets `journal_mode = WAL` and `busy_timeout = 5000`. The Docker base image is pinned to a Node 24 minor version. Target differences live only in the entrypoints, the adapter and the reported limits.
 
+Migrations are the files in `migrations/`, applied in the order of their number prefix. On Cloudflare they are applied before each deploy by `cf d1 migrations apply`, which records them in its own `d1_migrations` table; the Worker never applies them itself. On Node, `src/db` applies the same SQL to SQLite and keeps its own record there; it never runs against a deployed D1 database, so the two records never meet. Worker Previews bind a separate database, `canary-preview`, shared by all Previews, and refuse everyone until `ALLOWED_CLIENTS` is set for Previews. Previews get no Cron Trigger, so they write only when used, but their writes count against the same account-wide D1 quota. See [Deploying to Cloudflare](deploy.md).
+
 ## States
 
 - `up`, `degraded`, `down`. A monitor with no data yet, or a paused one, is shown as "no data"; that is not a fourth state and does not count towards uptime.
