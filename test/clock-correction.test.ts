@@ -284,6 +284,76 @@ for (const offsetMs of [HOUR_MS, 24 * HOUR_MS, 30 * DAY]) {
   });
 }
 
+test("a 55 s ahead clock is repaired", async () => {
+  const adapter = sqlite.adapter;
+  const now = H;
+  const monitor = await insertPush(adapter, "ahead-55", { interval_seconds: 10, grace_seconds: 10 });
+  await adapter
+    .prepare(
+      `UPDATE monitors SET own_state = 'up', state = 'up', last_state = 'up', own_at = ?, deadline_at = ?,
+         evaluated_at = ?, open_hour = ? WHERE id = ?`,
+    )
+    .bind(now + 55 * SEC, now + 75 * SEC, now + 55 * SEC, now, monitor.id)
+    .run();
+  await adapter
+    .prepare("UPDATE scheduler_state SET last_run_at = ?, lease_id = NULL, lease_until = 0 WHERE id = 1")
+    .bind(now + 55 * SEC)
+    .run();
+  const repair = await runTick(adapter, { limits: NODE_LIMITS, now });
+  assert.equal(repair.clockReset, 1);
+  let row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.evaluated_at, now);
+  assert.equal(row.deadline_at, now + 20 * SEC);
+  await runTick(adapter, { limits: NODE_LIMITS, now: now + 10 * SEC });
+  await runTick(adapter, { limits: NODE_LIMITS, now: now + 20 * SEC });
+  row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.state, "down");
+  assert.equal((await getAlerts(adapter, monitor.id)).length, 1);
+});
+
+test("the repair clamps sub-check updated_at and resets future hour counters", async () => {
+  const adapter = sqlite.adapter;
+  const now = H;
+  await insertMonitor(adapter, {
+    id: "repair-fields",
+    own_state: "up",
+    state: "up",
+    last_state: "up",
+    own_at: now + 5 * HOUR_MS,
+    deadline_at: now + 5 * HOUR_MS + 70 * SEC,
+    evaluated_at: now + 5 * HOUR_MS,
+    open_hour: now + 5 * HOUR_MS,
+    up_ms: 30 * SEC,
+    push_hour_start: now + 5 * HOUR_MS,
+    push_hour_count: 7,
+    subchecks: JSON.stringify([
+      {
+        name: "db",
+        state: "up",
+        message: "",
+        updated_at: now + 5 * HOUR_MS,
+        ttl_seconds: 60,
+        expires_at: now + 5 * HOUR_MS + 60 * SEC,
+        rows_hour_start: now + 5 * HOUR_MS,
+        rows_hour_count: 4,
+      },
+    ]),
+  });
+  await adapter
+    .prepare("UPDATE scheduler_state SET last_run_at = ?, lease_id = NULL, lease_until = 0 WHERE id = 1")
+    .bind(now + 5 * HOUR_MS)
+    .run();
+  const report = await runTick(adapter, { limits: NODE_LIMITS, now });
+  assert.equal(report.clockReset, 1);
+  const row = await getMonitor(adapter, "repair-fields");
+  assert.deepEqual([row.open_hour, row.up_ms], [now, 0]);
+  assert.deepEqual([row.push_hour_start, row.push_hour_count], [now, 0]);
+  const [check] = parseSubchecks(row);
+  assert.equal(check.updated_at, now);
+  assert.equal(check.expires_at, now + 60 * SEC);
+  assert.deepEqual([check.rows_hour_start, check.rows_hour_count], [now, 0]);
+});
+
 test("1, 3 and 20 healthy push monitors pushing throughout", async () => {
   for (const healthy of [1, 3, 20]) {
     await resetSqlite();
