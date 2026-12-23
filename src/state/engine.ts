@@ -6,11 +6,22 @@ export type MonitorType = "push" | "pull";
 export const HOUR_MS = 3_600_000;
 export const DAY_MS = 86_400_000;
 export const RESULTS_LIMIT = 60;
+/** Messages are cut to this many Unicode characters (code points). */
 export const MESSAGE_LIMIT = 512;
 export const SUBCHECK_LIMIT = 20;
+/**
+ * The longest window in which an identical push is dropped. A main push uses
+ * the smaller of this and the monitor's grace; a sub-check push with a TTL is
+ * never dropped.
+ */
 export const DEDUPE_WINDOW_MS = 30_000;
-/** A running scheduler touches a monitor at least every minute; two ticks of slack cover jitter. */
-export const EVALUATION_SLACK_MS = 120_000;
+/**
+ * A scheduler that last ran longer ago than this is taken as "Canary was not
+ * running" from its last run until now. Two 1-minute ticks of slack.
+ */
+export const OUTAGE_GAP_MS = 120_000;
+/** Consecutive pull failures that make a monitor `down`. */
+export const PULL_FAILURES_FOR_DOWN = 2;
 /** One initial attempt plus up to three retries after a lost race. */
 export const MAX_WRITE_ATTEMPTS = 4;
 
@@ -24,17 +35,24 @@ export const SUBCHECK_NAME_PATTERN = /^[A-Za-z0-9._ -]{1,64}$/;
 
 export interface SubCheck {
   name: string;
+  /** The pushed state, or `degraded` once the TTL has passed. */
   state: MonitorState;
+  /** The pushed message, or "expired". */
   message: string;
+  /** Time of the last written push for this sub-check. */
   updated_at: number;
+  /** The TTL from the last push, or null when the sub-check never expires. */
+  ttl_seconds: number | null;
+  /**
+   * When the TTL runs out (or ran out). Kept after expiry: time after it is
+   * inferred, not reported, and is no data while Canary was not running.
+   */
   expires_at: number | null;
-  last_push_status: MonitorState;
-  last_push_message: string;
-  last_push_at: number;
 }
 
 export interface ResultEntry {
   at: number;
+  /** The result itself: a failed pull check is `down` even when the monitor's state is kept. */
   status: MonitorState;
   message: string;
   latency_ms: number | null;
@@ -75,10 +93,6 @@ export interface MonitorRecord {
   up_ms: number;
   degraded_ms: number;
   down_ms: number;
-  last_push_check: string | null;
-  last_push_status: MonitorState | null;
-  last_push_message: string | null;
-  last_push_at: number | null;
   push_hour_start: number;
   push_hour_count: number;
   push_limit_per_hour: number;
@@ -97,6 +111,11 @@ export interface MutationOutcome {
   alerts: number;
   attempts: number;
   duplicate?: boolean;
+  /**
+   * Set on sub-check pushes: true while the monitor has no result of its own,
+   * so its state is still "no data" whatever the sub-checks say.
+   */
+  awaitingMainPush?: boolean;
   reason?: "not_found" | "conflict" | "invalid" | "rate_limited";
   message?: string;
   retryAfterSeconds?: number;
@@ -110,6 +129,8 @@ export interface PushInput {
   check?: string;
   /** Sub-check TTL in seconds; omitted or null means the sub-check never expires. */
   ttlSeconds?: number | null;
+  /** Optional latency (`ping=`) in milliseconds, stored with a main push result. */
+  latencyMs?: number | null;
 }
 
 export interface PullResultInput {
@@ -117,6 +138,26 @@ export interface PullResultInput {
   message?: string;
   at: number;
   latencyMs?: number | null;
+}
+
+/** Facts from outside the monitor row that an evaluation needs. */
+export interface EngineContext {
+  /**
+   * The scheduler's last run before this write, or null when there is no
+   * record of one. If it is more than `OUTAGE_GAP_MS` ago, Canary was not
+   * running from then until now.
+   */
+  lastRunAt: number | null;
+}
+
+export type MonitorOperation =
+  | { kind: "push"; input: PushInput }
+  | { kind: "pull"; input: PullResultInput }
+  | { kind: "evaluate"; at: number };
+
+export interface OperationRequest {
+  monitorId: string;
+  operation: MonitorOperation;
 }
 
 const STATE_RANK: Record<MonitorState, number> = { up: 0, degraded: 1, down: 2 };
@@ -129,8 +170,18 @@ export function dayStart(ms: number): number {
   return Math.floor(ms / DAY_MS) * DAY_MS;
 }
 
+/** Cut to `MESSAGE_LIMIT` code points, never through a surrogate pair. */
 export function truncateMessage(message: string | undefined | null): string {
-  return (message ?? "").slice(0, MESSAGE_LIMIT);
+  const text = (message ?? "").toWellFormed();
+  if (text.length <= MESSAGE_LIMIT) return text;
+  let count = 0;
+  let index = 0;
+  for (const char of text) {
+    if (count === MESSAGE_LIMIT) return text.slice(0, index);
+    count += 1;
+    index += char.length;
+  }
+  return text;
 }
 
 export function isValidSubCheckName(name: string): boolean {
@@ -145,7 +196,10 @@ export function worstState(states: readonly MonitorState[]): MonitorState | null
   return worst;
 }
 
-/** Effective state: no data until the monitor has its own result; otherwise worst of own and sub-checks. */
+/**
+ * Effective state: "no data" until the monitor has a result of its own, even
+ * when a sub-check is `down`; otherwise the worst of its own and sub-checks.
+ */
 export function effectiveState(
   ownState: MonitorState | null,
   subchecks: readonly SubCheck[],
@@ -154,12 +208,37 @@ export function effectiveState(
   return worstState([ownState, ...subchecks.map((check) => check.state)]);
 }
 
-export function alertMessage(name: string, from: MonitorState, to: MonitorState): string {
+/**
+ * A pull failure keeps the current state until `PULL_FAILURES_FOR_DOWN` in a
+ * row; any other result is the state.
+ */
+export function pullOwnState(
+  current: MonitorState | null,
+  status: MonitorState,
+  failCount: number,
+): MonitorState | null {
+  if (status !== "down") return status;
+  return failCount >= PULL_FAILURES_FOR_DOWN ? "down" : current;
+}
+
+/** Every change between states alerts; a first known state alerts only when it is `down`. */
+export function shouldAlert(from: MonitorState | null, to: MonitorState): boolean {
+  return from !== null || to === "down";
+}
+
+export function alertMessage(name: string, from: MonitorState | null, to: MonitorState): string {
+  if (from === null) return `${name}: no data to ${to}`;
   if (to === "up") return `${name}: recovered (${from} to up)`;
   if (from === "down" && to === "degraded") {
     return `${name}: partially recovered, still degraded (down to degraded)`;
   }
   return `${name}: ${from} to ${to}`;
+}
+
+/** The not-running window implied by the scheduler's last run, if any. */
+export function outageWindow(lastRunAt: number | null, now: number): { from: number; to: number } | null {
+  if (lastRunAt === null || now - lastRunAt <= OUTAGE_GAP_MS) return null;
+  return { from: lastRunAt, to: now };
 }
 
 function parseSubchecks(raw: string): SubCheck[] {
@@ -178,6 +257,50 @@ function parseResults(raw: string): ResultEntry[] {
   } catch {
     return [];
   }
+}
+
+function periodMs(row: MonitorRecord): number {
+  return (row.interval_seconds + row.grace_seconds) * 1000;
+}
+
+/**
+ * The earliest time after `evaluated_at` at which the monitor changes without
+ * a new result: a push deadline, a sub-check expiry, or the end of the open
+ * hour while there is time to close. Null when nothing is pending, including
+ * paused monitors and monitors that were never evaluated. A scheduler selects
+ * monitors with `isEvaluationDue(row, now, context)`, which also covers a gap
+ * in the scheduler's runs.
+ */
+export function nextEvaluationAt(row: MonitorRecord): number | null {
+  if (row.paused || row.evaluated_at === null) return null;
+  const from = row.evaluated_at;
+  let next: number | null = null;
+  const consider = (at: number): void => {
+    if (at > from && (next === null || at < next)) next = at;
+  };
+  if (row.state !== null || row.up_ms > 0 || row.degraded_ms > 0 || row.down_ms > 0) {
+    consider(hourStart(from) + HOUR_MS);
+  }
+  if (row.type === "push" && row.deadline_at !== null && row.own_state !== "down") {
+    consider(row.deadline_at);
+  }
+  for (const check of parseSubchecks(row.subchecks)) {
+    if (check.expires_at !== null) consider(check.expires_at);
+  }
+  return next;
+}
+
+/**
+ * Whether an evaluation at `now` has anything to do. After a gap in the
+ * scheduler's runs every monitor with time to account is due, so the first
+ * tick after the gap closes it for all of them before `lastRunAt` moves on.
+ */
+export function isEvaluationDue(row: MonitorRecord, now: number, context: EngineContext): boolean {
+  const next = nextEvaluationAt(row);
+  if (next !== null && next <= now) return true;
+  if (row.paused || row.evaluated_at === null || row.evaluated_at >= now) return false;
+  const hasTime = row.state !== null || row.up_ms > 0 || row.degraded_ms > 0 || row.down_ms > 0;
+  return hasTime && outageWindow(context.lastRunAt, now) !== null;
 }
 
 interface RollupRow {
@@ -205,7 +328,11 @@ interface AlertRow {
   next_attempt_at: number;
 }
 
-interface Draft {
+/** The new row for one monitor and everything its write inserts. */
+export interface MonitorWrite {
+  /** The row this write was computed from; its `rev` guards the update. */
+  previous: MonitorRecord;
+  /** The new row, with a fresh `rev`. */
   row: MonitorRecord;
   subchecks: SubCheck[];
   results: ResultEntry[];
@@ -213,10 +340,16 @@ interface Draft {
   daily: Map<number, RollupRow>;
   events: EventRow[];
   alerts: AlertRow[];
+  awaitingMainPush?: boolean;
 }
 
-function createDraft(row: MonitorRecord): Draft {
+export type MonitorPlan =
+  | { kind: "skip"; outcome: MutationOutcome }
+  | { kind: "write"; write: MonitorWrite };
+
+function createDraft(row: MonitorRecord): MonitorWrite {
   return {
+    previous: row,
     row: { ...row },
     subchecks: parseSubchecks(row.subchecks),
     results: parseResults(row.results),
@@ -244,7 +377,7 @@ function addRollup(map: Map<number, RollupRow>, monitorId: string, bucket: numbe
   }
 }
 
-function flushOpenHour(draft: Draft, nextHourStart: number): void {
+function flushOpenHour(draft: MonitorWrite, nextHourStart: number): void {
   const row = draft.row;
   if (row.up_ms > 0 || row.degraded_ms > 0 || row.down_ms > 0) {
     addRollup(draft.hourly, row.id, row.open_hour, row);
@@ -256,7 +389,7 @@ function flushOpenHour(draft: Draft, nextHourStart: number): void {
   row.open_hour = nextHourStart;
 }
 
-function ensureOpenHour(draft: Draft, hour: number): void {
+function ensureOpenHour(draft: MonitorWrite, hour: number): void {
   if (draft.row.open_hour !== hour) flushOpenHour(draft, hour);
 }
 
@@ -267,7 +400,7 @@ function addTime(row: MonitorRecord, state: MonitorState, ms: number): void {
 }
 
 function recordStateChange(
-  draft: Draft,
+  draft: MonitorWrite,
   from: MonitorState | null,
   to: MonitorState | null,
   message: string,
@@ -282,7 +415,7 @@ function recordStateChange(
     message,
     created_at: eventAt,
   });
-  if (from !== null && draft.row.notify_type !== null) {
+  if (draft.row.notify_type !== null && shouldAlert(from, to)) {
     draft.alerts.push({
       monitor_id: draft.row.id,
       from_state: from,
@@ -300,30 +433,56 @@ interface Transition {
   name?: string;
 }
 
-function nextExpectedEvaluation(
-  row: MonitorRecord,
-  subchecks: readonly SubCheck[],
-  from: number,
-): number {
-  let next = hourStart(from) + HOUR_MS;
-  if (
-    row.type === "push" &&
-    row.own_state !== null &&
-    row.own_state !== "down" &&
-    row.deadline_at !== null &&
-    row.deadline_at > from
-  ) {
-    next = Math.min(next, row.deadline_at);
-  }
+/** The time from which the current state is inferred rather than reported by a result. */
+function inferredFrom(row: MonitorRecord, subchecks: readonly SubCheck[]): number {
+  let at = Number.POSITIVE_INFINITY;
+  if (row.own_state !== null && row.deadline_at !== null) at = Math.min(at, row.deadline_at);
   for (const check of subchecks) {
-    if (check.expires_at !== null && check.expires_at > from) {
-      next = Math.min(next, check.expires_at);
-    }
+    if (check.expires_at !== null) at = Math.min(at, check.expires_at);
   }
-  return next;
+  return at;
 }
 
-function applyTransition(draft: Draft, transition: Transition, now: number): void {
+/**
+ * Credit [from, to) to the current state, split and flushed at hour ends.
+ * A state is credited until its deadline whatever the gap. After it, pull
+ * time is no data, and inferred time is no data where Canary was not running.
+ */
+function creditSpan(
+  draft: MonitorWrite,
+  from: number,
+  to: number,
+  outage: { from: number; to: number } | null,
+): void {
+  if (to <= from) return;
+  const row = draft.row;
+  const state = effectiveState(row.own_state, draft.subchecks);
+  const inferred = inferredFrom(row, draft.subchecks);
+  const pullDeadline = row.type === "pull" ? row.deadline_at : null;
+  const breakpoints = [inferred, pullDeadline, outage?.from, outage?.to];
+  const credited = (at: number): boolean => {
+    if (pullDeadline !== null && at >= pullDeadline) return false;
+    if (outage !== null && at >= inferred && at >= outage.from && at < outage.to) return false;
+    return true;
+  };
+
+  let cursor = from;
+  while (cursor < to) {
+    const hour = hourStart(cursor);
+    const hourEnd = hour + HOUR_MS;
+    ensureOpenHour(draft, hour);
+    let end = Math.min(to, hourEnd);
+    for (const point of breakpoints) {
+      if (point !== null && point !== undefined && point > cursor && point < end) end = point;
+    }
+    if (state !== null && credited(cursor)) addTime(row, state, end - cursor);
+    cursor = end;
+    if (cursor === hourEnd) flushOpenHour(draft, hourEnd);
+  }
+}
+
+/** A push deadline or sub-check expiry that passed while Canary was running. */
+function applyTransition(draft: MonitorWrite, transition: Transition, now: number): void {
   const previous = draft.row.state;
   let message: string;
   if (transition.kind === "deadline") {
@@ -335,7 +494,6 @@ function applyTransition(draft: Draft, transition: Transition, now: number): voi
     if (!check) return;
     check.state = "degraded";
     check.message = "expired";
-    check.expires_at = null;
     message = "expired";
   }
   const next = effectiveState(draft.row.own_state, draft.subchecks);
@@ -343,43 +501,28 @@ function applyTransition(draft: Draft, transition: Transition, now: number): voi
   recordStateChange(draft, previous, next, message, transition.at, now);
 }
 
-/** Credit [from, to) to the current state, splitting and flushing at hour boundaries. */
-function creditState(draft: Draft, from: number, to: number, capAt: number | null): void {
-  if (to <= from) return;
-  const state = effectiveState(draft.row.own_state, draft.subchecks);
-  let cursor = from;
-  while (cursor < to) {
-    const hour = hourStart(cursor);
-    const hourEnd = hour + HOUR_MS;
-    ensureOpenHour(draft, hour);
-    const segmentEnd = Math.min(to, hourEnd);
-    if (state !== null) {
-      const creditEnd = capAt === null ? segmentEnd : Math.min(segmentEnd, capAt);
-      if (creditEnd > cursor) addTime(draft.row, state, creditEnd - cursor);
-    }
-    cursor = segmentEnd;
-    if (cursor === hourEnd) flushOpenHour(draft, hourEnd);
+/**
+ * A push deadline or sub-check expiry that passed while Canary was not
+ * running: the sender may have pushed and been refused, so nothing is marked
+ * missed. The monitor goes to no data and gets a full interval + grace from
+ * now; a sub-check gets its TTL again from now. No event or alert.
+ */
+function applyOverdueAfterOutage(draft: MonitorWrite, transition: Transition, now: number): void {
+  if (transition.kind === "deadline") {
+    draft.row.own_state = null;
+    draft.row.own_message = null;
+    draft.row.deadline_at = now + periodMs(draft.row);
+    return;
   }
-}
-
-/** Move across [from, to) crediting nothing (no data), still closing finished hours. */
-function advanceNoData(draft: Draft, from: number, to: number): void {
-  if (to <= from) return;
-  let cursor = from;
-  while (cursor < to) {
-    const hour = hourStart(cursor);
-    const hourEnd = hour + HOUR_MS;
-    ensureOpenHour(draft, hour);
-    cursor = Math.min(to, hourEnd);
-    if (cursor === hourEnd) flushOpenHour(draft, hourEnd);
-  }
+  const check = draft.subchecks.find((entry) => entry.name === transition.name);
+  if (check && check.ttl_seconds !== null) check.expires_at = now + check.ttl_seconds * 1000;
 }
 
 /**
  * Move `evaluated_at` forward to `now`, crediting elapsed time to the states
- * the monitor was in and applying any missed push deadline or sub-check expiry.
+ * the monitor was in and applying any push deadline or sub-check expiry.
  */
-function advance(draft: Draft, now: number): void {
+function advance(draft: MonitorWrite, now: number, context: EngineContext): void {
   const row = draft.row;
   if (row.evaluated_at === null) {
     row.evaluated_at = now;
@@ -393,27 +536,24 @@ function advance(draft: Draft, now: number): void {
   const start = row.evaluated_at;
   if (now <= start) return;
 
-  const expected = nextExpectedEvaluation(row, draft.subchecks, start);
-  const gapAt = now > expected + EVALUATION_SLACK_MS ? expected : null;
-  const creditEnd = gapAt ?? now;
-
+  const outage = outageWindow(context.lastRunAt, now);
+  const duringOutage = (at: number): boolean => outage !== null && at >= outage.from;
   const transitions: Transition[] = [];
-  if (
-    row.type === "push" &&
-    row.own_state !== null &&
-    row.own_state !== "down" &&
-    row.deadline_at !== null &&
-    row.deadline_at <= now
-  ) {
-    transitions.push({ kind: "deadline", at: Math.max(row.deadline_at, start) });
+  const overdue: Transition[] = [];
+
+  if (row.type === "push" && row.deadline_at !== null && row.deadline_at > start && row.deadline_at <= now) {
+    const transition: Transition = { kind: "deadline", at: row.deadline_at };
+    if (duringOutage(transition.at)) {
+      if (row.own_state !== null) overdue.push(transition);
+    } else if (row.own_state !== "down") {
+      transitions.push(transition);
+    }
   }
   for (const check of draft.subchecks) {
-    if (check.expires_at !== null && check.expires_at <= now) {
-      transitions.push({
-        kind: "expiry",
-        at: Math.max(check.expires_at, start),
-        name: check.name,
-      });
+    if (check.expires_at !== null && check.expires_at > start && check.expires_at <= now) {
+      const transition: Transition = { kind: "expiry", at: check.expires_at, name: check.name };
+      if (duringOutage(transition.at)) overdue.push(transition);
+      else transitions.push(transition);
     }
   }
   transitions.sort((a, b) => {
@@ -422,18 +562,14 @@ function advance(draft: Draft, now: number): void {
     return a.kind === "deadline" ? -1 : 1;
   });
 
-  // A pull state is credited at most until its deadline; after that is no data.
-  const pullCap = row.type === "pull" ? row.deadline_at : null;
   let cursor = start;
   for (const transition of transitions) {
-    if (transition.at <= creditEnd) {
-      creditState(draft, cursor, transition.at, pullCap);
-      cursor = transition.at;
-    }
+    creditSpan(draft, cursor, transition.at, outage);
+    cursor = transition.at;
     applyTransition(draft, transition, now);
   }
-  if (cursor < creditEnd) creditState(draft, cursor, creditEnd, pullCap);
-  if (creditEnd < now) advanceNoData(draft, creditEnd, now);
+  creditSpan(draft, cursor, now, outage);
+  for (const transition of overdue) applyOverdueAfterOutage(draft, transition, now);
 
   row.evaluated_at = now;
   row.state = effectiveState(row.own_state, draft.subchecks);
@@ -443,24 +579,220 @@ function trimResults(results: ResultEntry[]): void {
   if (results.length > RESULTS_LIMIT) results.splice(0, results.length - RESULTS_LIMIT);
 }
 
-function deadlineMs(row: MonitorRecord, at: number): number {
-  return at + (row.interval_seconds + row.grace_seconds) * 1000;
+function isState(value: unknown): value is MonitorState {
+  return value === "up" || value === "degraded" || value === "down";
 }
 
-async function readMonitor(adapter: DbAdapter, monitorId: string): Promise<MonitorRecord | null> {
-  const row = await adapter
-    .prepare("SELECT * FROM monitors WHERE id = ?")
-    .bind(monitorId)
-    .first<MonitorRecord>();
-  return row === null ? null : { ...row };
+function baseOutcome(row: MonitorRecord | null): MutationOutcome {
+  return {
+    ok: true,
+    written: false,
+    state: row?.state ?? null,
+    previousState: row?.state ?? null,
+    changed: false,
+    events: 0,
+    alerts: 0,
+    attempts: 0,
+  };
 }
 
-function randomRev(): string {
-  return crypto.randomUUID();
+function invalidOutcome(message: string): MutationOutcome {
+  return { ...baseOutcome(null), ok: false, reason: "invalid", message };
 }
 
-function buildBatch(adapter: DbAdapter, oldRev: string, draft: Draft): DbStatement[] {
-  const row = draft.row;
+function skip(outcome: MutationOutcome): MonitorPlan {
+  return { kind: "skip", outcome };
+}
+
+/** Validate a push before any read. Returns an error message or null. */
+function validatePush(input: PushInput): string | null {
+  if (!isState(input.status)) return "unknown status";
+  const check = input.check ?? null;
+  if (check !== null && !isValidSubCheckName(check)) return "invalid sub-check name";
+  const ttl = input.ttlSeconds ?? null;
+  if (check !== null && ttl !== null && (!Number.isInteger(ttl) || ttl <= 0)) {
+    return "ttl must be a positive integer";
+  }
+  const latency = input.latencyMs ?? null;
+  if (latency !== null && (!Number.isFinite(latency) || latency < 0)) {
+    return "ping must be a non-negative number";
+  }
+  return null;
+}
+
+/**
+ * An identical push is dropped only if it changes neither the stored state
+ * nor a TTL. For a main push the window is the smaller of 30 s and the grace,
+ * so the sender's next push on its interval still lands before the deadline
+ * set by the last written push. A sub-check push with a TTL is never dropped.
+ */
+function isDuplicatePush(
+  row: MonitorRecord,
+  subchecks: readonly SubCheck[],
+  input: PushInput,
+  message: string,
+): boolean {
+  const now = input.at;
+  const check = input.check ?? null;
+  if (check === null) {
+    const windowMs = Math.min(DEDUPE_WINDOW_MS, row.grace_seconds * 1000);
+    return (
+      row.own_at !== null &&
+      row.own_state === input.status &&
+      row.own_message === message &&
+      row.deadline_at !== null &&
+      row.deadline_at > now &&
+      now >= row.own_at &&
+      now - row.own_at < windowMs
+    );
+  }
+  if ((input.ttlSeconds ?? null) !== null) return false;
+  const entry = subchecks.find((item) => item.name === check);
+  return (
+    entry !== undefined &&
+    entry.state === input.status &&
+    entry.message === message &&
+    entry.expires_at === null &&
+    now >= entry.updated_at &&
+    now - entry.updated_at < DEDUPE_WINDOW_MS
+  );
+}
+
+function planPush(row: MonitorRecord, input: PushInput, context: EngineContext): MonitorPlan {
+  const invalid = validatePush(input);
+  if (invalid !== null) return skip(invalidOutcome(invalid));
+  if (row.paused) return skip(baseOutcome(row));
+
+  const now = input.at;
+  const message = truncateMessage(input.message);
+  const check = input.check ?? null;
+  const ttl = input.ttlSeconds ?? null;
+  const existing = parseSubchecks(row.subchecks);
+
+  if (isDuplicatePush(row, existing, input, message)) {
+    return skip({
+      ...baseOutcome(row),
+      duplicate: true,
+      ...(check !== null ? { awaitingMainPush: row.own_state === null } : {}),
+    });
+  }
+
+  const windowStart = hourStart(now);
+  const countInWindow = row.push_hour_start === windowStart ? row.push_hour_count : 0;
+  if (countInWindow >= row.push_limit_per_hour) {
+    return skip({
+      ...baseOutcome(row),
+      ok: false,
+      reason: "rate_limited",
+      retryAfterSeconds: Math.max(1, Math.ceil((windowStart + HOUR_MS - now) / 1000)),
+    });
+  }
+
+  if (check !== null && !existing.some((entry) => entry.name === check) && existing.length >= SUBCHECK_LIMIT) {
+    return skip(invalidOutcome("too many sub-checks"));
+  }
+
+  const draft = createDraft(row);
+  advance(draft, now, context);
+  draft.row.push_hour_start = windowStart;
+  draft.row.push_hour_count = countInWindow + 1;
+
+  const previous = draft.row.state;
+  if (check === null) {
+    draft.row.own_state = input.status;
+    draft.row.own_message = message;
+    draft.row.own_at = now;
+    draft.row.fail_count = 0;
+    draft.row.deadline_at = now + periodMs(row);
+    draft.results.push({ at: now, status: input.status, message, latency_ms: input.latencyMs ?? null });
+    trimResults(draft.results);
+  } else {
+    const entry: SubCheck = {
+      name: check,
+      state: input.status,
+      message,
+      updated_at: now,
+      ttl_seconds: ttl,
+      expires_at: ttl === null ? null : now + ttl * 1000,
+    };
+    const index = draft.subchecks.findIndex((item) => item.name === check);
+    if (index === -1) draft.subchecks.push(entry);
+    else draft.subchecks[index] = entry;
+    draft.awaitingMainPush = draft.row.own_state === null;
+  }
+
+  const next = effectiveState(draft.row.own_state, draft.subchecks);
+  draft.row.state = next;
+  recordStateChange(draft, previous, next, message || input.status, now, now);
+  return { kind: "write", write: draft };
+}
+
+function planPullResult(row: MonitorRecord, input: PullResultInput, context: EngineContext): MonitorPlan {
+  if (!isState(input.status)) return skip(invalidOutcome("unknown status"));
+  if (row.paused) return skip(baseOutcome(row));
+  const now = input.at;
+  const message = truncateMessage(input.message);
+
+  const draft = createDraft(row);
+  advance(draft, now, context);
+  const previous = draft.row.state;
+
+  const failCount = input.status === "down" ? row.fail_count + 1 : 0;
+  const ownState = pullOwnState(draft.row.own_state, input.status, failCount);
+  const kept = input.status === "down" && ownState !== "down";
+
+  draft.row.fail_count = failCount;
+  draft.row.own_state = ownState;
+  if (!kept) draft.row.own_message = message;
+  draft.row.own_at = now;
+  draft.row.deadline_at = now + periodMs(row);
+  draft.results.push({ at: now, status: input.status, message, latency_ms: input.latencyMs ?? null });
+  trimResults(draft.results);
+
+  const next = effectiveState(draft.row.own_state, draft.subchecks);
+  draft.row.state = next;
+  recordStateChange(draft, previous, next, message || input.status, now, now);
+  return { kind: "write", write: draft };
+}
+
+function planEvaluation(row: MonitorRecord, now: number, context: EngineContext): MonitorPlan {
+  if (!isEvaluationDue(row, now, context)) return skip(baseOutcome(row));
+  const draft = createDraft(row);
+  advance(draft, now, context);
+  return { kind: "write", write: draft };
+}
+
+function operationTime(operation: MonitorOperation): number {
+  return operation.kind === "evaluate" ? operation.at : operation.input.at;
+}
+
+/**
+ * Compute the new row for one monitor from the row as read. Pure: no reads or
+ * writes. A `write` plan carries a fresh `rev`; pass it to `writeStatements`.
+ */
+export function planOperation(
+  row: MonitorRecord,
+  operation: MonitorOperation,
+  context: EngineContext,
+): MonitorPlan {
+  let plan: MonitorPlan;
+  if (operation.kind === "push") plan = planPush(row, operation.input, context);
+  else if (operation.kind === "pull") plan = planPullResult(row, operation.input, context);
+  else plan = planEvaluation(row, operation.at, context);
+  if (plan.kind === "write") {
+    plan.write.row.rev = crypto.randomUUID();
+    plan.write.row.updated_at = operationTime(operation);
+  }
+  return plan;
+}
+
+/**
+ * The statements for one monitor's write. The first is the update guarded by
+ * the old `rev`; every insert after it applies only if the row now holds this
+ * write's new `rev`. Statements for many monitors can share one `batch()`.
+ */
+export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStatement[] {
+  const row = write.row;
   const statements: DbStatement[] = [
     adapter
       .prepare(
@@ -468,7 +800,6 @@ function buildBatch(adapter: DbAdapter, oldRev: string, draft: Draft): DbStateme
            state = ?, own_state = ?, own_message = ?, own_at = ?, fail_count = ?,
            subchecks = ?, results = ?, evaluated_at = ?, deadline_at = ?,
            open_hour = ?, up_ms = ?, degraded_ms = ?, down_ms = ?,
-           last_push_check = ?, last_push_status = ?, last_push_message = ?, last_push_at = ?,
            push_hour_start = ?, push_hour_count = ?, rev = ?, updated_at = ?
          WHERE id = ? AND rev = ?`,
       )
@@ -478,28 +809,24 @@ function buildBatch(adapter: DbAdapter, oldRev: string, draft: Draft): DbStateme
         row.own_message,
         row.own_at,
         row.fail_count,
-        JSON.stringify(draft.subchecks),
-        JSON.stringify(draft.results),
+        JSON.stringify(write.subchecks),
+        JSON.stringify(write.results),
         row.evaluated_at,
         row.deadline_at,
         row.open_hour,
         row.up_ms,
         row.degraded_ms,
         row.down_ms,
-        row.last_push_check,
-        row.last_push_status,
-        row.last_push_message,
-        row.last_push_at,
         row.push_hour_start,
         row.push_hour_count,
         row.rev,
         row.updated_at,
         row.id,
-        oldRev,
+        write.previous.rev,
       ),
   ];
 
-  for (const rollup of draft.hourly.values()) {
+  for (const rollup of write.hourly.values()) {
     statements.push(
       adapter
         .prepare(
@@ -507,19 +834,11 @@ function buildBatch(adapter: DbAdapter, oldRev: string, draft: Draft): DbStateme
            SELECT ?, ?, ?, ?, ?
            WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ? AND rev = ?)`,
         )
-        .bind(
-          rollup.monitor_id,
-          rollup.bucket,
-          rollup.up_ms,
-          rollup.degraded_ms,
-          rollup.down_ms,
-          row.id,
-          row.rev,
-        ),
+        .bind(rollup.monitor_id, rollup.bucket, rollup.up_ms, rollup.degraded_ms, rollup.down_ms, row.id, row.rev),
     );
   }
 
-  for (const rollup of draft.daily.values()) {
+  for (const rollup of write.daily.values()) {
     statements.push(
       adapter
         .prepare(
@@ -531,19 +850,11 @@ function buildBatch(adapter: DbAdapter, oldRev: string, draft: Draft): DbStateme
              degraded_ms = rollup_daily.degraded_ms + excluded.degraded_ms,
              down_ms = rollup_daily.down_ms + excluded.down_ms`,
         )
-        .bind(
-          rollup.monitor_id,
-          rollup.bucket,
-          rollup.up_ms,
-          rollup.degraded_ms,
-          rollup.down_ms,
-          row.id,
-          row.rev,
-        ),
+        .bind(rollup.monitor_id, rollup.bucket, rollup.up_ms, rollup.degraded_ms, rollup.down_ms, row.id, row.rev),
     );
   }
 
-  for (const event of draft.events) {
+  for (const event of write.events) {
     statements.push(
       adapter
         .prepare(
@@ -551,19 +862,11 @@ function buildBatch(adapter: DbAdapter, oldRev: string, draft: Draft): DbStateme
            SELECT ?, ?, ?, ?, ?
            WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ? AND rev = ?)`,
         )
-        .bind(
-          event.monitor_id,
-          event.from_state,
-          event.to_state,
-          event.message,
-          event.created_at,
-          row.id,
-          row.rev,
-        ),
+        .bind(event.monitor_id, event.from_state, event.to_state, event.message, event.created_at, row.id, row.rev),
     );
   }
 
-  for (const alert of draft.alerts) {
+  for (const alert of write.alerts) {
     statements.push(
       adapter
         .prepare(
@@ -587,269 +890,148 @@ function buildBatch(adapter: DbAdapter, oldRev: string, draft: Draft): DbStateme
   return statements;
 }
 
-type BuildResult =
-  | { kind: "early"; outcome: MutationOutcome }
-  | { kind: "write"; draft: Draft };
-
-async function commitMonitor(
+/** Read many monitor rows in one query. */
+export async function readMonitors(
   adapter: DbAdapter,
-  monitorId: string,
-  now: number,
-  build: (row: MonitorRecord) => BuildResult,
-): Promise<MutationOutcome> {
-  for (let attempt = 1; attempt <= MAX_WRITE_ATTEMPTS; attempt++) {
-    const row = await readMonitor(adapter, monitorId);
-    if (row === null) {
-      return {
-        ok: false,
-        reason: "not_found",
-        written: false,
-        state: null,
-        previousState: null,
-        changed: false,
-        events: 0,
-        alerts: 0,
-        attempts: attempt,
-      };
-    }
-    const built = build(row);
-    if (built.kind === "early") return built.outcome;
-
-    const draft = built.draft;
-    draft.row.rev = randomRev();
-    draft.row.updated_at = now;
-    const statements = buildBatch(adapter, row.rev, draft);
-    const results = await adapter.batch(statements);
-    if ((results[0]?.meta.changes ?? 0) > 0) {
-      return {
-        ok: true,
-        written: true,
-        state: draft.row.state,
-        previousState: row.state,
-        changed: draft.row.state !== row.state,
-        events: draft.events.length,
-        alerts: draft.alerts.length,
-        attempts: attempt,
-      };
-    }
-  }
-  return {
-    ok: false,
-    reason: "conflict",
-    written: false,
-    state: null,
-    previousState: null,
-    changed: false,
-    events: 0,
-    alerts: 0,
-    attempts: MAX_WRITE_ATTEMPTS,
-  };
+  monitorIds: readonly string[],
+): Promise<Map<string, MonitorRecord>> {
+  const rows = new Map<string, MonitorRecord>();
+  if (monitorIds.length === 0) return rows;
+  const result = await adapter
+    .prepare("SELECT * FROM monitors WHERE id IN (SELECT value FROM json_each(?))")
+    .bind(JSON.stringify(monitorIds))
+    .all<MonitorRecord>();
+  for (const row of result.results) rows.set(row.id, { ...row });
+  return rows;
 }
 
-function noopOutcome(row: MonitorRecord, attempts = 0): MutationOutcome {
+function writtenOutcome(write: MonitorWrite, attempts: number): MutationOutcome {
   return {
     ok: true,
-    written: false,
-    state: row.state,
-    previousState: row.state,
-    changed: false,
-    events: 0,
-    alerts: 0,
+    written: true,
+    state: write.row.state,
+    previousState: write.previous.state,
+    changed: write.row.state !== write.previous.state,
+    events: write.events.length,
+    alerts: write.alerts.length,
     attempts,
+    ...(write.awaitingMainPush !== undefined ? { awaitingMainPush: write.awaitingMainPush } : {}),
   };
-}
-
-function invalidOutcome(message: string): MutationOutcome {
-  return {
-    ok: false,
-    reason: "invalid",
-    message,
-    written: false,
-    state: null,
-    previousState: null,
-    changed: false,
-    events: 0,
-    alerts: 0,
-    attempts: 0,
-  };
-}
-
-function isState(value: unknown): value is MonitorState {
-  return value === "up" || value === "degraded" || value === "down";
 }
 
 /**
- * Apply one push: either the monitor itself, or one keyed sub-check.
- * A duplicate push within 30 s or a push over the hourly cap writes nothing.
+ * Apply one operation to each of many monitors: one read and one `batch()`
+ * per attempt, with `rev` guarding each monitor separately. Monitors that lose
+ * their race are read again and recomputed, up to `MAX_WRITE_ATTEMPTS` in all;
+ * the others are not touched again. Pass `rows` already read by the caller to
+ * skip the first read. One operation per monitor per call.
+ */
+export async function commitOperations(
+  adapter: DbAdapter,
+  requests: readonly OperationRequest[],
+  context: EngineContext,
+  options: { rows?: ReadonlyMap<string, MonitorRecord> } = {},
+): Promise<MutationOutcome[]> {
+  const ids = new Set<string>();
+  for (const request of requests) {
+    if (ids.has(request.monitorId)) {
+      throw new Error(`commitOperations: monitor ${request.monitorId} appears more than once`);
+    }
+    ids.add(request.monitorId);
+  }
+
+  const outcomes: (MutationOutcome | undefined)[] = requests.map(() => undefined);
+  let pending = requests.map((_, index) => index);
+  let known = options.rows;
+
+  for (let attempt = 1; attempt <= MAX_WRITE_ATTEMPTS && pending.length > 0; attempt++) {
+    const rows = known ?? (await readMonitors(adapter, pending.map((index) => requests[index].monitorId)));
+    known = undefined;
+
+    const statements: DbStatement[] = [];
+    const slots: { index: number; statement: number; write: MonitorWrite }[] = [];
+    for (const index of pending) {
+      const request = requests[index];
+      const row = rows.get(request.monitorId);
+      if (row === undefined) {
+        outcomes[index] = { ...baseOutcome(null), ok: false, reason: "not_found", attempts: attempt };
+        continue;
+      }
+      const plan = planOperation({ ...row }, request.operation, context);
+      if (plan.kind === "skip") {
+        outcomes[index] = { ...plan.outcome, attempts: attempt };
+        continue;
+      }
+      slots.push({ index, statement: statements.length, write: plan.write });
+      statements.push(...writeStatements(adapter, plan.write));
+    }
+    if (statements.length === 0) break;
+
+    const results = await adapter.batch(statements);
+    const lost: number[] = [];
+    for (const slot of slots) {
+      if ((results[slot.statement]?.meta.changes ?? 0) > 0) {
+        outcomes[slot.index] = writtenOutcome(slot.write, attempt);
+      } else {
+        lost.push(slot.index);
+      }
+    }
+    pending = lost;
+  }
+
+  return outcomes.map(
+    (outcome) =>
+      outcome ?? { ...baseOutcome(null), ok: false, reason: "conflict", attempts: MAX_WRITE_ATTEMPTS },
+  );
+}
+
+async function commitOne(
+  adapter: DbAdapter,
+  monitorId: string,
+  operation: MonitorOperation,
+  context: EngineContext,
+): Promise<MutationOutcome> {
+  const [outcome] = await commitOperations(adapter, [{ monitorId, operation }], context);
+  return outcome;
+}
+
+/**
+ * Apply one push: either the monitor itself, or one keyed sub-check. A
+ * duplicate push or a push over the hourly cap writes nothing.
  */
 export async function applyPush(
   adapter: DbAdapter,
   monitorId: string,
   input: PushInput,
+  context: EngineContext,
 ): Promise<MutationOutcome> {
-  if (!isState(input.status)) return invalidOutcome("unknown status");
-  const now = input.at;
-  const message = truncateMessage(input.message);
-  const check = input.check ?? null;
-  if (check !== null && !isValidSubCheckName(check)) {
-    return invalidOutcome("invalid sub-check name");
-  }
-  const ttl = input.ttlSeconds ?? null;
-  if (check !== null && ttl !== null && (!Number.isInteger(ttl) || ttl <= 0)) {
-    return invalidOutcome("ttl must be a positive integer");
-  }
-
-  return commitMonitor(adapter, monitorId, now, (row) => {
-    if (row.paused) return { kind: "early", outcome: noopOutcome(row) };
-
-    if (
-      row.last_push_at !== null &&
-      row.last_push_check === check &&
-      row.last_push_status === input.status &&
-      row.last_push_message === message &&
-      now >= row.last_push_at &&
-      now - row.last_push_at < DEDUPE_WINDOW_MS
-    ) {
-      return {
-        kind: "early",
-        outcome: { ...noopOutcome(row), duplicate: true },
-      };
-    }
-
-    const windowStart = hourStart(now);
-    const countInWindow = row.push_hour_start === windowStart ? row.push_hour_count : 0;
-    if (countInWindow >= row.push_limit_per_hour) {
-      return {
-        kind: "early",
-        outcome: {
-          ok: false,
-          reason: "rate_limited",
-          written: false,
-          state: row.state,
-          previousState: row.state,
-          changed: false,
-          events: 0,
-          alerts: 0,
-          attempts: 0,
-          retryAfterSeconds: Math.max(
-            1,
-            Math.ceil((windowStart + HOUR_MS - now) / 1000),
-          ),
-        },
-      };
-    }
-
-    if (check !== null) {
-      const existing = parseSubchecks(row.subchecks);
-      if (!existing.some((entry) => entry.name === check) && existing.length >= SUBCHECK_LIMIT) {
-        return { kind: "early", outcome: invalidOutcome("too many sub-checks") };
-      }
-    }
-
-    const draft = createDraft(row);
-    advance(draft, now);
-
-    draft.row.last_push_check = check;
-    draft.row.last_push_status = input.status;
-    draft.row.last_push_message = message;
-    draft.row.last_push_at = now;
-    draft.row.push_hour_start = windowStart;
-    draft.row.push_hour_count = countInWindow + 1;
-
-    const previous = draft.row.state;
-    let trigger = message || input.status;
-
-    if (check === null) {
-      draft.row.own_state = input.status;
-      draft.row.own_message = message;
-      draft.row.own_at = now;
-      draft.row.fail_count = 0;
-      draft.row.deadline_at = deadlineMs(row, now);
-      draft.results.push({ at: now, status: input.status, message, latency_ms: null });
-      trimResults(draft.results);
-    } else {
-      const expiresAt = ttl === null ? null : now + ttl * 1000;
-      const entry: SubCheck = {
-        name: check,
-        state: input.status,
-        message,
-        updated_at: now,
-        expires_at: expiresAt,
-        last_push_status: input.status,
-        last_push_message: message,
-        last_push_at: now,
-      };
-      const index = draft.subchecks.findIndex((item) => item.name === check);
-      if (index === -1) draft.subchecks.push(entry);
-      else draft.subchecks[index] = entry;
-      trigger = message || input.status;
-    }
-
-    const next = effectiveState(draft.row.own_state, draft.subchecks);
-    draft.row.state = next;
-    recordStateChange(draft, previous, next, trigger, now, now);
-    return { kind: "write", draft };
-  });
+  const invalid = validatePush(input);
+  if (invalid !== null) return invalidOutcome(invalid);
+  return commitOne(adapter, monitorId, { kind: "push", input }, context);
 }
 
-/** Apply one HTTP pull result. A failure is degraded first, down on the second in a row. */
+/** Apply one HTTP pull result. */
 export async function applyPullResult(
   adapter: DbAdapter,
   monitorId: string,
   input: PullResultInput,
+  context: EngineContext,
 ): Promise<MutationOutcome> {
   if (!isState(input.status)) return invalidOutcome("unknown status");
-  const now = input.at;
-  const message = truncateMessage(input.message);
-  const latencyMs = input.latencyMs ?? null;
-
-  return commitMonitor(adapter, monitorId, now, (row) => {
-    if (row.paused) return { kind: "early", outcome: noopOutcome(row) };
-
-    const draft = createDraft(row);
-    advance(draft, now);
-    const previous = draft.row.state;
-
-    let failCount: number;
-    let ownState: MonitorState;
-    if (input.status === "down") {
-      failCount = row.fail_count + 1;
-      ownState = failCount >= 2 ? "down" : "degraded";
-    } else {
-      failCount = 0;
-      ownState = input.status;
-    }
-
-    draft.row.fail_count = failCount;
-    draft.row.own_state = ownState;
-    draft.row.own_message = message;
-    draft.row.own_at = now;
-    draft.row.deadline_at = deadlineMs(row, now);
-    draft.results.push({ at: now, status: ownState, message, latency_ms: latencyMs });
-    trimResults(draft.results);
-
-    const next = effectiveState(draft.row.own_state, draft.subchecks);
-    draft.row.state = next;
-    recordStateChange(draft, previous, next, message || ownState, now, now);
-    return { kind: "write", draft };
-  });
+  return commitOne(adapter, monitorId, { kind: "pull", input }, context);
 }
 
-/** Evaluate a monitor for elapsed time, a push deadline, a sub-check expiry or an hour end. */
+/**
+ * Evaluate a monitor for elapsed time, a push deadline, a sub-check expiry or
+ * an hour end. Writes nothing unless `isEvaluationDue(row, now, context)`.
+ */
 export async function evaluateMonitor(
   adapter: DbAdapter,
   monitorId: string,
   now: number,
+  context: EngineContext,
 ): Promise<MutationOutcome> {
-  return commitMonitor(adapter, monitorId, now, (row) => {
-    if (row.paused) return { kind: "early", outcome: noopOutcome(row) };
-    if (row.evaluated_at === null || now <= row.evaluated_at) {
-      return { kind: "early", outcome: noopOutcome(row) };
-    }
-    const draft = createDraft(row);
-    advance(draft, now);
-    return { kind: "write", draft };
-  });
+  return commitOne(adapter, monitorId, { kind: "evaluate", at: now }, context);
 }
 
 /** Delete rollups and events past their retention window in one batch. */

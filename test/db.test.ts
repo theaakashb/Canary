@@ -112,7 +112,7 @@ test("node:sqlite batch runs in one transaction and rolls back on failure", asyn
   }
 });
 
-test("node:sqlite adapter reports rows_written like D1", async () => {
+test("node:sqlite adapter reports changed rows as rows_written, without index entries", async () => {
   const adapter = createSqliteAdapter(":memory:");
   try {
     await applyMigrations(adapter);
@@ -130,6 +130,15 @@ test("node:sqlite adapter reports rows_written like D1", async () => {
       .run();
     assert.equal(stale.meta.changes, 0);
     assert.equal(stale.meta.rows_written, 0);
+
+    // events has two indexes; D1 would count them, SQLite reports the row only.
+    const indexed = await adapter
+      .prepare(
+        "INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'up', 'down', '', 1)",
+      )
+      .bind(monitor.id)
+      .run();
+    assert.equal(indexed.meta.rows_written, 1);
   } finally {
     adapter.close();
   }

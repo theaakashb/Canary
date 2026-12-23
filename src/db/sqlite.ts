@@ -66,6 +66,8 @@ class SqliteStatement implements DbStatement {
 /**
  * `node:sqlite` adapter for the Docker / local target. Sets WAL mode,
  * busy_timeout = 5000 and foreign keys, and runs `batch()` in one transaction.
+ * `meta.rows_written` is the number of changed rows; unlike D1 it leaves out
+ * index entries.
  */
 export class SqliteAdapter implements DbAdapter {
   private readonly db: DatabaseSync;
@@ -122,7 +124,13 @@ export class SqliteAdapter implements DbAdapter {
     return rows.map(plainRow);
   }
 
-  /** @internal */
+  /**
+   * @internal
+   * SQLite reports only the rows a statement changed, not index entries, so
+   * `rows_written` here equals `changes` and is lower than D1's figure for
+   * the same statement whenever an index is touched. Use D1 to measure the
+   * write budget.
+   */
   runStatement(query: string, params: readonly unknown[]): DbResult<unknown> {
     const info = this.db.prepare(query).run(...params.map(bindValue));
     const changes = Number(info.changes);

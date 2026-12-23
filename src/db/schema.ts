@@ -57,11 +57,7 @@ CREATE TABLE IF NOT EXISTS monitors (
   degraded_ms INTEGER NOT NULL DEFAULT 0,
   down_ms INTEGER NOT NULL DEFAULT 0,
 
-  -- Push dedupe and hourly cap.
-  last_push_check TEXT,
-  last_push_status TEXT,
-  last_push_message TEXT,
-  last_push_at INTEGER,
+  -- Hourly cap on written pushes.
   push_hour_start INTEGER NOT NULL DEFAULT 0,
   push_hour_count INTEGER NOT NULL DEFAULT 0,
   push_limit_per_hour INTEGER NOT NULL DEFAULT 120,

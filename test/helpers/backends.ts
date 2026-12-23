@@ -59,15 +59,22 @@ export async function resetBackend(adapter: DbAdapter): Promise<void> {
   ]);
 }
 
-/** Wrap an adapter and count the real rows_written reported by its batch results. */
+/**
+ * Wrap an adapter and count queries: `first`/`all`/`run` calls outside a
+ * batch, `batch()` calls, and the rows_written reported by batch results.
+ * On D1 rows_written includes index entries; on node:sqlite it is the number
+ * of changed rows.
+ */
 export function recordingAdapter(adapter: DbAdapter): {
   adapter: DbAdapter;
   rowsWritten(): number;
   batchCount(): number;
+  readCount(): number;
   reset(): void;
 } {
   let rows = 0;
   let batches = 0;
+  let reads = 0;
   const originals = new WeakMap<DbStatement, DbStatement>();
 
   const wrapStatement = (statement: DbStatement): DbStatement => {
@@ -75,10 +82,18 @@ export function recordingAdapter(adapter: DbAdapter): {
       bind(...values: unknown[]) {
         return wrapStatement(statement.bind(...values));
       },
-      first: ((colName?: string) =>
-        colName === undefined ? statement.first() : statement.first(colName)) as DbStatement["first"],
-      all: <T = Record<string, unknown>>() => statement.all<T>(),
-      run: <T = Record<string, unknown>>() => statement.run<T>(),
+      first: ((colName?: string) => {
+        reads += 1;
+        return colName === undefined ? statement.first() : statement.first(colName);
+      }) as DbStatement["first"],
+      all: <T = Record<string, unknown>>() => {
+        reads += 1;
+        return statement.all<T>();
+      },
+      run: <T = Record<string, unknown>>() => {
+        reads += 1;
+        return statement.run<T>();
+      },
     };
     originals.set(wrappedStatement, statement);
     return wrappedStatement;
@@ -101,9 +116,11 @@ export function recordingAdapter(adapter: DbAdapter): {
     adapter: wrapped,
     rowsWritten: () => rows,
     batchCount: () => batches,
+    readCount: () => reads,
     reset() {
       rows = 0;
       batches = 0;
+      reads = 0;
     },
   };
 }
@@ -146,6 +163,28 @@ export function racingAdapter(
     },
   };
   return { adapter: wrapped, triggered: () => fired };
+}
+
+/**
+ * Wrap an adapter so the first `losses` batches report a lost race without
+ * writing anything; later batches run normally. Counts every batch call.
+ */
+export function losingAdapter(
+  adapter: DbAdapter,
+  losses: number,
+): { adapter: DbAdapter; batchCount(): number } {
+  let batches = 0;
+  const lose = alwaysConflictAdapter(adapter);
+  return {
+    adapter: {
+      prepare: (query: string) => adapter.prepare(query),
+      async batch<T = unknown>(statements: DbStatement[]): Promise<DbResult<T>[]> {
+        batches += 1;
+        return batches <= losses ? lose.batch<T>(statements) : adapter.batch<T>(statements);
+      },
+    },
+    batchCount: () => batches,
+  };
 }
 
 /** Wrap an adapter so every batch reports a lost race without writing anything. */
@@ -217,10 +256,6 @@ export async function insertMonitor(
     up_ms: 0,
     degraded_ms: 0,
     down_ms: 0,
-    last_push_check: null,
-    last_push_status: null,
-    last_push_message: null,
-    last_push_at: null,
     push_hour_start: 0,
     push_hour_count: 0,
     push_limit_per_hour: 120,
