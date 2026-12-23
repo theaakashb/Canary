@@ -26,6 +26,8 @@ import {
 } from "../push-token.ts";
 
 const NAME_MAX_LENGTH = 200;
+/** Characters in a group name, after its spaces are tidied. */
+export const GROUP_MAX_LENGTH = 64;
 const URL_MAX_LENGTH = 2048;
 const CHAT_ID_MAX_LENGTH = 128;
 const SECRET_MAX_LENGTH = 512;
@@ -51,6 +53,7 @@ const CREATE_FIELDS = new Set([
   "notify_telegram_thread_id",
   "notify_telegram_silent",
   "push_token",
+  "group",
 ]);
 // `push_token` is create-only: an update cannot change it.
 const UPDATE_FIELDS = new Set([...CREATE_FIELDS].filter((field) => field !== "push_token").concat("paused"));
@@ -68,6 +71,8 @@ export interface MonitorConfig {
   latency_threshold_ms: number | null;
   follow_redirects: number;
   ignore_tls: number;
+  /** Null means no group. */
+  group_name: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url: string | null;
   notify_telegram_bot_token: string | null;
@@ -239,6 +244,47 @@ function parsePushToken(value: unknown): ParseResult<string> {
   return { ok: true, value };
 }
 
+/**
+ * A group name: spaces trimmed, any run of white space made one space.
+ * Empty, or null, is no group. Control and format characters are refused.
+ * The case of an existing group is applied later (`canonicalGroupName`).
+ */
+export function parseGroup(value: unknown): ParseResult<string | null> {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== "string") return fail("group must be a string or null");
+  if (!value.isWellFormed()) return fail("group must be valid Unicode text");
+  const tidy = value.normalize("NFC").replace(/\s+/gu, " ").trim();
+  // The zero-width joiner is allowed, so emoji sequences that use it work.
+  if (/\p{Cc}|(?!\u200D)\p{Cf}/u.test(tidy)) return fail("group must not contain control or format characters");
+  if (tidy.length === 0) return { ok: true, value: null };
+  if (tidy.replace(/[\s\u200D]/gu, "").length === 0) return fail("group must contain a visible character");
+  if (Array.from(tidy).length > GROUP_MAX_LENGTH) {
+    return fail(`group must be at most ${GROUP_MAX_LENGTH} characters`);
+  }
+  return { ok: true, value: tidy };
+}
+
+/**
+ * The spelling of an existing group that matches `group` ignoring case, so
+ * "web" joins "Web" rather than starting a second group; `group` itself when
+ * no other monitor has it. Reads every other monitor's group (one row each).
+ */
+export async function canonicalGroupName(
+  db: DbAdapter,
+  group: string | null,
+  excludeId: string | null,
+): Promise<string | null> {
+  if (group === null) return null;
+  const key = group.toLowerCase();
+  const result = await db
+    .prepare(
+      "SELECT group_name FROM monitors WHERE group_name IS NOT NULL AND id <> ? ORDER BY created_at ASC, id ASC",
+    )
+    .bind(excludeId ?? "")
+    .all<{ group_name: string }>();
+  return result.results.find((row) => row.group_name.toLowerCase() === key)?.group_name ?? group;
+}
+
 function parseNotifyType(value: unknown): ParseResult<"telegram" | "webhook" | null> {
   if (value === null || value === "telegram" || value === "webhook") {
     return { ok: true, value };
@@ -312,6 +358,7 @@ function applyFields(
     apply("latency_threshold_ms", parseLatencyThreshold, (value) => (config.latency_threshold_ms = value)),
     apply("follow_redirects", (value) => parseBoolean(value, "follow_redirects"), (value) => (config.follow_redirects = value ? 1 : 0)),
     apply("ignore_tls", (value) => parseBoolean(value, "ignore_tls"), (value) => (config.ignore_tls = value ? 1 : 0)),
+    apply("group", parseGroup, (value) => (config.group_name = value)),
     apply("push_limit_per_hour", (value) => parsePushLimit(value, limits), (value) => (config.push_limit_per_hour = value)),
     apply("notify_type", parseNotifyType, (value) => (config.notify_type = value)),
     apply("notify_webhook_url", (value) => parseNullableUrl(value, "notify_webhook_url"), (value) => (config.notify_webhook_url = value)),
@@ -372,6 +419,7 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
   latency_threshold_ms: null,
   follow_redirects: 0,
   ignore_tls: 0,
+  group_name: null,
   notify_type: null,
   notify_webhook_url: null,
   notify_telegram_bot_token: null,
@@ -443,6 +491,7 @@ export function parseUpdateBody(
     latency_threshold_ms: existing.latency_threshold_ms,
     follow_redirects: existing.follow_redirects,
     ignore_tls: existing.ignore_tls,
+    group_name: existing.group_name ?? null,
     notify_type: existing.notify_type,
     notify_webhook_url: existing.notify_webhook_url,
     notify_telegram_bot_token: existing.notify_telegram_bot_token,
@@ -483,6 +532,8 @@ export interface AdminMonitor {
   follow_redirects: boolean;
   /** The check skips TLS certificate verification for the monitor's own host. */
   ignore_tls: boolean;
+  /** The admin list's group, or null. Never public. */
+  group: string | null;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url_set: boolean;
@@ -529,6 +580,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     latency_threshold_ms: row.latency_threshold_ms,
     follow_redirects: row.follow_redirects !== 0,
     ignore_tls: row.ignore_tls !== 0,
+    group: row.group_name ?? null,
     push_token: row.push_token,
     notify_type: row.notify_type,
     notify_webhook_url_set: row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
@@ -610,11 +662,11 @@ export async function insertMonitorRow(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         push_token,
+         group_name, push_token,
          notify_type, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, push_limit_per_hour, rev, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -629,6 +681,7 @@ export async function insertMonitorRow(
       config.latency_threshold_ms,
       config.follow_redirects,
       config.ignore_tls,
+      config.group_name,
       pushToken,
       config.notify_type,
       config.notify_webhook_url,
@@ -664,7 +717,7 @@ export function updateMonitorStatement(
       `UPDATE monitors SET
          name = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?,
-         latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?,
+         latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, group_name = ?,
          notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -682,6 +735,7 @@ export function updateMonitorStatement(
       config.latency_threshold_ms,
       config.follow_redirects,
       config.ignore_tls,
+      config.group_name,
       config.notify_type,
       config.notify_webhook_url,
       config.notify_telegram_bot_token,

@@ -18,6 +18,7 @@ import {
   reconcileMaintenance,
   updateMaintenanceWindow,
 } from "../src/api/maintenance.ts";
+import { monitorHistory } from "../src/api/history.ts";
 import { limitsFor } from "../src/api/limits.ts";
 import { parseUpdateBody, updateMonitorRow } from "../src/api/monitors.ts";
 import type { DbAdapter, DbStatement } from "../src/db/types.ts";
@@ -694,4 +695,21 @@ both("ended once windows are deleted a day later, and at most 40 are stored", as
   const left = await adapter.prepare("SELECT COUNT(*) AS n FROM maintenance_windows").first<{ n: number }>();
   assert.equal(left?.n, 19);
   assert.equal((await insertMaintenanceWindow(adapter, parsed.value, now + DAY)).ok, true);
+});
+
+both("time in a window is no data in the hourly and daily figures", async (backend) => {
+  const adapter = backend.adapter;
+  const token = "token-figures";
+  await insertMonitor(adapter, { id: "figures", interval_seconds: 3600, grace_seconds: 300, push_token: token });
+  await addWindow(adapter, NIGHTLY);
+  const pushes = Array.from({ length: 6 }, (_, hour) => ({ at: H + hour * HOUR + 50 * MIN, token }));
+  await drive(adapter, H, H + 6 * HOUR, pushes, [], 10 * MIN);
+  const history = await monitorHistory(adapter, "figures", H + 6 * HOUR);
+  assert.ok(history);
+  const hour = (at: number) => history.hours[(at - history.hours_start) / HOUR];
+  assert.equal(hour(H + 3 * HOUR), null, "the window's hour has no data");
+  assert.equal(hour(H + 2 * HOUR)?.up_ms, HOUR);
+  assert.equal(hour(H + 4 * HOUR)?.up_ms, HOUR);
+  const day = history.days[(H - history.days_start) / DAY];
+  assert.deepEqual(day, { up_ms: 6 * HOUR - 50 * MIN - HOUR, degraded_ms: 0, down_ms: 0 });
 });

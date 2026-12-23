@@ -11,6 +11,7 @@ import {
   MIGRATIONS,
   IGNORE_TLS_SCHEMA_SQL,
   MAINTENANCE_WINDOWS_SCHEMA_SQL,
+  MONITOR_GROUP_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
   applyMigrations,
@@ -29,6 +30,7 @@ const ALL_IDS = [
   "0005_alerts",
   "0006_ignore_tls",
   "0007_maintenance_windows",
+  "0009_monitor_group",
 ];
 
 test("the migration files match the shared schema SQL", async () => {
@@ -47,6 +49,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(ignoreTls.trim(), IGNORE_TLS_SCHEMA_SQL.trim());
   const maintenance = await readFile(join(dir, "0007_maintenance_windows.sql"), "utf8");
   assert.equal(maintenance.trim(), MAINTENANCE_WINDOWS_SCHEMA_SQL.trim());
+  const monitorGroup = await readFile(join(dir, "0009_monitor_group.sql"), "utf8");
+  assert.equal(monitorGroup.trim(), MONITOR_GROUP_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
     ALL_IDS,
@@ -244,7 +248,7 @@ for (const backend of ["sqlite", "d1"] as const) {
           .prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, next_attempt_at) VALUES ('m', 'up', 'down', 'x', 1, 1)")
           .run();
       await insertAlert();
-      assert.deepEqual(await applyMigrations(adapter), ["0005_alerts", "0006_ignore_tls", "0007_maintenance_windows"]);
+      assert.deepEqual(await applyMigrations(adapter), ["0005_alerts", "0006_ignore_tls", "0007_maintenance_windows", "0009_monitor_group"]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");
       // The previous version only inserts alerts, the same statement as the
@@ -285,7 +289,7 @@ test("0005 applies after 0006, as on production, which has 0006 without 0005", a
     await applyMigrations(later, withoutFive);
     assert.deepEqual(await applyMigrations(later), ["0005_alerts"]);
     // Both in order on a new database.
-    assert.deepEqual((await applyMigrations(together)).slice(-3), ["0005_alerts", "0006_ignore_tls", "0007_maintenance_windows"]);
+    assert.deepEqual((await applyMigrations(together)).slice(4, 6), ["0005_alerts", "0006_ignore_tls"]);
     for (const adapter of [later, together]) {
       const column = await adapter
         .prepare("SELECT dflt_value, \"notnull\" AS not_null FROM pragma_table_info('monitors') WHERE name = 'ignore_tls'")
@@ -347,3 +351,32 @@ test("0007 is additive: the previous version's queries keep working on a migrate
     adapter.close();
   }
 });
+
+for (const backend of ["d1", "sqlite"] as const) {
+  test(`0009 adds an empty group under the previous version, which keeps writing monitors [${backend}]`, async () => {
+    const d1 = backend === "d1" ? await createD1Backend({ migrate: false }) : null;
+    const sqlite = backend === "sqlite" ? createSqliteAdapter(":memory:") : null;
+    const adapter: DbAdapter = d1?.adapter ?? sqlite!;
+    try {
+      await applyMigrations(adapter, MIGRATIONS.filter((m) => m.id !== "0009_monitor_group"));
+      const insert = (id: string) =>
+        adapter
+          .prepare("INSERT INTO monitors (id, name, type, interval_seconds, ignore_tls, rev, created_at, updated_at) VALUES (?, 'Watchdog - Example', 'push', 60, 0, 'r', 0, 0)")
+          .bind(id)
+          .run();
+      await insert("before");
+      assert.deepEqual(await applyMigrations(adapter), ["0009_monitor_group"]);
+      // The previous version's statements name their columns, so they still work.
+      await insert("after");
+      await adapter.prepare("UPDATE monitors SET name = 'Watchdog - Renamed', rev = 's' WHERE id = 'after' AND rev = 'r'").run();
+      const rows = await adapter.prepare("SELECT id, group_name FROM monitors ORDER BY id").all<{ id: string; group_name: string | null }>();
+      assert.deepEqual(rows.results.map((row) => ({ ...row })), [
+        { id: "after", group_name: null },
+        { id: "before", group_name: null },
+      ]);
+    } finally {
+      sqlite?.close();
+      await d1?.close();
+    }
+  });
+}
