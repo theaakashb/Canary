@@ -1,0 +1,174 @@
+// The admin page's data and session handling, apart from the drawing: reading
+// the monitors with a queue and an abort, dropping answers from before a
+// sign-out, and signing out with a reason when it fails. The page's component
+// only binds these to the screen, so the rules are tested with a fake API.
+
+import { ApiError } from "./api.ts";
+import type { Route } from "./route.ts";
+import {
+  INITIAL_MODEL,
+  actionExpired,
+  adminDisabled,
+  answerAccepted,
+  applySessionState,
+  refreshSucceeded,
+  refreshUnauthorized,
+  signOutWith,
+  signedOut,
+  type SessionModel,
+  type SessionState,
+} from "./session.ts";
+import type { ApiInstallation, ApiMonitor } from "./types.ts";
+
+export interface AppData {
+  monitors?: ApiMonitor[];
+  /** When the monitors were last read. */
+  updatedAt?: number;
+  /** The last read failed: lost contact (status 0) or a server error. */
+  error?: ApiError;
+  /** Facts and limits; null when this Canary does not report them. */
+  installation?: ApiInstallation | null;
+}
+
+export interface AppDeps {
+  monitors(signal?: AbortSignal): Promise<ApiMonitor[]>;
+  installation?(): Promise<ApiInstallation>;
+  signOut(): Promise<void>;
+  /** The reason in the page's words for a failed sign-out. */
+  describe(error: unknown): string;
+}
+
+export class AppController {
+  model: SessionModel = INITIAL_MODEL;
+  data: AppData = {};
+  private busy = false;
+  private queued = false;
+  private seq = 0;
+  private controller?: AbortController;
+  private route: Route = { page: "monitors" };
+  onChange?: () => void;
+  private readonly deps: AppDeps;
+
+  constructor(deps: AppDeps) {
+    this.deps = deps;
+  }
+
+  setRoute(route: Route): void {
+    this.route = route;
+  }
+
+  private notify(): void {
+    this.onChange?.();
+  }
+
+  /**
+   * Apply a session state. Signing out (or the token being disabled) moves the
+   * epoch on, aborts the request in flight and clears the page's data, so
+   * nothing from before the sign-out can come back on screen.
+   */
+  applySession(next: SessionState): void {
+    const { model, cleared } = applySessionState(this.model, next);
+    this.model = model;
+    if (cleared) {
+      this.controller?.abort();
+      this.controller = undefined;
+      this.busy = false;
+      this.queued = false;
+      this.seq++;
+      this.data = {};
+    }
+    this.notify();
+  }
+
+  /**
+   * Read the monitors. A request asked for while one is running is queued and
+   * runs as soon as it finishes; signing out aborts the running one, so a
+   * sign-in afterwards starts at once instead of waiting for it.
+   */
+  async refresh(): Promise<void> {
+    if (this.busy) {
+      this.queued = true;
+      return;
+    }
+    this.busy = true;
+    const id = ++this.seq;
+    const startedAt = this.model.epoch;
+    const controller = new AbortController();
+    this.controller = controller;
+    try {
+      const monitors = await this.deps.monitors(controller.signal);
+      // A slow answer that arrives after signing out must never bring the list back.
+      if (!answerAccepted(this.model, startedAt)) return;
+      this.applySession(refreshSucceeded());
+      this.data = { ...this.data, monitors, updatedAt: Date.now(), error: undefined };
+      this.notify();
+    } catch (error) {
+      if (!answerAccepted(this.model, startedAt)) return;
+      if (error instanceof ApiError && error.status === 401) {
+        // A refresh never replaces an open form: sign in again in a dialog over
+        // it. On any address opened or reloaded while signed out, show the sign-in page.
+        this.applySession(refreshUnauthorized(this.model.state, this.route));
+      } else if (error instanceof ApiError && error.code === "admin_disabled") this.applySession(adminDisabled());
+      else {
+        this.data = { ...this.data, error: error instanceof ApiError ? error : new ApiError(0, "offline", String(error)) };
+        this.notify();
+      }
+    } finally {
+      // Only the refresh that is still the current one may release the busy flag;
+      // an aborted request from before a sign-out must not disturb the new one.
+      if (this.seq === id) {
+        this.controller = undefined;
+        this.busy = false;
+        if (this.queued) {
+          this.queued = false;
+          void this.refresh();
+        }
+      }
+    }
+  }
+
+  loadInstallation(): void {
+    if (!this.deps.installation) return;
+    const startedAt = this.model.epoch;
+    this.deps.installation().then(
+      (installation) => {
+        if (!answerAccepted(this.model, startedAt)) return;
+        this.data = { ...this.data, installation };
+        this.notify();
+      },
+      (error: unknown) => {
+        // An older Canary has no such route: leave its parts out.
+        if (error instanceof ApiError && error.status === 404 && answerAccepted(this.model, startedAt)) {
+          this.data = { ...this.data, installation: null };
+          this.notify();
+        }
+      },
+    );
+  }
+
+  /** Sign out. Returns why it failed, or undefined when signed out; a failure keeps the session and data. */
+  async signOut(): Promise<string | undefined> {
+    const failed = await signOutWith(() => this.deps.signOut(), this.deps.describe);
+    if (failed) return failed;
+    this.applySession(signedOut());
+    return undefined;
+  }
+
+  sessionExpired(): void {
+    this.applySession(actionExpired(this.model.state));
+  }
+
+  setData(patch: Partial<AppData>): void {
+    this.data = { ...this.data, ...patch };
+    this.notify();
+  }
+
+  put(m: ApiMonitor): void {
+    const monitors = this.data.monitors?.some((x) => x.id === m.id) ? this.data.monitors.map((x) => (x.id === m.id ? m : x)) : [...(this.data.monitors ?? []), m];
+    this.setData({ monitors });
+  }
+
+  drop(id: string): void {
+    this.setData({ monitors: this.data.monitors?.filter((x) => x.id !== id) });
+  }
+}

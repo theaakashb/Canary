@@ -112,7 +112,7 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
           {checked ? <p class="cn-data cn-soft">Checked {ago(checked, now)}</p> : null}
           {top.down.length ? (
             <button type="button" class="cn-btn cn-btn-outline" onClick={() => setPausing(top.down)}>
-              Pause all {top.down.length} for 1 hour
+              {top.down.length === 1 ? "Pause it for 1 hour" : `Pause all ${top.down.length} for 1 hour`}
             </button>
           ) : null}
         </>
@@ -207,6 +207,7 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
           onClose={() => setPausing(undefined)}
           onChanged={(changed) => changed.forEach(actions.put)}
           maintenance={monitors.some((m) => m.pause_reason !== undefined)}
+          onExpired={actions.sessionExpired}
         />
       ) : null}
       {side}
