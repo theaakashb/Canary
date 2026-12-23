@@ -26,6 +26,13 @@ make test
 
 CI runs the same three commands, builds both targets, smoke tests the health route and page under Node and `cf dev`, builds the Docker image and checks the container's health route, and scans the full Git history for secrets.
 
+## Documentation
+
+A pull request that changes behaviour updates the guide that covers it, in the
+same pull request. If the feature has no guide yet, add a new setting to
+`docs/configuration.md` and a new guide to `docs/README.md`. If a design
+decision changes, update `docs/SPEC.md`.
+
 ## Running locally
 
 Cloudflare target (Worker, static assets, D1 binding and cron trigger):
