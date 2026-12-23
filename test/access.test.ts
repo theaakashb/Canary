@@ -4,9 +4,9 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
-import { dohLookup } from "../src/access/cloudflare.ts";
+import { checkCloudflareRequest, dohLookup } from "../src/access/cloudflare.ts";
 import { contains, formatAddress, parseAddress, parseNetwork } from "../src/access/ip.ts";
-import { checkNodeRequest, nodeGatePolicy, withNodeGate } from "../src/access/node.ts";
+import { checkNodeRequest, createSystemLookup, nodeGatePolicy, withNodeGate } from "../src/access/node.ts";
 import { HostnameCache, parseClientList, type Lookup } from "../src/access/rules.ts";
 import worker from "../src/cloudflare.ts";
 import { createNodeApp, startServer } from "../src/node.ts";
@@ -112,26 +112,22 @@ describe("hostname cache", () => {
     assert.equal(calls, 3);
   });
 
-  test("shares one lookup between concurrent requests for the same name", async () => {
+  test("a lookup that never settles does not block later requests", { timeout: 1000 }, async () => {
     let calls = 0;
-    let release: ((result: { addresses: string[]; complete: boolean }) => void) | undefined;
     const lookup: Lookup = () => {
       calls++;
-      return new Promise((resolve) => {
-        release = resolve;
-      });
+      if (calls === 1) return new Promise(() => {});
+      return Promise.resolve({ addresses: ["192.0.2.10"], complete: true });
     };
-    const cache = new HostnameCache(lookup, { now: () => 0 });
-    const requests = Array.from({ length: 20 }, () => cache.addresses("home.example.com"));
-    await Promise.resolve();
-    assert.equal(calls, 1);
-    release?.({ addresses: ["192.0.2.10"], complete: true });
-    for (const addresses of await Promise.all(requests)) {
-      assert.deepEqual(addresses.map(formatAddress), ["192.0.2.10"]);
-    }
-    assert.equal(calls, 1);
+    const cache = new HostnameCache(lookup);
+    // The first request's lookup never settles, as a lookup started by a
+    // cancelled Workers request would not. A later request starts its own.
+    void cache.addresses("home.example.com");
+    assert.deepEqual((await cache.addresses("home.example.com")).map(formatAddress), ["192.0.2.10"]);
+    assert.equal(calls, 2);
+    // Once a lookup finishes, later requests use the cached result.
     await cache.addresses("home.example.com");
-    assert.equal(calls, 1);
+    assert.equal(calls, 2);
   });
 
   test("a partly failed lookup is cached only as briefly as a failed one", async () => {
@@ -294,6 +290,34 @@ describe("Cloudflare gate", () => {
       addresses: ["198.51.100.20"],
       complete: true,
     });
+  });
+
+  test("a DoH lookup that never answers times out and refuses", { timeout: 2000 }, async () => {
+    const saved = globalThis.fetch;
+    globalThis.fetch = (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_, reject) => {
+        const signal = init?.signal;
+        if (!signal) return;
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    try {
+      const lookup = (name: string) => dohLookup(name, 50);
+      const hostnames = new HostnameCache(lookup);
+      const started = Date.now();
+      const refusal = await checkCloudflareRequest(
+        new Request("https://canary.example.com/api/health", {
+          headers: { "CF-Connecting-IP": "198.51.100.20" },
+        }),
+        "slow.example.com",
+        { hostnames },
+      );
+      assert.deepEqual(refusal, { kind: "not-allowed", address: "198.51.100.20" });
+      assert.ok(Date.now() - started >= 40, "waited for the timeout");
+      assert.deepEqual(await lookup("slow.example.com"), { addresses: [], complete: false });
+    } finally {
+      globalThis.fetch = saved;
+    }
   });
 
   test("0.0.0.0/0 matches IPv4 only, not IPv6", async () => {
@@ -461,12 +485,33 @@ describe("Node gate", () => {
     assert.ok(await nodeAllowed(loopbackProxy, "127.0.0.1", {}, "/api/health"));
     assert.ok(await nodeAllowed(loopbackProxy, "127.0.0.1", {}, "/api/health?probe=1"));
     // A local proxy that sends no X-Forwarded-For must not pass everyone off as local.
-    for (const path of ["/", "/api/healthz"]) {
+    for (const path of ["/", "/api/healthz", "/api/health/", "/api/health/extra"]) {
       assert.deepEqual(await nodeCheck(loopbackProxy, "127.0.0.1", {}, path), {
         kind: "no-forwarded-address",
         address: "127.0.0.1",
       }, path);
     }
+    // Whenever TRUSTED_PROXIES is set, loopback is exempt only for the exact
+    // health path, even when the list names the other loopback address or a
+    // hostname that fails to resolve.
+    for (const proxies of ["127.0.0.1", "gone.example.com"]) {
+      const env = { ALLOWED_CLIENTS: "203.0.113.5", TRUSTED_PROXIES: proxies };
+      for (const socket of ["127.0.0.1", "::1"]) {
+        assert.ok(await nodeAllowed(env, socket, {}, "/api/health"), `${proxies} ${socket} health`);
+        assert.deepEqual(await nodeCheck(env, socket, {}, "/"), {
+          kind: "no-forwarded-address",
+          address: socket,
+        }, `${proxies} ${socket} /`);
+        assert.deepEqual(await nodeCheck(env, socket, {}, "/api/health/extra"), {
+          kind: "no-forwarded-address",
+          address: socket,
+        }, `${proxies} ${socket} /api/health/extra`);
+      }
+    }
+    assert.deepEqual(await nodeCheck({ TRUSTED_PROXIES: "127.0.0.1" }, "127.0.0.1", {}, "/"), {
+      kind: "no-forwarded-address",
+      address: "127.0.0.1",
+    });
     const v6Proxy = { ALLOWED_CLIENTS: "203.0.113.5", TRUSTED_PROXIES: "::1" };
     assert.deepEqual(await nodeCheck(v6Proxy, "::1", {}, "/"), {
       kind: "no-forwarded-address",
@@ -480,6 +525,20 @@ describe("Node gate", () => {
     });
     // Without loopback in TRUSTED_PROXIES a direct loopback request is still allowed.
     assert.ok(await nodeAllowed({ ALLOWED_CLIENTS: "203.0.113.5" }, "127.0.0.1", {}, "/"));
+  });
+
+  test("a DNS lookup that never answers times out and refuses", { timeout: 2000 }, async () => {
+    const hanging: Lookup = createSystemLookup(() => new Promise<never>(() => {}), 50);
+    await assert.rejects(hanging("slow.example.com"), /timed out/);
+    const policy = nodeGatePolicy({ ALLOWED_CLIENTS: "slow.example.com" }, new HostnameCache(hanging));
+    const started = Date.now();
+    const refusal = await checkNodeRequest(
+      new Request("http://canary.local/api/health"),
+      "198.51.100.20",
+      policy,
+    );
+    assert.deepEqual(refusal, { kind: "not-allowed", address: "198.51.100.20" });
+    assert.ok(Date.now() - started >= 40, "waited for the timeout");
   });
 
   test("0.0.0.0/0 matches IPv4 only, not IPv6", async () => {
@@ -538,6 +597,11 @@ describe("Node gate", () => {
     const health = await loopbackProxy(new Request("http://canary.local/api/health"), from("127.0.0.1"));
     assert.ok(health instanceof Response);
     assert.equal(health.status, 200);
+    for (const path of ["/api/health/", "/api/health/extra"]) {
+      const sub = await loopbackProxy(new Request(`http://canary.local${path}`), from("127.0.0.1"));
+      assert.ok(sub instanceof Response);
+      assert.equal(sub.status, 403, path);
+    }
   });
 
   test("the real server lets the loopback health check in and refuses proxied requests", async () => {

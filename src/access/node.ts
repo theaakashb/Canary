@@ -33,18 +33,26 @@ const DEFAULT_LIST: ClientList = {
 };
 
 /** Resolves like the operating system does (hosts file, Docker's DNS), with a time limit. */
-export const systemLookup: Lookup = async (hostname) => {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("DNS lookup timed out")), 3000);
-  });
-  try {
-    const found = await Promise.race([lookup(hostname, { all: true }), timeout]);
-    return { addresses: found.map((entry) => entry.address), complete: true };
-  } finally {
-    clearTimeout(timer);
-  }
-};
+export function createSystemLookup(
+  resolve: (hostname: string) => Promise<readonly { address: string }[]> = (hostname) =>
+    lookup(hostname, { all: true }),
+  timeoutMs = 3000,
+): Lookup {
+  return async (hostname) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("DNS lookup timed out")), timeoutMs);
+    });
+    try {
+      const found = await Promise.race([resolve(hostname), timeout]);
+      return { addresses: found.map((entry) => entry.address), complete: true };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+export const systemLookup: Lookup = createSystemLookup();
 
 export interface NodeGatePolicy {
   /** `ALLOWED_CLIENTS`; `undefined` means loopback and private ranges. */
@@ -75,10 +83,11 @@ export function nodeGatePolicy(
  * Decides a request. `socketAddress` is the TCP peer.
  *
  * - Without forwarding headers the client is the socket address. Loopback is
- *   allowed so the container health check passes, unless loopback itself is
- *   in `TRUSTED_PROXIES`: then only `/api/health` is exempt, because a local
- *   proxy that sends no forwarding header would otherwise pass every visitor
- *   off as local.
+ *   allowed so the container health check passes, unless `TRUSTED_PROXIES` is
+ *   set at all: then only the exact path `/api/health` is exempt, because a
+ *   local proxy that sends no forwarding header would otherwise pass every
+ *   visitor off as local, and a proxy list that names only the other loopback
+ *   address or a name that fails to resolve must not open loopback either.
  * - With forwarding headers the sender must be in `TRUSTED_PROXIES`, and the
  *   client is the rightmost `X-Forwarded-For` entry, the one that proxy added.
  *   Otherwise anyone coming through a tunnel would look like a LAN client.
@@ -102,11 +111,15 @@ export async function checkNodeRequest(
   let client = peer;
   if (!forwarded) {
     const loopback = LOOPBACK_NETWORKS.some((net) => contains(net, peer));
-    const trusted = await fromTrustedProxy();
-    if (loopback && (!trusted || pathname === "/api/health")) return null;
+    if (loopback) {
+      if (policy.trustedProxies === undefined || pathname === "/api/health") return null;
+      // With TRUSTED_PROXIES set, a loopback request with no forwarding
+      // header could come from a local proxy that drops it.
+      return { kind: "no-forwarded-address", address: peerText };
+    }
     // A trusted proxy that sends no client address would make every visitor
     // look like the proxy's own (private) address.
-    if (trusted) return { kind: "no-forwarded-address", address: peerText };
+    if (await fromTrustedProxy()) return { kind: "no-forwarded-address", address: peerText };
   } else {
     if (!(await fromTrustedProxy())) return { kind: "untrusted-proxy", address: peerText };
     const chain = request.headers.get("x-forwarded-for")?.split(",") ?? [];

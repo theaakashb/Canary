@@ -65,9 +65,11 @@ export function parseClientList(
 /**
  * Resolves hostnames with a short cache. A failed or empty lookup gives no
  * addresses, so that entry lets nobody in until a later lookup succeeds.
- * Concurrent requests for the same name share one lookup. A partly failed
- * lookup is cached as briefly as a failed one, because the missing family may
- * be someone's only address.
+ * Only finished results are shared: each request does its own lookup when the
+ * cache is cold, because on Workers a pending lookup belongs to the request
+ * that started it and never settles if that request is cancelled. A partly
+ * failed lookup is cached as briefly as a failed one, because the missing
+ * family may be someone's only address.
  */
 export class HostnameCache {
   readonly #lookup: Lookup;
@@ -75,7 +77,6 @@ export class HostnameCache {
   readonly #failureTtlMs: number;
   readonly #now: () => number;
   readonly #entries = new Map<string, { expires: number; addresses: Address[] }>();
-  readonly #pending = new Map<string, Promise<Address[]>>();
 
   constructor(
     lookup: Lookup,
@@ -91,14 +92,7 @@ export class HostnameCache {
     const now = this.#now();
     const cached = this.#entries.get(hostname);
     if (cached && cached.expires > now) return cached.addresses;
-    let pending = this.#pending.get(hostname);
-    if (!pending) {
-      pending = this.#resolve(hostname).finally(() => {
-        if (this.#pending.get(hostname) === pending) this.#pending.delete(hostname);
-      });
-      this.#pending.set(hostname, pending);
-    }
-    return pending;
+    return this.#resolve(hostname);
   }
 
   async #resolve(hostname: string): Promise<Address[]> {

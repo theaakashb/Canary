@@ -3,18 +3,24 @@
 
 import { isPushPath, refusalResponse, type Refusal } from "./gate.ts";
 import { formatAddress, parseAddress } from "./ip.ts";
-import { HostnameCache, listMatches, parseClientList, type ClientList, type Lookup } from "./rules.ts";
+import {
+  HostnameCache,
+  listMatches,
+  parseClientList,
+  type ClientList,
+  type LookupResult,
+} from "./rules.ts";
 
 const DOH_URL = "https://cloudflare-dns.com/dns-query";
 
-/** A/AAAA lookup over Cloudflare's DNS-over-HTTPS JSON API. */
-export const dohLookup: Lookup = async (hostname) => {
+/** A/AAAA lookup over Cloudflare's DNS-over-HTTPS JSON API, with a time limit. */
+export const dohLookup = async (hostname: string, timeoutMs = 3000): Promise<LookupResult> => {
   const ask = async (type: "A" | "AAAA"): Promise<{ records: string[]; ok: boolean }> => {
     try {
       const url = `${DOH_URL}?name=${encodeURIComponent(hostname)}&type=${type}`;
       const response = await fetch(url, {
         headers: { accept: "application/dns-json" },
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!response.ok) return { records: [], ok: false };
       const body: unknown = await response.json();
