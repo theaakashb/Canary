@@ -109,6 +109,7 @@ interface StateRow {
   next_attempt_at: number;
   tried_upto: number | null;
   dest: string | null;
+  claimed_at: number | null;
   skipped: number;
 }
 
@@ -147,9 +148,20 @@ function destinationKey(destination: Destination | { error: string } | null): st
     : JSON.stringify(["webhook", destination.url]);
 }
 
-async function digestOf(key: string): Promise<string> {
-  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key)));
-  return Array.from(bytes.subarray(0, 12), (byte) => byte.toString(16).padStart(2, "0")).join("");
+/**
+ * A short, synchronous digest of a destination (two 32-bit FNV-1a lanes):
+ * enough to notice that a monitor's destination changed. A collision would
+ * only let a new destination inherit the old one's wait.
+ */
+function digestOf(key: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x01000193 ^ 0x5bd1e995;
+  for (let index = 0; index < key.length; index++) {
+    const code = key.charCodeAt(index);
+    a = Math.imul(a ^ code, 0x01000193) >>> 0;
+    b = Math.imul(b ^ code, 0x01000193 + 2) >>> 0;
+  }
+  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
 }
 
 /**
@@ -255,6 +267,17 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number): DbSt
   return statements;
 }
 
+/** Since when a queue has been waiting for its send: the end of its wait, or its oldest alert. */
+function dueSince(queue: Queue): number {
+  return queue.open ? queue.state!.next_attempt_at : queue.rows[0].created_at;
+}
+
+/** Whether `a` goes before `b` for a failing destination's one send: untried first, then due longest. */
+function before(a: Queue, b: Queue): boolean {
+  if (a.open !== b.open) return !a.open;
+  return dueSince(a) < dueSince(b);
+}
+
 /** Send what is waiting. Database errors are thrown; send errors are handled and reported. */
 export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions): Promise<DeliveryReport> {
   const limits = options.limits;
@@ -297,7 +320,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       `SELECT id, name, notify_type, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
               notify_telegram_thread_id, notify_telegram_silent FROM monitors`,
     ),
-    adapter.prepare("SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, skipped FROM alert_status"),
+    adapter.prepare("SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped FROM alert_status"),
   ]);
   const monitors = new Map<string, MonitorRow>();
   for (const row of (monitorRows?.results ?? []) as unknown as MonitorRow[]) monitors.set(row.id, row);
@@ -318,7 +341,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     const rows = all.slice(-MAX_WAITING_PER_MONITOR);
     const destination = destinationOf(monitor);
     const key = destinationKey(destination);
-    if (key !== "" && !digests.has(key)) digests.set(key, await digestOf(key));
+    if (key !== "" && !digests.has(key)) digests.set(key, digestOf(key));
     const state = states.get(monitorId) ?? null;
     const open = state !== null && state.tried_upto !== null;
     queues.push({
@@ -353,7 +376,9 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     const entry = finishOf(queue);
     entry.dropTo = Math.max(entry.dropTo, batchTo);
     entry.end = "given_up";
-    entry.giveUp = { error, alerts: queue.rows.filter((row) => row.id <= batchTo).length + queue.older };
+    // The alerts its last send carried (or would have): never 0. Earlier ones
+    // trimmed from the batch are in the skipped count already.
+    entry.giveUp = { error, alerts: queue.rows.length };
     report.gaveUp += 1;
     log(`alerts for monitor ${queue.monitor.id} given up after ${queue.attempts} attempts: ${error}`);
   };
@@ -402,14 +427,15 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       first.push(queue);
       continue;
     }
-    // One send a tick per failing destination: an untried queue before a retry.
+    // One send a tick per failing destination: an untried queue before a
+    // retry, then the one that has been due longest.
     const current = perDestination.get(queue.key);
-    if (current === undefined || (current.open && !queue.open)) {
+    if (current === undefined || before(queue, current)) {
       if (current !== undefined) report.deferred += 1;
       perDestination.set(queue.key, queue);
     } else report.deferred += 1;
   }
-  const retries = [...perDestination.values()].sort((a, b) => a.rows[0].id - b.rows[0].id);
+  const retries = [...perDestination.values()].sort((a, b) => dueSince(a) - dueSince(b));
   // First sends first, but retries keep a small share when they are due.
   const retrySlots = Math.min(retries.length, RETRY_SHARE, maxSends);
   const firstTaken = first.slice(0, maxSends - retrySlots);
@@ -426,14 +452,14 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     statements.push(
       adapter
         .prepare(
-          `INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest)
-           SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
+          `INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at)
+           SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
              -- Its oldest alert is still waiting: another sender that ended
              -- this batch meanwhile left the same state values behind.
              AND EXISTS (SELECT 1 FROM alerts WHERE id = ? AND sent_at IS NULL)
            ON CONFLICT (monitor_id) DO UPDATE SET
              attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
-             tried_upto = excluded.tried_upto, dest = excluded.dest
+             tried_upto = excluded.tried_upto, dest = excluded.dest, claimed_at = excluded.claimed_at
            WHERE alert_status.attempts IS ? AND alert_status.tried_upto IS ? AND alert_status.next_attempt_at IS ?`,
         )
         .bind(
@@ -442,6 +468,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
           hold,
           tried,
           queue.digest,
+          now,
           queue.monitor.id,
           queue.rows[0].id,
           queue.state?.attempts ?? 0,
@@ -522,8 +549,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   for (const queue of queues) {
     if (chosenSet.has(queue) || !queue.open || !answered.has(queue.key) || queue.state!.dest !== queue.digest) continue;
     const state = queue.state!;
-    const claimedAt = state.next_attempt_at - RETRY_DELAYS_MS[Math.min(Math.max(state.attempts, 1) - 1, RETRY_DELAYS_MS.length - 1)];
-    if (state.next_attempt_at > 0 && now - claimedAt >= SEND_WINDOW_MS) finishOf(queue).bringForward = true;
+    if (state.next_attempt_at > 0 && now - (state.claimed_at ?? 0) >= SEND_WINDOW_MS) finishOf(queue).bringForward = true;
   }
 
   for (const entry of finishes.values()) finish.push(...finishStatements(adapter, entry, now));
@@ -532,5 +558,5 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
 }
 
 function emptyState(queue: Queue): StateRow {
-  return { monitor_id: queue.monitor.id, attempts: 0, next_attempt_at: 0, tried_upto: null, dest: null, skipped: 0 };
+  return { monitor_id: queue.monitor.id, attempts: 0, next_attempt_at: 0, tried_upto: null, dest: null, claimed_at: null, skipped: 0 };
 }

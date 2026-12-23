@@ -724,7 +724,8 @@ both("giving up a batch keeps the alerts raised after its first attempt, so the 
   assert.equal(delivered.skipped, 1);
   assert.equal(await waitingCount(adapter), 0);
   const failure = await status(adapter, "m1");
-  assert.deepEqual([failure?.failed_at, failure?.failed_alerts], [H + 15 * MIN, 1]);
+  // The last refused send carried all three alerts.
+  assert.deepEqual([failure?.failed_at, failure?.failed_alerts], [H + 15 * MIN, 3]);
 });
 
 for (const broken of [30, 45]) {
@@ -1024,4 +1025,90 @@ both("a batch still in flight for another sender is not brought forward", async 
   assert.equal(sendsOfP, 1, "p was sent again while its first send was in flight");
   release();
   await a;
+});
+
+// ---------------------------------------------------------------- third review
+
+both("a constantly changing monitor on a shared dead webhook is not starved by the others", async (adapter) => {
+  // 9 monitors change together every 30 minutes, one every minute; all on one dead webhook.
+  for (let index = 0; index < 9; index++) await insertMonitor(adapter, { id: `s${index}`, ...webhook("deadshared") });
+  await insertMonitor(adapter, { id: "busy", ...webhook("deadshared") });
+  fake.mode("deadshared", "fail");
+  let to: MonitorState = "down";
+  for (let minute = 0; minute < 180; minute++) {
+    if (minute % 30 === 0) for (let index = 0; index < 9; index++) await storeAlert(adapter, `s${index}`, "up", "down", H + minute * MIN);
+    await storeAlert(adapter, "busy", to === "down" ? "up" : "down", to, H + minute * MIN + 1);
+    to = to === "down" ? "up" : "down";
+    await deliver(adapter, H + minute * MIN + 30 * SEC, { limits: CF_ALERTS });
+  }
+  assert.notEqual((await status(adapter, "busy"))?.failed_at, null, "the busy monitor's failure is recorded");
+});
+
+both("after a success elsewhere a long Retry-After is brought forward, keeping its count", async (adapter) => {
+  await insertMonitor(adapter, { id: "p", ...webhook("shared") });
+  await insertMonitor(adapter, { id: "x", ...webhook("shared") });
+  await storeAlert(adapter, "p", "up", "down", H);
+  let answer = 429;
+  const fetchFor = async (): Promise<Response> => new Response(null, { status: answer, headers: answer === 429 ? { "retry-after": "3600" } : {} });
+  await deliver(adapter, H, { fetch: fetchFor });
+  assert.equal((await state(adapter, "p"))?.next_attempt_at, H + 3_600_000);
+  answer = 200;
+  await storeAlert(adapter, "x", "up", "down", H + 2 * MIN);
+  await deliver(adapter, H + 2 * MIN, { fetch: fetchFor });
+  const brought = await state(adapter, "p");
+  assert.deepEqual([brought?.next_attempt_at, brought?.attempts], [0, 1]);
+  assert.equal((await deliver(adapter, H + 3 * MIN, { fetch: fetchFor })).sent, 1);
+});
+
+both("a give-up never records 0 alerts, even when the batch's own alerts were trimmed", async (adapter) => {
+  await insertMonitor(adapter, { id: "m1", ...webhook("fail") });
+  fake.mode("fail", "fail");
+  // The batch's one alert, then 11 more at minute 2, which trims it away.
+  await storeAlert(adapter, "m1", "up", "down", H);
+  let to: MonitorState = "up";
+  for (let minute = 0; minute <= 16; minute++) {
+    if (minute === 2) {
+      for (let n = 0; n < 11; n++) {
+        await storeAlert(adapter, "m1", to === "down" ? "up" : "down", to, H + 2 * MIN + n);
+        to = to === "down" ? "up" : "down";
+      }
+    }
+    await deliver(adapter, H + minute * MIN + 30 * SEC);
+  }
+  const failure = await status(adapter, "m1");
+  assert.notEqual(failure?.failed_at, null);
+  assert.ok((failure?.failed_alerts ?? 0) > 0, `failed_alerts ${failure?.failed_alerts}`);
+});
+
+both("bringing a wait forward never overrides a claim another sender made meanwhile", async (adapter) => {
+  await insertMonitor(adapter, { id: "p", ...webhook("shared") });
+  await insertMonitor(adapter, { id: "x", ...webhook("shared") });
+  await storeAlert(adapter, "p", "up", "down", H);
+  const fail = async (): Promise<Response> => new Response(null, { status: 500 });
+  await deliver(adapter, H, { fetch: fail });
+  // p waits until H + 1 min. Sender B reads that state, then sends x slowly.
+  await storeAlert(adapter, "x", "up", "down", H + 30 * SEC);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let sendsOfP = 0;
+  const b = deliver(adapter, H + 59 * SEC, {
+    fetch: async (_url, init) => {
+      if (String(init.body).includes('"id":"x"')) await gate;
+      return new Response(null, { status: 200 });
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // Meanwhile sender A claims p (its wait has ended) and its send fails.
+  await deliver(adapter, H + 2 * MIN, {
+    fetch: async (_url, init) => {
+      if (String(init.body).includes('"id":"p"')) sendsOfP += 1;
+      return new Response(null, { status: 500 });
+    },
+  });
+  assert.equal(sendsOfP, 1);
+  const claimed = await state(adapter, "p");
+  // B finishes: its success on the destination must not reset A's new wait.
+  release();
+  await b;
+  assert.equal((await state(adapter, "p"))?.next_attempt_at, claimed?.next_attempt_at);
 });

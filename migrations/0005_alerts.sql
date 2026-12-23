@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS alert_status (
   -- A digest of the destination the open batch is sent to; a new one starts
   -- without the old one's wait.
   dest TEXT,
+  -- When the last send was claimed: a batch claimed less than 50 s ago may
+  -- still be in flight, and is not brought forward for another sender.
+  claimed_at INTEGER,
   skipped INTEGER NOT NULL DEFAULT 0,
   failed_at INTEGER,
   failed_alerts INTEGER NOT NULL DEFAULT 0,

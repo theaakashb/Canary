@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deliverAlerts } from "../src/alerts/deliver.ts";
@@ -60,8 +61,9 @@ async function states(adapter: DbAdapter): Promise<Map<string, StateRow>> {
   return new Map(rows.results.map((row) => [row.monitor_id, row]));
 }
 
-for (const seed of [1, 2, 3, 4]) {
-  test(`randomized delivery keeps the documented promises (seed ${seed})`, async () => {
+/** One randomized run; returns a fingerprint of every send, in order. */
+async function run(seed: number): Promise<string> {
+    const trace: string[] = [];
     const backend = await createSqliteBackend();
     const adapter = backend.adapter;
     const random = rng(seed);
@@ -101,13 +103,16 @@ for (const seed of [1, 2, 3, 4]) {
         sendsInBatch.set(id, (sendsInBatch.get(id) ?? 0) + 1);
         check((sendsInBatch.get(id) ?? 0) <= MAX_ATTEMPTS, `${id}: more than ${MAX_ATTEMPTS} sends in one batch`);
         batchDest.set(id, kind);
+        trace.push(`${id}:${ids.join(",")}`);
         const roll = random();
         let ok = allUp || kind === "up";
         if (!allUp && (kind === "flaky" || kind === "flaky2")) ok = roll < 0.4;
         if (!allUp && kind === "lossy" && roll < 0.5) throw new Error("answer lost"); // it arrived, Canary never learns
         if (!allUp && kind === "lossy") ok = true;
         if (!allUp && kind === "limited") {
-          return new Response(null, { status: roll < 0.3 ? 200 : 429, headers: { "retry-after": String(Math.floor(random() * 7200)) } });
+          if (roll >= 0.3) return new Response(null, { status: 429, headers: { "retry-after": String(Math.floor(random() * 7200)) } });
+          // A 200 is an answer like any other: recorded below.
+          ok = true;
         }
         if (!ok) return new Response(null, { status: 500 });
         // Acknowledged: never behind an earlier acknowledged send.
@@ -196,5 +201,15 @@ for (const seed of [1, 2, 3, 4]) {
     } finally {
       await backend.close();
     }
+    return createHash("sha256").update(trace.join(";")).digest("hex");
+}
+
+for (const seed of [1, 2, 3, 4]) {
+  test(`randomized delivery keeps the documented promises (seed ${seed})`, async () => {
+    await run(seed);
   });
 }
+
+test("a seed always gives the same run", async () => {
+  assert.equal(await run(5), await run(5));
+});
