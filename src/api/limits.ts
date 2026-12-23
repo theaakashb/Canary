@@ -1,11 +1,15 @@
 // Target limits enforced by the API when a monitor is created, changed,
 // resumed, or when a pull configuration is checked against the budget.
 
+import { CLOUDFLARE_LIMITS, NODE_LIMITS, checkSubrequestCost } from "../scheduler/limits.ts";
 import type { ApiTarget } from "./types.ts";
 
 export const CLOUDFLARE_MIN_INTERVAL_SECONDS = 60;
 export const NODE_MIN_INTERVAL_SECONDS = 10;
-export const MAX_TIMEOUT_MS = 8000;
+/** Cloudflare's check timeout; the scheduler cuts longer ones to this. */
+export const MAX_TIMEOUT_MS = CLOUDFLARE_LIMITS.maxTimeoutMs;
+/** On Docker/Node the scheduler allows up to 30 s, so the API does too. */
+export const NODE_MAX_TIMEOUT_MS = NODE_LIMITS.maxTimeoutMs;
 export const MAX_INTERVAL_SECONDS = 31_536_000;
 export const MAX_GRACE_SECONDS = 31_536_000;
 
@@ -25,13 +29,14 @@ export const CLOUDFLARE_TOTAL_PER_MINUTE = 50;
  *   closing:     5 rows an hour
  *   per hour:    8 x limit + 2,625; per day: 192 x limit + 63,000
  *   scheduler:   2,880 rows a day (two rows per one-minute tick)
+ *   retention:   1,680 rows a day at most (docs/SPEC.md)
  *   public:      5,760 rows a day at most for the public status snapshot (a
  *                claim at most every 15 s, each followed by at most one
  *                snapshot write, successful writes at most every 30 s)
  *
- * 147 gives 91,224 + 2,880 + 5,760 = 99,864 rows a day; 148 gives 100,056.
+ * 138 gives 89,496 + 2,880 + 1,680 + 5,760 = 99,816 rows a day; 139 gives 100,008.
  */
-export const CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR = 147;
+export const CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR = 138;
 /** On Docker there is no D1 quota; cap at one written push per second. */
 export const NODE_MAX_PUSH_LIMIT_PER_HOUR = 86_400;
 
@@ -52,7 +57,7 @@ export function limitsFor(target: ApiTarget): TargetLimits {
       maxPushLimitPerHour: NODE_MAX_PUSH_LIMIT_PER_HOUR,
       maxPullPerMinute: null,
       maxTotalPerMinute: null,
-      maxTimeoutMs: MAX_TIMEOUT_MS,
+      maxTimeoutMs: NODE_MAX_TIMEOUT_MS,
     };
   }
   return {
@@ -74,6 +79,16 @@ export interface BudgetMonitor {
    * only an open-ended pause (`paused_until` null) frees a place.
    */
   paused_until?: number | null;
+  /**
+   * A pull monitor that follows redirects may make one request per hop, so it
+   * counts as `1 + maxRedirects` checks (4).
+   */
+  follow_redirects?: boolean | number;
+}
+
+/** How many checks one run of a monitor counts as in the budget. */
+export function budgetWeight(monitor: BudgetMonitor): number {
+  return monitor.type === "pull" ? checkSubrequestCost(Boolean(monitor.follow_redirects), CLOUDFLARE_LIMITS) : 1;
 }
 
 function gcd(a: bigint, b: bigint): bigint {
@@ -87,12 +102,14 @@ function gcd(a: bigint, b: bigint): bigint {
   return x === 0n ? 1n : x;
 }
 
-/** Exact sum of 60 / interval for each interval, as a reduced fraction. */
-function checksPerMinute(intervals: readonly number[]): { numerator: bigint; denominator: bigint } {
+/** Exact sum of weight x 60 / interval for each monitor, as a reduced fraction. */
+function checksPerMinute(
+  entries: readonly { interval: number; weight: number }[],
+): { numerator: bigint; denominator: bigint } {
   let numerator = 0n;
   let denominator = 1n;
-  for (const interval of intervals) {
-    const nextNumerator = numerator * BigInt(interval) + 60n * denominator;
+  for (const { interval, weight } of entries) {
+    const nextNumerator = numerator * BigInt(interval) + BigInt(60 * weight) * denominator;
     const nextDenominator = denominator * BigInt(interval);
     const divisor = gcd(nextNumerator, nextDenominator);
     numerator = nextNumerator / divisor;
@@ -121,10 +138,9 @@ export function checkCheckBudget(
   const active = monitors.filter(
     (monitor) => !monitor.paused || (monitor.paused_until !== undefined && monitor.paused_until !== null),
   );
-  const pullIntervals = active
-    .filter((monitor) => monitor.type === "pull")
-    .map((monitor) => monitor.interval_seconds);
-  const allIntervals = active.map((monitor) => monitor.interval_seconds);
+  const entry = (monitor: BudgetMonitor) => ({ interval: monitor.interval_seconds, weight: budgetWeight(monitor) });
+  const pullIntervals = active.filter((monitor) => monitor.type === "pull").map(entry);
+  const allIntervals = active.map(entry);
 
   const pull = checksPerMinute(pullIntervals);
   if (pull.numerator > BigInt(limits.maxPullPerMinute) * pull.denominator) {

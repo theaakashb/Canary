@@ -565,6 +565,7 @@ export function updateMonitorStatement(
   newRev: string,
   config: MonitorConfig,
   now: number,
+  resetFailures = false,
 ): DbStatement {
   return db
     .prepare(
@@ -574,7 +575,8 @@ export function updateMonitorStatement(
          latency_threshold_ms = ?, follow_redirects = ?,
          notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
-         push_limit_per_hour = ?, rev = ?, updated_at = ?
+         push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
+         rev = ?, updated_at = ?
        WHERE id = ? AND rev = ?`,
     )
     .bind(
@@ -594,6 +596,7 @@ export function updateMonitorStatement(
       config.notify_telegram_thread_id,
       config.notify_telegram_silent,
       config.push_limit_per_hour,
+      resetFailures ? 1 : 0,
       newRev,
       now,
       id,
@@ -617,8 +620,24 @@ export async function updateMonitorRow(
 ): Promise<boolean> {
   const timingChanged =
     config.interval_seconds !== row.interval_seconds || config.grace_seconds !== row.grace_seconds;
+  // A failure of the old check target does not count against the new one.
+  const checkChanged =
+    config.url !== row.url ||
+    config.method !== row.method ||
+    config.expected_status !== row.expected_status ||
+    config.timeout_ms !== row.timeout_ms ||
+    config.latency_threshold_ms !== row.latency_threshold_ms ||
+    config.follow_redirects !== row.follow_redirects;
   if (!timingChanged) {
-    const result = await updateMonitorStatement(db, row.id, row.rev, crypto.randomUUID(), config, now).run();
+    const result = await updateMonitorStatement(
+      db,
+      row.id,
+      row.rev,
+      crypto.randomUUID(),
+      config,
+      now,
+      checkChanged,
+    ).run();
     return (result.meta.changes ?? 0) > 0;
   }
   const plan = planOperation(
@@ -635,7 +654,7 @@ export async function updateMonitorRow(
   const newRev = plan.write.row.rev;
   const results = await db.batch([
     ...writeStatements(db, plan.write),
-    updateMonitorStatement(db, row.id, newRev, newRev, config, now),
+    updateMonitorStatement(db, row.id, newRev, newRev, config, now, checkChanged),
   ]);
   return (results[0]?.meta.changes ?? 0) > 0;
 }
@@ -651,11 +670,12 @@ export async function budgetMonitors(
   excludeId: string | null,
 ): Promise<BudgetMonitor[]> {
   const result = await db
-    .prepare("SELECT id, type, interval_seconds, paused, paused_until FROM monitors")
+    .prepare("SELECT id, type, interval_seconds, follow_redirects, paused, paused_until FROM monitors")
     .all<{
       id: string;
       type: MonitorType;
       interval_seconds: number;
+      follow_redirects: number;
       paused: number;
       paused_until: number | null;
     }>();
@@ -664,6 +684,7 @@ export async function budgetMonitors(
     .map((row) => ({
       type: row.type,
       interval_seconds: row.interval_seconds,
+      follow_redirects: row.follow_redirects,
       paused: row.paused !== 0,
       paused_until: row.paused_until ?? null,
     }));

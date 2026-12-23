@@ -493,7 +493,7 @@ both("monitor validation rejects malformed and type-mismatched fields", async (b
     [{ ...base, type: "pull", url: "not a url" }, /valid URL/],
     [{ ...base, type: "pull", url: "https://example.invalid", method: "TRACE" }, /method is not supported/],
     [{ ...base, type: "pull", url: "https://example.invalid", expected_status: 99 }, /expected_status/],
-    [{ ...base, type: "pull", url: "https://example.invalid", timeout_ms: 8001 }, /timeout_ms/],
+    [{ ...base, type: "pull", url: "https://example.invalid", timeout_ms: backend.name === "d1" ? 8001 : 30_001 }, /timeout_ms/],
     [{ ...base, type: "pull", url: "https://example.invalid", latency_threshold_ms: -1 }, /latency_threshold_ms/],
     [{ ...base, follow_redirects: "yes" }, /boolean/],
     [{ ...base, notify_type: "email" }, /notify_type/],
@@ -540,10 +540,10 @@ both("monitor validation rejects malformed and type-mismatched fields", async (b
 
 test("the Cloudflare push limit keeps one runaway monitor and the scheduler inside the D1 write quota", () => {
   // From docs/SPEC.md: 192 x limit + 63,000 rows a day for one monitor at a
-  // 60 s interval, plus the scheduler's 2,880 rows a day and at most 5,760
-  // for the public status snapshot.
-  const rowsPerDay = (limit: number): number => 192 * limit + 63_000 + 2_880 + 5_760;
-  assert.equal(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR, 147);
+  // 60 s interval, plus the scheduler's 2,880 rows a day, retention's 1,680
+  // and at most 5,760 for the public status snapshot.
+  const rowsPerDay = (limit: number): number => 192 * limit + 63_000 + 2_880 + 1_680 + 5_760;
+  assert.equal(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR, 138);
   assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR) <= 100_000);
   assert.ok(rowsPerDay(CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR + 1) > 100_000);
 });
@@ -563,17 +563,17 @@ both("intervals and push limits follow the target", async (backend) => {
   if (cloudflare) {
     const tooHigh = await call(env, "POST", "/api/v1/monitors", {
       token: ADMIN_TOKEN,
-      body: { name: "Loud", type: "push", interval_seconds: 60, push_limit_per_hour: 148 },
+      body: { name: "Loud", type: "push", interval_seconds: 60, push_limit_per_hour: 139 },
     });
     assert.equal(tooHigh.status, 400);
     const text = await tooHigh.text();
-    assert.match(text, /147/);
+    assert.match(text, /138/);
     assert.match(text, /daily D1 write quota/);
     await createMonitor(env, {
       name: "At Limit",
       type: "push",
       interval_seconds: 60,
-      push_limit_per_hour: 147,
+      push_limit_per_hour: 138,
     });
   } else {
     const high = await createMonitor(env, {
@@ -1151,16 +1151,18 @@ async function withSchedulerLastRun(
   adapter: DbAdapter,
   lastRunAt: number,
   fn: () => Promise<void>,
+  pending: { from: number; to: number } | null = null,
 ): Promise<void> {
-  // The table the scheduler will create; until then the reader returns null.
   await adapter
-    .prepare("CREATE TABLE scheduler_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_run_at INTEGER NOT NULL)")
+    .prepare("UPDATE scheduler_state SET last_run_at = ?, gap_from = ?, gap_to = ? WHERE id = 1")
+    .bind(lastRunAt, pending?.from ?? null, pending?.to ?? null)
     .run();
   try {
-    await adapter.prepare("INSERT INTO scheduler_state (id, last_run_at) VALUES (1, ?)").bind(lastRunAt).run();
     await fn();
   } finally {
-    await adapter.prepare("DROP TABLE scheduler_state").run();
+    await adapter
+      .prepare("UPDATE scheduler_state SET last_run_at = NULL, gap_from = NULL, gap_to = NULL WHERE id = 1")
+      .run();
   }
 }
 
@@ -1244,4 +1246,111 @@ both("end to end: create a push monitor, push with its token, read it back and s
     [{ name: "Nightly - Example", state: "up", message: "OK" }],
   );
   assert.ok(!JSON.stringify(body).includes(token), "the push token is never public");
+});
+
+both("an edit after a gap the scheduler has not closed yet uses the open gap and raises no false down", async (backend) => {
+  const env = envFor(backend);
+  const now = Date.now();
+  // The scheduler already ran again (last run 30 s ago), but recorded a gap
+  // from 10 to 1 min ago that this monitor has not been evaluated through.
+  const seed = {
+    type: "push" as const,
+    interval_seconds: 60,
+    grace_seconds: 10,
+    notify_type: "webhook" as const,
+    notify_webhook_url: "https://hooks.example.invalid/hook",
+    state: "up" as const,
+    last_state: "up" as const,
+    own_state: "up" as const,
+    own_message: "ok",
+    own_at: now - 660_000,
+    evaluated_at: now - 660_000,
+    deadline_at: now - 590_000,
+    open_hour: now - 660_000 - ((now - 660_000) % 3_600_000),
+  };
+  const monitor = await insertMonitor(backend.adapter, { ...seed, name: "Gap - Example" });
+  await withSchedulerLastRun(
+    backend.adapter,
+    now - 30_000,
+    async () => {
+      const patch = await call(env, "PATCH", `/api/v1/monitors/${monitor.id}`, {
+        token: ADMIN_TOKEN,
+        body: { interval_seconds: 120 },
+      });
+      assert.equal(patch.status, 200, await patch.clone().text());
+      assert.notEqual((await getMonitor(backend.adapter, monitor.id)).state, "down");
+      assert.equal((await getAlerts(backend.adapter, monitor.id)).length, 0);
+    },
+    { from: now - 600_000, to: now - 60_000 },
+  );
+});
+
+both("changing a pull monitor's check settings resets its failure count", async (backend) => {
+  const env = envFor(backend);
+  const monitor = await insertMonitor(backend.adapter, {
+    name: "Failing - Example",
+    type: "pull",
+    url: "https://old.example.invalid/health",
+    interval_seconds: 60,
+    fail_count: 1,
+  });
+  // A rename keeps the count; a new URL starts again.
+  await call(env, "PATCH", `/api/v1/monitors/${monitor.id}`, { token: ADMIN_TOKEN, body: { name: "Renamed - Example" } });
+  assert.equal((await getMonitor(backend.adapter, monitor.id)).fail_count, 1);
+  const changed = await call(env, "PATCH", `/api/v1/monitors/${monitor.id}`, {
+    token: ADMIN_TOKEN,
+    body: { url: "https://new.example.invalid/health" },
+  });
+  assert.equal(changed.status, 200, await changed.clone().text());
+  assert.equal((await getMonitor(backend.adapter, monitor.id)).fail_count, 0);
+  // Also through the interval path, which writes in one batch with the engine.
+  await backend.adapter.prepare("UPDATE monitors SET fail_count = 1 WHERE id = ?").bind(monitor.id).run();
+  await call(env, "PATCH", `/api/v1/monitors/${monitor.id}`, {
+    token: ADMIN_TOKEN,
+    body: { interval_seconds: 120, timeout_ms: 5000 },
+  });
+  assert.equal((await getMonitor(backend.adapter, monitor.id)).fail_count, 0);
+});
+
+both("a pull monitor that follows redirects counts as 4 checks in the Cloudflare budget", async (backend) => {
+  const env = envFor(backend);
+  const pull = (name: string, follow: boolean) => ({
+    name,
+    type: "pull",
+    interval_seconds: 60,
+    url: `https://example.invalid/${name}`,
+    follow_redirects: follow,
+  });
+  // 9 redirecting monitors are 36 checks a minute; one more would be 40, a
+  // tenth would be 40 + 4.
+  for (let index = 0; index < 9; index += 1) await createMonitor(env, pull(`Redirect-${index}`, true));
+  await createMonitor(env, pull("Plain-0", false));
+  await createMonitor(env, pull("Plain-1", false));
+  await createMonitor(env, pull("Plain-2", false));
+  await createMonitor(env, pull("Plain-3", false));
+  const over = await call(env, "POST", "/api/v1/monitors", { token: ADMIN_TOKEN, body: pull("Redirect-9", true) });
+  if (backend.name === "d1") {
+    assert.equal(over.status, 400);
+    assert.match(await over.text(), /over_budget/);
+  } else {
+    assert.equal(over.status, 201, "Docker/Node has no budget");
+  }
+});
+
+both("the API allows the scheduler's check timeout on each target", async (backend) => {
+  const env = envFor(backend);
+  const max = backend.name === "d1" ? 8000 : 30_000;
+  await createMonitor(env, {
+    name: "Slow - Example",
+    type: "pull",
+    interval_seconds: 60,
+    url: "https://example.invalid/slow",
+    timeout_ms: max,
+  });
+  const over = await call(env, "POST", "/api/v1/monitors", {
+    token: ADMIN_TOKEN,
+    body: { name: "Slower - Example", type: "pull", interval_seconds: 60, url: "https://example.invalid/slower", timeout_ms: max + 1 },
+  });
+  assert.equal(over.status, 400);
+  assert.match(await over.text(), new RegExp(String(max)));
 });

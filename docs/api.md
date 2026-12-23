@@ -71,10 +71,10 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `url` | pull only | `http` or `https` URL. Required for pull; refused for push. |
 | `method` | `GET` | Pull only: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. |
 | `expected_status` | `null` | Pull only: HTTP status 100 to 599, or `null`. |
-| `timeout_ms` | `8000` | 1 to 8000. |
+| `timeout_ms` | `8000` | 1 to 8000 on Cloudflare, 1 to 30000 on Docker/Node: the scheduler's limit on each target. |
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
-| `follow_redirects` | `false` | Pull only. |
-| `push_limit_per_hour` | `120` | 1 to 147 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
+| `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
+| `push_limit_per_hour` | `120` | 1 to 138 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
 | `notify_webhook_url` | `null` | Write-only secret. Required when `notify_type` is `webhook`. |
 | `notify_telegram_bot_token` | `null` | Write-only secret. Required when `notify_type` is `telegram`. |
@@ -92,7 +92,7 @@ Unknown fields are refused with 400. A created push monitor gets a random `push_
 ### Limits
 
 - **Intervals:** under 60 s is refused on Cloudflare and under 10 s on Docker/Node, with a message naming the target.
-- **Push limit:** `push_limit_per_hour` above 147 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
+- **Push limit:** `push_limit_per_hour` above 138 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
 - **Pull budget (Cloudflare only):** at most 40 pull checks per minute and 50 results per minute in total (pull and push). A create, change, resume or resume-all that would exceed either is refused with 400 `over_budget` and the reason. Paused monitors are left out, except timed pauses, which resume by themselves and still count. Docker has no such budget.
 
 Example: create a pull monitor:
@@ -107,6 +107,8 @@ curl -X POST https://canary.example.com/api/v1/monitors \
 ## Pausing
 
 `POST /api/v1/monitors/:id/pause` with no body pauses until resumed. With `{"duration_seconds": 3600}` it sets `paused_until` (epoch milliseconds in responses) and the monitor resumes by itself on the first scheduler tick at or after that time. Pause-all and resume-all work the same way over every monitor, except that pause-all with a duration leaves a monitor that is already paused open-ended as it is. Turning one monitor's open-ended pause into a timed pause puts it back into the Cloudflare budget, so it is checked first and may be refused with `over_budget`. A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed. Pausing credits the time up to the pause to the state the monitor was in; a monitor already `down` after a missed push, or with a sub-check already expired, is credited up to the pause, less any time Canary was not running.
+
+Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`) resets its failure count, so a failure of the old target does not count against the new one. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
 
 Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied), then moves a pending deadline to one full new interval plus grace from the change, so the change itself never causes a missed push and a shorter interval takes effect at once.
 

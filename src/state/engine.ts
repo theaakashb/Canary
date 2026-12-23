@@ -1043,7 +1043,7 @@ function planSetPaused(
           creditEnd = Math.min(creditEnd, check.expires_at);
         }
       }
-      if (creditEnd > from) creditSpan(draft, from, creditEnd, outageWindow(context.lastRunAt, at));
+      if (creditEnd > from) creditSpan(draft, from, creditEnd, contextOutage(context, at));
       draft.row.evaluated_at = at;
     }
     draft.row.paused = 1;

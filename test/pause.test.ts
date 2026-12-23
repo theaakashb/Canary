@@ -492,3 +492,17 @@ both("an interval change loses its race as a whole", async (adapter) => {
   assert.equal(after.name, row.name);
   assert.equal(after.deadline_at, H + 90 * SEC, "only the racing push was written");
 });
+
+both("pausing uses a gap the scheduler has not closed yet, after its last run moved on", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { id: "pause-pending-gap" });
+  await applyPush(adapter, monitor.id, { status: "up", message: "ok", at: H }, RUNNING);
+  await evaluateMonitor(adapter, monitor.id, H + 71 * SEC, RUNNING);
+  // The scheduler ran a minute ago, but Canary was not running from 30 to
+  // 58 min and this monitor was not evaluated through that gap.
+  await setMonitorPaused(adapter, monitor.id, true, H + 59 * 60 * SEC, {
+    lastRunAt: H + 58 * 60 * SEC,
+    pendingOutage: { from: H + 30 * 60 * SEC, to: H + 58 * 60 * SEC },
+  });
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.down_ms, (30 * 60 - 70 + 60) * SEC);
+});

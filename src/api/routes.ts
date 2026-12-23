@@ -1,7 +1,7 @@
 // HTTP routes: the admin API under /api/v1 and the public status endpoint.
 
 import { Hono, type Context } from "hono";
-import { readSchedulerLastRunAt } from "../scheduler/last-run.ts";
+import { readSchedulerContext } from "../scheduler/last-run.ts";
 import { commitOperations, setMonitorPaused, type EngineContext } from "../state/engine.ts";
 import {
   SESSION_TTL_SECONDS,
@@ -61,12 +61,13 @@ async function readJsonBody(c: Context<ApiEnv>): Promise<{ ok: true; value: unkn
 }
 
 /**
- * The engine context for an admin write: the scheduler's real last run, so an
- * edit or pause after Canary was not running credits no state across the gap
- * and cannot raise a false `down`.
+ * The engine context for an admin write: the scheduler's last run and any gap
+ * it has not closed for every monitor yet, so an edit or pause after Canary
+ * was not running credits no state across the gap and cannot raise a false
+ * `down`.
  */
 async function engineContext(db: NonNullable<ApiBindings["DB"]>): Promise<EngineContext> {
-  return { lastRunAt: await readSchedulerLastRunAt(db) };
+  return readSchedulerContext(db);
 }
 
 // ------------------------------------------------------------------ session
@@ -174,6 +175,7 @@ async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
   const budgetError = await checkMonitorBudget(c.env.DB!, limits, null, {
     type: parsed.value.type,
     interval_seconds: parsed.value.interval_seconds,
+    follow_redirects: parsed.value.follow_redirects,
     paused: false,
   });
   if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
@@ -207,6 +209,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
     const budgetError = await checkMonitorBudget(db, limits, id, {
       type: row.type,
       interval_seconds: config.interval_seconds,
+      follow_redirects: config.follow_redirects,
       paused: effectivePaused,
       paused_until: effectivePaused ? pausedUntil : null,
     });
@@ -304,6 +307,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
       const budgetError = await checkMonitorBudget(db, limits, id, {
         type: row.type,
         interval_seconds: row.interval_seconds,
+        follow_redirects: row.follow_redirects,
         paused: true,
         paused_until: until,
       });
@@ -323,6 +327,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
       const budgetError = await checkMonitorBudget(db, limits, id, {
         type: row.type,
         interval_seconds: row.interval_seconds,
+        follow_redirects: row.follow_redirects,
         paused: false,
         paused_until: null,
       });
@@ -378,6 +383,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
     rows.map((row) => ({
       type: row.type,
       interval_seconds: row.interval_seconds,
+      follow_redirects: row.follow_redirects,
       paused: false,
       paused_until: null,
     })),

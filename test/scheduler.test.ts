@@ -1076,3 +1076,42 @@ both("retention keeps up with 150 monitors, oldest rows first", async (adapter) 
   await tick(adapter, now + HOUR_MS, CF);
   assert.equal((await adapter.prepare("SELECT COUNT(*) AS n FROM rollup_hourly").first<{ n: number }>())?.n, 0);
 });
+
+// ------------------------------------------------------------- timed pauses
+
+both("a tick resumes timed pauses that ended, in its write batch, without an alert", async (adapter) => {
+  const webhook = { notify_type: "webhook" as const, notify_webhook_url: "https://hooks.example.invalid/hook" };
+  await insertMonitor(adapter, {
+    id: "resume-due",
+    ...webhook,
+    paused: 1,
+    paused_until: H + 30 * SEC,
+    own_state: "up",
+    last_state: "up",
+    own_at: H - 10 * MIN,
+    evaluated_at: H - 5 * MIN,
+  });
+  await insertMonitor(adapter, { id: "resume-later", paused: 1, paused_until: H + 10 * MIN });
+  await insertMonitor(adapter, { id: "resume-open", paused: 1, paused_until: null });
+  await setLastRun(adapter, H);
+
+  const recorder = recordingAdapter(adapter);
+  const report = await runTick(recorder.adapter, { limits: CF, now: H + MIN });
+  assert.equal(report.ran, true);
+  assert.equal(report.resumed, 1);
+  // One read batch and one write batch, as without the resume.
+  assert.equal(recorder.batchCount(), 2);
+
+  const resumed = await getMonitor(adapter, "resume-due");
+  assert.equal(resumed.paused, 0);
+  assert.equal(resumed.paused_until, null);
+  assert.equal(resumed.state, "up");
+  assert.equal(resumed.deadline_at, H + MIN + 70 * SEC, "a fresh deadline from the tick");
+  assert.equal((await getAlerts(adapter, "resume-due")).length, 0);
+  assert.equal((await getMonitor(adapter, "resume-later")).paused, 1);
+  assert.equal((await getMonitor(adapter, "resume-open")).paused, 1);
+
+  // The next tick has nothing to resume.
+  const next = await runTick(adapter, { limits: CF, now: H + 2 * MIN });
+  assert.equal(next.resumed, 0);
+});
