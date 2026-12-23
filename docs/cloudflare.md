@@ -68,8 +68,10 @@ deployed yet: check the build log under **Settings** > **Builds**. If you see
 Canary's 403 page, it shows the address Canary saw: add that address or name to
 `ALLOWED_CLIENTS`, or connect from a network you listed.
 
-The page in a browser is a placeholder that shows the health status. There is
-no dashboard yet.
+Open the Worker's address in a browser and sign in with the admin token: the
+page is Canary's dashboard for monitors, maintenance windows, alerts and
+settings. The public status page is at `/status` once its visibility is turned
+on in Settings.
 
 ## HTTPS and custom domains
 

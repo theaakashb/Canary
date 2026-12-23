@@ -313,6 +313,9 @@ both("public status paths pass the gate only while visible, and only as exact GE
     "/api/v1/monitors",
     "/api/v1/settings",
     "/api/v1/session",
+    "/api/v1/maintenance-windows",
+    "/api/v1/maintenance-windows/w1",
+    "/api/v1/maintenance-windows/w1/end",
   ];
   for (const path of bypasses) {
     const response = await callGate(backend, adapter, path);
@@ -335,6 +338,12 @@ both("public status paths pass the gate only while visible, and only as exact GE
     ["GET", "/api/v1/settings"],
     ["PATCH", "/api/v1/settings"],
     ["POST", "/api/v1/session"],
+    ["GET", "/api/v1/maintenance-windows"],
+    ["POST", "/api/v1/maintenance-windows"],
+    ["GET", "/api/v1/maintenance-windows/w1"],
+    ["PATCH", "/api/v1/maintenance-windows/w1"],
+    ["DELETE", "/api/v1/maintenance-windows/w1"],
+    ["POST", "/api/v1/maintenance-windows/w1/end"],
     ["GET", "/"],
   ] as [string, string][]) {
     const response = await callGate(backend, adapter, path, {
