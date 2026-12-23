@@ -119,6 +119,38 @@ CREATE INDEX IF NOT EXISTS idx_alerts_pending
   ON alerts (sent_at, next_attempt_at);
 `;
 
+/** `migrations/0004_scheduler.sql`; a test asserts the two stay identical. */
+export const SCHEDULER_SCHEMA_SQL = `-- Migration number: 0004
+-- The scheduler's own row: the time of its last completed tick and the lease
+-- that stops overlapping ticks from running the same checks twice.
+--
+-- One row, updated in place: a tick writes it twice (taking the lease, then
+-- storing the last-run time and releasing the lease), 2 rows written on D1.
+-- No index besides the rowid.
+
+CREATE TABLE IF NOT EXISTS scheduler_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  -- Start time of the last tick whose write batch succeeded; NULL before the first.
+  last_run_at INTEGER,
+  -- The tick holding the lease, and until when (epoch ms). 0 means free.
+  lease_id TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  -- A not-running window not yet closed for every monitor, because a tick
+  -- evaluates a bounded number; NULL when there is none.
+  gap_from INTEGER,
+  gap_to INTEGER
+);
+
+INSERT OR IGNORE INTO scheduler_state (id, last_run_at, lease_id, lease_until, gap_from, gap_to)
+  VALUES (1, NULL, NULL, 0, NULL, NULL);
+`;
+
+/** Every migration, in order, with the file that holds it for D1. */
+export const MIGRATIONS: readonly { file: string; sql: string }[] = [
+  { file: "0001_init.sql", sql: INITIAL_SCHEMA_SQL },
+  { file: "0004_scheduler.sql", sql: SCHEDULER_SCHEMA_SQL },
+];
+
 /** Split a migration file into individual SQL statements. */
 export function splitStatements(sql: string): string[] {
   const withoutComments = sql
@@ -132,14 +164,15 @@ export function splitStatements(sql: string): string[] {
 }
 
 /**
- * Apply the schema. Every statement is idempotent (`IF NOT EXISTS`), so this
- * is safe to run at Node startup and from tests on either target.
+ * Apply the schema: every migration, or only `sql` when given. Every
+ * statement is idempotent (`IF NOT EXISTS`, `INSERT OR IGNORE`), so this is
+ * safe to run at Node startup and from tests on either target.
  */
-export async function applyMigrations(
-  db: DbAdapter,
-  sql: string = INITIAL_SCHEMA_SQL,
-): Promise<void> {
-  for (const statement of splitStatements(sql)) {
-    await db.prepare(statement).run();
+export async function applyMigrations(db: DbAdapter, sql?: string): Promise<void> {
+  const sources = sql === undefined ? MIGRATIONS.map((migration) => migration.sql) : [sql];
+  for (const source of sources) {
+    for (const statement of splitStatements(source)) {
+      await db.prepare(statement).run();
+    }
   }
 }

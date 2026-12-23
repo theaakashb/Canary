@@ -11,6 +11,8 @@
     "dev:web": "vite",
     "build": "npm run build:cloudflare && npm run build:node",
     "build:cloudflare": "cf build",
+    "deploy:production": "node scripts/workers-builds.ts production",
+    "deploy:preview": "node scripts/workers-builds.ts preview",
     "build:node": "vite build --config vite.node.config.ts && tsc -p tsconfig.build.json",
     "start": "node dist-node/node.js",
     "lint": "eslint .",

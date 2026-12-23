@@ -6,8 +6,9 @@ HTTP endpoints and accept push heartbeats, record each monitor as `up`,
 score.
 
 **Status: early. Canary is not usable yet.** The repository holds the project
-skeleton. The API answers a health check and serves a placeholder page. There
-are no monitors, checks, alerts or user interface yet.
+skeleton. The API answers a health check and serves a placeholder page. The
+scheduler runs HTTP checks for monitors in the database, but there is no way to
+create monitors yet, and no alerts or user interface.
 
 ## Two targets (planned)
 
@@ -21,7 +22,8 @@ The v1 design is for Canary to run on either of two targets, from one codebase:
   a private network, pull checks as often as every 10 seconds, and is limited
   only by the host.
 
-Neither target runs any checks yet. The full comparison, limits and design are
+Both targets run the scheduler and HTTP checks, but there is no API or UI to
+create monitors yet. The full comparison, limits and design are
 in [docs/SPEC.md](docs/SPEC.md).
 
 ## Run it locally
@@ -73,6 +75,7 @@ Docker commands are in [CONTRIBUTING.md](CONTRIBUTING.md#running-locally).
 - [Configuration](docs/configuration.md) — every setting that exists today
 - [Access](docs/access.md) — who can reach Canary, by network
 - [Push checks](docs/push.md) — push heartbeats, sub-checks, TTL and limits
+- [HTTP checks](docs/http-checks.md) — how pull monitors are checked and scheduled
 - [Specification](docs/SPEC.md) — the v1 design reference
 
 ## Contributing
