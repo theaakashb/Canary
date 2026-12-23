@@ -20,6 +20,7 @@ import { createNodeApp } from "../src/node.ts";
 import {
   createD1Backend,
   createSqliteBackend,
+  insertMonitor,
   resetBackend,
   type TestBackend,
 } from "./helpers/backends.ts";
@@ -349,4 +350,28 @@ both("the visibility cache bounds gate reads and expires within the documented c
   assert.equal(await isPublicStatusVisible(undefined, t0), false);
   assert.equal(settingsReads, 2);
   resetVisibilityCache();
+});
+
+both("with both routes mounted, push stays outside the gate and everything else inside", async (backend) => {
+  const token = "gate-push-token-example";
+  await insertMonitor(backend.adapter, { push_token: token });
+  const push = await callGate(backend, backend.adapter, `/api/push/${token}?status=up&msg=OK`);
+  assert.equal(push.status, 200, "an outsider can push");
+  const bearer = await callGate(backend, backend.adapter, "/api/push", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(bearer.status, 200, "an outsider can push with a Bearer token");
+  for (const [method, path] of [
+    ["GET", "/api/health"],
+    ["GET", "/api/v1/monitors"],
+    ["POST", "/api/v1/session"],
+    ["GET", "/"],
+    ["GET", "/api/PUSH/x"],
+    ["GET", "/api/pushx"],
+    ["GET", "/api/status"],
+  ] as [string, string][]) {
+    const response = await callGate(backend, backend.adapter, path, { method });
+    assert.equal(response.status, 403, `outsider ${method} ${path}`);
+  }
 });

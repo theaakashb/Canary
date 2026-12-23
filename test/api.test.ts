@@ -1215,3 +1215,32 @@ both("admin edits and pauses after an outage use the scheduler's last run and ra
   assert.equal((await getMonitor(backend.adapter, control.id)).state, "down");
 });
 
+// ------------------------------------------------------------- end to end
+
+both("end to end: create a push monitor, push with its token, read it back and see it publicly", async (backend) => {
+  const env = envFor(backend);
+  const created = await createMonitor(env, { name: "Nightly - Example", type: "push", interval_seconds: 3600 });
+  const token = created.push_token as string;
+  assert.equal(typeof token, "string");
+
+  const push = await app.fetch(new Request(`${ORIGIN}/api/push/${token}?status=up&msg=OK&ping=12`), env);
+  assert.equal(push.status, 200, await push.clone().text());
+
+  const read = await call(env, "GET", `/api/v1/monitors/${created.id as string}`, { token: ADMIN_TOKEN });
+  assert.equal(read.status, 200);
+  const monitor = (await read.json()) as { state: string | null };
+  assert.equal(monitor.state, "up");
+
+  const off = await call(env, "GET", "/api/status");
+  assert.equal(off.status, 404);
+  const visible = await call(env, "PATCH", "/api/v1/settings", { token: ADMIN_TOKEN, body: { visibility: "details" } });
+  assert.equal(visible.status, 200);
+  const status = await call(env, "GET", "/api/status");
+  assert.equal(status.status, 200);
+  const body = (await status.json()) as { monitors: { name: string; state: string; message: string }[] };
+  assert.deepEqual(
+    body.monitors.map(({ name, state, message }) => ({ name, state, message })),
+    [{ name: "Nightly - Example", state: "up", message: "OK" }],
+  );
+  assert.ok(!JSON.stringify(body).includes(token), "the push token is never public");
+});
