@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,8 @@ let staticRoot: string;
 before(async () => {
   staticRoot = await mkdtemp(join(tmpdir(), "canary-static-"));
   await writeFile(join(staticRoot, "index.html"), "<h1>Canary</h1>");
+  await mkdir(join(staticRoot, "assets"), { recursive: true });
+  await writeFile(join(staticRoot, "assets", "sql-wasm-test.wasm"), "\\0asm");
 });
 
 after(async () => {
@@ -50,6 +52,16 @@ test("node entrypoint serves the SPA page for deep links", async () => {
   const response = await nodeApp.request("/monitors/example");
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "<h1>Canary</h1>");
+});
+
+test("node entrypoint serves the import WASM as application/wasm with the admin policy", async () => {
+  const nodeApp = createNodeApp(staticRoot);
+  const wasm = await nodeApp.request("/assets/sql-wasm-test.wasm");
+  assert.equal(wasm.status, 200);
+  assert.equal(wasm.headers.get("content-type"), "application/wasm");
+  const page = await nodeApp.request("/import");
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'self' 'wasm-unsafe-eval'/);
 });
 
 test("node entrypoint keeps unknown api paths as 404", async () => {

@@ -200,6 +200,11 @@ export interface KumaImportOptions {
   target: ImportTarget;
   /** Include secret values in the preview and request bodies. Defaults to false. */
   includeSecrets?: boolean;
+  /**
+   * Keep Uptime Kuma push tokens on push monitors. Defaults to the value of
+   * `includeSecrets`, so callers that only have one opt-in keep both together.
+   */
+  includePushTokens?: boolean;
   /** Override how sql.js is loaded (the import page supplies the WASM URL). */
   loadSqlJs?: LoadSqlJs;
   /** Passed to sql.js when the default loader is used. */

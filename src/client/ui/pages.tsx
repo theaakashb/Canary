@@ -229,6 +229,14 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
       </fieldset>
 
       <fieldset class="cn-fieldset">
+        <legend>Import from Uptime Kuma</legend>
+        <p class="cn-soft">Bring monitors over from an Uptime Kuma <code>kuma.db</code> or a v1 JSON backup. The file is read in your browser, never uploaded.</p>
+        <div class="cn-row-actions">
+          <a class="cn-btn cn-btn-outline" href="/import">Open the importer</a>
+        </div>
+      </fieldset>
+
+      <fieldset class="cn-fieldset">
         <legend>Look</legend>
         <Seg<prefs.Theme> id="theme" label="Theme" value={theme} options={[["system", "Same as device"], ["dark", "Dark"], ["light", "Light"]]} onChange={setTheme} />
         <Seg<prefs.View> id="view" label="Monitors page" value={view} options={[["timeline", "Timeline"], ["tiles", "Tiles"]]} onChange={setView} hint="Timeline is a list with the last 30 days. Tiles are cards, one per monitor. Both are kept in this browser." />

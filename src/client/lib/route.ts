@@ -7,6 +7,7 @@ export type Route =
   | { page: "edit"; id: string }
   | { page: "alerts" }
   | { page: "settings" }
+  | { page: "import" }
   | { page: "missing" };
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -17,6 +18,7 @@ export function parseRoute(pathname: string, search = ""): Route {
   if (path === "/") return { page: "monitors" };
   if (path === "/alerts") return { page: "alerts" };
   if (path === "/settings") return { page: "settings" };
+  if (path === "/import") return { page: "import" };
   if (path === "/add") return { page: "add", kind: q.get("type") === "push" ? "push" : "pull" };
   const parts = path.split("/").slice(1).map((p) => {
     try {
@@ -42,6 +44,8 @@ export function href(route: Route): string {
       return "/alerts";
     case "settings":
       return "/settings";
+    case "import":
+      return "/import";
     case "missing":
       return "/";
   }
@@ -49,7 +53,7 @@ export function href(route: Route): string {
 
 /** Screens that hold a form with typed changes: a refresh must not replace them. */
 export function isFormPage(route: Route): boolean {
-  return route.page === "add" || route.page === "edit" || route.page === "settings";
+  return route.page === "add" || route.page === "edit" || route.page === "settings" || route.page === "import";
 }
 
 export type SessionAction = "sign-in-page" | "sign-in-dialog";

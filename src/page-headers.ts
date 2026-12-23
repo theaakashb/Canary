@@ -3,9 +3,10 @@
 // them as HTML, and this policy also refuses any script, style, font or
 // connection that does not come from Canary itself, and framing by others.
 
-export const PAGE_CSP = [
+import { isPublicStatusPagePath } from "./access/gate.ts";
+
+const BASE_CSP = [
   "default-src 'self'",
-  "script-src 'self'",
   "style-src 'self'",
   "img-src 'self'",
   "font-src 'self'",
@@ -14,13 +15,32 @@ export const PAGE_CSP = [
   "base-uri 'none'",
   "form-action 'self'",
   "frame-ancestors 'none'",
-].join("; ");
+];
 
-export const PAGE_HEADERS: Readonly<Record<string, string>> = {
-  "Content-Security-Policy": PAGE_CSP,
+/**
+ * The admin page compiles the Uptime Kuma import WASM in the browser, so its
+ * script-src allows WebAssembly only (`'wasm-unsafe-eval'`, not `'unsafe-eval'`).
+ * The admin app is one document: a client-side visit to /import keeps the
+ * policy it loaded with, so every admin path gets the same policy. The public
+ * status page never loads WASM and keeps the stricter policy without it.
+ */
+export const PAGE_CSP = ["default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", ...BASE_CSP.slice(1)].join("; ");
+export const PUBLIC_PAGE_CSP = ["default-src 'self'", "script-src 'self'", ...BASE_CSP.slice(1)].join("; ");
+
+const COMMON_HEADERS: Readonly<Record<string, string>> = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
   "X-Frame-Options": "DENY",
+};
+
+export const PAGE_HEADERS: Readonly<Record<string, string>> = {
+  "Content-Security-Policy": PAGE_CSP,
+  ...COMMON_HEADERS,
+};
+
+export const PUBLIC_PAGE_HEADERS: Readonly<Record<string, string>> = {
+  "Content-Security-Policy": PUBLIC_PAGE_CSP,
+  ...COMMON_HEADERS,
 };
 
 /**
@@ -54,8 +74,15 @@ export function assetNotFound(): Response {
  */
 export function withPageHeaders(response: Response, pathname: string): Response {
   const headers = new Headers(response.headers);
-  for (const [name, value] of Object.entries(PAGE_HEADERS)) {
+  const policyHeaders = isPublicStatusPagePath(pathname) ? PUBLIC_PAGE_HEADERS : PAGE_HEADERS;
+  for (const [name, value] of Object.entries(policyHeaders)) {
     if (!headers.has(name)) headers.set(name, value);
+  }
+  // The import page's sql.js WASM must arrive as application/wasm on both
+  // targets so the browser can stream-compile it. The asset stores already
+  // know the type; setting it here keeps both targets identical.
+  if (isHashedAssetPath(pathname) && pathname.endsWith(".wasm")) {
+    headers.set("Content-Type", "application/wasm");
   }
   const htmlForAsset = isHashedAssetPath(pathname) && /text\/html/i.test(headers.get("Content-Type") ?? "");
   // 304 Not Modified is a successful revalidation, not a missing file.

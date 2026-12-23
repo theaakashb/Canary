@@ -676,6 +676,7 @@ function buildMonitorPreview(
   limits: TargetImportLimits,
 ): MonitorPreview {
   const includeSecrets = options.includeSecrets === true;
+  const keepPushTokens = options.includePushTokens ?? includeSecrets;
   const changes: MonitorChange[] = [];
   const warnings: string[] = [];
   const gaps: string[] = [];
@@ -752,10 +753,10 @@ function buildMonitorPreview(
     if (typeof raw.pushToken === "string" && raw.pushToken.trim().length > 0) {
       const token = raw.pushToken.trim();
       secrets.pushToken = true;
-      if (includeSecrets) secretValues(secrets).pushToken = token;
-      if (!includeSecrets) {
+      if (keepPushTokens) secretValues(secrets).pushToken = token;
+      if (!keepPushTokens) {
         gaps.push(
-          "The Uptime Kuma push token cannot be kept because secrets were not opted in, so a new token will be issued and senders must be updated.",
+          "The Uptime Kuma push token cannot be kept because keeping push tokens was not chosen, so a new token will be issued and senders must be updated.",
         );
       } else if (isValidPushToken(token)) {
         keptPushToken = token;

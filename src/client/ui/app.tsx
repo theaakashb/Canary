@@ -10,6 +10,7 @@ import { href, onUnauthorized, parseRoute, section, type Route } from "../lib/ro
 import type { ApiInstallation, ApiMonitor } from "../lib/types.ts";
 import { AlertsPage, SettingsPage } from "./pages.tsx";
 import { EditPage } from "./edit.tsx";
+import { ImportPage } from "./import.tsx";
 import { MonitorsPage } from "./overview.tsx";
 import { Bird, Notice } from "./parts.tsx";
 import { SignIn, SignInDialog } from "./signin.tsx";
@@ -191,7 +192,7 @@ export function App() {
   };
 
   useEffect(() => {
-    const titles: Record<Route["page"], string> = { monitors: "Monitors", add: "Add monitor", edit: "Edit monitor", alerts: "Alerts", settings: "Settings", missing: "Not found" };
+    const titles: Record<Route["page"], string> = { monitors: "Monitors", add: "Add monitor", edit: "Edit monitor", alerts: "Alerts", settings: "Settings", import: "Import from Uptime Kuma", missing: "Not found" };
     document.title = auth === "out" || auth === "unset" ? "Sign in · Canary" : `${titles[route.page]} · Canary`;
   }, [route, auth]);
 
@@ -248,6 +249,8 @@ function Screen({ route, data, actions }: { route: Route; data: Data; actions: A
       return <AlertsPage data={data} actions={actions} />;
     case "settings":
       return <SettingsPage data={data} actions={actions} />;
+    case "import":
+      return <ImportPage data={data} actions={actions} />;
     case "missing":
       return <Missing what="There is no page at this address." />;
   }

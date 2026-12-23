@@ -48,6 +48,7 @@ before(async () => {
   await writeFile(join(staticRoot, "status", "fonts", "Geist.woff2"), "wOF2");
   await mkdir(join(staticRoot, "assets"), { recursive: true });
   await writeFile(join(staticRoot, "assets", "index-abc123.js"), "/* hashed admin script */");
+  await writeFile(join(staticRoot, "assets", "sql-wasm-abc123.wasm"), "\\0asm");
 });
 
 /** The page's built files, as the Cloudflare asset store would answer them: [body, type, etag]. */
@@ -57,6 +58,7 @@ const PUBLIC_ASSETS: Record<string, [string, string, string]> = {
   "/status/shared.js": ["/* shared script */", "text/javascript", '"etag-shared"'],
   "/status/fonts/Geist.woff2": ["wOF2", "font/woff2", '"etag-font"'],
   "/assets/index-abc123.js": ["/* hashed admin script */", "text/javascript", '"etag-admin"'],
+  "/assets/sql-wasm-abc123.wasm": ["\\0asm", "application/octet-stream", '"etag-wasm"'],
   "/": ["<h1>Canary</h1>", "text/html; charset=utf-8", '"etag-index"'],
 };
 
@@ -228,6 +230,7 @@ both("public status paths pass the gate only while visible, and only as exact GE
       assert.equal(response.status, 200, `visible ${as} ${path}`);
       assert.ok((await response.text()).includes(expected), `${as} ${path}`);
       assert.match(response.headers.get("content-security-policy") ?? "", /script-src 'self'/, `${as} ${path} policy`);
+      assert.ok(!(response.headers.get("content-security-policy") ?? "").includes("wasm-unsafe-eval"), `${as} ${path} keeps the stricter public policy`);
       assert.equal(response.headers.get("x-content-type-options"), "nosniff");
     }
   }
@@ -245,6 +248,7 @@ both("public status paths pass the gate only while visible, and only as exact GE
   assert.equal(adminPage.status, 200);
   // With the page's security headers, on both targets.
   assert.match(adminPage.headers.get("content-security-policy") ?? "", /default-src 'self'.*frame-ancestors 'none'/);
+  assert.match(adminPage.headers.get("content-security-policy") ?? "", /script-src 'self' 'wasm-unsafe-eval'/);
   assert.equal(adminPage.headers.get("x-content-type-options"), "nosniff");
   assert.equal(adminPage.headers.get("referrer-policy"), "no-referrer");
   const deepLink = await callGate(backend, adapter, "/monitors/some-id", { as: "allowed" });
@@ -263,6 +267,15 @@ both("public status paths pass the gate only while visible, and only as exact GE
   const hashed = await callGate(backend, adapter, "/assets/index-abc123.js", { as: "allowed" });
   assert.equal(hashed.status, 200);
   assert.equal(hashed.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  // The import page's WASM is served by Canary itself as application/wasm on both targets.
+  const wasm = await callGate(backend, adapter, "/assets/sql-wasm-abc123.wasm", { as: "allowed" });
+  assert.equal(wasm.status, 200);
+  assert.equal(wasm.headers.get("content-type"), "application/wasm");
+  assert.equal(wasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  // The import page itself is an admin deep link with the admin policy.
+  const importPage = await callGate(backend, adapter, "/import", { as: "allowed" });
+  assert.equal(importPage.status, 200);
+  assert.match(importPage.headers.get("content-security-policy") ?? "", /script-src 'self' 'wasm-unsafe-eval'/);
   // A hashed file that does not exist is a 404 and is never cached, not the admin page kept for a year.
   for (const path of ["/assets/index-missing.js", "/assets/other-12345678.css"]) {
     const missing = await callGate(backend, adapter, path, { as: "allowed" });
@@ -313,6 +326,8 @@ both("public status paths pass the gate only while visible, and only as exact GE
     "/api/v1/monitors",
     "/api/v1/settings",
     "/api/v1/session",
+    "/import",
+    "/assets/sql-wasm-abc123.wasm",
   ];
   for (const path of bypasses) {
     const response = await callGate(backend, adapter, path);
