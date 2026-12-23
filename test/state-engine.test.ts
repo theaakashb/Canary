@@ -585,15 +585,15 @@ both("down time after the deadline is no data only while Canary was not running"
   assert.equal((await getAlerts(adapter, monitor.id)).length, 1);
 });
 
-both("a gap counts as not running only when the last run is more than 120 s ago", async (adapter) => {
-  const running = await insertMonitor(adapter, { id: "gap-120" });
-  const stopped = await insertMonitor(adapter, { id: "gap-121" });
+both("a gap counts as not running only when the last run is more than 240 s ago", async (adapter) => {
+  const running = await insertMonitor(adapter, { id: "gap-240" });
+  const stopped = await insertMonitor(adapter, { id: "gap-241" });
   for (const monitor of [running, stopped]) await push(adapter, monitor.id, H);
   // Both deadlines (70 s) pass before the last run, so both go down normally.
-  await evaluateMonitor(adapter, running.id, H + 200 * SEC, { lastRunAt: H + 80 * SEC });
-  await evaluateMonitor(adapter, stopped.id, H + 200 * SEC, { lastRunAt: H + 79 * SEC });
+  await evaluateMonitor(adapter, running.id, H + 320 * SEC, { lastRunAt: H + 80 * SEC });
+  await evaluateMonitor(adapter, stopped.id, H + 320 * SEC, { lastRunAt: H + 79 * SEC });
 
-  assert.equal((await getMonitor(adapter, running.id)).down_ms, 130 * SEC);
+  assert.equal((await getMonitor(adapter, running.id)).down_ms, 250 * SEC);
   assert.equal((await getMonitor(adapter, stopped.id)).down_ms, 9 * SEC);
 });
 

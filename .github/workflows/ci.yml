@@ -106,6 +106,21 @@ jobs:
             grep -q "127.0.0.1" refused.html
             grep -q "ALLOWED_CLIENTS" refused.html
           done
+      - name: Production and Preview builds bind different databases
+        run: |
+          check() {
+            node -e '
+              const [preview, db] = process.argv.slice(1);
+              const out = ".cloudflare/output/v1";
+              const config = require(`./${out}/config.json`);
+              const worker = require(`./${out}/workers/default/worker.config.json`);
+              console.log(JSON.stringify({ isPreview: config.buildContext.isPreview, DB: worker.env.DB }));
+              if (String(config.buildContext.isPreview) !== preview || worker.env.DB.name !== db) process.exit(1);
+            ' "$1" "$2"
+          }
+          check false canary
+          CLOUDFLARE_PREVIEW_BUILD=true npx cf build
+          check true canary-preview
 
   docker:
     runs-on: ubuntu-latest

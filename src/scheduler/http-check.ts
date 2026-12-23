@@ -1,0 +1,144 @@
+import type { MonitorRecord, MonitorState } from "../state/engine.ts";
+import type { TickLimits } from "./limits.ts";
+import { checkTarget } from "./target.ts";
+
+export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
+
+export interface CheckResult {
+  status: MonitorState;
+  message: string;
+  latencyMs: number | null;
+}
+
+export interface CheckOutcome {
+  /** Null when the check was cut short by the tick stopping: no result is recorded. */
+  result: CheckResult | null;
+  /** Outbound requests made, redirect hops included. */
+  subrequests: number;
+}
+
+export const CHECKED_METHODS = new Set(["GET", "HEAD"]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ERROR_MESSAGE_LIMIT = 200;
+
+export function effectiveTimeoutMs(row: Pick<MonitorRecord, "timeout_ms">, limits: Pick<TickLimits, "maxTimeoutMs">): number {
+  const requested = Number.isFinite(row.timeout_ms) && row.timeout_ms > 0 ? row.timeout_ms : limits.maxTimeoutMs;
+  return Math.min(requested, limits.maxTimeoutMs);
+}
+
+function expectedText(expected: number | null): string {
+  return expected === null ? "2xx" : String(expected);
+}
+
+function isExpected(status: number, expected: number | null): boolean {
+  return expected === null ? status >= 200 && status <= 299 : status === expected;
+}
+
+/** Discard a response body without reading it into memory. */
+async function discardBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The connection is already gone; nothing is buffered either way.
+  }
+}
+
+function errorText(error: unknown): string {
+  const cause = error instanceof Error && error.cause instanceof Error ? `: ${error.cause.message}` : "";
+  const text = error instanceof Error ? `${error.message}${cause}` : String(error);
+  return text.length > ERROR_MESSAGE_LIMIT ? `${text.slice(0, ERROR_MESSAGE_LIMIT)}…` : text;
+}
+
+/**
+ * Run one HTTP(S) check. The timeout starts here, when the check itself
+ * starts, and covers every redirect hop. Redirects are followed only when the
+ * monitor enables them, at most `limits.maxRedirects` hops, each target
+ * checked again. The latency is the time to the final response's headers; the
+ * body is never read. An unexpected status, a timeout or a network error is
+ * `down`; a success slower than the monitor's threshold is `degraded`.
+ * Aborting `signal` (the tick stopping) drops the check without a result.
+ */
+export async function runHttpCheck(
+  row: MonitorRecord,
+  limits: TickLimits,
+  options: { fetch: FetchLike; signal?: AbortSignal; now?: () => number },
+): Promise<CheckOutcome> {
+  const now = options.now ?? Date.now;
+  let subrequests = 0;
+  const fail = (message: string, latencyMs: number | null = null): CheckOutcome => ({
+    result: { status: "down", message, latencyMs },
+    subrequests,
+  });
+
+  if (row.url === null) return fail("no URL configured");
+  const target = checkTarget(row.url, limits.allowPrivateTargets);
+  if (!target.ok) return fail(`target refused: ${target.reason}`);
+  let method = row.method.toUpperCase();
+  if (!CHECKED_METHODS.has(method)) return fail(`method ${row.method} is not supported; use GET or HEAD`);
+  if (options.signal?.aborted) return { result: null, subrequests };
+
+  const timeoutMs = effectiveTimeoutMs(row, limits);
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onStop = (): void => controller.abort();
+  options.signal?.addEventListener("abort", onStop, { once: true });
+
+  const started = now();
+  let url = target.url;
+  try {
+    for (let hops = 0; ; hops++) {
+      subrequests += 1;
+      const response = await options.fetch(url.href, {
+        method,
+        redirect: "manual",
+        // Never answered from Cloudflare's cache: a cached 200 would hide a dead target.
+        cache: "no-store",
+        signal: controller.signal,
+        headers: { "user-agent": "Canary uptime monitor", accept: "*/*" },
+      });
+      const latencyMs = now() - started;
+      const location = response.headers.get("location");
+      if (row.follow_redirects && REDIRECT_STATUSES.has(response.status) && location !== null) {
+        await discardBody(response);
+        if (hops >= limits.maxRedirects) return fail(`more than ${limits.maxRedirects} redirects`, latencyMs);
+        let next: URL;
+        try {
+          next = new URL(location, url);
+        } catch {
+          return fail(`redirect to an invalid URL`, latencyMs);
+        }
+        const checked = checkTarget(next.href, limits.allowPrivateTargets);
+        if (!checked.ok) return fail(`redirect refused: ${checked.reason}`, latencyMs);
+        url = checked.url;
+        if (response.status === 303) method = "GET";
+        continue;
+      }
+      await discardBody(response);
+      if (!isExpected(response.status, row.expected_status)) {
+        return fail(`HTTP ${response.status}, expected ${expectedText(row.expected_status)}`, latencyMs);
+      }
+      if (row.latency_threshold_ms !== null && latencyMs > row.latency_threshold_ms) {
+        return {
+          result: {
+            status: "degraded",
+            message: `HTTP ${response.status} in ${latencyMs} ms, over ${row.latency_threshold_ms} ms`,
+            latencyMs,
+          },
+          subrequests,
+        };
+      }
+      return { result: { status: "up", message: `HTTP ${response.status}`, latencyMs }, subrequests };
+    }
+  } catch (error) {
+    if (timedOut) return fail(`timeout after ${timeoutMs} ms`);
+    if (options.signal?.aborted) return { result: null, subrequests };
+    return fail(`network error: ${errorText(error)}`);
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onStop);
+  }
+}

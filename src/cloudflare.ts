@@ -2,6 +2,8 @@ import { cloudflareGate } from "./access/cloudflare.ts";
 import { isPublicStatusPagePath, publicStatusPageNotFound } from "./access/gate.ts";
 import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app } from "./app.ts";
+import { CLOUDFLARE_LIMITS } from "./scheduler/limits.ts";
+import { runTick } from "./scheduler/tick.ts";
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
@@ -17,7 +19,7 @@ export default {
     if (isPublicStatusPagePath(pathname)) return publicStatusPageNotFound();
     return env.ASSETS.fetch(request);
   },
-  scheduled(): void {
-    // Scheduler entry point; monitor checks are added in a later change.
+  async scheduled(_controller, env): Promise<void> {
+    await runTick(env.DB, { limits: CLOUDFLARE_LIMITS });
   },
 } satisfies ExportedHandler<Env>;

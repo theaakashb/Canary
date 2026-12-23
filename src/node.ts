@@ -10,6 +10,7 @@ import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app as apiApp } from "./app.ts";
 import { applyMigrations } from "./db/schema.ts";
 import { createSqliteAdapter, type SqliteAdapter } from "./db/sqlite.ts";
+import { startNodeScheduler, type NodeScheduler } from "./scheduler/node-timer.ts";
 
 export const DEFAULT_STATIC_ROOT = "dist/client";
 export const DEFAULT_DATABASE_PATH = "canary.db";
@@ -38,28 +39,52 @@ export function createNodeApp(staticRoot: string = DEFAULT_STATIC_ROOT): Hono {
   return nodeApp;
 }
 
-export function startServer(options: {
-  port?: number;
-  staticRoot?: string;
-  databasePath?: string;
-} = {}): ReturnType<typeof serve> {
-  const port = options.port ?? Number(process.env.PORT ?? 3000);
-  const nodeApp = createNodeApp(options.staticRoot);
-  const databasePath = options.databasePath ?? process.env.DATABASE_PATH ?? DEFAULT_DATABASE_PATH;
-  // The one database opener: opened and migrated once at startup. A database
-  // that cannot be opened or migrated is logged, and requests answer 500.
+export function databasePathFromEnv(): string {
+  return process.env.DATABASE_PATH ?? DEFAULT_DATABASE_PATH;
+}
+
+export interface NodeDatabase {
+  /** Undefined when the file could not be opened. */
+  db: SqliteAdapter | undefined;
+  /** Settles once migrations ran; rejects (and has logged why) if the database is unusable. */
+  ready: Promise<void>;
+}
+
+/**
+ * The one database opener on Node: open the file and run the migrations once.
+ * A database that cannot be opened or migrated is logged.
+ */
+export function openNodeDatabase(path: string): NodeDatabase {
   let db: SqliteAdapter | undefined;
   let ready: Promise<void>;
   try {
-    const opened = createSqliteAdapter(databasePath);
+    const opened = createSqliteAdapter(path);
     db = opened;
     ready = applyMigrations(opened).then(() => undefined);
   } catch (error) {
     ready = Promise.reject(error instanceof Error ? error : new Error(String(error)));
   }
   ready.catch((error: unknown) => {
-    console.error(`Canary: database ${databasePath} is unusable:`, error instanceof Error ? error.message : error);
+    console.error(`Canary: database ${path} is unusable:`, error instanceof Error ? error.message : error);
   });
+  return { db, ready };
+}
+
+/**
+ * Start the HTTP server. With `database` (from `openNodeDatabase`), every
+ * route uses that connection; otherwise the database at `databasePath` is
+ * opened here, at startup. Requests wait for the migrations and answer 500
+ * while the database is unusable.
+ */
+export function startServer(options: {
+  port?: number;
+  staticRoot?: string;
+  databasePath?: string;
+  database?: NodeDatabase;
+} = {}): ReturnType<typeof serve> {
+  const port = options.port ?? Number(process.env.PORT ?? 3000);
+  const nodeApp = createNodeApp(options.staticRoot);
+  const { db, ready } = options.database ?? openNodeDatabase(options.databasePath ?? databasePathFromEnv());
   const admin = checkAdminToken(process.env.ADMIN_TOKEN);
   if (!admin.ok) {
     console.error(`Canary: ${adminTokenProblemMessage(admin.reason)}`);
@@ -88,9 +113,28 @@ export function startServer(options: {
   return serve({ fetch, port });
 }
 
-function installShutdownHandlers(server: ReturnType<typeof serve>): void {
+/**
+ * On SIGTERM or SIGINT: stop the scheduler (its running tick writes what
+ * finished) and close the HTTP server, then close the database, which both
+ * use, and exit.
+ */
+function installShutdownHandlers(
+  server: ReturnType<typeof serve>,
+  scheduler: NodeScheduler,
+  database: { close(): void },
+): void {
+  let stopping = false;
   const stop = (): void => {
-    server.close(() => process.exit(0));
+    if (stopping) return;
+    stopping = true;
+    const schedulerStopped = scheduler.stop().catch((error: unknown) => {
+      console.error("scheduler did not stop cleanly:", error);
+    });
+    const serverClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+    void Promise.all([schedulerStopped, serverClosed]).finally(() => {
+      database.close();
+      process.exit(0);
+    });
     if ("closeIdleConnections" in server) {
       server.closeIdleConnections();
     }
@@ -106,6 +150,22 @@ function installShutdownHandlers(server: ReturnType<typeof serve>): void {
   process.on("SIGINT", stop);
 }
 
+/**
+ * The Node entrypoint: one database connection, migrated before the HTTP
+ * server and the scheduler's timer start, and closed after both have stopped.
+ * Without its database Canary cannot work, so it stops at once.
+ */
+async function main(): Promise<void> {
+  const database = openNodeDatabase(databasePathFromEnv());
+  await database.ready;
+  const server = startServer({ database });
+  const scheduler = startNodeScheduler(database.db!);
+  installShutdownHandlers(server, scheduler, database.db!);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  installShutdownHandlers(startServer());
+  main().catch((error: unknown) => {
+    console.error("Canary did not start:", error);
+    process.exit(1);
+  });
 }

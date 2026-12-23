@@ -7,6 +7,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { Hono } from "hono";
 import worker from "../src/cloudflare.ts";
 import { app } from "../src/app.ts";
+import { SCHEDULER_SCHEMA_SQL, applyMigrations } from "../src/db/schema.ts";
 import { createSqliteAdapter } from "../src/db/sqlite.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { createNodeApp, startServer } from "../src/node.ts";
@@ -82,16 +83,10 @@ function pathFor(token: string, query = ""): string {
   return `/api/push/${encodeURIComponent(token)}${query}`;
 }
 
+/** The scheduler's table from its migration, with a stored last run. */
 async function createSchedulerState(adapter: DbAdapter, lastRunAt: number): Promise<void> {
-  await adapter
-    .prepare(
-      "CREATE TABLE IF NOT EXISTS scheduler_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_run_at INTEGER NOT NULL)",
-    )
-    .run();
-  await adapter
-    .prepare("INSERT OR REPLACE INTO scheduler_state (id, last_run_at) VALUES (1, ?)")
-    .bind(lastRunAt)
-    .run();
+  await applyMigrations(adapter, SCHEDULER_SCHEMA_SQL);
+  await adapter.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(lastRunAt).run();
 }
 
 function parseSubchecks(row: MonitorRecord): SubCheck[] {

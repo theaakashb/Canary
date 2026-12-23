@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { INITIAL_SCHEMA_SQL, applyMigrations } from "../src/db/schema.ts";
+import { INITIAL_SCHEMA_SQL, MIGRATIONS, applyMigrations, migrationFile } from "../src/db/schema.ts";
 import { createSqliteAdapter } from "../src/db/sqlite.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import {
@@ -39,6 +39,17 @@ test("the D1 migration file matches the shared schema SQL", async () => {
   assert.equal(file.trim(), INITIAL_SCHEMA_SQL.trim());
 });
 
+test("every D1 migration file matches its shared SQL, and none is missing", async () => {
+  const files = (await readdir(join(import.meta.dirname, "..", "migrations"))).filter((name) =>
+    name.endsWith(".sql"),
+  );
+  assert.deepEqual(files.sort(), MIGRATIONS.map(migrationFile).sort());
+  for (const migration of MIGRATIONS) {
+    const file = await readFile(join(import.meta.dirname, "..", "migrations", migrationFile(migration)), "utf8");
+    assert.equal(file.trim(), migration.sql.trim(), migration.id);
+  }
+});
+
 test("migrations are idempotent on both backends", async () => {
   for (const backend of [d1, sqlite]) {
     await applyMigrations(backend.adapter);
@@ -59,6 +70,7 @@ test("the schema has no raw heartbeat table", async () => {
     "rollup_daily",
     "events",
     "alerts",
+    "scheduler_state",
   ]) {
     assert.ok(names.includes(expected), `missing table ${expected}`);
   }
