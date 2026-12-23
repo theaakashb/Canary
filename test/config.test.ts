@@ -12,6 +12,7 @@ test("cloudflare config declares the scaffold targets", () => {
   assert.deepEqual(workerConfig.env.DB, { type: "d1", name: "canary" });
   assert.deepEqual(workerConfig.env.ASSETS, { type: "assets" });
   assert.deepEqual(workerConfig.env.ALLOWED_CLIENTS, { type: "secret" });
+  assert.deepEqual(workerConfig.env.ADMIN_TOKEN, { type: "secret" });
 });
 
 test("Worker Previews bind their own database, never production's", () => {

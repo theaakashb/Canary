@@ -119,6 +119,33 @@ CREATE INDEX IF NOT EXISTS idx_alerts_pending
   ON alerts (sent_at, next_attempt_at);
 `;
 
+/**
+ * The settings table. `migrations/0002_settings.sql` holds the same SQL for
+ * Cloudflare D1 migrations; a test asserts the two stay identical.
+ */
+export const SETTINGS_SCHEMA_SQL = `-- Migration number: 0002
+-- Key-value settings table. Public visibility is the first setting; an absent
+-- row means visibility 'off'. The table holds no per-check writes.
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+`;
+
+/**
+ * Timed pause: the time a paused monitor resumes by itself. NULL while paused
+ * means an open-ended pause. `migrations/0003_timed_pause.sql` holds the same
+ * SQL for Cloudflare D1 migrations.
+ */
+export const TIMED_PAUSE_SCHEMA_SQL = `-- Migration number: 0003
+-- Timed pause: when a paused monitor resumes by itself (epoch milliseconds).
+-- NULL while paused means an open-ended pause. Not indexed and only written
+-- by the pause, resume and scheduled-resume paths, never per check.
+
+ALTER TABLE monitors ADD COLUMN paused_until INTEGER;
+`;
+
 /** `migrations/0004_scheduler.sql`; a test asserts the two stay identical. */
 export const SCHEDULER_SCHEMA_SQL = `-- Migration number: 0004
 -- The scheduler's own row: the time of its last completed tick and the lease
@@ -145,10 +172,23 @@ INSERT OR IGNORE INTO scheduler_state (id, last_run_at, lease_id, lease_until, g
   VALUES (1, NULL, NULL, 0, NULL, NULL);
 `;
 
-/** Every migration, in order, with the file that holds it for D1. */
-export const MIGRATIONS: readonly { file: string; sql: string }[] = [
-  { file: "0001_init.sql", sql: INITIAL_SCHEMA_SQL },
-  { file: "0004_scheduler.sql", sql: SCHEDULER_SCHEMA_SQL },
+export interface Migration {
+  /** Also the D1 file name without `.sql`. */
+  id: string;
+  sql: string;
+}
+
+/** The file in `migrations/` that holds a migration for D1. */
+export function migrationFile(migration: Migration): string {
+  return `${migration.id}.sql`;
+}
+
+/** Every migration, in order. Add new ones at the end; never edit an old one. */
+export const MIGRATIONS: readonly Migration[] = [
+  { id: "0001_init", sql: INITIAL_SCHEMA_SQL },
+  { id: "0002_settings", sql: SETTINGS_SCHEMA_SQL },
+  { id: "0003_timed_pause", sql: TIMED_PAUSE_SCHEMA_SQL },
+  { id: "0004_scheduler", sql: SCHEDULER_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */
@@ -164,15 +204,43 @@ export function splitStatements(sql: string): string[] {
 }
 
 /**
- * Apply the schema: every migration, or only `sql` when given. Every
- * statement is idempotent (`IF NOT EXISTS`, `INSERT OR IGNORE`), so this is
- * safe to run at Node startup and from tests on either target.
+ * Apply migrations that are not recorded yet, each in one `batch()` together
+ * with its `schema_migrations` row, so a failed migration leaves no partial
+ * record. A database created before migration tracking existed (it has the
+ * first migration's tables but no `schema_migrations` rows) is upgraded by
+ * running the idempotent first migration and recording it, then applying the
+ * rest. Returns the ids applied by this call.
  */
-export async function applyMigrations(db: DbAdapter, sql?: string): Promise<void> {
-  const sources = sql === undefined ? MIGRATIONS.map((migration) => migration.sql) : [sql];
-  for (const source of sources) {
-    for (const statement of splitStatements(source)) {
-      await db.prepare(statement).run();
-    }
+export async function applyMigrations(
+  db: DbAdapter,
+  migrations: readonly Migration[] | string = MIGRATIONS,
+): Promise<string[]> {
+  if (typeof migrations === "string") {
+    // One migration's SQL, run as is and not recorded: for tests that build a
+    // partial schema. Every statement is idempotent.
+    for (const statement of splitStatements(migrations)) await db.prepare(statement).run();
+    return [];
   }
+  await db
+    .prepare(
+      "CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
+    )
+    .run();
+  const appliedResult = await db
+    .prepare("SELECT id FROM schema_migrations")
+    .all<{ id: string }>();
+  const applied = new Set(appliedResult.results.map((row) => row.id));
+  const newlyApplied: string[] = [];
+  for (const migration of migrations) {
+    if (applied.has(migration.id)) continue;
+    const statements = splitStatements(migration.sql).map((statement) => db.prepare(statement));
+    statements.push(
+      db
+        .prepare("INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)")
+        .bind(migration.id, Date.now()),
+    );
+    await db.batch(statements);
+    newlyApplied.push(migration.id);
+  }
+  return newlyApplied;
 }

@@ -876,8 +876,13 @@ describe("Node gate", () => {
   });
 
   test("the real server lets the loopback health check in and refuses proxied requests", async () => {
-    const saved = { ALLOWED_CLIENTS: process.env.ALLOWED_CLIENTS, TRUSTED_PROXIES: process.env.TRUSTED_PROXIES };
+    const saved = {
+      ALLOWED_CLIENTS: process.env.ALLOWED_CLIENTS,
+      TRUSTED_PROXIES: process.env.TRUSTED_PROXIES,
+      DATABASE_PATH: process.env.DATABASE_PATH,
+    };
     process.env.ALLOWED_CLIENTS = "203.0.113.5";
+    process.env.DATABASE_PATH = ":memory:";
     delete process.env.TRUSTED_PROXIES;
     const server = startServer({ port: 0, staticRoot });
     try {

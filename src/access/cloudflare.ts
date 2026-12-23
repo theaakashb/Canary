@@ -1,7 +1,7 @@
 // The network gate on Cloudflare. The client is `CF-Connecting-IP`, which
 // Cloudflare's edge sets. Unset `ALLOWED_CLIENTS` lets nobody in.
 
-import { isPushPath, refusalResponse, type Refusal } from "./gate.ts";
+import { isPublicStatusRequest, isPushPath, refusalResponse, type Refusal } from "./gate.ts";
 import { formatAddress, parseAddress } from "./ip.ts";
 import {
   HostnameCache,
@@ -48,6 +48,24 @@ export const dohLookup = async (hostname: string, timeoutMs = 3000): Promise<Loo
 
 export interface CloudflareGateOptions {
   hostnames?: HostnameCache;
+  /**
+   * Whether public status paths may pass the gate. Called only for the exact
+   * public-status paths with GET. Fails closed when it throws or is omitted.
+   */
+  publicStatusVisible?: () => Promise<boolean>;
+}
+
+async function publicStatusExempt(
+  request: Request,
+  options: CloudflareGateOptions,
+): Promise<boolean> {
+  if (!isPublicStatusRequest(request)) return false;
+  if (options.publicStatusVisible === undefined) return false;
+  try {
+    return (await options.publicStatusVisible()) === true;
+  } catch {
+    return false;
+  }
 }
 
 let defaultHostnames: HostnameCache | undefined;
@@ -80,6 +98,9 @@ export async function checkCloudflareRequest(
   options: CloudflareGateOptions = {},
 ): Promise<Refusal | null> {
   if (isPushPath(new URL(request.url).pathname)) return null;
+  // Only the exact public paths wait for the visibility check, so every other
+  // request starts its hostname lookups without an extra await.
+  if (isPublicStatusRequest(request) && (await publicStatusExempt(request, options))) return null;
   const list = clientList(allowedClients);
   if (list?.everyone) return null;
   const header = request.headers.get("CF-Connecting-IP");

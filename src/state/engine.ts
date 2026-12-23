@@ -120,6 +120,8 @@ export interface MonitorRecord {
   notify_telegram_silent: number;
   visibility: "off" | "status" | "details";
   paused: number;
+  /** When a paused monitor resumes by itself (epoch ms); null means open-ended. */
+  paused_until: number | null;
   state: MonitorState | null;
   /**
    * The last effective state the monitor had, kept while `state` is no data
@@ -214,7 +216,18 @@ export interface EngineContext {
 export type MonitorOperation =
   | { kind: "push"; input: PushInput }
   | { kind: "pull"; input: PullResultInput }
-  | { kind: "evaluate"; at: number };
+  | { kind: "evaluate"; at: number }
+  | {
+      kind: "set_paused";
+      paused: boolean;
+      until?: number | null;
+      at: number;
+      /** Leave a monitor with an open-ended pause as it is (pause-all with a duration). */
+      keepOpenEnded?: boolean;
+      /** Resume only if the timed pause has ended at `at` (the automatic resume). */
+      onlyIfDue?: boolean;
+    }
+  | { kind: "reschedule"; at: number; interval_seconds: number; grace_seconds: number };
 
 export interface OperationRequest {
   monitorId: string;
@@ -968,8 +981,117 @@ function planEvaluation(row: MonitorRecord, now: number, context: EngineContext)
   return { kind: "write", write: draft };
 }
 
+/**
+ * Pause or resume a monitor. Pausing credits elapsed time up to `at` without
+ * applying push deadlines or sub-check expiries, so it raises no alert, and
+ * leaves the open hour's counters in place. While paused the visible state is
+ * "no data" (`null`). Resuming starts a fresh push deadline and renews any
+ * sub-check TTL that ran out while paused, so nothing is marked missed.
+ */
+function planSetPaused(
+  row: MonitorRecord,
+  operation: Extract<MonitorOperation, { kind: "set_paused" }>,
+  context: EngineContext,
+): MonitorPlan {
+  const { paused, at } = operation;
+  const until = operation.until ?? null;
+  if (paused && until !== null && (!Number.isSafeInteger(until) || until <= at)) {
+    return skip(invalidOutcome("pause end must be in the future"));
+  }
+  if (!paused && operation.onlyIfDue) {
+    // The row may have changed since the due ids were selected: a pause that
+    // was extended or made open-ended is not resumed.
+    if (row.paused === 0 || row.paused_until === null || row.paused_until > at) return skip(baseOutcome(row));
+  }
+  if ((row.paused !== 0) === paused) {
+    if (paused && row.paused_until === null && until !== null && operation.keepOpenEnded) {
+      return skip(baseOutcome(row));
+    }
+    // A pause can change its end time, or between timed and open-ended.
+    if (paused && (row.paused_until ?? null) !== until) {
+      const draft = createDraft(row);
+      draft.row.paused_until = until;
+      return { kind: "write", write: draft };
+    }
+    return skip(baseOutcome(row));
+  }
+  const draft = createDraft(row);
+  if (paused) {
+    draft.row.paused_until = until;
+    if (draft.row.evaluated_at === null) {
+      draft.row.evaluated_at = at;
+      draft.row.open_hour = hourStart(at);
+    } else {
+      // Credit up to the first deadline or TTL that would pass between the
+      // last evaluation and the pause, and apply no transition, so no
+      // missed-push or expiry alert is raised and no time past a pending
+      // deadline is credited to the old state. A deadline or TTL already
+      // handled (a missed push, an expired sub-check) does not limit the
+      // credit: that state is credited up to the pause, less any time Canary
+      // was not running.
+      const from = draft.row.evaluated_at;
+      let creditEnd = at;
+      const pendingDeadline =
+        draft.row.own_state !== null &&
+        draft.row.deadline_at !== null &&
+        !(draft.row.type === "push" && draft.row.own_state === "down");
+      if (pendingDeadline && draft.row.deadline_at! > from) {
+        creditEnd = Math.min(creditEnd, draft.row.deadline_at!);
+      }
+      for (const check of draft.subchecks) {
+        if (check.expires_at !== null && check.expires_at > from) {
+          creditEnd = Math.min(creditEnd, check.expires_at);
+        }
+      }
+      if (creditEnd > from) creditSpan(draft, from, creditEnd, contextOutage(context, at));
+      draft.row.evaluated_at = at;
+    }
+    draft.row.paused = 1;
+    draft.row.state = null;
+    draft.row.deadline_at = null;
+  } else {
+    draft.row.paused = 0;
+    draft.row.paused_until = null;
+    draft.row.evaluated_at = at;
+    draft.row.deadline_at = draft.row.own_state === null ? null : at + periodMs(draft.row);
+    for (const check of draft.subchecks) {
+      if (check.ttl_seconds !== null && check.expires_at !== null && check.expires_at <= at) {
+        check.expires_at = at + check.ttl_seconds * 1000;
+      }
+    }
+    draft.row.state = effectiveState(draft.row.own_state, draft.subchecks);
+  }
+  return { kind: "write", write: draft };
+}
+
+/**
+ * A changed interval or grace. Time up to `at` is first credited under the
+ * old deadline, applying any deadline or expiry that already passed. A
+ * deadline still pending then moves to one full new period from `at`, so the
+ * edit itself never causes a missed push, and a shorter period takes effect
+ * at once instead of after the old deadline. Paused and never-evaluated
+ * monitors only take the new values; resuming starts from them.
+ */
+function planReschedule(
+  row: MonitorRecord,
+  operation: Extract<MonitorOperation, { kind: "reschedule" }>,
+  context: EngineContext,
+): MonitorPlan {
+  const draft = createDraft(row);
+  if (!row.paused && row.evaluated_at !== null) advance(draft, operation.at, context);
+  draft.row.interval_seconds = operation.interval_seconds;
+  draft.row.grace_seconds = operation.grace_seconds;
+  if (!row.paused && draft.row.deadline_at !== null && draft.row.deadline_at > operation.at) {
+    draft.row.deadline_at = operation.at + periodMs(draft.row);
+  }
+  return { kind: "write", write: draft };
+}
+
 function operationTime(operation: MonitorOperation): number {
-  return operation.kind === "evaluate" ? operation.at : operation.input.at;
+  if (operation.kind === "evaluate" || operation.kind === "set_paused" || operation.kind === "reschedule") {
+    return operation.at;
+  }
+  return operation.input.at;
 }
 
 /**
@@ -984,6 +1106,8 @@ export function planOperation(
   let plan: MonitorPlan;
   if (operation.kind === "push") plan = planPush(row, operation.input, context);
   else if (operation.kind === "pull") plan = planPullResult(row, operation.input, context);
+  else if (operation.kind === "set_paused") plan = planSetPaused(row, operation, context);
+  else if (operation.kind === "reschedule") plan = planReschedule(row, operation, context);
   else plan = planEvaluation(row, operation.at, context);
   if (plan.kind === "write") {
     plan.write.row.rev = crypto.randomUUID();
@@ -1006,7 +1130,8 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
            state = ?, last_state = ?, own_state = ?, own_message = ?, own_at = ?, fail_count = ?,
            subchecks = ?, results = ?, evaluated_at = ?, deadline_at = ?,
            open_hour = ?, up_ms = ?, degraded_ms = ?, down_ms = ?,
-           push_hour_start = ?, push_hour_count = ?, rev = ?, updated_at = ?
+           push_hour_start = ?, push_hour_count = ?, paused = ?, paused_until = ?,
+           interval_seconds = ?, grace_seconds = ?, rev = ?, updated_at = ?
          WHERE id = ? AND rev = ?`,
       )
       .bind(
@@ -1026,6 +1151,10 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
         row.down_ms,
         row.push_hour_start,
         row.push_hour_count,
+        row.paused,
+        row.paused_until ?? null,
+        row.interval_seconds,
+        row.grace_seconds,
         row.rev,
         row.updated_at,
         row.id,
@@ -1248,6 +1377,58 @@ export async function evaluateMonitor(
   context: EngineContext,
 ): Promise<MutationOutcome> {
   return commitOne(adapter, monitorId, { kind: "evaluate", at: now }, context);
+}
+
+/**
+ * Pause or resume a monitor. Pausing keeps the open hour's counters and
+ * raises no missed-push alert; resuming starts a fresh deadline. Pass `until`
+ * (epoch ms, after `at`) for a timed pause that resumes by itself; omit it or
+ * pass null for an open-ended pause.
+ */
+export async function setMonitorPaused(
+  adapter: DbAdapter,
+  monitorId: string,
+  paused: boolean,
+  at: number,
+  context: EngineContext,
+  until: number | null = null,
+): Promise<MutationOutcome> {
+  return commitOne(adapter, monitorId, { kind: "set_paused", paused, until, at }, context);
+}
+
+/** Monitors whose timed pause has ended at `now`, in id order. */
+export async function dueResumeIds(adapter: DbAdapter, now: number): Promise<string[]> {
+  const result = await adapter
+    .prepare(
+      "SELECT id FROM monitors WHERE paused = 1 AND paused_until IS NOT NULL AND paused_until <= ? ORDER BY id",
+    )
+    .bind(now)
+    .all<{ id: string }>();
+  return result.results.map((row) => row.id);
+}
+
+/**
+ * Resume every monitor whose timed pause has ended at `now`. One read and one
+ * `batch()` write one monitor row per resumed monitor; resuming raises no
+ * missed-push alert. The scheduler calls this once per tick, before its
+ * evaluation batch, so a timed pause ends on the first tick at or after its
+ * end time.
+ */
+export async function resumeDueMonitors(
+  adapter: DbAdapter,
+  now: number,
+  context: EngineContext,
+): Promise<MutationOutcome[]> {
+  const ids = await dueResumeIds(adapter, now);
+  if (ids.length === 0) return [];
+  return commitOperations(
+    adapter,
+    ids.map((monitorId) => ({
+      monitorId,
+      operation: { kind: "set_paused" as const, paused: false, at: now, onlyIfDue: true },
+    })),
+    context,
+  );
 }
 
 /** Delete rollups and events past their retention window in one batch. */

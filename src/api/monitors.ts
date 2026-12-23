@@ -1,0 +1,706 @@
+// Monitor validation, persistence and admin representation.
+
+import type { DbAdapter, DbStatement } from "../db/types.ts";
+import {
+  planOperation,
+  writeStatements,
+  type EngineContext,
+  type MonitorRecord,
+  type MonitorType,
+  type ResultEntry,
+  type SubCheck,
+} from "../state/engine.ts";
+import {
+  MAX_GRACE_SECONDS,
+  MAX_INTERVAL_SECONDS,
+  checkCheckBudget,
+  type BudgetMonitor,
+  type TargetLimits,
+} from "./limits.ts";
+
+const NAME_MAX_LENGTH = 200;
+const URL_MAX_LENGTH = 2048;
+const CHAT_ID_MAX_LENGTH = 128;
+const SECRET_MAX_LENGTH = 512;
+const ALLOWED_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+
+const CREATE_FIELDS = new Set([
+  "name",
+  "type",
+  "interval_seconds",
+  "grace_seconds",
+  "url",
+  "method",
+  "expected_status",
+  "timeout_ms",
+  "latency_threshold_ms",
+  "follow_redirects",
+  "push_limit_per_hour",
+  "notify_type",
+  "notify_webhook_url",
+  "notify_telegram_bot_token",
+  "notify_telegram_chat_id",
+  "notify_telegram_thread_id",
+  "notify_telegram_silent",
+]);
+const UPDATE_FIELDS = new Set([...CREATE_FIELDS, "paused"]);
+
+/** The configurable columns of a monitor, normalised for SQL. */
+export interface MonitorConfig {
+  name: string;
+  type: MonitorType;
+  interval_seconds: number;
+  grace_seconds: number;
+  url: string | null;
+  method: string;
+  expected_status: number | null;
+  timeout_ms: number;
+  latency_threshold_ms: number | null;
+  follow_redirects: number;
+  notify_type: "telegram" | "webhook" | null;
+  notify_webhook_url: string | null;
+  notify_telegram_bot_token: string | null;
+  notify_telegram_chat_id: string | null;
+  notify_telegram_thread_id: string | null;
+  notify_telegram_silent: number;
+  push_limit_per_hour: number;
+}
+
+export type ParseResult<T> = { ok: true; value: T } | { ok: false; message: string };
+
+function fail(message: string): { ok: false; message: string } {
+  return { ok: false, message };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function checkUnknownFields(
+  body: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+): string | null {
+  for (const key of Object.keys(body)) {
+    if (!allowed.has(key)) return `unknown field: ${key}`;
+  }
+  return null;
+}
+
+function parseName(value: unknown): ParseResult<string> {
+  if (typeof value !== "string") return fail("name must be a string");
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return fail("name must not be empty");
+  if (trimmed.length > NAME_MAX_LENGTH) return fail(`name must be at most ${NAME_MAX_LENGTH} characters`);
+  return { ok: true, value: trimmed };
+}
+
+function parseInterval(value: unknown, limits: TargetLimits): ParseResult<number> {
+  if (!Number.isSafeInteger(value)) return fail("interval_seconds must be an integer");
+  const seconds = value as number;
+  if (seconds < limits.minIntervalSeconds) {
+    return fail(
+      `interval_seconds must be at least ${limits.minIntervalSeconds} on ${
+        limits.target === "cloudflare" ? "Cloudflare" : "Docker/Node"
+      }`,
+    );
+  }
+  if (seconds > MAX_INTERVAL_SECONDS) {
+    return fail(`interval_seconds must be at most ${MAX_INTERVAL_SECONDS}`);
+  }
+  return { ok: true, value: seconds };
+}
+
+function parseGrace(value: unknown): ParseResult<number> {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) {
+    return fail("grace_seconds must be a non-negative integer");
+  }
+  if ((value as number) > MAX_GRACE_SECONDS) {
+    return fail(`grace_seconds must be at most ${MAX_GRACE_SECONDS}`);
+  }
+  return { ok: true, value: value as number };
+}
+
+function parsePushLimit(value: unknown, limits: TargetLimits): ParseResult<number> {
+  if (!Number.isSafeInteger(value)) return fail("push_limit_per_hour must be an integer");
+  const limit = value as number;
+  if (limit < 1 || limit > limits.maxPushLimitPerHour) {
+    const why =
+      limits.target === "cloudflare"
+        ? " to stay within the daily D1 write quota"
+        : "";
+    return fail(
+      `push_limit_per_hour must be between 1 and ${limits.maxPushLimitPerHour} on ${
+        limits.target === "cloudflare" ? "Cloudflare" : "Docker/Node"
+      }${why}`,
+    );
+  }
+  return { ok: true, value: limit };
+}
+
+function parseUrlValue(value: unknown, label: string): ParseResult<string> {
+  if (typeof value !== "string") return fail(`${label} must be a string or null`);
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return fail(`${label} must not be empty`);
+  if (trimmed.length > URL_MAX_LENGTH) return fail(`${label} must be at most ${URL_MAX_LENGTH} characters`);
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return fail(`${label} must be a valid URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return fail(`${label} must use http or https`);
+  }
+  return { ok: true, value: trimmed };
+}
+
+function parseNullableUrl(value: unknown, label: string): ParseResult<string | null> {
+  if (value === null) return { ok: true, value: null };
+  return parseUrlValue(value, label);
+}
+
+function parseSecret(value: unknown, label: string): ParseResult<string | null> {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== "string") return fail(`${label} must be a string or null`);
+  if (value.length === 0) return fail(`${label} must not be empty`);
+  if (value.length > SECRET_MAX_LENGTH) return fail(`${label} must be at most ${SECRET_MAX_LENGTH} characters`);
+  return { ok: true, value };
+}
+
+function parseNullableId(value: unknown, label: string): ParseResult<string | null> {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value === "number" && Number.isSafeInteger(value)) value = String(value);
+  if (typeof value !== "string") return fail(`${label} must be a string, number or null`);
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return fail(`${label} must not be empty`);
+  if (trimmed.length > CHAT_ID_MAX_LENGTH) return fail(`${label} must be at most ${CHAT_ID_MAX_LENGTH} characters`);
+  return { ok: true, value: trimmed };
+}
+
+function parseBoolean(value: unknown, label: string): ParseResult<boolean> {
+  if (typeof value !== "boolean") return fail(`${label} must be a boolean`);
+  return { ok: true, value };
+}
+
+function parseMethod(value: unknown): ParseResult<string> {
+  if (typeof value !== "string") return fail("method must be a string");
+  const method = value.trim().toUpperCase();
+  if (!ALLOWED_METHODS.has(method)) return fail("method is not supported");
+  return { ok: true, value: method };
+}
+
+function parseExpectedStatus(value: unknown): ParseResult<number | null> {
+  if (value === null) return { ok: true, value: null };
+  if (!Number.isSafeInteger(value) || (value as number) < 100 || (value as number) > 599) {
+    return fail("expected_status must be an HTTP status code between 100 and 599, or null");
+  }
+  return { ok: true, value: value as number };
+}
+
+function parseTimeout(value: unknown, limits: TargetLimits): ParseResult<number> {
+  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > limits.maxTimeoutMs) {
+    return fail(`timeout_ms must be an integer between 1 and ${limits.maxTimeoutMs}`);
+  }
+  return { ok: true, value: value as number };
+}
+
+function parseLatencyThreshold(value: unknown): ParseResult<number | null> {
+  if (value === null) return { ok: true, value: null };
+  if (!Number.isSafeInteger(value) || (value as number) < 0) {
+    return fail("latency_threshold_ms must be a non-negative integer or null");
+  }
+  return { ok: true, value: value as number };
+}
+
+function parseNotifyType(value: unknown): ParseResult<"telegram" | "webhook" | null> {
+  if (value === null || value === "telegram" || value === "webhook") {
+    return { ok: true, value };
+  }
+  return fail("notify_type must be 'telegram', 'webhook' or null");
+}
+
+function validateCrossFields(config: MonitorConfig): string | null {
+  if (config.type === "push") {
+    if (config.url !== null) return "url is only allowed for pull monitors";
+    if (config.expected_status !== null) return "expected_status is only allowed for pull monitors";
+    if (config.latency_threshold_ms !== null) {
+      return "latency_threshold_ms is only allowed for pull monitors";
+    }
+    if (config.follow_redirects !== 0) return "follow_redirects is only allowed for pull monitors";
+    if (config.method !== "GET") return "method is only configurable for pull monitors";
+  } else if (config.url === null) {
+    return "pull monitors need a url";
+  }
+  if (config.notify_type === "telegram") {
+    if (config.notify_telegram_bot_token === null) {
+      return "notify_telegram_bot_token is required when notify_type is telegram";
+    }
+    if (config.notify_telegram_chat_id === null) {
+      return "notify_telegram_chat_id is required when notify_type is telegram";
+    }
+  } else if (config.notify_type === "webhook") {
+    if (config.notify_webhook_url === null) {
+      return "notify_webhook_url is required when notify_type is webhook";
+    }
+  }
+  return null;
+}
+
+function applyFields(
+  base: MonitorConfig,
+  body: Record<string, unknown>,
+  limits: TargetLimits,
+): ParseResult<MonitorConfig> {
+  const config: MonitorConfig = { ...base };
+  const has = (key: string): boolean => Object.prototype.hasOwnProperty.call(body, key);
+  const apply = <T>(key: string, parse: (value: unknown) => ParseResult<T>, set: (value: T) => void): string | null => {
+    if (!has(key)) return null;
+    const result = parse(body[key]);
+    if (!result.ok) return result.message;
+    set(result.value);
+    return null;
+  };
+
+  const errors: (string | null)[] = [
+    apply("name", parseName, (value) => (config.name = value)),
+    apply("type", (value) => {
+      if (value !== "push" && value !== "pull") return fail("type must be 'push' or 'pull'");
+      return { ok: true, value: value as MonitorType };
+    }, (value) => (config.type = value)),
+    apply("interval_seconds", (value) => parseInterval(value, limits), (value) => (config.interval_seconds = value)),
+    apply("grace_seconds", parseGrace, (value) => (config.grace_seconds = value)),
+    apply("url", (value) => parseNullableUrl(value, "url"), (value) => (config.url = value)),
+    apply("method", parseMethod, (value) => (config.method = value)),
+    apply("expected_status", parseExpectedStatus, (value) => (config.expected_status = value)),
+    apply("timeout_ms", (value) => parseTimeout(value, limits), (value) => (config.timeout_ms = value)),
+    apply("latency_threshold_ms", parseLatencyThreshold, (value) => (config.latency_threshold_ms = value)),
+    apply("follow_redirects", (value) => parseBoolean(value, "follow_redirects"), (value) => (config.follow_redirects = value ? 1 : 0)),
+    apply("push_limit_per_hour", (value) => parsePushLimit(value, limits), (value) => (config.push_limit_per_hour = value)),
+    apply("notify_type", parseNotifyType, (value) => (config.notify_type = value)),
+    apply("notify_webhook_url", (value) => parseNullableUrl(value, "notify_webhook_url"), (value) => (config.notify_webhook_url = value)),
+    apply("notify_telegram_bot_token", (value) => parseSecret(value, "notify_telegram_bot_token"), (value) => (config.notify_telegram_bot_token = value)),
+    apply("notify_telegram_chat_id", (value) => parseNullableId(value, "notify_telegram_chat_id"), (value) => (config.notify_telegram_chat_id = value)),
+    apply("notify_telegram_thread_id", (value) => parseNullableId(value, "notify_telegram_thread_id"), (value) => (config.notify_telegram_thread_id = value)),
+    apply("notify_telegram_silent", (value) => parseBoolean(value, "notify_telegram_silent"), (value) => (config.notify_telegram_silent = value ? 1 : 0)),
+  ];
+  const firstError = errors.find((error) => error !== null);
+  if (firstError !== undefined && firstError !== null) return fail(firstError);
+
+  // Clearing a configured notification type removes its stored settings and secrets.
+  if (has("notify_type") && body.notify_type === null && base.notify_type !== null) {
+    config.notify_webhook_url = null;
+    config.notify_telegram_bot_token = null;
+    config.notify_telegram_chat_id = null;
+    config.notify_telegram_thread_id = null;
+    config.notify_telegram_silent = 0;
+  }
+
+  const crossError = validateCrossFields(config);
+  if (crossError !== null) return fail(crossError);
+  return { ok: true, value: config };
+}
+
+const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> = {
+  grace_seconds: 0,
+  url: null,
+  method: "GET",
+  expected_status: null,
+  timeout_ms: 8000,
+  latency_threshold_ms: null,
+  follow_redirects: 0,
+  notify_type: null,
+  notify_webhook_url: null,
+  notify_telegram_bot_token: null,
+  notify_telegram_chat_id: null,
+  notify_telegram_thread_id: null,
+  notify_telegram_silent: 0,
+  push_limit_per_hour: 120,
+};
+
+export function parseCreateBody(
+  body: unknown,
+  limits: TargetLimits,
+): ParseResult<MonitorConfig> {
+  if (!isRecord(body)) return fail("request body must be a JSON object");
+  const unknown = checkUnknownFields(body, CREATE_FIELDS);
+  if (unknown !== null) return fail(unknown);
+  if (!Object.prototype.hasOwnProperty.call(body, "name")) return fail("name is required");
+  if (!Object.prototype.hasOwnProperty.call(body, "type")) return fail("type is required");
+  if (!Object.prototype.hasOwnProperty.call(body, "interval_seconds")) {
+    return fail("interval_seconds is required");
+  }
+  const base: MonitorConfig = {
+    ...DEFAULT_CONFIG,
+    name: "",
+    type: "push",
+    interval_seconds: limits.minIntervalSeconds,
+  };
+  return applyFields(base, body, limits);
+}
+
+export function parseUpdateBody(
+  body: unknown,
+  existing: MonitorRecord,
+  limits: TargetLimits,
+): ParseResult<{ config: MonitorConfig; changed: boolean; paused: boolean | undefined }> {
+  if (!isRecord(body)) return fail("request body must be a JSON object");
+  const unknown = checkUnknownFields(body, UPDATE_FIELDS);
+  if (unknown !== null) return fail(unknown);
+  const keys = Object.keys(body);
+  if (keys.length === 0) return fail("no fields to update");
+
+  let paused: boolean | undefined;
+  if (Object.prototype.hasOwnProperty.call(body, "paused")) {
+    const parsed = parseBoolean(body.paused, "paused");
+    if (!parsed.ok) return parsed;
+    paused = parsed.value;
+  }
+  const changed = keys.some((key) => key !== "paused");
+  const base: MonitorConfig = {
+    name: existing.name,
+    type: existing.type,
+    interval_seconds: existing.interval_seconds,
+    grace_seconds: existing.grace_seconds,
+    url: existing.url,
+    method: existing.method,
+    expected_status: existing.expected_status,
+    timeout_ms: existing.timeout_ms,
+    latency_threshold_ms: existing.latency_threshold_ms,
+    follow_redirects: existing.follow_redirects,
+    notify_type: existing.notify_type,
+    notify_webhook_url: existing.notify_webhook_url,
+    notify_telegram_bot_token: existing.notify_telegram_bot_token,
+    notify_telegram_chat_id: existing.notify_telegram_chat_id,
+    notify_telegram_thread_id: existing.notify_telegram_thread_id,
+    notify_telegram_silent: existing.notify_telegram_silent,
+    push_limit_per_hour: existing.push_limit_per_hour,
+  };
+  if (Object.prototype.hasOwnProperty.call(body, "type") && body.type !== existing.type) {
+    return fail("type cannot be changed");
+  }
+  const parsed = applyFields(base, body, limits);
+  if (!parsed.ok) return parsed;
+  return { ok: true, value: { config: parsed.value, changed, paused } };
+}
+
+function parseJsonArray<T>(raw: string): T[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** What the admin API returns for a monitor. Secrets are never included. */
+export interface AdminMonitor {
+  id: string;
+  name: string;
+  type: MonitorType;
+  interval_seconds: number;
+  grace_seconds: number;
+  url: string | null;
+  method: string;
+  expected_status: number | null;
+  timeout_ms: number;
+  latency_threshold_ms: number | null;
+  follow_redirects: boolean;
+  push_token: string | null;
+  notify_type: "telegram" | "webhook" | null;
+  notify_webhook_url_set: boolean;
+  notify_telegram_bot_token_set: boolean;
+  notify_telegram_chat_id: string | null;
+  notify_telegram_thread_id: string | null;
+  notify_telegram_silent: boolean;
+  paused: boolean;
+  paused_until: number | null;
+  push_limit_per_hour: number;
+  state: MonitorRecord["state"];
+  last_state: MonitorRecord["last_state"];
+  own_state: MonitorRecord["own_state"];
+  own_message: string | null;
+  own_at: number | null;
+  fail_count: number;
+  subchecks: SubCheck[];
+  results: ResultEntry[];
+  evaluated_at: number | null;
+  deadline_at: number | null;
+  open_hour: number;
+  up_ms: number;
+  degraded_ms: number;
+  down_ms: number;
+  push_hour_start: number;
+  push_hour_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export function adminMonitor(row: MonitorRecord): AdminMonitor {
+  return {
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    interval_seconds: row.interval_seconds,
+    grace_seconds: row.grace_seconds,
+    url: row.url,
+    method: row.method,
+    expected_status: row.expected_status,
+    timeout_ms: row.timeout_ms,
+    latency_threshold_ms: row.latency_threshold_ms,
+    follow_redirects: row.follow_redirects !== 0,
+    push_token: row.push_token,
+    notify_type: row.notify_type,
+    notify_webhook_url_set: row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
+    notify_telegram_bot_token_set:
+      row.notify_telegram_bot_token !== null && row.notify_telegram_bot_token.length > 0,
+    notify_telegram_chat_id: row.notify_telegram_chat_id,
+    notify_telegram_thread_id: row.notify_telegram_thread_id,
+    notify_telegram_silent: row.notify_telegram_silent !== 0,
+    paused: row.paused !== 0,
+    paused_until: row.paused_until ?? null,
+    push_limit_per_hour: row.push_limit_per_hour,
+    state: row.state,
+    last_state: row.last_state,
+    own_state: row.own_state,
+    own_message: row.own_message,
+    own_at: row.own_at,
+    fail_count: row.fail_count,
+    subchecks: parseJsonArray<SubCheck>(row.subchecks),
+    results: parseJsonArray<ResultEntry>(row.results),
+    evaluated_at: row.evaluated_at,
+    deadline_at: row.deadline_at,
+    open_hour: row.open_hour,
+    up_ms: row.up_ms,
+    degraded_ms: row.degraded_ms,
+    down_ms: row.down_ms,
+    push_hour_start: row.push_hour_start,
+    push_hour_count: row.push_hour_count,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** A random push token, 24 bytes (32 URL-safe characters). */
+export function generatePushToken(): string {
+  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
+}
+
+export async function getMonitorRow(db: DbAdapter, id: string): Promise<MonitorRecord | null> {
+  const row = await db
+    .prepare("SELECT * FROM monitors WHERE id = ?")
+    .bind(id)
+    .first<MonitorRecord>();
+  return row === null ? null : { ...row };
+}
+
+export async function listMonitorRows(db: DbAdapter): Promise<MonitorRecord[]> {
+  const result = await db
+    .prepare("SELECT * FROM monitors ORDER BY created_at ASC, id ASC")
+    .all<MonitorRecord>();
+  return result.results.map((row) => ({ ...row }));
+}
+
+export async function insertMonitorRow(
+  db: DbAdapter,
+  config: MonitorConfig,
+  now: number,
+): Promise<string> {
+  const id = crypto.randomUUID();
+  const rev = crypto.randomUUID();
+  const pushToken = config.type === "push" ? generatePushToken() : null;
+  await db
+    .prepare(
+      `INSERT INTO monitors (
+         id, name, type, interval_seconds, grace_seconds,
+         url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects,
+         push_token,
+         notify_type, notify_webhook_url, notify_telegram_bot_token,
+         notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
+         visibility, paused, push_limit_per_hour, rev, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?)`,
+    )
+    .bind(
+      id,
+      config.name,
+      config.type,
+      config.interval_seconds,
+      config.grace_seconds,
+      config.url,
+      config.method,
+      config.expected_status,
+      config.timeout_ms,
+      config.latency_threshold_ms,
+      config.follow_redirects,
+      pushToken,
+      config.notify_type,
+      config.notify_webhook_url,
+      config.notify_telegram_bot_token,
+      config.notify_telegram_chat_id,
+      config.notify_telegram_thread_id,
+      config.notify_telegram_silent,
+      config.push_limit_per_hour,
+      rev,
+      now,
+      now,
+    )
+    .run();
+  return id;
+}
+
+/**
+ * The configuration update, guarded by `guardRev` and setting `newRev`. Pass
+ * the same rev for both to add it to a batch after an engine write that
+ * already moved the row to that rev.
+ */
+export function updateMonitorStatement(
+  db: DbAdapter,
+  id: string,
+  guardRev: string,
+  newRev: string,
+  config: MonitorConfig,
+  now: number,
+  resetFailures = false,
+): DbStatement {
+  return db
+    .prepare(
+      `UPDATE monitors SET
+         name = ?, interval_seconds = ?, grace_seconds = ?,
+         url = ?, method = ?, expected_status = ?, timeout_ms = ?,
+         latency_threshold_ms = ?, follow_redirects = ?,
+         notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
+         notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
+         push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
+         rev = ?, updated_at = ?
+       WHERE id = ? AND rev = ?`,
+    )
+    .bind(
+      config.name,
+      config.interval_seconds,
+      config.grace_seconds,
+      config.url,
+      config.method,
+      config.expected_status,
+      config.timeout_ms,
+      config.latency_threshold_ms,
+      config.follow_redirects,
+      config.notify_type,
+      config.notify_webhook_url,
+      config.notify_telegram_bot_token,
+      config.notify_telegram_chat_id,
+      config.notify_telegram_thread_id,
+      config.notify_telegram_silent,
+      config.push_limit_per_hour,
+      resetFailures ? 1 : 0,
+      newRev,
+      now,
+      id,
+      guardRev,
+    );
+}
+
+/**
+ * Write a changed configuration, guarded by `row.rev`. When the interval or
+ * grace changes, the same batch first credits elapsed time under the old
+ * deadline and moves a pending deadline to one new period from `now` (the
+ * engine's `reschedule` operation). Returns false when the row changed
+ * concurrently.
+ */
+export async function updateMonitorRow(
+  db: DbAdapter,
+  row: MonitorRecord,
+  config: MonitorConfig,
+  now: number,
+  context: EngineContext,
+): Promise<boolean> {
+  const timingChanged =
+    config.interval_seconds !== row.interval_seconds || config.grace_seconds !== row.grace_seconds;
+  // A failure of the old check target does not count against the new one.
+  const checkChanged =
+    config.url !== row.url ||
+    config.method !== row.method ||
+    config.expected_status !== row.expected_status ||
+    config.timeout_ms !== row.timeout_ms ||
+    config.latency_threshold_ms !== row.latency_threshold_ms ||
+    config.follow_redirects !== row.follow_redirects;
+  if (!timingChanged) {
+    const result = await updateMonitorStatement(
+      db,
+      row.id,
+      row.rev,
+      crypto.randomUUID(),
+      config,
+      now,
+      checkChanged,
+    ).run();
+    return (result.meta.changes ?? 0) > 0;
+  }
+  const plan = planOperation(
+    { ...row },
+    {
+      kind: "reschedule",
+      at: now,
+      interval_seconds: config.interval_seconds,
+      grace_seconds: config.grace_seconds,
+    },
+    context,
+  );
+  if (plan.kind !== "write") return false;
+  const newRev = plan.write.row.rev;
+  const results = await db.batch([
+    ...writeStatements(db, plan.write),
+    updateMonitorStatement(db, row.id, newRev, newRev, config, now, checkChanged),
+  ]);
+  return (results[0]?.meta.changes ?? 0) > 0;
+}
+
+export async function deleteMonitorRow(db: DbAdapter, id: string): Promise<boolean> {
+  const result = await db.prepare("DELETE FROM monitors WHERE id = ?").bind(id).run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
+/** Every other monitor's check rate, for the budget check. */
+export async function budgetMonitors(
+  db: DbAdapter,
+  excludeId: string | null,
+): Promise<BudgetMonitor[]> {
+  const result = await db
+    .prepare("SELECT id, type, interval_seconds, follow_redirects, paused, paused_until FROM monitors")
+    .all<{
+      id: string;
+      type: MonitorType;
+      interval_seconds: number;
+      follow_redirects: number;
+      paused: number;
+      paused_until: number | null;
+    }>();
+  return result.results
+    .filter((row) => row.id !== excludeId)
+    .map((row) => ({
+      type: row.type,
+      interval_seconds: row.interval_seconds,
+      follow_redirects: row.follow_redirects,
+      paused: row.paused !== 0,
+      paused_until: row.paused_until ?? null,
+    }));
+}
+
+/**
+ * Check the candidate monitor against the budget together with every other
+ * monitor. Returns an error message or null.
+ */
+export async function checkMonitorBudget(
+  db: DbAdapter,
+  limits: TargetLimits,
+  excludeId: string | null,
+  candidate: BudgetMonitor,
+): Promise<string | null> {
+  const others = await budgetMonitors(db, excludeId);
+  const result = checkCheckBudget([...others, candidate], limits);
+  return result.ok ? null : result.message;
+}

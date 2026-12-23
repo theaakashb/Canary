@@ -11,4 +11,5 @@ dist-node/
 *.db
 *.db-wal
 *.db-shm
+data/
 .DS_Store

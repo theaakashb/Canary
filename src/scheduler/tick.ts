@@ -66,6 +66,8 @@ export interface TickReport {
   conflicts: number;
   /** Whether this tick ran the hourly retention deletes. */
   retention: boolean;
+  /** Monitors whose timed pause had ended, resumed in this tick's write batch. */
+  resumed: number;
 }
 
 export interface TickPlan {
@@ -185,12 +187,15 @@ function byEvaluatedAt(a: MonitorRecord, b: MonitorRecord): number {
  * One scheduler tick, on either target:
  *
  * 1. One read: a `batch()` that takes the lease (one row written) and reads
- *    the last-run time and every unpaused monitor. If another tick holds the
+ *    the last-run time, every unpaused monitor and every monitor whose timed
+ *    pause has ended (one scan of `monitors`). If another tick holds the
  *    lease, stop: overlapping ticks never run a check twice.
  * 2. Run the due pull checks, `limits.concurrency` at once, each with its own
  *    timeout from when it starts.
  * 3. One `batch()` with every pull result, every due evaluation (push
  *    deadlines, sub-check expiries, hour ends, and all monitors after a gap),
+ *    the resume of every timed pause that ended (one monitor row each, no
+ *    alert),
  *    the new last-run time with the lease release, and once an hour the
  *    retention deletes. All use the tick's start time. Monitors that lost a
  *    race are retried by the engine in further batches.
@@ -217,6 +222,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     written: 0,
     conflicts: 0,
     retention: false,
+    resumed: 0,
   };
 
   const [claim, state, monitors] = await adapter.batch<Record<string, unknown>>([
@@ -228,7 +234,10 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       )
       .bind(leaseId, startedAt + limits.leaseMs, startedAt),
     adapter.prepare("SELECT last_run_at, gap_from, gap_to FROM scheduler_state WHERE id = 1"),
-    adapter.prepare("SELECT * FROM monitors WHERE paused = 0"),
+    // Unpaused monitors and timed pauses that have ended, in one scan.
+    adapter
+      .prepare("SELECT * FROM monitors WHERE paused = 0 OR (paused_until IS NOT NULL AND paused_until <= ?)")
+      .bind(startedAt),
   ]);
   if ((claim?.meta.changes ?? 0) === 0) return report;
   report.ran = true;
@@ -238,7 +247,11 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     const lastRunAt = context.lastRunAt;
     report.lastRunAt = lastRunAt;
     const rows = new Map<string, MonitorRecord>();
-    for (const row of (monitors?.results ?? []) as unknown as MonitorRecord[]) rows.set(row.id, { ...row });
+    const resuming: MonitorRecord[] = [];
+    for (const row of (monitors?.results ?? []) as unknown as MonitorRecord[]) {
+      if (row.paused) resuming.push({ ...row });
+      else rows.set(row.id, { ...row });
+    }
 
     const plan = planChecks([...rows.values()], startedAt, limits);
     report.due = plan.checks.length + plan.deferred.length;
@@ -275,6 +288,18 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
         evaluations.push(row);
       }
     }
+    // Timed pauses that ended resume in the same write batch; the engine
+    // checks the end time again on the row it writes. They are checked from
+    // the next tick on.
+    const writeRows = new Map(rows);
+    for (const row of resuming) {
+      writeRows.set(row.id, row);
+      requests.push({
+        monitorId: row.id,
+        operation: { kind: "set_paused", paused: false, at: startedAt, onlyIfDue: true },
+      });
+    }
+    report.resumed = resuming.length;
     evaluations.sort(byEvaluatedAt);
     const evaluated = evaluations.slice(0, limits.maxEvaluations);
     const waiting = evaluations.slice(limits.maxEvaluations);
@@ -292,7 +317,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       extraStatements.push(...retentionStatements(adapter, startedAt, rows.size));
       report.retention = true;
     }
-    const outcomes: MutationOutcome[] = await commitOperations(adapter, requests, context, { rows, extraStatements });
+    const outcomes: MutationOutcome[] = await commitOperations(adapter, requests, context, { rows: writeRows, extraStatements });
     for (const outcome of outcomes) {
       if (outcome.written) report.written += 1;
       if (outcome.reason === "conflict") report.conflicts += 1;

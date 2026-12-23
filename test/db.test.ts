@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { INITIAL_SCHEMA_SQL, MIGRATIONS, applyMigrations } from "../src/db/schema.ts";
+import { INITIAL_SCHEMA_SQL, MIGRATIONS, applyMigrations, migrationFile } from "../src/db/schema.ts";
 import { createSqliteAdapter } from "../src/db/sqlite.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import {
@@ -43,10 +43,10 @@ test("every D1 migration file matches its shared SQL, and none is missing", asyn
   const files = (await readdir(join(import.meta.dirname, "..", "migrations"))).filter((name) =>
     name.endsWith(".sql"),
   );
-  assert.deepEqual(files.sort(), MIGRATIONS.map((migration) => migration.file).sort());
+  assert.deepEqual(files.sort(), MIGRATIONS.map(migrationFile).sort());
   for (const migration of MIGRATIONS) {
-    const file = await readFile(join(import.meta.dirname, "..", "migrations", migration.file), "utf8");
-    assert.equal(file.trim(), migration.sql.trim(), migration.file);
+    const file = await readFile(join(import.meta.dirname, "..", "migrations", migrationFile(migration)), "utf8");
+    assert.equal(file.trim(), migration.sql.trim(), migration.id);
   }
 });
 
