@@ -17,6 +17,11 @@ import {
   type BudgetMonitor,
   type TargetLimits,
 } from "./limits.ts";
+import {
+  PUSH_TOKEN_MAX_LENGTH,
+  PUSH_TOKEN_MIN_LENGTH,
+  isValidPushToken,
+} from "../push-token.ts";
 
 const NAME_MAX_LENGTH = 200;
 const URL_MAX_LENGTH = 2048;
@@ -43,8 +48,10 @@ const CREATE_FIELDS = new Set([
   "notify_telegram_chat_id",
   "notify_telegram_thread_id",
   "notify_telegram_silent",
+  "push_token",
 ]);
-const UPDATE_FIELDS = new Set([...CREATE_FIELDS, "paused"]);
+// `push_token` is create-only: an update cannot change it.
+const UPDATE_FIELDS = new Set([...CREATE_FIELDS].filter((field) => field !== "push_token").concat("paused"));
 
 /** The configurable columns of a monitor, normalised for SQL. */
 export interface MonitorConfig {
@@ -66,6 +73,12 @@ export interface MonitorConfig {
   notify_telegram_thread_id: string | null;
   notify_telegram_silent: number;
   push_limit_per_hour: number;
+}
+
+/** The configuration of a monitor being created, including an optional token. */
+export interface MonitorCreateConfig extends MonitorConfig {
+  /** A caller-supplied push token; null means generate one. */
+  push_token: string | null;
 }
 
 export type ParseResult<T> = { ok: true; value: T } | { ok: false; message: string };
@@ -214,6 +227,16 @@ function parseLatencyThreshold(value: unknown): ParseResult<number | null> {
   return { ok: true, value: value as number };
 }
 
+function parsePushToken(value: unknown): ParseResult<string> {
+  if (typeof value !== "string") return fail("push_token must be a string");
+  if (!isValidPushToken(value)) {
+    return fail(
+      `push_token must be ${PUSH_TOKEN_MIN_LENGTH} to ${PUSH_TOKEN_MAX_LENGTH} characters from letters, digits, '_' and '-'`,
+    );
+  }
+  return { ok: true, value };
+}
+
 function parseNotifyType(value: unknown): ParseResult<"telegram" | "webhook" | null> {
   if (value === null || value === "telegram" || value === "webhook") {
     return { ok: true, value };
@@ -334,7 +357,7 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
 export function parseCreateBody(
   body: unknown,
   limits: TargetLimits,
-): ParseResult<MonitorConfig> {
+): ParseResult<MonitorCreateConfig> {
   if (!isRecord(body)) return fail("request body must be a JSON object");
   const unknown = checkUnknownFields(body, CREATE_FIELDS);
   if (unknown !== null) return fail(unknown);
@@ -349,7 +372,18 @@ export function parseCreateBody(
     type: "push",
     interval_seconds: limits.minIntervalSeconds,
   };
-  return applyFields(base, body, limits);
+  const parsed = applyFields(base, body, limits);
+  if (!parsed.ok) return parsed;
+  let pushToken: string | null = null;
+  if (Object.prototype.hasOwnProperty.call(body, "push_token")) {
+    if (parsed.value.type !== "push") {
+      return fail("push_token is only allowed for push monitors");
+    }
+    const token = parsePushToken(body.push_token);
+    if (!token.ok) return token;
+    pushToken = token.value;
+  }
+  return { ok: true, value: { ...parsed.value, push_token: pushToken } };
 }
 
 export function parseUpdateBody(
@@ -524,14 +558,23 @@ export async function listMonitorRows(db: DbAdapter): Promise<MonitorRecord[]> {
   return result.results.map((row) => ({ ...row }));
 }
 
+/** Whether any monitor already uses this push token. Never returns the monitor. */
+export async function isPushTokenInUse(db: DbAdapter, token: string): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT 1 AS found FROM monitors WHERE push_token = ? LIMIT 1")
+    .bind(token)
+    .first<{ found: number }>();
+  return row !== null;
+}
+
 export async function insertMonitorRow(
   db: DbAdapter,
-  config: MonitorConfig,
+  config: MonitorCreateConfig,
   now: number,
 ): Promise<string> {
   const id = crypto.randomUUID();
   const rev = crypto.randomUUID();
-  const pushToken = config.type === "push" ? generatePushToken() : null;
+  const pushToken = config.type === "push" ? (config.push_token ?? generatePushToken()) : null;
   await db
     .prepare(
       `INSERT INTO monitors (

@@ -76,6 +76,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
 | `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; refused with 400 on Cloudflare. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
 | `push_limit_per_hour` | `120` | 1 to 138 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
+| `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
 | `notify_webhook_url` | `null` | Write-only secret. Required when `notify_type` is `webhook`. |
 | `notify_telegram_bot_token` | `null` | Write-only secret. Required when `notify_type` is `telegram`. |
@@ -84,7 +85,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `notify_telegram_silent` | `false` | Boolean. |
 | `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
 
-Unknown fields are refused with 400. A created push monitor gets a random `push_token`, returned in the admin API so you can configure the sender; it is never public. Pull monitors have `push_token: null`.
+Unknown fields are refused with 400. A created push monitor gets a random `push_token` unless you supply one, returned in the admin API so you can configure the sender; it is never public and never logged. A `push_token` already in use is refused with 409 `push_token_in_use`, without naming the monitor that has it. `push_token` cannot be changed on `PATCH`. Pull monitors have `push_token: null`.
 
 ### Secrets
 

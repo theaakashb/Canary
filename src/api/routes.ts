@@ -22,6 +22,7 @@ import {
   deleteMonitorRow,
   getMonitorRow,
   insertMonitorRow,
+  isPushTokenInUse,
   listMonitorRows,
   parseCreateBody,
   parseUpdateBody,
@@ -167,22 +168,43 @@ async function getMonitor(c: Context<ApiEnv>): Promise<Response> {
 async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
+  const db = c.env.DB!;
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
   const parsed = parseCreateBody(body.value, limits);
   if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
-  const budgetError = await checkMonitorBudget(c.env.DB!, limits, null, {
+  const pushToken = parsed.value.push_token;
+  if (pushToken !== null && (await isPushTokenInUse(db, pushToken))) {
+    return errorResponse(c, 409, "push_token_in_use", "push_token is already in use");
+  }
+  const budgetError = await checkMonitorBudget(db, limits, null, {
     type: parsed.value.type,
     interval_seconds: parsed.value.interval_seconds,
     follow_redirects: parsed.value.follow_redirects,
     paused: false,
   });
   if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
-  const id = await insertMonitorRow(c.env.DB!, parsed.value, Date.now());
-  const row = await getMonitorRow(c.env.DB!, id);
+  let id: string;
+  try {
+    id = await insertMonitorRow(db, parsed.value, Date.now());
+  } catch (error) {
+    // Two creates with the same token can both pass the check above; the
+    // UNIQUE constraint on push_token decides, and the loser gets the same
+    // answer without learning which monitor holds it.
+    if (pushToken !== null && isUniquePushTokenError(error)) {
+      return errorResponse(c, 409, "push_token_in_use", "push_token is already in use");
+    }
+    throw error;
+  }
+  const row = await getMonitorRow(db, id);
   if (row === null) return errorResponse(c, 500, "internal_error", "monitor was not created");
   return c.json(adminMonitor(row), 201, { "Cache-Control": "no-store" });
+}
+
+function isUniquePushTokenError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /unique/i.test(message) && /push_token/i.test(message);
 }
 
 async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {

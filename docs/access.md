@@ -2,7 +2,7 @@
 
 Canary can refuse every request that does not come from an address you list. This is a first layer only. It does not replace the admin token, and it is not a sign-in: anyone who shares a listed network (your home Wi-Fi, your office) gets through it.
 
-The push endpoint (`/api/push` and everything under it) is always outside this gate, because push senders can be anywhere. Pushes are authorised by their token alone.
+The push endpoint is always outside this gate, because push senders can be anywhere. Only its exact paths skip the gate: `/api/push` and `/api/push/` (token in a Bearer header) and `/api/push/<token>` with at most one trailing slash, where the token uses only letters, digits, `_` and `-`. Pushes are authorised by their token alone.
 
 The public status page and its read-only endpoint are outside this gate only while public visibility is `status` or `details`; see [Public status page](#public-status-page) below. Everything else, including the admin UI, sign-in and every `/api/v1` route, stays behind the gate.
 
