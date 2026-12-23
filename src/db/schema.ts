@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS monitors (
 
   -- Current state. NULL means "no data", which is not a state.
   state TEXT CHECK (state IN ('up', 'degraded', 'down')),
+  -- The last state before "no data" after an outage; alerts compare with it.
+  last_state TEXT CHECK (last_state IN ('up', 'degraded', 'down')),
   own_state TEXT CHECK (own_state IN ('up', 'degraded', 'down')),
   own_message TEXT,
   own_at INTEGER,

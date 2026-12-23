@@ -3,6 +3,7 @@ import { after, before, beforeEach, test } from "node:test";
 import type { DbAdapter } from "../src/db/types.ts";
 import {
   MAX_WRITE_ATTEMPTS,
+  MIN_SUBCHECK_CADENCE_SECONDS,
   applyPullResult,
   applyPush,
   commitOperations,
@@ -11,7 +12,9 @@ import {
   isEvaluationDue,
   nextEvaluationAt,
   pruneRetention,
+  pushAllowancePerHour,
   readMonitors,
+  subcheckCadenceSeconds,
   truncateMessage,
   type EngineContext,
   type MonitorRecord,
@@ -489,6 +492,53 @@ both("a pull state is credited at most until its deadline", async (adapter) => {
   assert.equal((await getMonitor(adapter, monitor.id)).evaluated_at, H + 2 * HOUR);
 });
 
+both("the hour before midnight goes to that day's rollup", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { id: "before-midnight", interval_seconds: 7200, grace_seconds: 0 });
+  await push(adapter, monitor.id, H + DAY - 30 * MIN);
+  await evaluateMonitor(adapter, monitor.id, H + DAY, RUNNING);
+  await evaluateMonitor(adapter, monitor.id, H + DAY + HOUR, RUNNING);
+
+  assert.deepEqual(
+    (await getDailyRollups(adapter, monitor.id)).map((row) => ({ day: row.day, up: row.up_ms })),
+    [
+      { day: H, up: 30 * MIN },
+      { day: H + DAY, up: HOUR },
+    ],
+  );
+});
+
+both("an hourly rollup that already exists gets the counters added", async (adapter) => {
+  const planted = await insertMonitor(adapter, {
+    id: "hourly-planted",
+    own_state: "up",
+    state: "up",
+    own_at: H,
+    deadline_at: H + 2 * HOUR,
+    interval_seconds: 7200,
+    evaluated_at: H,
+    open_hour: H,
+  });
+  const other = await insertMonitor(adapter, { ...planted, id: "hourly-other", rev: crypto.randomUUID() });
+  await adapter
+    .prepare("INSERT INTO rollup_hourly (monitor_id, hour, up_ms, degraded_ms, down_ms) VALUES (?, ?, ?, 0, 0)")
+    .bind(planted.id, H, 1000)
+    .run();
+
+  const outcomes = await commitOperations(
+    adapter,
+    [planted, other].map((monitor) => ({ monitorId: monitor.id, operation: { kind: "evaluate", at: H + HOUR } })),
+    RUNNING,
+  );
+  assert.deepEqual(
+    outcomes.map((outcome) => outcome.written),
+    [true, true],
+  );
+  assert.deepEqual(hourly(await getHourlyRollups(adapter, planted.id)), [
+    { hour: H, up: HOUR + 1000, degraded: 0, down: 0 },
+  ]);
+  assert.deepEqual(hourly(await getHourlyRollups(adapter, other.id)), [{ hour: H, up: HOUR, degraded: 0, down: 0 }]);
+});
+
 // ---------------------------------------------------------------- Canary not running
 
 both("a state is credited up to its deadline whatever the gap", async (adapter) => {
@@ -562,15 +612,13 @@ both("an overdue push monitor goes to no data after an outage and gets interval 
     assert.equal(nextEvaluationAt(row), back + 70 * SEC);
   }
 
-  // A sender that never stopped: back to up, one event, no alert.
+  // A sender that never stopped: back to up, compared with the last known up,
+  // so no new event and no alert.
   await push(adapter, sender.id, back + 30 * SEC, {}, { lastRunAt: back });
   assert.equal((await getMonitor(adapter, sender.id)).state, "up");
   assert.deepEqual(
     (await getEvents(adapter, sender.id)).map((event) => [event.from_state, event.to_state]),
-    [
-      [null, "up"],
-      [null, "up"],
-    ],
+    [[null, "up"]],
   );
   assert.equal((await getAlerts(adapter, sender.id)).length, 0);
 
@@ -586,7 +634,7 @@ both("an overdue push monitor goes to no data after an outage and gets interval 
   const alerts = await getAlerts(adapter, stopped.id);
   assert.deepEqual(
     alerts.map((alert) => [alert.from_state, alert.to_state, alert.message]),
-    [[null, "down", "Watchdog - Example: no data to down"]],
+    [["up", "down", "Watchdog - Example: up to down"]],
   );
 });
 
@@ -611,6 +659,146 @@ both("a sub-check that expires while Canary was not running gets its TTL again",
   assert.equal(parseSubchecks(row)[0].message, "expired");
   assert.equal(row.up_ms, 130 * SEC);
   assert.equal((await getAlerts(adapter, monitor.id)).length, 1);
+});
+
+both("a deadline that falls in a second outage gets a new deadline and later goes down", async (adapter) => {
+  // Interval 60 s, grace 10 s, one push. Off from 30 s to 600 s, one tick, then off until 1,200 s.
+  const monitor = await insertMonitor(adapter, { id: "two-outages", ...WEBHOOK });
+  await push(adapter, monitor.id, H);
+  await evaluateMonitor(adapter, monitor.id, H + 600 * SEC, { lastRunAt: H + 30 * SEC });
+  let row = await getMonitor(adapter, monitor.id);
+  assert.deepEqual([row.state, row.deadline_at], [null, H + 670 * SEC]);
+
+  assert.equal(isEvaluationDue(row, H + 1200 * SEC, { lastRunAt: H + 600 * SEC }), true);
+  await evaluateMonitor(adapter, monitor.id, H + 1200 * SEC, { lastRunAt: H + 600 * SEC });
+  row = await getMonitor(adapter, monitor.id);
+  assert.deepEqual([row.state, row.deadline_at], [null, H + 1270 * SEC]);
+  assert.equal(nextEvaluationAt(row), H + 1270 * SEC);
+
+  await evaluateMonitor(adapter, monitor.id, H + 1270 * SEC, { lastRunAt: H + 1260 * SEC });
+  row = await getMonitor(adapter, monitor.id);
+  assert.deepEqual([row.state, row.own_message], ["down", "missed push"]);
+  assert.deepEqual(
+    (await getAlerts(adapter, monitor.id)).map((alert) => [alert.from_state, alert.to_state, alert.message]),
+    [["up", "down", "Watchdog - Example: up to down"]],
+  );
+  assert.equal(row.up_ms, 70 * SEC);
+  assert.equal(row.down_ms, 0); // the missed push is at the end of this evaluation
+
+  // Interval 24 h, grace 1 h: off for 5 minutes at the first deadline and 10 minutes at the second.
+  const daily = await insertMonitor(adapter, { id: "two-outages-daily", interval_seconds: 86_400, grace_seconds: 3600, ...WEBHOOK });
+  await push(adapter, daily.id, H);
+  const first = H + 25 * HOUR;
+  await evaluateMonitor(adapter, daily.id, first + 3 * MIN, { lastRunAt: first - 2 * MIN });
+  const second = first + 3 * MIN + 25 * HOUR;
+  assert.equal((await getMonitor(adapter, daily.id)).deadline_at, second);
+  await evaluateMonitor(adapter, daily.id, second + 5 * MIN, { lastRunAt: second - 5 * MIN });
+  assert.equal((await getMonitor(adapter, daily.id)).deadline_at, second + 5 * MIN + 25 * HOUR);
+  const weekLater = H + 7 * DAY;
+  await evaluateMonitor(adapter, daily.id, weekLater, { lastRunAt: weekLater - MIN });
+  assert.equal((await getMonitor(adapter, daily.id)).state, "down");
+  assert.equal((await getAlerts(adapter, daily.id)).length, 1);
+});
+
+both("a monitor pushed down stays down across an outage", async (adapter) => {
+  const back = H + 10 * MIN;
+  const recovers = await insertMonitor(adapter, { id: "pushed-down-recovers", ...WEBHOOK });
+  const stillDown = await insertMonitor(adapter, { id: "pushed-down-still-down", ...WEBHOOK });
+  for (const monitor of [recovers, stillDown]) {
+    await push(adapter, monitor.id, H, { status: "down", message: "broken" });
+    await evaluateMonitor(adapter, monitor.id, back, { lastRunAt: H + 30 * SEC });
+    const row = await getMonitor(adapter, monitor.id);
+    assert.deepEqual([row.state, row.own_state, row.own_message], ["down", "down", "broken"]);
+    // Reported until its deadline; the rest of the gap is no data.
+    assert.equal(row.down_ms, 70 * SEC);
+  }
+
+  // Back up: the recovery alert is sent.
+  await push(adapter, recovers.id, back + 30 * SEC, {}, { lastRunAt: back });
+  assert.deepEqual(
+    (await getAlerts(adapter, recovers.id)).map((alert) => [alert.from_state, alert.to_state, alert.message]),
+    [
+      [null, "down", "Watchdog - Example: no data to down"],
+      ["down", "up", "Watchdog - Example: recovered (down to up)"],
+    ],
+  );
+
+  // Still down: no second alert.
+  await push(adapter, stillDown.id, back + 30 * SEC, { status: "down", message: "broken" }, { lastRunAt: back });
+  assert.equal((await getMonitor(adapter, stillDown.id)).state, "down");
+  assert.equal((await getAlerts(adapter, stillDown.id)).length, 1);
+  assert.equal((await getEvents(adapter, stillDown.id)).length, 1);
+});
+
+both("alerts after an outage compare with the last known state", async (adapter) => {
+  const back = H + 10 * MIN;
+  const outage = { lastRunAt: H + 30 * SEC };
+
+  // Up, outage, then degraded: one alert, up to degraded.
+  const degrades = await insertMonitor(adapter, { id: "outage-then-degraded", ...WEBHOOK });
+  await push(adapter, degrades.id, H);
+  await evaluateMonitor(adapter, degrades.id, back, outage);
+  assert.equal((await getMonitor(adapter, degrades.id)).state, null);
+  await push(adapter, degrades.id, back + 30 * SEC, { status: "degraded", message: "slow" }, { lastRunAt: back });
+  assert.deepEqual(
+    (await getAlerts(adapter, degrades.id)).map((alert) => [alert.from_state, alert.to_state, alert.message]),
+    [["up", "degraded", "Watchdog - Example: up to degraded"]],
+  );
+
+  // Down because of a sub-check, outage, then the main push: no second alert.
+  const subDown = await insertMonitor(adapter, { id: "outage-subcheck-down", ...WEBHOOK });
+  await push(adapter, subDown.id, H);
+  await push(adapter, subDown.id, H + 5 * SEC, { status: "down", message: "db down", check: "db" });
+  await evaluateMonitor(adapter, subDown.id, back, outage);
+  let row = await getMonitor(adapter, subDown.id);
+  assert.deepEqual([row.state, row.last_state], [null, "down"]);
+  // The monitor was pushed before, so it is not awaiting its first push.
+  const subOutcome = await push(adapter, subDown.id, back + 10 * SEC, { status: "down", message: "db down", check: "db" }, { lastRunAt: back });
+  assert.equal(subOutcome.duplicate, undefined);
+  assert.deepEqual([subOutcome.state, subOutcome.awaitingMainPush], [null, false]);
+  const subDuplicate = await push(adapter, subDown.id, back + 15 * SEC, { status: "down", message: "db down", check: "db" }, { lastRunAt: back });
+  assert.deepEqual([subDuplicate.duplicate, subDuplicate.awaitingMainPush], [true, false]);
+  await push(adapter, subDown.id, back + 30 * SEC, {}, { lastRunAt: back });
+  row = await getMonitor(adapter, subDown.id);
+  assert.equal(row.state, "down");
+  assert.deepEqual(
+    (await getAlerts(adapter, subDown.id)).map((alert) => [alert.from_state, alert.to_state]),
+    [["up", "down"]],
+  );
+});
+
+both("a reported down still within its deadline counts in a gap", async (adapter) => {
+  // The monitor itself is pushed down with a 24 h deadline; an unrelated sub-check expired earlier.
+  const monitor = await insertMonitor(adapter, { id: "reported-down-gap", interval_seconds: 86_400, grace_seconds: 0 });
+  await push(adapter, monitor.id, H, { status: "down", message: "broken" });
+  await push(adapter, monitor.id, H + 10 * SEC, { check: "db", ttlSeconds: 60 });
+  await evaluateMonitor(adapter, monitor.id, H + 70 * SEC, RUNNING);
+  assert.equal(parseSubchecks(await getMonitor(adapter, monitor.id))[0].message, "expired");
+
+  // Not running from 120 s to 1,080 s.
+  await evaluateMonitor(adapter, monitor.id, H + 1080 * SEC, { lastRunAt: H + 120 * SEC });
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.state, "down");
+  assert.equal(row.down_ms, 1080 * SEC);
+
+  // An `up` still within its deadline next to an expired sub-check is not certain: no data in the gap.
+  const up = await insertMonitor(adapter, { id: "reported-up-gap", interval_seconds: 86_400, grace_seconds: 0 });
+  await push(adapter, up.id, H);
+  await push(adapter, up.id, H + 10 * SEC, { check: "db", ttlSeconds: 60 });
+  await evaluateMonitor(adapter, up.id, H + 70 * SEC, RUNNING);
+  await evaluateMonitor(adapter, up.id, H + 1080 * SEC, { lastRunAt: H + 120 * SEC });
+  const upRow = await getMonitor(adapter, up.id);
+  assert.deepEqual([upRow.up_ms, upRow.degraded_ms], [70 * SEC, 50 * SEC]);
+
+  // A sub-check reported down until its TTL runs out inside the gap counts only until then.
+  const partly = await insertMonitor(adapter, { id: "reported-down-ttl-gap", interval_seconds: 86_400, grace_seconds: 0 });
+  await push(adapter, partly.id, H);
+  await push(adapter, partly.id, H + 10 * SEC, { check: "db", ttlSeconds: 60 });
+  await evaluateMonitor(adapter, partly.id, H + 70 * SEC, RUNNING);
+  await push(adapter, partly.id, H + 100 * SEC, { status: "down", message: "queue stuck", check: "queue", ttlSeconds: 600 });
+  await evaluateMonitor(adapter, partly.id, H + 1080 * SEC, { lastRunAt: H + 120 * SEC });
+  const partlyRow = await getMonitor(adapter, partly.id);
+  assert.deepEqual([partlyRow.degraded_ms, partlyRow.down_ms], [30 * SEC, 600 * SEC]);
 });
 
 // ---------------------------------------------------------------- sub-checks
@@ -753,6 +941,7 @@ both("one pull failure keeps the state; two in a row make it down", async (adapt
   await pull("down", H + 60 * SEC, "HTTP 500");
   let row = await getMonitor(adapter, monitor.id);
   assert.equal(row.state, "up");
+  assert.equal(row.own_message, "");
   assert.equal(row.fail_count, 1);
   assert.equal(row.deadline_at, H + 130 * SEC);
   assert.equal((await getEvents(adapter, monitor.id)).length, 1);
@@ -905,6 +1094,110 @@ both("an identical push is dropped within the smaller of 30 s and the grace", as
   assert.equal((await push(adapter, long.id, H + 71 * SEC, { check: "db", message: "x" })).written, true);
 });
 
+both("a sub-check push with a new status is not a duplicate", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { id: "subcheck-status-change", ...WEBHOOK });
+  await push(adapter, monitor.id, H);
+  await push(adapter, monitor.id, H + 5 * SEC, { check: "db" });
+  const outcome = await push(adapter, monitor.id, H + 10 * SEC, { status: "down", check: "db" });
+  assert.deepEqual([outcome.written, outcome.state], [true, "down"]);
+  assert.equal((await getAlerts(adapter, monitor.id)).length, 1);
+});
+
+both("a dropped sub-check duplicate reports whether the monitor was ever pushed", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { id: "dedupe-awaiting" });
+  await push(adapter, monitor.id, H, { check: "db" });
+  const before = await push(adapter, monitor.id, H + 5 * SEC, { check: "db" });
+  assert.deepEqual([before.duplicate, before.awaitingMainPush], [true, true]);
+  await push(adapter, monitor.id, H + 10 * SEC);
+  const after = await push(adapter, monitor.id, H + 15 * SEC, { check: "db" });
+  assert.deepEqual([after.duplicate, after.awaitingMainPush], [true, false]);
+});
+
+both("senders that keep to their interval are never refused in a full hour", async (adapter) => {
+  // The three senders from the review, at the default cap of 120, from 00:00 to 01:05.
+  const fast = await insertMonitor(adapter, { id: "cap-fast", interval_seconds: 20, grace_seconds: 5, ...WEBHOOK });
+  const shortTtl = await insertMonitor(adapter, { id: "cap-short-ttl", ...WEBHOOK });
+  const twoChecks = await insertMonitor(adapter, { id: "cap-two-checks", ...WEBHOOK });
+  let pushes = 0;
+  for (let second = 0; second <= 65 * 60; second += 20) {
+    const at = H + second * SEC;
+    const sent = [
+      push(adapter, fast.id, at),
+      push(adapter, shortTtl.id, at + 1 * SEC, { check: "db", ttlSeconds: 25 }),
+    ];
+    if (second % 60 === 0) {
+      sent.push(
+        push(adapter, shortTtl.id, at),
+        push(adapter, twoChecks.id, at),
+        push(adapter, twoChecks.id, at + 1 * SEC, { check: "db", ttlSeconds: 90 }),
+        push(adapter, twoChecks.id, at + 2 * SEC, { check: "queue", ttlSeconds: 90 }),
+      );
+    }
+    for (const outcome of await Promise.all(sent)) {
+      assert.equal(outcome.ok, true, `push at ${second} s: ${outcome.reason ?? ""}`);
+      pushes += 1;
+    }
+  }
+  assert.equal(pushes, 196 + 196 + 66 + 66 * 3);
+  for (const monitor of [fast, shortTtl, twoChecks]) {
+    const row = await getMonitor(adapter, monitor.id);
+    assert.equal(row.state, "up", monitor.id);
+    assert.deepEqual(
+      hourly(await getHourlyRollups(adapter, monitor.id)).map((entry) => [entry.degraded, entry.down]),
+      [[0, 0]],
+      monitor.id,
+    );
+    assert.equal((await getEvents(adapter, monitor.id)).length, 1, monitor.id);
+    assert.equal((await getAlerts(adapter, monitor.id)).length, 0, monitor.id);
+  }
+  const fastRow = await getMonitor(adapter, fast.id);
+  assert.equal(fastRow.push_hour_count, 16); // 01:00:00 to 01:05:00
+});
+
+both("the hourly cap still stops runaway senders, each channel on its own", async (adapter) => {
+  // Interval 1 h and a limit of 3: the monitor itself and each sub-check without ttl get 3 an hour.
+  const monitor = await insertMonitor(adapter, {
+    id: "cap-runaway",
+    interval_seconds: 3600,
+    grace_seconds: 0,
+    push_limit_per_hour: 3,
+  });
+  const at = (second: number) => H + second * SEC;
+  for (const second of [1, 2, 3]) {
+    assert.equal((await push(adapter, monitor.id, at(second), { check: "db", message: `${second}` })).written, true);
+  }
+  const refusedCheck = await push(adapter, monitor.id, at(4), { check: "db", message: "4" });
+  assert.deepEqual([refusedCheck.ok, refusedCheck.reason], [false, "rate_limited"]);
+  // Sub-check pushes did not use up the monitor's own allowance, nor another sub-check's.
+  for (const second of [5, 6, 7]) {
+    assert.equal((await push(adapter, monitor.id, at(second), { message: `${second}` })).written, true);
+  }
+  assert.equal((await push(adapter, monitor.id, at(8), { message: "8" })).reason, "rate_limited");
+  assert.equal((await push(adapter, monitor.id, at(9), { check: "api" })).written, true);
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.push_hour_count, 3);
+  assert.deepEqual(
+    parseSubchecks(row).map((check) => [check.name, check.push_hour_count]),
+    [
+      ["db", 3],
+      ["api", 1],
+    ],
+  );
+});
+
+test("the push allowance scales with the interval and floors short TTLs", () => {
+  assert.equal(pushAllowancePerHour(120, 60), 120);
+  assert.equal(pushAllowancePerHour(120, 20), 360);
+  assert.equal(pushAllowancePerHour(120, 3600), 120);
+  assert.equal(pushAllowancePerHour(3, 3600), 3);
+  assert.equal(MIN_SUBCHECK_CADENCE_SECONDS, 20);
+  assert.equal(subcheckCadenceSeconds(60, null), 60);
+  assert.equal(subcheckCadenceSeconds(60, 25), 25);
+  assert.equal(subcheckCadenceSeconds(60, 1), 20);
+  assert.equal(subcheckCadenceSeconds(10, 1), 10);
+  assert.equal(subcheckCadenceSeconds(60, 90), 90);
+});
+
 both("push validation and the hourly cap write nothing when refused", async (adapter) => {
   const monitor = await insertMonitor(adapter, { id: "push-controls" });
   await push(adapter, monitor.id, H + 10 * SEC);
@@ -920,9 +1213,10 @@ both("push validation and the hourly cap write nothing when refused", async (ada
   }
   assert.equal((await getMonitor(adapter, monitor.id)).evaluated_at, H + 10 * SEC);
 
+  // Interval 1 h: twice the expected pushes is 2, so the per-monitor limit of 3 applies.
   const capped = await insertMonitor(adapter, {
     id: "push-cap",
-    interval_seconds: 300,
+    interval_seconds: 3600,
     grace_seconds: 0,
     push_limit_per_hour: 3,
   });

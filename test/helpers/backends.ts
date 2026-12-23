@@ -244,6 +244,7 @@ export async function insertMonitor(
     visibility: "off",
     paused: 0,
     state: null,
+    last_state: null,
     own_state: null,
     own_message: null,
     own_at: null,

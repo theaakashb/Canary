@@ -24,6 +24,18 @@ export const OUTAGE_GAP_MS = 120_000;
 export const PULL_FAILURES_FOR_DOWN = 2;
 /** One initial attempt plus up to three retries after a lost race. */
 export const MAX_WRITE_ATTEMPTS = 4;
+/**
+ * A push channel (the monitor itself, or one sub-check) may write this many
+ * times its expected pushes per clock hour, and never fewer than the monitor's
+ * `push_limit_per_hour`.
+ */
+export const PUSH_ALLOWANCE_FACTOR = 2;
+/**
+ * For the hourly allowance, a sub-check TTL shorter than this (or than the
+ * monitor's interval, if that is shorter) counts as this, so a runaway sender
+ * cannot raise its own cap by pushing a tiny TTL.
+ */
+export const MIN_SUBCHECK_CADENCE_SECONDS = 20;
 
 export const RETENTION = {
   hourlyMs: 7 * DAY_MS,
@@ -48,6 +60,10 @@ export interface SubCheck {
    * inferred, not reported, and is no data while Canary was not running.
    */
   expires_at: number | null;
+  /** Start of the clock hour counted by `push_hour_count`. Missing means 0. */
+  push_hour_start?: number;
+  /** Written pushes to this sub-check in that hour. Missing means 0. */
+  push_hour_count?: number;
 }
 
 export interface ResultEntry {
@@ -81,6 +97,12 @@ export interface MonitorRecord {
   visibility: "off" | "status" | "details";
   paused: number;
   state: MonitorState | null;
+  /**
+   * The last effective state the monitor had, kept while `state` is no data
+   * after an outage, so the next change is compared with it and alerts are
+   * neither lost nor repeated.
+   */
+  last_state: MonitorState | null;
   own_state: MonitorState | null;
   own_message: string | null;
   own_at: number | null;
@@ -112,8 +134,10 @@ export interface MutationOutcome {
   attempts: number;
   duplicate?: boolean;
   /**
-   * Set on sub-check pushes: true while the monitor has no result of its own,
-   * so its state is still "no data" whatever the sub-checks say.
+   * Set on sub-check pushes: true while the monitor itself has never been
+   * pushed. The state is then "no data" whatever the sub-checks say. After an
+   * outage the state can also be "no data" with this false: the monitor was
+   * pushed before and is waiting for its next push.
    */
   awaitingMainPush?: boolean;
   reason?: "not_found" | "conflict" | "invalid" | "rate_limited";
@@ -233,6 +257,21 @@ export function alertMessage(name: string, from: MonitorState | null, to: Monito
     return `${name}: partially recovered, still degraded (down to degraded)`;
   }
   return `${name}: ${from} to ${to}`;
+}
+
+/** The most written pushes one channel accepts in a clock hour. */
+export function pushAllowancePerHour(limitPerHour: number, cadenceSeconds: number): number {
+  return Math.max(limitPerHour, PUSH_ALLOWANCE_FACTOR * Math.ceil(3600 / cadenceSeconds));
+}
+
+/**
+ * The cadence a sub-check sender is expected to keep: its TTL if it has one,
+ * floored at the smaller of the monitor's interval and
+ * `MIN_SUBCHECK_CADENCE_SECONDS`; otherwise the monitor's interval.
+ */
+export function subcheckCadenceSeconds(intervalSeconds: number, ttlSeconds: number | null): number {
+  if (ttlSeconds === null) return intervalSeconds;
+  return Math.max(ttlSeconds, Math.min(intervalSeconds, MIN_SUBCHECK_CADENCE_SECONDS));
 }
 
 /** The not-running window implied by the scheduler's last run, if any. */
@@ -401,13 +440,17 @@ function addTime(row: MonitorRecord, state: MonitorState, ms: number): void {
 
 function recordStateChange(
   draft: MonitorWrite,
-  from: MonitorState | null,
+  previous: MonitorState | null,
   to: MonitorState | null,
   message: string,
   eventAt: number,
   alertAt: number,
 ): void {
-  if (to === null || from === to) return;
+  if (to === null) return;
+  // No data after an outage is not a state: compare with the last known one.
+  const from = previous ?? draft.row.last_state;
+  draft.row.last_state = to;
+  if (from === to) return;
   draft.events.push({
     monitor_id: draft.row.id,
     from_state: from,
@@ -459,10 +502,17 @@ function creditSpan(
   const state = effectiveState(row.own_state, draft.subchecks);
   const inferred = inferredFrom(row, draft.subchecks);
   const pullDeadline = row.type === "pull" ? row.deadline_at : null;
-  const breakpoints = [inferred, pullDeadline, outage?.from, outage?.to];
+  const breakpoints: (number | null | undefined)[] = [inferred, pullDeadline, outage?.from, outage?.to];
+  if (row.own_state !== null) breakpoints.push(row.deadline_at);
+  for (const check of draft.subchecks) breakpoints.push(check.expires_at);
+  // A `down` still within its own deadline or TTL is reported, and makes the
+  // worst-of `down` whatever the inferred parts would have been.
+  const reportedDown = (at: number): boolean =>
+    (row.own_state === "down" && (row.deadline_at === null || at < row.deadline_at)) ||
+    draft.subchecks.some((check) => check.state === "down" && (check.expires_at === null || at < check.expires_at));
   const credited = (at: number): boolean => {
     if (pullDeadline !== null && at >= pullDeadline) return false;
-    if (outage !== null && at >= inferred && at >= outage.from && at < outage.to) return false;
+    if (outage !== null && at >= inferred && at >= outage.from && at < outage.to) return reportedDown(at);
     return true;
   };
 
@@ -505,7 +555,10 @@ function applyTransition(draft: MonitorWrite, transition: Transition, now: numbe
  * A push deadline or sub-check expiry that passed while Canary was not
  * running: the sender may have pushed and been refused, so nothing is marked
  * missed. The monitor goes to no data and gets a full interval + grace from
- * now; a sub-check gets its TTL again from now. No event or alert.
+ * now, also when it was already no data from an earlier outage; a sub-check
+ * gets its TTL again from now. No event or alert: `last_state` keeps the
+ * state from before, for the next comparison. A monitor pushed as `down` is
+ * not handled here and stays `down`.
  */
 function applyOverdueAfterOutage(draft: MonitorWrite, transition: Transition, now: number): void {
   if (transition.kind === "deadline") {
@@ -541,13 +594,16 @@ function advance(draft: MonitorWrite, now: number, context: EngineContext): void
   const transitions: Transition[] = [];
   const overdue: Transition[] = [];
 
-  if (row.type === "push" && row.deadline_at !== null && row.deadline_at > start && row.deadline_at <= now) {
+  if (
+    row.type === "push" &&
+    row.own_state !== "down" &&
+    row.deadline_at !== null &&
+    row.deadline_at > start &&
+    row.deadline_at <= now
+  ) {
     const transition: Transition = { kind: "deadline", at: row.deadline_at };
-    if (duringOutage(transition.at)) {
-      if (row.own_state !== null) overdue.push(transition);
-    } else if (row.own_state !== "down") {
-      transitions.push(transition);
-    }
+    if (duringOutage(transition.at)) overdue.push(transition);
+    else transitions.push(transition);
   }
   for (const check of draft.subchecks) {
     if (check.expires_at !== null && check.expires_at > start && check.expires_at <= now) {
@@ -673,13 +729,27 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
     return skip({
       ...baseOutcome(row),
       duplicate: true,
-      ...(check !== null ? { awaitingMainPush: row.own_state === null } : {}),
+      ...(check !== null ? { awaitingMainPush: row.own_at === null } : {}),
     });
   }
 
+  // The monitor's own pushes and each sub-check have separate allowances, so
+  // sub-check pushes never use up the allowance for the monitor's own push.
   const windowStart = hourStart(now);
-  const countInWindow = row.push_hour_start === windowStart ? row.push_hour_count : 0;
-  if (countInWindow >= row.push_limit_per_hour) {
+  const entryBefore = check === null ? undefined : existing.find((entry) => entry.name === check);
+  const countInWindow =
+    check === null
+      ? row.push_hour_start === windowStart
+        ? row.push_hour_count
+        : 0
+      : entryBefore !== undefined && (entryBefore.push_hour_start ?? 0) === windowStart
+        ? (entryBefore.push_hour_count ?? 0)
+        : 0;
+  const allowance = pushAllowancePerHour(
+    row.push_limit_per_hour,
+    check === null ? row.interval_seconds : subcheckCadenceSeconds(row.interval_seconds, ttl),
+  );
+  if (countInWindow >= allowance) {
     return skip({
       ...baseOutcome(row),
       ok: false,
@@ -694,11 +764,11 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
 
   const draft = createDraft(row);
   advance(draft, now, context);
-  draft.row.push_hour_start = windowStart;
-  draft.row.push_hour_count = countInWindow + 1;
 
   const previous = draft.row.state;
   if (check === null) {
+    draft.row.push_hour_start = windowStart;
+    draft.row.push_hour_count = countInWindow + 1;
     draft.row.own_state = input.status;
     draft.row.own_message = message;
     draft.row.own_at = now;
@@ -714,11 +784,13 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
       updated_at: now,
       ttl_seconds: ttl,
       expires_at: ttl === null ? null : now + ttl * 1000,
+      push_hour_start: windowStart,
+      push_hour_count: countInWindow + 1,
     };
     const index = draft.subchecks.findIndex((item) => item.name === check);
     if (index === -1) draft.subchecks.push(entry);
     else draft.subchecks[index] = entry;
-    draft.awaitingMainPush = draft.row.own_state === null;
+    draft.awaitingMainPush = draft.row.own_at === null;
   }
 
   const next = effectiveState(draft.row.own_state, draft.subchecks);
@@ -797,7 +869,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
     adapter
       .prepare(
         `UPDATE monitors SET
-           state = ?, own_state = ?, own_message = ?, own_at = ?, fail_count = ?,
+           state = ?, last_state = ?, own_state = ?, own_message = ?, own_at = ?, fail_count = ?,
            subchecks = ?, results = ?, evaluated_at = ?, deadline_at = ?,
            open_hour = ?, up_ms = ?, degraded_ms = ?, down_ms = ?,
            push_hour_start = ?, push_hour_count = ?, rev = ?, updated_at = ?
@@ -805,6 +877,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
       )
       .bind(
         row.state,
+        row.last_state,
         row.own_state,
         row.own_message,
         row.own_at,
@@ -832,7 +905,11 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
         .prepare(
           `INSERT INTO rollup_hourly (monitor_id, hour, up_ms, degraded_ms, down_ms)
            SELECT ?, ?, ?, ?, ?
-           WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ? AND rev = ?)`,
+           WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ? AND rev = ?)
+           ON CONFLICT (monitor_id, hour) DO UPDATE SET
+             up_ms = rollup_hourly.up_ms + excluded.up_ms,
+             degraded_ms = rollup_hourly.degraded_ms + excluded.degraded_ms,
+             down_ms = rollup_hourly.down_ms + excluded.down_ms`,
         )
         .bind(rollup.monitor_id, rollup.bucket, rollup.up_ms, rollup.degraded_ms, rollup.down_ms, row.id, row.rev),
     );
