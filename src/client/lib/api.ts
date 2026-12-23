@@ -1,0 +1,79 @@
+// Calls to Canary's admin API. The session cookie does the signing in; the
+// admin token is sent once, to sign in, and never kept.
+
+import type { ApiInstallation, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
+
+export class ApiError extends Error {
+  /** 0 when Canary could not be reached at all. */
+  readonly status: number;
+  readonly code: string;
+  readonly retryAfter?: number;
+  constructor(status: number, code: string, message: string, retryAfter?: number) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.retryAfter = retryAfter;
+  }
+}
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`/api/v1${path}`, {
+      method,
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    throw new ApiError(0, "offline", "Canary could not be reached.");
+  }
+  if (response.status === 204) return undefined as T;
+  let data: unknown;
+  try {
+    data = await response.json();
+  } catch {
+    data = undefined;
+  }
+  if (!response.ok) {
+    const record = (typeof data === "object" && data !== null ? data : {}) as { error?: unknown; message?: unknown };
+    const retry = Number(response.headers.get("Retry-After"));
+    throw new ApiError(
+      response.status,
+      typeof record.error === "string" ? record.error : "http_error",
+      typeof record.message === "string" ? record.message : `HTTP ${response.status}`,
+      Number.isFinite(retry) && retry > 0 ? retry : undefined,
+    );
+  }
+  return data as T;
+}
+
+export const api = {
+  signIn: (token: string) => call<{ expires_at: number }>("POST", "/session", { token }),
+  signOut: () => call<void>("DELETE", "/session"),
+  monitors: () => call<{ monitors: ApiMonitor[] }>("GET", "/monitors").then((r) => r.monitors),
+  create: (body: Record<string, unknown>) => call<ApiMonitor>("POST", "/monitors", body),
+  update: (id: string, body: Record<string, unknown>) => call<ApiMonitor>("PATCH", `/monitors/${encodeURIComponent(id)}`, body),
+  remove: (id: string) => call<void>("DELETE", `/monitors/${encodeURIComponent(id)}`),
+  pause: (id: string, seconds?: number) =>
+    call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/pause`, seconds === undefined ? undefined : { duration_seconds: seconds }),
+  resume: (id: string) => call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/resume`),
+  testAlert: (id: string) => call<{ ok: true }>("POST", `/monitors/${encodeURIComponent(id)}/test-alert`),
+  uptime: (id: string) => call<ApiUptime>("GET", `/monitors/${encodeURIComponent(id)}/uptime`),
+  settings: () => call<{ visibility: Visibility }>("GET", "/settings"),
+  saveSettings: (visibility: Visibility) => call<{ visibility: Visibility }>("PATCH", "/settings", { visibility }),
+  installation: () => call<ApiInstallation>("GET", "/installation"),
+};
+
+/** A failed call in the page's words: what went wrong, then what to do. */
+export function problemText(error: unknown): string {
+  if (!(error instanceof ApiError)) return "Something went wrong in this page. Reload it and try again.";
+  if (error.status === 0) return "Canary could not be reached. Check the connection and try again.";
+  if (error.code === "rate_limited") return `A test was sent less than 30 seconds ago. Try again in ${error.retryAfter ?? 30} s.`;
+  if (error.code === "not_configured") return "This monitor has no channel. Add one on its edit page.";
+  if (error.code === "delivery_failed" || error.code === "invalid_settings") return error.message;
+  if (error.code === "not_found") return "This monitor no longer exists.";
+  return `Canary answered ${error.status}: ${error.message}`;
+}

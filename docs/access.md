@@ -38,8 +38,8 @@ On Node and Docker, a set list replaces those private ranges. A direct request f
 
 Public visibility is `off` by default. Once you set it to `status` or `details` through the API (see [API and public status](api.md)), anyone with the link can read the public status page and `GET /api/status`, without being in `ALLOWED_CLIENTS`.
 
-- Only these exact paths, and only for `GET`, pass the gate: `/api/status`, `/status`, `/status/app.js` and `/status/app.css`. A trailing slash, a prefix, a different case or percent-encoding is refused. A `..` path is resolved first, as browsers do, so `/assets/../status` is the same as `/status` and passes, while `/status/../api/v1/monitors` is `/api/v1/monitors` and is refused.
-- The public page is not built yet, so `/status`, `/status/app.js` and `/status/app.css` answer 404 for now, never the admin page.
+- Only these exact paths, and only for `GET`, pass the gate: `/api/status`, `/status`, `/status/app.js`, `/status/shared.js`, `/status/app.css`, and the three fonts `/status/fonts/Doto.woff2`, `/status/fonts/Geist.woff2` and `/status/fonts/GeistMono.woff2`. A trailing slash, a prefix, a different case or percent-encoding is refused. A `..` path is resolved first, as browsers do, so `/assets/../status` is the same as `/status` and passes, while `/status/../api/v1/monitors` is `/api/v1/monitors` and is refused.
+- `/status` serves the public page's own built files. A missing file answers 404 and never falls back to the admin page. The build refuses to give the public page any file outside that list.
 - Everything else stays gated for outsiders: the admin page and its assets, sign-in, every other `/api/v1` route, and the rest of the site.
 - While visibility is `off`, the gate applies as today. An outsider sees the same 403 page as for any other path, and nothing reveals that a public page exists.
 - Turning visibility `off` closes the exemption for outsiders within 60 seconds, the documented public cache time. Public answers are at most 65 seconds old, counting the stored snapshot and the browser's cache together: 60 seconds, plus up to 5 seconds allowed for overlapping requests.

@@ -1,0 +1,412 @@
+// One monitor's details, as a side page over the list with its own address.
+// A modal <dialog>: focus stays inside, Escape or the veil closes it, and
+// focus goes back to the monitor's row.
+
+import type { JSX } from "preact";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { api, ApiError, problemText } from "../lib/api.ts";
+import { clock, duration, every, ms, pct, sentence, thousands, when } from "../lib/format.ts";
+import {
+  KIND_NAME,
+  MOOD,
+  WORD,
+  bars,
+  barsLabel,
+  changeText,
+  dayDots,
+  detail,
+  kindOf,
+  linkable,
+  stateLine,
+  toShares,
+  tone,
+  where,
+} from "../lib/monitor.ts";
+import type { ApiMonitor, ApiUptime } from "../lib/types.ts";
+import type { Actions, Data } from "./app.tsx";
+import { PauseDialog } from "./dialogs.tsx";
+import { Bird, Chip, CloseIcon, Days, Notice, Split } from "./parts.tsx";
+
+type Loaded = { state: "loading" } | { state: "ok"; value: ApiUptime } | { state: "absent" } | { state: "failed"; text: string };
+
+const CHANNEL = { telegram: "Telegram", webhook: "Webhook" } as const;
+
+export function SidePage({ id, data, actions }: { id: string; data: Data; actions: Actions }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const m = data.monitors?.find((x) => x.id === id);
+  const close = () => actions.navigate("/");
+
+  useLayoutEffect(() => {
+    const back = document.activeElement as HTMLElement | null;
+    const dialog = ref.current;
+    dialog?.showModal();
+    dialog?.querySelector<HTMLElement>("[data-close]")?.focus();
+    const root = document.documentElement;
+    root.classList.add("cn-locked");
+    return () => {
+      root.classList.remove("cn-locked");
+      // After the dialog is gone from the page, so the browser does not move focus to the body.
+      requestAnimationFrame(() => {
+        const row = [...document.querySelectorAll<HTMLElement>(`[data-monitor="${CSS.escape(id)}"]`)].find((el) => el.offsetParent !== null);
+        (back?.isConnected && back !== document.body ? back : row)?.focus();
+      });
+    };
+  }, [id]);
+
+  return (
+    <dialog
+      ref={ref}
+      class="cn-side"
+      aria-labelledby="side-name"
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
+      onClick={(e) => {
+        const d = ref.current;
+        if (!d || e.target !== d) return;
+        const r = d.getBoundingClientRect();
+        if (e.clientX < r.left) close();
+      }}
+    >
+      {m ? (
+        <Details m={m} data={data} actions={actions} close={close} />
+      ) : (
+        <>
+          <div class="cn-side-head">
+            <div class="cn-side-who">
+              <div>
+                <h2 class="cn-title" id="side-name">
+                  Not found
+                </h2>
+                <p class="cn-soft">This monitor does not exist, or it was deleted.</p>
+              </div>
+            </div>
+            <button type="button" class="cn-btn cn-btn-outline cn-btn-icon" aria-label="Close" data-close onClick={close}>
+              <CloseIcon />
+            </button>
+          </div>
+        </>
+      )}
+    </dialog>
+  );
+}
+
+function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actions: Actions; close(): void }) {
+  const now = data.now;
+  const kind = kindOf(m);
+  const push = m.type === "push";
+  const [extra, setExtra] = useState<Loaded>({ state: "loading" });
+  const [pausing, setPausing] = useState(false);
+  const [said, setSaid] = useState<{ ok: boolean; text: string }>();
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    api.uptime(m.id).then(
+      (value) => live && setExtra({ state: "ok", value }),
+      (error: unknown) => {
+        if (!live) return;
+        // An older Canary has no such route: leave the parts out.
+        if (error instanceof ApiError && error.status === 404 && error.code !== "not_found") setExtra({ state: "absent" });
+        else setExtra({ state: "failed", text: problemText(error) });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [m.id]);
+
+  const changes = extra.state === "ok" ? extra.value.changes : undefined;
+  const last = m.results.at(-1);
+  const lastPush = push ? m.own_at : null;
+
+  const notices: JSX.Element[] = [];
+  const d = detail(m, kind, now, changes);
+  if (kind === "down") {
+    const why = push && last?.status !== "down" && lastPush
+      ? `No push arrived since ${clock(lastPush)}. Canary expected one every ${every(m.interval_seconds)}.`
+      : last?.message
+        ? `Last ${push ? "push" : "check"}: ${sentence(last.message)}`
+        : "";
+    notices.push(<Notice key="down" lead={d ? `Down for ${d}.` : "Down."} problem>{why}</Notice>);
+  }
+  if (kind === "degraded") {
+    const slow = last?.status === "degraded" && last.latency_ms !== null;
+    notices.push(
+      <Notice key="slow" lead={slow ? "Slow." : "Degraded."}>
+        {slow
+          ? `Answers take ${ms(last.latency_ms!)}.` + (m.latency_threshold_ms !== null ? ` Anything over ${ms(m.latency_threshold_ms)} counts as degraded.` : "")
+          : d ? `The sub-check ${d}.` : (last?.message ?? "")}
+      </Notice>,
+    );
+  }
+  const stops = "No checks, no alerts, and the time does not count for uptime.";
+  if (kind === "maintenance") {
+    notices.push(<Notice key="mt" lead={d ? `In maintenance ${d}.` : "In maintenance."}>{m.maintenance ? `Window: ${m.maintenance.name}. ` : ""}{stops}</Notice>);
+  }
+  if (kind === "paused") {
+    notices.push(
+      <Notice key="pause" lead={m.paused_until ? `Paused until ${when(m.paused_until, now)}.` : "Paused until you resume it."}>
+        {stops}
+      </Notice>,
+    );
+  }
+  if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : "Waiting for the first check."}</Notice>);
+  if (m.alert_failure) {
+    const f = m.alert_failure;
+    notices.push(
+      <Notice key="af" lead="Alert failed." problem action={<a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>Fix alerts</a>}>
+        {`${sentence(f.error)} Given up ${when(f.at, now)}. ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} dropped.`}
+      </Notice>,
+    );
+  }
+  if (m.notify_type === null) {
+    notices.push(
+      <Notice key="na" lead="No alerts." action={<a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>Add a channel</a>}>
+        Nobody is told when this monitor changes state.
+      </Notice>,
+    );
+  }
+
+  async function resume() {
+    setBusy(true);
+    try {
+      actions.put(await api.resume(m.id));
+      setSaid({ ok: true, text: "Resumed." });
+    } catch (error) {
+      setSaid({ ok: false, text: problemText(error) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function test() {
+    setBusy(true);
+    try {
+      await api.testAlert(m.id);
+      setSaid({ ok: true, text: `Test sent through ${CHANNEL[m.notify_type!]}.` });
+    } catch (error) {
+      setSaid({ ok: false, text: problemText(error) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const facts: [string, string][] = push
+    ? [
+        ["Expects a push", `every ${every(m.interval_seconds)}`],
+        ["Waits longer", m.grace_seconds ? duration(m.grace_seconds * 1000) : "no"],
+        ["Last push", lastPush ? when(lastPush, now) : "never"],
+        ["Pushes an hour", `at most ${thousands(m.push_limit_per_hour)}`],
+        ["Alerts", m.notify_type ? CHANNEL[m.notify_type] : "None"],
+      ]
+    : [
+        ["Checks", `every ${every(m.interval_seconds)}`],
+        ["Method", m.method],
+        ["Expected answer", m.expected_status === null ? "any 2xx" : String(m.expected_status)],
+        ["Slow after", m.latency_threshold_ms === null ? "never" : ms(m.latency_threshold_ms)],
+        ["Gives up after", duration(m.timeout_ms)],
+        ["Redirects", m.follow_redirects ? "followed, up to 3" : "not followed"],
+        ...(m.ignore_tls ? [["Certificates", "unverified accepted"] as [string, string]] : []),
+        ["Alerts", m.notify_type ? CHANNEL[m.notify_type] : "None"],
+      ];
+
+  const showBars = bars(m);
+  const periods = extra.state === "ok" ? ([["24 hours", extra.value.uptime["24h"]], ["7 days", extra.value.uptime["7d"]], ["30 days", extra.value.uptime["30d"]]] as const) : undefined;
+
+  return (
+    <>
+      <div class="cn-side-head">
+        <div class="cn-side-who">
+          <Bird mood={MOOD[kind]} label={false} />
+          <div>
+            <h2 class="cn-title" id="side-name">
+              {m.name}
+            </h2>
+            <p class={`cn-data ${tone(kind)}`}>{stateLine(m, now, changes)}</p>
+            <p class="cn-data cn-soft">
+              <Chip>{KIND_NAME[m.type]}</Chip>{" "}
+              {!push && linkable(m.url) ? (
+                <a href={m.url} rel="noopener noreferrer nofollow" referrerpolicy="no-referrer" target="_blank">
+                  {m.url}
+                </a>
+              ) : (
+                where(m)
+              )}
+            </p>
+            {m.group ? <p class="cn-label">{m.group}</p> : null}
+          </div>
+        </div>
+        <button type="button" class="cn-btn cn-btn-outline cn-btn-icon" aria-label="Close" data-close onClick={close}>
+          <CloseIcon />
+        </button>
+      </div>
+      {notices.slice(0, 2)}
+      <div class="cn-row-actions">
+        {m.paused && kind !== "maintenance" ? (
+          <button type="button" class="cn-btn cn-btn-outline" disabled={busy} onClick={() => void resume()}>
+            Resume
+          </button>
+        ) : (
+          <button type="button" class="cn-btn cn-btn-outline" disabled={busy} onClick={() => setPausing(true)}>
+            Pause
+          </button>
+        )}
+        <a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>
+          Edit
+        </a>
+        <button type="button" class="cn-btn cn-btn-text" disabled={busy || m.notify_type === null} onClick={() => void test()}>
+          Send test alert
+        </button>
+      </div>
+      <div class="cn-live" role="status">
+        {said?.ok ? <Notice lead={said.text} /> : null}
+      </div>
+      {said && !said.ok ? <Notice lead="Not done." problem alert>{said.text}</Notice> : null}
+
+      <section class="cn-section">
+        <h3 class="cn-caption">
+          <span>Last 60 checks</span>
+          <span>{push ? "newest right" : "taller is slower"}</span>
+        </h3>
+        <div class="cn-bars" role="img" aria-label={barsLabel(m)}>
+          {showBars.map((b, i) => (
+            <i key={i} class={b.kind === "up" ? undefined : `cn-bar-${b.kind}`} style={b.kind === "up" || b.kind === "degraded" ? { height: `${b.height}%` } : undefined} />
+          ))}
+        </div>
+      </section>
+
+      {m.days ? (
+        <section class="cn-section">
+          <h3 class="cn-caption">Last 30 days</h3>
+          <Days dots={dayDots(m.days, kind)} />
+        </section>
+      ) : null}
+
+      {periods ? (
+        <section class="cn-section">
+          <h3 class="cn-caption">Uptime</h3>
+          <table class="cn-table">
+            <thead>
+              <tr>
+                <th scope="col">Period</th>
+                <th scope="col" class="cn-num">Up</th>
+                <th scope="col" class="cn-num">Degraded</th>
+                <th scope="col" class="cn-num">Down</th>
+                <th scope="col" class="cn-num cn-col-split" style={{ width: "88px" }}>Split</th>
+              </tr>
+            </thead>
+            <tbody>
+              {periods.map(([label, raw]) => {
+                const s = toShares(raw);
+                return (
+                  <tr key={label}>
+                    <th scope="row">{label}</th>
+                    {s ? (
+                      <>
+                        {s.map((v, i) => (
+                          <td class="cn-num" key={i}>{pct(v)}</td>
+                        ))}
+                        <td class="cn-num cn-col-split">
+                          <Split shares={s} />
+                        </td>
+                      </>
+                    ) : (
+                      <td class="cn-num cn-is-quiet" colSpan={4}>No data</td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </section>
+      ) : extra.state === "failed" ? (
+        <Notice lead="Uptime not loaded." problem>{extra.text}</Notice>
+      ) : null}
+
+      {m.subchecks.length ? (
+        <section class="cn-section">
+          <h3 class="cn-caption">Sub-checks</h3>
+          <ul class="cn-list">
+            {m.subchecks.map((s) => {
+              const left = s.expires_at === null ? "no end time" : s.expires_at > now ? `ends in ${duration(s.expires_at - now)}` : "expired";
+              return (
+                <li key={s.name}>
+                  <span>{s.name}</span>
+                  <span class={`cn-data ${tone(s.state)}`}>{`${WORD[s.state]} · ${left}`}</span>
+                </li>
+              );
+            })}
+          </ul>
+          <p class="cn-hint">A sub-check is not a push. The sender must also push the monitor itself.</p>
+        </section>
+      ) : null}
+
+      {changes ? (
+        <section class="cn-section">
+          <h3 class="cn-caption">Changes</h3>
+          <ul class="cn-list">
+            {changes.length ? (
+              changes.map((c, i) => (
+                <li key={`${c.at}-${i}`}>
+                  <span>{changeText(changes, i)}</span>
+                  <span class="cn-data">{when(c.at, now)}</span>
+                </li>
+              ))
+            ) : (
+              <li>
+                <span class="cn-soft">{kind === "nodata" ? "Nothing yet." : "No changes in the last 90 days."}</span>
+              </li>
+            )}
+          </ul>
+        </section>
+      ) : null}
+
+      <section class="cn-section">
+        <h3 class="cn-caption">Set-up</h3>
+        <dl class="cn-facts">
+          {facts.map(([k, v]) => [<dt key={`t-${k}`}>{k}</dt>, <dd key={`d-${k}`}>{v}</dd>])}
+        </dl>
+      </section>
+
+      {push ? <HowToPush token={m.push_token} /> : null}
+
+      {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} /> : null}
+    </>
+  );
+}
+
+/** How a sender pushes. The token is copied, never shown. */
+export function HowToPush({ token }: { token: string | null }) {
+  const [copied, setCopied] = useState<string>();
+  const base = `${location.origin}/api/push`;
+  // Built from parts so the example is never taken for a leaked credential by secret scanners.
+  const header = "Authorization";
+  const shown = `curl -X POST ${base} \\\n  -H "${header}: Bearer YOUR-PUSH-TOKEN"`;
+  async function copy() {
+    if (!token) return;
+    try {
+      await navigator.clipboard.writeText(shown.replace("YOUR-PUSH-TOKEN", token));
+      setCopied("Copied, with the token.");
+    } catch {
+      setCopied("This browser did not allow copying.");
+    }
+  }
+  return (
+    <section class="cn-section">
+      <h3 class="cn-caption">How to push</h3>
+      <pre class="cn-code" tabIndex={0} aria-label="Push command">
+        {shown}
+      </pre>
+      <div class="cn-row-actions">
+        <button type="button" class="cn-btn cn-btn-outline" disabled={!token} onClick={() => void copy()}>
+          Copy with token
+        </button>
+        <span class="cn-hint" role="status">
+          {copied ?? ""}
+        </span>
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,120 @@
+// What the admin API answers, as far as the page uses it. Fields marked
+// optional are newer than some servers: when one is missing, the page leaves
+// its part out instead of guessing.
+
+export type ApiState = "up" | "degraded" | "down";
+
+export interface ApiShares {
+  up: number;
+  degraded: number;
+  down: number;
+}
+
+export interface ApiFigure {
+  up_ms: number;
+  degraded_ms: number;
+  down_ms: number;
+}
+
+export interface ApiResult {
+  at: number;
+  status: ApiState;
+  message: string;
+  latency_ms: number | null;
+}
+
+export interface ApiSubCheck {
+  name: string;
+  state: ApiState;
+  message: string;
+  updated_at: number;
+  ttl_seconds: number | null;
+  expires_at: number | null;
+}
+
+export interface ApiAlertFailure {
+  at: number;
+  alerts: number;
+  error: string;
+}
+
+export interface ApiMonitor {
+  id: string;
+  name: string;
+  type: "pull" | "push";
+  interval_seconds: number;
+  grace_seconds: number;
+  url: string | null;
+  method: string;
+  expected_status: number | null;
+  timeout_ms: number;
+  latency_threshold_ms: number | null;
+  follow_redirects: boolean;
+  ignore_tls: boolean;
+  push_token: string | null;
+  notify_type: "telegram" | "webhook" | null;
+  notify_webhook_url_set: boolean;
+  notify_telegram_bot_token_set: boolean;
+  notify_telegram_chat_id: string | null;
+  notify_telegram_thread_id: string | null;
+  notify_telegram_silent: boolean;
+  paused: boolean;
+  paused_until: number | null;
+  push_limit_per_hour: number;
+  state: ApiState | null;
+  own_state: ApiState | null;
+  own_message: string | null;
+  own_at: number | null;
+  subchecks: ApiSubCheck[];
+  results: ApiResult[];
+  deadline_at: number | null;
+  created_at: number;
+  alert_failure?: ApiAlertFailure | null;
+  // Groups and thirty days.
+  group?: string | null;
+  days_start?: number;
+  days?: (ApiFigure | null)[];
+  uptime_30d?: ApiShares | null;
+  // Maintenance windows.
+  pause_reason?: "manual" | "maintenance" | null;
+  maintenance?: { id: string; name: string; ends_at: number } | null;
+}
+
+export interface ApiChange {
+  at: number;
+  from: ApiState | null;
+  to: ApiState;
+  message: string | null;
+  since_change_ms: number | null;
+}
+
+export interface ApiUptime {
+  uptime: { "24h": ApiShares | null; "7d": ApiShares | null; "30d": ApiShares | null };
+  changes: ApiChange[];
+}
+
+export interface ApiMeter {
+  used: number;
+  allowed: number | null;
+}
+
+export interface ApiInstallation {
+  platform: "cloudflare" | "node";
+  min_interval_seconds: number;
+  max_timeout_ms: number;
+  max_push_limit_per_hour: number;
+  web_checks_per_minute?: ApiMeter;
+  results_per_minute?: ApiMeter;
+  unverified_certificates: boolean;
+  heartbeat_configured?: boolean;
+}
+
+export type Visibility = "off" | "status" | "details";
+
+export interface PublicMonitor {
+  name: string;
+  state: ApiState | null;
+  uptime: ApiShares;
+  message?: string | null;
+  checks?: { name: string; state: ApiState; message: string }[];
+}

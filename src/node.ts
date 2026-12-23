@@ -8,6 +8,7 @@ import { adminTokenProblemMessage, checkAdminToken } from "./api/auth.ts";
 import type { ApiBindings } from "./api/types.ts";
 import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app as apiApp } from "./app.ts";
+import { publicPageFile, withPageHeaders } from "./page-headers.ts";
 import { applyMigrations } from "./db/schema.ts";
 import { createSqliteAdapter, type SqliteAdapter } from "./db/sqlite.ts";
 import { startNodeScheduler, type NodeScheduler } from "./scheduler/node-timer.ts";
@@ -22,10 +23,18 @@ function isApiPath(path: string): boolean {
 export function createNodeApp(staticRoot: string = DEFAULT_STATIC_ROOT): Hono {
   const nodeApp = new Hono();
   nodeApp.route("/", apiApp);
-  // The public page is not built yet: never fall back to the admin page here.
+  // Every page and file of the page carries the page headers.
   nodeApp.use("/*", async (c, next) => {
-    if (isPublicStatusPagePath(c.req.path)) return publicStatusPageNotFound();
     await next();
+    if (!isApiPath(c.req.path)) c.res = withPageHeaders(c.res);
+  });
+  // The public page's paths pass the gate: serve only its own files there,
+  // never the admin page that unknown paths fall back to.
+  nodeApp.use("/*", async (c, next) => {
+    if (!isPublicStatusPagePath(c.req.path)) return next();
+    const { file } = publicPageFile(c.req.path);
+    const served = await serveStatic({ root: staticRoot, path: file })(c, async () => {});
+    return served ?? publicStatusPageNotFound();
   });
   nodeApp.use("/*", serveStatic({ root: staticRoot }));
   // Deep links fall back to the SPA entry, matching the Cloudflare target's

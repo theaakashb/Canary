@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
@@ -39,7 +39,22 @@ before(async () => {
   sqlite = await createSqliteBackend();
   staticRoot = await mkdtemp(join(tmpdir(), "canary-public-"));
   await writeFile(join(staticRoot, "index.html"), "<h1>Canary</h1>");
+  // The public page's own files, except its stylesheet, to show that a missing
+  // file answers 404 and never falls back to the admin page.
+  await writeFile(join(staticRoot, "status.html"), "<html>public page</html>");
+  await mkdir(join(staticRoot, "status", "fonts"), { recursive: true });
+  await writeFile(join(staticRoot, "status", "app.js"), "/* public page script */");
+  await writeFile(join(staticRoot, "status", "shared.js"), "/* shared script */");
+  await writeFile(join(staticRoot, "status", "fonts", "Geist.woff2"), "wOF2");
 });
+
+/** The public page's built files, as the Cloudflare asset store would answer them. */
+const PUBLIC_ASSETS: Record<string, [string, string]> = {
+  "/status": ["<html>public page</html>", "text/html; charset=utf-8"],
+  "/status/app.js": ["/* public page script */", "text/javascript"],
+  "/status/shared.js": ["/* shared script */", "text/javascript"],
+  "/status/fonts/Geist.woff2": ["wOF2", "font/woff2"],
+};
 
 after(async () => {
   await d1.close();
@@ -105,11 +120,11 @@ function cloudflareCaller(adapter: DbAdapter): GateCaller {
     DB: adapter,
     ADMIN_TOKEN,
     ASSETS: {
-      fetch: async () =>
-        new Response("<html>public page</html>", {
-          status: 200,
-          headers: { "content-type": "text/html" },
-        }),
+      // Unknown paths fall back to the admin page, like single-page-application handling.
+      fetch: async (request: Request) => {
+        const [body, type] = PUBLIC_ASSETS[new URL(request.url).pathname] ?? ["<h1>Canary</h1>", "text/html"];
+        return new Response(body, { status: 200, headers: { "content-type": type } });
+      },
     },
   } as unknown as Env;
   return {
@@ -162,7 +177,16 @@ async function callGate(
 
 both("public status paths pass the gate only while visible, and only as exact GET paths", async (backend) => {
   const adapter = backend.adapter;
-  const publicPaths = ["/api/status", "/status", "/status/app.js", "/status/app.css"];
+  const publicPaths = [
+    "/api/status",
+    "/status",
+    "/status/app.js",
+    "/status/shared.js",
+    "/status/app.css",
+    "/status/fonts/Doto.woff2",
+    "/status/fonts/Geist.woff2",
+    "/status/fonts/GeistMono.woff2",
+  ];
 
   // Default off: the gate applies as today and the response does not reveal the page.
   for (const path of publicPaths) {
@@ -182,19 +206,45 @@ both("public status paths pass the gate only while visible, and only as exact GE
   assert.equal(status.status, 200);
   assertPublicCacheControl(status);
   assert.deepEqual(await status.json(), { visibility: "status", monitors: [] });
-  // The page paths pass the gate, but until the public page exists they answer
-  // 404 and never serve the admin page, to outsiders and allowed clients alike.
-  for (const path of ["/status", "/status/app.js", "/status/app.css"]) {
+  // The page paths pass the gate and serve the public page's own files, with
+  // the page headers, to outsiders and allowed clients alike.
+  for (const [path, expected] of [
+    ["/status", "public page"],
+    ["/status/app.js", "public page script"],
+    ["/status/shared.js", "shared script"],
+    ["/status/fonts/Geist.woff2", "wOF2"],
+  ]) {
     for (const as of ["outsider", "allowed"] as const) {
       const response = await callGate(backend, adapter, path, { as });
-      assert.equal(response.status, 404, `visible ${as} ${path}`);
+      assert.equal(response.status, 200, `visible ${as} ${path}`);
+      assert.ok((await response.text()).includes(expected), `${as} ${path}`);
+      assert.match(response.headers.get("content-security-policy") ?? "", /script-src 'self'/, `${as} ${path} policy`);
+      assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    }
+  }
+  // A public page file that is missing answers 404 and never the admin page.
+  for (const path of ["/status/app.css", "/status/fonts/Doto.woff2"]) {
+    for (const as of ["outsider", "allowed"] as const) {
+      const response = await callGate(backend, adapter, path, { as });
+      assert.equal(response.status, 404, `missing ${as} ${path}`);
       const body = await response.text();
-      assert.ok(!body.includes("public page") && !body.includes("<h1>Canary</h1>"), `${as} ${path} served the admin page`);
+      assert.ok(!body.includes("<h1>Canary</h1>"), `${as} ${path} served the admin page`);
     }
   }
   // The admin page is still served to allowed clients elsewhere.
   const adminPage = await callGate(backend, adapter, "/", { as: "allowed" });
   assert.equal(adminPage.status, 200);
+  // With the page's security headers, on both targets.
+  assert.match(adminPage.headers.get("content-security-policy") ?? "", /default-src 'self'.*frame-ancestors 'none'/);
+  assert.equal(adminPage.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(adminPage.headers.get("referrer-policy"), "no-referrer");
+  const deepLink = await callGate(backend, adapter, "/monitors/some-id", { as: "allowed" });
+  assert.equal(deepLink.status, 200);
+  assert.match(await deepLink.text(), /<h1>Canary<\/h1>/);
+  assert.match(deepLink.headers.get("content-security-policy") ?? "", /script-src 'self'/);
+  // The API keeps its own headers: no page policy, and no-store.
+  const api = await callGate(backend, adapter, "/api/v1/monitors", { as: "allowed", headers: { authorization: `Bearer ${ADMIN_TOKEN}` } });
+  assert.equal(api.headers.get("cache-control"), "no-store");
 
   // Exact paths only: no trailing slash, prefix, encoding or case bypass.
   const bypasses = [
@@ -202,6 +252,13 @@ both("public status paths pass the gate only while visible, and only as exact GE
     "/status/app.js/",
     "/status/app.css/",
     "/status/app.js/extra",
+    "/status/fonts",
+    "/status/fonts/",
+    "/status/fonts/Doto-OFL.txt",
+    "/status/fonts/doto.woff2",
+    "/status/shared.css",
+    "/status.html",
+    "/index.html",
     "/api/status/",
     "/api/%73tatus",
     "/api/status%2F",

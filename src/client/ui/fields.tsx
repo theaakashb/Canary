@@ -1,0 +1,137 @@
+// Form parts: fields with a visible label, a hint and a problem line.
+
+import type { ComponentChildren } from "preact";
+import type { Amount, Unit } from "../lib/form.ts";
+
+export interface FieldProps {
+  id: string;
+  label: string;
+  hint?: ComponentChildren;
+  problem?: string;
+}
+
+function described(id: string, hint: unknown, problem?: string): string | undefined {
+  return [problem ? `${id}-e` : "", hint ? `${id}-h` : ""].filter(Boolean).join(" ") || undefined;
+}
+
+function Below({ id, hint, problem }: { id: string; hint?: ComponentChildren; problem?: string }) {
+  return (
+    <>
+      {problem ? (
+        <p class="cn-error" id={`${id}-e`}>
+          {problem}
+        </p>
+      ) : null}
+      {hint ? (
+        <p class="cn-hint" id={`${id}-h`}>
+          {hint}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+export function TextField({ id, label, hint, problem, value, onInput, mono, type = "text", placeholder, list, inputMode }: FieldProps & {
+  value: string;
+  onInput(v: string): void;
+  mono?: boolean;
+  type?: "text" | "url" | "password";
+  placeholder?: string;
+  list?: string;
+  inputMode?: "numeric" | "url" | "text";
+}) {
+  // Preact's types tie `list` to some input types only; both are plain attributes here.
+  const kind = { type, list } as Record<string, string | undefined>;
+  return (
+    <div class="cn-field">
+      <label for={id}>{label}</label>
+      <input
+        {...kind}
+        class={`cn-input${mono ? " cn-mono" : ""}`}
+        id={id}
+        value={value}
+        placeholder={placeholder}
+        inputMode={inputMode}
+        autoComplete="off"
+        spellcheck={false}
+        aria-invalid={problem ? true : undefined}
+        aria-describedby={described(id, hint, problem)}
+        onInput={(e) => onInput(e.currentTarget.value)}
+      />
+      <Below id={id} hint={hint} problem={problem} />
+    </div>
+  );
+}
+
+export function UnitField({ id, label, hint, problem, value, units, onInput, max }: FieldProps & {
+  value: Amount;
+  units: readonly Unit[];
+  onInput(v: Amount): void;
+  max?: number;
+}) {
+  return (
+    <div class="cn-field">
+      <label for={id}>{label}</label>
+      <div class="cn-with-unit">
+        <input
+          class="cn-input"
+          id={id}
+          type="number"
+          min="0"
+          max={max}
+          inputMode="numeric"
+          value={value.n}
+          aria-invalid={problem ? true : undefined}
+          aria-describedby={described(id, hint, problem)}
+          onInput={(e) => onInput({ ...value, n: e.currentTarget.value })}
+        />
+        <select class="cn-select" aria-label={`${label}: unit`} value={value.unit} disabled={units.length === 1} onChange={(e) => onInput({ ...value, unit: e.currentTarget.value as Unit })}>
+          {units.map((u) => (
+            <option key={u} value={u}>
+              {u}
+            </option>
+          ))}
+        </select>
+      </div>
+      <Below id={id} hint={hint} problem={problem} />
+    </div>
+  );
+}
+
+export function Seg<T extends string>({ id, label, value, options, onChange, hint }: {
+  id: string;
+  label: string;
+  value: T;
+  options: readonly (readonly [T, string])[];
+  onChange(v: T): void;
+  hint?: ComponentChildren;
+}) {
+  return (
+    <div class="cn-field">
+      <span class="cn-field-name" id={`${id}-name`}>
+        {label}
+      </span>
+      <div class="cn-seg" role="radiogroup" aria-labelledby={`${id}-name`}>
+        {options.map(([v, word]) => (
+          <label key={v}>
+            <input type="radio" name={id} value={v} checked={value === v} onChange={() => onChange(v)} />
+            {word}
+          </label>
+        ))}
+      </div>
+      {hint ? <p class="cn-hint">{hint}</p> : null}
+    </div>
+  );
+}
+
+export function Switch({ label, note, checked, onChange, disabled }: { label: string; note: string; checked: boolean; onChange(v: boolean): void; disabled?: boolean }) {
+  return (
+    <label class="cn-switch">
+      <span>
+        {label}
+        <small>{note}</small>
+      </span>
+      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(e) => onChange(e.currentTarget.checked)} />
+    </label>
+  );
+}
