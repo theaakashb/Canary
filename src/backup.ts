@@ -15,6 +15,7 @@ import { pathToFileURL } from "node:url";
 import { MIGRATIONS } from "./db/schema.ts";
 
 const BACKUP_NAME = /^canary-\d{8}-\d{6}\.db$/;
+const PARTIAL_NAME = /^canary-\d{8}-\d{6}\.db\.partial(-journal)?$/;
 const KNOWN_MIGRATIONS = new Set(MIGRATIONS.map((migration) => migration.id));
 
 export class BackupError extends Error {}
@@ -95,7 +96,7 @@ export function backup(paths: Paths, now: Date = new Date()): string {
   // Unfinished copies left by a backup that was killed an hour or more ago.
   for (const entry of readdirSync(paths.backups)) {
     const file = join(paths.backups, entry);
-    if (/\.partial(-journal)?$/.test(entry) && now.getTime() - statSync(file).mtimeMs > 3_600_000) rmSync(file, { force: true });
+    if (PARTIAL_NAME.test(entry) && now.getTime() - statSync(file).mtimeMs > 3_600_000) rmSync(file, { force: true });
   }
   const name = `canary-${stamp(now)}.db`;
   const target = join(paths.backups, name);
@@ -115,26 +116,48 @@ export function backup(paths: Paths, now: Date = new Date()): string {
   }
 }
 
+/** SQLITE_CORRUPT and SQLITE_NOTADB: the file's content is damaged. */
+const DAMAGED = new Set([11, 26]);
+
 /**
- * Whether another process (a running Canary) has the database open. Only a
- * lock counts: a damaged file is not in use, and is set aside as it is.
+ * Whether another process (a running Canary) has the database open. A lock
+ * means it is in use; a damaged file is not, and is set aside as it is. Any
+ * other error, such as a permission or read error, throws: the tool cannot
+ * tell, so it changes nothing.
  */
 export function inUse(database: string): boolean {
-  // A running Canary has written its tables; an empty file is left as it is.
-  if (!existsSync(database) || statSync(database).size === 0) return false;
   let db: DatabaseSync | undefined;
   try {
+    if (!existsSync(database)) return false;
+    // A starting Canary can hold the file while it is still empty.
+    const empty = statSync(database).size === 0;
+    // Opening an empty file makes SQLite delete its WAL. A running Canary never
+    // has this pair: it writes the file's first page before the WAL.
+    const wal = `${database}-wal`;
+    if (empty && existsSync(wal) && statSync(wal).size > 0) return false;
     db = new DatabaseSync(database);
     db.exec("PRAGMA busy_timeout = 0");
     db.exec("PRAGMA locking_mode = EXCLUSIVE");
     db.exec("BEGIN EXCLUSIVE");
+    if (empty) {
+      // Leave an empty file empty.
+      db.exec("ROLLBACK");
+      return false;
+    }
     db.exec("COMMIT");
     // Write everything from the WAL into the file, so the file alone holds it.
     const result = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number } | undefined;
     return result !== undefined && result.busy !== 0;
   } catch (error) {
-    // SQLITE_BUSY (5, with its extended codes) is another process's lock.
-    return ((error as { errcode?: number }).errcode ?? 0) % 256 === 5;
+    // Extended codes carry the primary code in their low byte.
+    const code = ((error as { errcode?: number }).errcode ?? 0) % 256;
+    if (code === 5) return true;
+    if (DAMAGED.has(code)) return false;
+    const file = basename(database);
+    throw new BackupError(
+      `Could not check whether Canary is running: ${error instanceof Error ? error.message : String(error)}. Nothing was changed. ` +
+        `If Canary is stopped, move ${file} and ${file}-wal out of ${dirname(database)} by hand, then run the same command again.`,
+    );
   } finally {
     try {
       db?.close();
@@ -182,7 +205,7 @@ const RUNNING = "Canary is still running. Stop it first, then try again. Nothing
 /**
  * Restore a backup while Canary is stopped. The backup is checked, copied
  * next to the live database and checked again; then the live database and
- * its WAL files are moved into `before-restore-<time>/`, and the copy is
+ * its WAL and journal files are moved into `before-restore-<time>/`, and the copy is
  * renamed into place. `stopAfter` ends the run early, for tests.
  */
 export function restore(
@@ -216,12 +239,21 @@ export function restore(
 
   // Canary may have been started while the copy was made: check again.
   options.beforeSetAside?.();
-  if (inUse(paths.database)) {
+  let running: boolean;
+  try {
+    running = inUse(paths.database);
+  } catch (error) {
+    rmSync(staged, { force: true });
+    throw error;
+  }
+  if (running) {
     rmSync(staged, { force: true });
     throw new BackupError(RUNNING);
   }
   let replaced: string | null = null;
-  const live = [paths.database, `${paths.database}-wal`, `${paths.database}-shm`].filter((file) => existsSync(file));
+  const live = [paths.database, `${paths.database}-wal`, `${paths.database}-shm`, `${paths.database}-journal`].filter((file) =>
+    existsSync(file),
+  );
   if (live.length > 0) {
     const aside = newFolder(join(dir, `before-restore-${stamp(options.now)}`));
     replaced = aside;
