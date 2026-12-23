@@ -14,6 +14,11 @@ import {
 import { effectiveTimeoutMs, runHttpCheck, type CheckResult, type FetchLike } from "./http-check.ts";
 import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
+import {
+  activeMaintenanceByMonitor,
+  parseMaintenanceWindow,
+  type MaintenanceWindowRecord,
+} from "../state/maintenance.ts";
 
 /**
  * Rows deleted per table in one retention run, which happens in the first
@@ -74,6 +79,10 @@ export interface TickReport {
   retention: boolean;
   /** Monitors whose timed pause had ended, resumed in this tick's write batch. */
   resumed: number;
+  /** Monitors paused for maintenance in this tick's write batch. */
+  maintenanceStarted: number;
+  /** Monitors whose maintenance window ended and resumed in this tick's write batch. */
+  maintenanceEnded: number;
 }
 
 export interface TickPlan {
@@ -229,9 +238,11 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     conflicts: 0,
     retention: false,
     resumed: 0,
+    maintenanceStarted: 0,
+    maintenanceEnded: 0,
   };
 
-  const [claim, state, monitors] = await adapter.batch<Record<string, unknown>>([
+  const [claim, state, monitors, windowRows] = await adapter.batch<Record<string, unknown>>([
     adapter
       .prepare(
         `INSERT INTO scheduler_state (id, last_run_at, lease_id, lease_until) VALUES (1, NULL, ?, ?)
@@ -240,10 +251,15 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       )
       .bind(leaseId, startedAt + limits.leaseMs, startedAt),
     adapter.prepare("SELECT last_run_at, gap_from, gap_to FROM scheduler_state WHERE id = 1"),
-    // Unpaused monitors and timed pauses that have ended, in one scan.
+    // Unpaused monitors, maintenance pauses, and timed pauses that have ended, in one scan.
     adapter
-      .prepare("SELECT * FROM monitors WHERE paused = 0 OR (paused_until IS NOT NULL AND paused_until <= ?)")
+      .prepare(
+        `SELECT * FROM monitors
+         WHERE paused = 0 OR pause_reason = 'maintenance' OR (paused_until IS NOT NULL AND paused_until <= ?)`,
+      )
       .bind(startedAt),
+    // Every window, in the same read batch (no extra query; no rows when there are none).
+    adapter.prepare("SELECT * FROM maintenance_windows"),
   ]);
   if ((claim?.meta.changes ?? 0) === 0) return report;
   report.ran = true;
@@ -252,11 +268,65 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     const context: EngineContext = schedulerContext(state?.results[0]);
     const lastRunAt = context.lastRunAt;
     report.lastRunAt = lastRunAt;
+    const monitorRows = (monitors?.results ?? []) as unknown as MonitorRecord[];
+    const windows = ((windowRows?.results ?? []) as unknown as MaintenanceWindowRecord[]).map((row) =>
+      parseMaintenanceWindow({ ...row }),
+    );
+    const active = activeMaintenanceByMonitor(
+      windows,
+      monitorRows.map((row) => row.id),
+      startedAt,
+    );
     const rows = new Map<string, MonitorRecord>();
     const resuming: MonitorRecord[] = [];
-    for (const row of (monitors?.results ?? []) as unknown as MonitorRecord[]) {
-      if (row.paused) resuming.push({ ...row });
-      else rows.set(row.id, { ...row });
+    const writeRows = new Map<string, MonitorRecord>();
+    const maintenanceOps: OperationRequest[] = [];
+    for (const raw of monitorRows) {
+      const row = { ...raw };
+      const window = active.get(row.id) ?? null;
+      if (row.paused === 0) {
+        if (window !== null) {
+          // Paused for maintenance instead of being checked or evaluated.
+          writeRows.set(row.id, row);
+          maintenanceOps.push({
+            monitorId: row.id,
+            operation: { kind: "set_paused", paused: true, until: window.endsAt, at: startedAt, reason: "maintenance" },
+          });
+          report.maintenanceStarted += 1;
+        } else {
+          rows.set(row.id, row);
+          writeRows.set(row.id, row);
+        }
+        continue;
+      }
+      writeRows.set(row.id, row);
+      if (row.pause_reason === "maintenance") {
+        if (window !== null) {
+          if (row.paused_until !== window.endsAt) {
+            maintenanceOps.push({
+              monitorId: row.id,
+              operation: { kind: "set_paused", paused: true, until: window.endsAt, at: startedAt, reason: "maintenance" },
+            });
+          }
+        } else {
+          maintenanceOps.push({
+            monitorId: row.id,
+            operation: { kind: "set_paused", paused: false, at: startedAt, onlyIfMaintenance: true },
+          });
+          report.maintenanceEnded += 1;
+        }
+      } else if (row.paused_until !== null && row.paused_until <= startedAt) {
+        // A manual timed pause that has ended: inside a window it becomes a
+        // maintenance pause until the window ends; otherwise it resumes.
+        if (window !== null) {
+          maintenanceOps.push({
+            monitorId: row.id,
+            operation: { kind: "set_paused", paused: true, until: window.endsAt, at: startedAt, reason: "maintenance" },
+          });
+        } else {
+          resuming.push(row);
+        }
+      }
     }
 
     const plan = planChecks([...rows.values()], startedAt, limits);
@@ -282,7 +352,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       else report.deferred += 1;
     });
 
-    const requests: OperationRequest[] = [];
+    const requests: OperationRequest[] = [...maintenanceOps];
     const evaluations: MonitorRecord[] = [];
     for (const row of rows.values()) {
       const checked = results.get(row.id);
@@ -302,9 +372,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     // Timed pauses that ended resume in the same write batch; the engine
     // checks the end time again on the row it writes. They are checked from
     // the next tick on.
-    const writeRows = new Map(rows);
     for (const row of resuming) {
-      writeRows.set(row.id, row);
       requests.push({
         monitorId: row.id,
         operation: { kind: "set_paused", paused: false, at: startedAt, onlyIfDue: true },

@@ -2,7 +2,13 @@
 
 import { Hono, type Context } from "hono";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
-import { commitOperations, setMonitorPaused, type EngineContext, type MonitorRecord } from "../state/engine.ts";
+import {
+  commitOperations,
+  setMonitorPaused,
+  type EngineContext,
+  type MonitorRecord,
+  type MutationOutcome,
+} from "../state/engine.ts";
 import {
   SESSION_TTL_SECONDS,
   adminTokenProblemMessage,
@@ -36,6 +42,24 @@ import {
 } from "./public-cache.ts";
 import { getVisibility, isVisibility, setVisibilityStatement } from "./settings.ts";
 import { resetVisibilityCache } from "./visibility.ts";
+import {
+  deleteMaintenanceWindow,
+  endMaintenanceWindowEarly,
+  insertMaintenanceWindow,
+  maintenanceWindowView,
+  missingMonitorIds,
+  parseCreateWindowBody,
+  parseUpdateWindowBody,
+  reconcileMaintenance,
+  updateMaintenanceWindow,
+} from "./maintenance.ts";
+import {
+  MAX_MAINTENANCE_WINDOWS,
+  activeMaintenanceByMonitor,
+  activeMaintenanceFor,
+  getMaintenanceWindow,
+  readMaintenanceWindows,
+} from "../state/maintenance.ts";
 import type { ApiBindings, ApiEnv } from "./types.ts";
 import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
@@ -62,9 +86,30 @@ function databaseUnavailable(c: Context<ApiEnv>): Response | null {
 async function present(
   db: NonNullable<ApiBindings["DB"]>,
   rows: readonly MonitorRecord[],
-): Promise<(ReturnType<typeof adminMonitor> & { alert_failure: AlertFailure | null })[]> {
-  const failures = await readAlertFailures(db, rows.map((row) => row.id));
-  return rows.map((row) => ({ ...adminMonitor(row), alert_failure: failures.get(row.id) ?? null }));
+): Promise<
+  (ReturnType<typeof adminMonitor> & {
+    alert_failure: AlertFailure | null;
+    maintenance: { id: string; name: string; ends_at: number } | null;
+  })[]
+> {
+  const now = Date.now();
+  const [failures, windows] = await Promise.all([
+    readAlertFailures(db, rows.map((row) => row.id)),
+    readMaintenanceWindows(db),
+  ]);
+  const active = activeMaintenanceByMonitor(
+    windows,
+    rows.map((row) => row.id),
+    now,
+  );
+  return rows.map((row) => {
+    const window = active.get(row.id);
+    return {
+      ...adminMonitor(row),
+      alert_failure: failures.get(row.id) ?? null,
+      maintenance: window === undefined ? null : { id: window.windowId, name: window.name, ends_at: window.endsAt },
+    };
+  });
 }
 
 async function presentOne(db: NonNullable<ApiBindings["DB"]>, row: MonitorRecord) {
@@ -87,6 +132,36 @@ async function readJsonBody(c: Context<ApiEnv>): Promise<{ ok: true; value: unkn
  */
 async function engineContext(db: NonNullable<ApiBindings["DB"]>): Promise<EngineContext> {
   return readSchedulerContext(db);
+}
+
+/**
+ * Pause or resume through the engine, but a monitor under an active
+ * maintenance window stays paused for maintenance instead of resuming: a
+ * manual resume clears a manual pause and takes effect when the window ends.
+ */
+async function setPausedRespectingMaintenance(
+  db: NonNullable<ApiBindings["DB"]>,
+  monitorId: string,
+  paused: boolean,
+  now: number,
+  context: EngineContext,
+): Promise<MutationOutcome> {
+  if (paused) return setMonitorPaused(db, monitorId, true, now, context);
+  const active = activeMaintenanceFor(await readMaintenanceWindows(db), monitorId, now);
+  if (active !== null) {
+    const [outcome] = await commitOperations(
+      db,
+      [
+        {
+          monitorId,
+          operation: { kind: "set_paused", paused: true, until: active.endsAt, at: now, reason: "maintenance" },
+        },
+      ],
+      context,
+    );
+    return outcome;
+  }
+  return setMonitorPaused(db, monitorId, false, now, context);
 }
 
 // ------------------------------------------------------------------ session
@@ -264,7 +339,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
       current = reread;
     }
     if (paused !== undefined && paused !== (current.paused !== 0)) {
-      const outcome = await setMonitorPaused(db, id, paused, Date.now(), context);
+      const outcome = await setPausedRespectingMaintenance(db, id, paused, Date.now(), context);
       if (!outcome.ok) {
         if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
         if (outcome.reason === "conflict") continue;
@@ -384,7 +459,9 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
       return errorResponse(c, 400, "invalid_request", outcome.message ?? "invalid request");
     }
   } else {
-    if (row.paused !== 0) {
+    const now = Date.now();
+    const active = activeMaintenanceFor(await readMaintenanceWindows(db), id, now);
+    if (row.paused !== 0 && active === null) {
       const limits = limitsFor(c.env.TARGET ?? "cloudflare");
       const budgetError = await checkMonitorBudget(db, limits, id, {
         type: row.type,
@@ -395,7 +472,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
       });
       if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
     }
-    const outcome = await setMonitorPaused(db, id, false, Date.now(), await engineContext(db));
+    const outcome = await setPausedRespectingMaintenance(db, id, false, now, await engineContext(db));
     if (!outcome.ok) {
       if (outcome.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
       if (outcome.reason === "conflict") {
@@ -454,12 +531,23 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   if (!budget.ok) return errorResponse(c, 400, "over_budget", budget.message);
   const now = Date.now();
   const pausedRows = rows.filter((row) => row.paused !== 0);
+  const windows = await readMaintenanceWindows(db);
+  const active = activeMaintenanceByMonitor(
+    windows,
+    pausedRows.map((row) => row.id),
+    now,
+  );
   const outcomes = await commitOperations(
     db,
-    pausedRows.map((row) => ({
-      monitorId: row.id,
-      operation: { kind: "set_paused" as const, paused: false, at: now },
-    })),
+    pausedRows.map((row) => {
+      const window = active.get(row.id);
+      return {
+        monitorId: row.id,
+        operation: window
+          ? ({ kind: "set_paused" as const, paused: true, until: window.endsAt, at: now, reason: "maintenance" as const })
+          : ({ kind: "set_paused" as const, paused: false, at: now }),
+      };
+    }),
     await engineContext(db),
   );
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
@@ -467,6 +555,93 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   }
   const updated = await listMonitorRows(db);
   return c.json({ monitors: await present(db, updated) }, 200, { "Cache-Control": "no-store" });
+}
+
+// -------------------------------------------------------- maintenance windows
+
+async function listMaintenanceWindows(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const now = Date.now();
+  const windows = await readMaintenanceWindows(c.env.DB!);
+  return c.json(
+    { windows: windows.map((window) => maintenanceWindowView(window, now)) },
+    200,
+    { "Cache-Control": "no-store" },
+  );
+}
+
+async function getMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const window = await getMaintenanceWindow(c.env.DB!, c.req.param("id") ?? "");
+  if (window === null) return errorResponse(c, 404, "not_found", "maintenance window not found");
+  return c.json(maintenanceWindowView(window, Date.now()), 200, { "Cache-Control": "no-store" });
+}
+
+async function createMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const db = c.env.DB!;
+  const body = await readJsonBody(c);
+  if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  const parsed = parseCreateWindowBody(body.value);
+  if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
+  if (await missingMonitorIds(db, parsed.value.monitorIds)) {
+    return errorResponse(c, 400, "invalid_request", "monitor_ids contains an unknown monitor");
+  }
+  const now = Date.now();
+  const inserted = await insertMaintenanceWindow(db, parsed.value, now);
+  if (!inserted.ok) {
+    return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} maintenance windows`);
+  }
+  await reconcileMaintenance(db, now, await engineContext(db));
+  return c.json(maintenanceWindowView(inserted.window, now), 201, { "Cache-Control": "no-store" });
+}
+
+async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const db = c.env.DB!;
+  const id = c.req.param("id") ?? "";
+  const existing = await getMaintenanceWindow(db, id);
+  if (existing === null) return errorResponse(c, 404, "not_found", "maintenance window not found");
+  const body = await readJsonBody(c);
+  if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  const parsed = parseUpdateWindowBody(existing, body.value);
+  if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
+  if (await missingMonitorIds(db, parsed.value.monitorIds)) {
+    return errorResponse(c, 400, "invalid_request", "monitor_ids contains an unknown monitor");
+  }
+  const now = Date.now();
+  const updated = await updateMaintenanceWindow(db, id, parsed.value, now);
+  if (updated === null) return errorResponse(c, 404, "not_found", "maintenance window not found");
+  await reconcileMaintenance(db, now, await engineContext(db));
+  return c.json(maintenanceWindowView(updated, now), 200, { "Cache-Control": "no-store" });
+}
+
+async function removeMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const db = c.env.DB!;
+  const deleted = await deleteMaintenanceWindow(db, c.req.param("id") ?? "");
+  if (!deleted) return errorResponse(c, 404, "not_found", "maintenance window not found");
+  await reconcileMaintenance(db, Date.now(), await engineContext(db));
+  return c.body(null, 204, { "Cache-Control": "no-store" });
+}
+
+async function endMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const db = c.env.DB!;
+  const now = Date.now();
+  const ended = await endMaintenanceWindowEarly(db, c.req.param("id") ?? "", now);
+  if (!ended.ok) {
+    if (ended.reason === "not_found") return errorResponse(c, 404, "not_found", "maintenance window not found");
+    return errorResponse(c, 409, "not_active", "maintenance window is not active now");
+  }
+  await reconcileMaintenance(db, now, await engineContext(db));
+  return c.json(maintenanceWindowView(ended.window, now), 200, { "Cache-Control": "no-store" });
 }
 
 // ------------------------------------------------------------------- public
@@ -527,7 +702,11 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
     resetPublicStatusCache();
     // A test alert changes no monitor, so it leaves the snapshot alone.
     if (c.req.path.endsWith("/test-alert")) return;
-    if (c.res.status < 400 && c.req.path.startsWith("/api/v1/monitors") && c.env.DB !== undefined) {
+    if (
+      c.res.status < 400 &&
+      (c.req.path.startsWith("/api/v1/monitors") || c.req.path.startsWith("/api/v1/maintenance-windows")) &&
+      c.env.DB !== undefined
+    ) {
       try {
         await markPublicSnapshotDirty(c.env.DB).run();
       } catch (error) {
@@ -546,6 +725,12 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
   v1.post("/monitors/:id/pause", (c) => setPaused(c, true));
   v1.post("/monitors/:id/resume", (c) => setPaused(c, false));
   v1.post("/monitors/:id/test-alert", testAlert);
+  v1.get("/maintenance-windows", listMaintenanceWindows);
+  v1.post("/maintenance-windows", createMaintenanceWindow);
+  v1.get("/maintenance-windows/:id", getMaintenanceWindowRoute);
+  v1.patch("/maintenance-windows/:id", updateMaintenanceWindowRoute);
+  v1.delete("/maintenance-windows/:id", removeMaintenanceWindow);
+  v1.post("/maintenance-windows/:id/end", endMaintenanceWindowRoute);
   v1.get("/settings", getSettings);
   v1.patch("/settings", patchSettings);
 

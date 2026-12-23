@@ -129,6 +129,12 @@ export interface MonitorRecord {
   paused: number;
   /** When a paused monitor resumes by itself (epoch ms); null means open-ended. */
   paused_until: number | null;
+  /**
+   * Why the monitor is paused: `manual` (also NULL, for rows from before
+   * maintenance windows) or `maintenance` (set by an active window). NULL
+   * while unpaused. A manual pause is never undone by a window ending.
+   */
+  pause_reason: "manual" | "maintenance" | null;
   state: MonitorState | null;
   /**
    * The last effective state the monitor had, kept while `state` is no data
@@ -238,6 +244,10 @@ export type MonitorOperation =
       keepOpenEnded?: boolean;
       /** Resume only if the timed pause has ended at `at` (the automatic resume). */
       onlyIfDue?: boolean;
+      /** Resume only if the pause was set by a maintenance window. */
+      onlyIfMaintenance?: boolean;
+      /** Why this pause is set; defaults to `manual`. */
+      reason?: "manual" | "maintenance";
     }
   | { kind: "reschedule"; at: number; interval_seconds: number; grace_seconds: number };
 
@@ -1015,29 +1025,45 @@ function planSetPaused(
 ): MonitorPlan {
   const { paused, at } = operation;
   const until = operation.until ?? null;
+  const reason = operation.reason ?? "manual";
+  const currentReason = row.pause_reason === "maintenance" ? "maintenance" : "manual";
   if (paused && until !== null && (!Number.isSafeInteger(until) || until <= at)) {
     return skip(invalidOutcome("pause end must be in the future"));
   }
   if (!paused && operation.onlyIfDue) {
     // The row may have changed since the due ids were selected: a pause that
-    // was extended or made open-ended is not resumed.
-    if (row.paused === 0 || row.paused_until === null || row.paused_until > at) return skip(baseOutcome(row));
-  }
-  if ((row.paused !== 0) === paused) {
-    if (paused && row.paused_until === null && until !== null && operation.keepOpenEnded) {
+    // was extended, made open-ended or set by a maintenance window is not
+    // resumed here.
+    if (row.paused === 0 || row.paused_until === null || row.paused_until > at || currentReason === "maintenance") {
       return skip(baseOutcome(row));
     }
-    // A pause can change its end time, or between timed and open-ended.
-    if (paused && (row.paused_until ?? null) !== until) {
-      const draft = createDraft(row);
-      draft.row.paused_until = until;
-      return { kind: "write", write: draft };
+  }
+  if (!paused && operation.onlyIfMaintenance) {
+    // A manual pause made since the window ended wins.
+    if (row.paused === 0 || currentReason !== "maintenance") return skip(baseOutcome(row));
+  }
+  if ((row.paused !== 0) === paused) {
+    if (paused) {
+      // A timed pause-all leaves an open-ended manual pause as it is; a
+      // maintenance pause is not open-ended, so a manual pause replaces it.
+      if (currentReason === "manual" && row.paused_until === null && until !== null && operation.keepOpenEnded) {
+        return skip(baseOutcome(row));
+      }
+      // A pause can change its end time, its reason, or between timed and
+      // open-ended. While paused, none of that credits time.
+      if ((row.paused_until ?? null) !== until || currentReason !== reason) {
+        const draft = createDraft(row);
+        draft.row.paused_until = until;
+        draft.row.pause_reason = reason;
+        return { kind: "write", write: draft };
+      }
     }
     return skip(baseOutcome(row));
   }
   const draft = createDraft(row);
   if (paused) {
     draft.row.paused_until = until;
+    draft.row.pause_reason = reason;
     if (draft.row.evaluated_at === null) {
       draft.row.evaluated_at = at;
       draft.row.open_hour = hourStart(at);
@@ -1072,6 +1098,7 @@ function planSetPaused(
   } else {
     draft.row.paused = 0;
     draft.row.paused_until = null;
+    draft.row.pause_reason = null;
     draft.row.evaluated_at = at;
     draft.row.deadline_at = draft.row.own_state === null ? null : at + periodMs(draft.row);
     for (const check of draft.subchecks) {
@@ -1150,7 +1177,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
            state = ?, last_state = ?, own_state = ?, own_message = ?, own_at = ?, fail_count = ?,
            subchecks = ?, results = ?, evaluated_at = ?, deadline_at = ?,
            open_hour = ?, up_ms = ?, degraded_ms = ?, down_ms = ?,
-           push_hour_start = ?, push_hour_count = ?, paused = ?, paused_until = ?,
+           push_hour_start = ?, push_hour_count = ?, paused = ?, paused_until = ?, pause_reason = ?,
            interval_seconds = ?, grace_seconds = ?, rev = ?, updated_at = ?
          WHERE id = ? AND rev = ?`,
       )
@@ -1173,6 +1200,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
         row.push_hour_count,
         row.paused,
         row.paused_until ?? null,
+        row.pause_reason ?? null,
         row.interval_seconds,
         row.grace_seconds,
         row.rev,
@@ -1420,7 +1448,10 @@ export async function setMonitorPaused(
 export async function dueResumeIds(adapter: DbAdapter, now: number): Promise<string[]> {
   const result = await adapter
     .prepare(
-      "SELECT id FROM monitors WHERE paused = 1 AND paused_until IS NOT NULL AND paused_until <= ? ORDER BY id",
+      `SELECT id FROM monitors
+       WHERE paused = 1 AND paused_until IS NOT NULL AND paused_until <= ?
+         AND (pause_reason IS NULL OR pause_reason <> 'maintenance')
+       ORDER BY id`,
     )
     .bind(now)
     .all<{ id: string }>();

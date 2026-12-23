@@ -3,6 +3,7 @@
 
 import type { DbAdapter } from "../db/types.ts";
 import type { MonitorState, SubCheck } from "../state/engine.ts";
+import { activeMaintenanceByMonitor, readMaintenanceWindows } from "../state/maintenance.ts";
 import type { Visibility } from "./settings.ts";
 
 /** How stale a public status answer may be, server and browser cache together, in seconds. */
@@ -26,6 +27,8 @@ export interface PublicMonitor {
   uptime: PublicUptime;
   message: string | null;
   checks: PublicCheck[];
+  /** An active maintenance window, without its name, or null. */
+  maintenance: { ends_at: number } | null;
 }
 
 interface PublicRow {
@@ -122,6 +125,7 @@ export async function loadRecentDaily(db: DbAdapter, fromDay: number): Promise<R
  */
 export async function loadPublicMonitors(
   db: DbAdapter,
+  now: number,
   ...totals: Readonly<Record<string, RollupTotals>>[]
 ): Promise<PublicMonitor[]> {
   const result = await db
@@ -130,6 +134,12 @@ export async function loadPublicMonitors(
        FROM monitors ORDER BY created_at ASC, id ASC`,
     )
     .all<PublicRow>();
+  const windows = await readMaintenanceWindows(db);
+  const maintenance = activeMaintenanceByMonitor(
+    windows,
+    result.results.map((row) => row.id),
+    now,
+  );
   return result.results.map((row) => {
     let up = row.up_ms;
     let degraded = row.degraded_ms;
@@ -152,6 +162,7 @@ export async function loadPublicMonitors(
       uptime: shares(up, degraded, down),
       message: row.state === null ? null : row.own_message,
       checks,
+      maintenance: maintenance.has(row.id) ? { ends_at: maintenance.get(row.id)!.endsAt } : null,
     };
   });
 }
@@ -173,6 +184,7 @@ export function publicStatusPayload(
         name: monitor.name,
         state: monitor.state,
         uptime: monitor.uptime,
+        maintenance: monitor.maintenance ?? null,
       })),
     };
   }
@@ -184,6 +196,7 @@ export function publicStatusPayload(
       uptime: monitor.uptime,
       message: monitor.message,
       checks: monitor.checks,
+      maintenance: monitor.maintenance ?? null,
     })),
   };
 }

@@ -492,6 +492,8 @@ export interface AdminMonitor {
   notify_telegram_silent: boolean;
   paused: boolean;
   paused_until: number | null;
+  /** Why the monitor is paused: manual or an active maintenance window; null when unpaused. */
+  pause_reason: "manual" | "maintenance" | null;
   push_limit_per_hour: number;
   state: MonitorRecord["state"];
   last_state: MonitorRecord["last_state"];
@@ -537,6 +539,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     notify_telegram_silent: row.notify_telegram_silent !== 0,
     paused: row.paused !== 0,
     paused_until: row.paused_until ?? null,
+    pause_reason: row.paused === 0 ? null : row.pause_reason === "maintenance" ? "maintenance" : "manual",
     push_limit_per_hour: row.push_limit_per_hour,
     state: row.state,
     last_state: row.last_state,

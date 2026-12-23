@@ -13,6 +13,7 @@ import {
   type MutationOutcome,
   type PushInput,
 } from "../state/engine.ts";
+import { activeMaintenanceFor, readMaintenanceWindows } from "../state/maintenance.ts";
 
 export interface PushBindings {
   DB: DbAdapter;
@@ -146,12 +147,24 @@ export function createPushRoutes(options: PushRouteOptions = {}): Hono<{ Binding
     const parsed = parsePushQuery(new URL(c.req.url).searchParams);
     if ("error" in parsed) return errorResponse(c, 400, parsed.error);
 
+    const at = now();
+    // A monitor under an active maintenance window accepts the push as if
+    // paused, even before the next tick has written the pause row.
+    const windows = await readMaintenanceWindows(adapter);
+    if (activeMaintenanceFor(windows, monitor.id, at) !== null) {
+      return c.json(
+        { ok: true, state: null, written: false, changed: false, duplicate: false },
+        200,
+        NO_STORE,
+      );
+    }
+
     const context = {
       ...(await readSchedulerContext(adapter)),
       // On Cloudflare a push limit stored above today's cap is held to it.
       pushLimitCap: c.env.TARGET === "node" ? undefined : CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR,
     };
-    const outcome = await applyPush(adapter, monitor.id, { ...parsed.input, at: now() }, context);
+    const outcome = await applyPush(adapter, monitor.id, { ...parsed.input, at }, context);
 
     if (!outcome.ok) {
       switch (outcome.reason) {
