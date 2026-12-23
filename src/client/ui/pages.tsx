@@ -15,7 +15,7 @@ function rank(m: ApiMonitor): number {
   return m.alert_failure ? 0 : m.notify_type === null ? 1 : 2;
 }
 
-export function AlertsPage({ data }: { data: Data; actions: Actions }) {
+export function AlertsPage({ data, actions }: { data: Data; actions: Actions }) {
   const monitors = [...data.monitors!].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, "en", { sensitivity: "base" }));
   const [said, setSaid] = useState<{ ok: boolean; text: string }>();
   const [busy, setBusy] = useState<string>();
@@ -29,7 +29,8 @@ export function AlertsPage({ data }: { data: Data; actions: Actions }) {
       await api.testAlert(m.id);
       setSaid({ ok: true, text: `Test sent for ${m.name}.` });
     } catch (error) {
-      setSaid({ ok: false, text: `${m.name}: ${problemText(error)}` });
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else setSaid({ ok: false, text: `${m.name}: ${problemText(error)}` });
     } finally {
       setBusy(undefined);
     }
@@ -155,23 +156,38 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [vis, setVis] = useState<Visibility>();
   const [loadProblem, setLoadProblem] = useState<string>();
   const [problem, setProblem] = useState<string>();
+  const [signOutProblem, setSignOutProblem] = useState<string>();
   const [theme, setTheme] = useState(prefs.theme());
   const [view, setView] = useState(prefs.view());
   const [busy, setBusy] = useState(false);
   const inst = data.installation;
+  const loaded = vis !== undefined;
 
+  // Load the visibility; a 401 asks the person to sign in and the load runs again once they have.
   useEffect(() => {
+    let live = true;
+    setLoadProblem(undefined);
     api.settings().then(
       (s) => {
+        if (!live) return;
         setSaved(s.visibility);
         setVis(s.visibility);
       },
-      (error: unknown) => setLoadProblem(problemText(error)),
+      (error: unknown) => {
+        if (!live) return;
+        if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+        else setLoadProblem(problemText(error));
+      },
     );
-  }, []);
+    return () => {
+      live = false;
+    };
+  }, [data.signInTick]);
 
   async function save(e: Event) {
     e.preventDefault();
+    // Never say "Saved." for a public-page setting that was never loaded or sent.
+    if (!loaded) return;
     setProblem(undefined);
     prefs.setTheme(theme);
     prefs.setView(view);
@@ -202,11 +218,14 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
         </div>
       </div>
       {problem ? <Notice lead="Not saved." problem alert>{problem}</Notice> : null}
+      {signOutProblem ? <Notice lead="Not signed out." problem alert>{signOutProblem}</Notice> : null}
 
       <fieldset class="cn-fieldset">
         <legend>Public status page</legend>
         {loadProblem ? (
           <Notice lead="Not loaded." problem>{loadProblem}</Notice>
+        ) : !loaded ? (
+          <p class="cn-soft">Loading the current setting…</p>
         ) : (
           <div>
             {LEVELS.map(([value, word, note]) => (
@@ -258,10 +277,19 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
       ) : null}
 
       <div class="cn-row-actions cn-form-actions">
-        <button class="cn-btn cn-btn-primary" disabled={busy}>
+        <button class="cn-btn cn-btn-primary" disabled={busy || !loaded}>
           Save
         </button>
-        <button type="button" class="cn-btn cn-btn-outline" onClick={() => void actions.signOut()}>
+        <button
+          type="button"
+          class="cn-btn cn-btn-outline"
+          onClick={() => {
+            setSignOutProblem(undefined);
+            void actions.signOut().then((failed) => {
+              if (failed) setSignOutProblem(failed);
+            });
+          }}
+        >
           Sign out
         </button>
       </div>

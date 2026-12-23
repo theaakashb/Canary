@@ -147,6 +147,12 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
           </Notice>
         </div>
       ) : null}
+      {existing?.maintenance ? (
+        <Notice lead="In maintenance.">
+          Window: <a href={`/maintenance/${encodeURIComponent(existing.maintenance.id)}/edit`}>{existing.maintenance.name}</a>, until{" "}
+          {when(existing.maintenance.ends_at, data.now)}. No checks, no alerts, and the time does not count for uptime.
+        </Notice>
+      ) : null}
 
       <fieldset class="cn-fieldset">
         <legend>What to watch</legend>
