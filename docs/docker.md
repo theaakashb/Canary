@@ -112,10 +112,9 @@ scheduler has not completed a tick for over 4 minutes, for example because the
 database no longer accepts writes. A board without a clock battery can also
 show as unhealthy for a while after a power cut, until its clock catches up
 with the last stored tick; an automatic restarter may restart the container
-until then. Open http://127.0.0.1:3000 in a browser:
-the page is a placeholder that shows the health status. There is no dashboard
-yet. Next, create monitors through the API: see
-[First steps with the API](first-steps.md).
+until then. Open http://127.0.0.1:3000 in a browser and sign in with the admin
+token to use the dashboard; the API does the same, and
+[First steps with the API](first-steps.md) walks through it.
 
 ## Who can reach Canary
 

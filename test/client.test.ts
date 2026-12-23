@@ -1,10 +1,52 @@
 // The page's logic that can be wrong: shares, durations, limits, routing,
 // form problems, states and the sentences at the top of the page.
 
+// Time zone arithmetic is tested against UTC, so results do not depend on the machine.
+process.env.TZ = "UTC";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { draw } from "../src/client/lib/bird.ts";
-import { copyText } from "../src/client/lib/copy.ts";
+import { copyContainerFor, copyText } from "../src/client/lib/copy.ts";
+import {
+  LENGTH_UNITS,
+  buildWindowBody,
+  describePlan,
+  describeStatus,
+  emptyWindowForm,
+  nextOccurrence,
+  rangePhrase,
+  resolveLocal,
+  startPhrase,
+  timeZoneChoices,
+  windowFormFrom,
+  windowProblem,
+  zoneOffset,
+  sameZone,
+  zoneName,
+  windowSavePlan,
+  saveWindowRequest,
+  changeWindowForm,
+  nextBoundary,
+  lengthPhrase,
+} from "../src/client/lib/maintenance.ts";
+import { AppController } from "../src/client/lib/app-state.ts";
+import { ApiError } from "../src/client/lib/api.ts";
+import {
+  INITIAL_MODEL,
+  INITIAL_SESSION,
+  actionExpired,
+  answerAccepted,
+  applySessionState,
+  signOutWith,
+  adminDisabled,
+  dialogCancelled,
+  dialogSignedIn,
+  isStaleAnswer,
+  nextEpoch,
+  refreshSucceeded,
+  refreshUnauthorized,
+  signedOut,
+} from "../src/client/lib/session.ts";
 import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, toMsAmount, addressProblem, PUSH_UNITS, TIMEOUT_UNITS } from "../src/client/lib/form.ts";
 import { ago, duration, every, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
@@ -270,8 +312,11 @@ test("routes: each screen has an address, and odd ones are not found", () => {
   assert.deepEqual(parseRoute("/settings"), { page: "settings" });
   assert.deepEqual(parseRoute("/monitors/%3Cscript%3E"), { page: "missing" });
   assert.deepEqual(parseRoute("/monitors/%E0%A4%A"), { page: "missing" });
-  assert.deepEqual(parseRoute("/maintenance"), { page: "missing" });
-  for (const r of [{ page: "monitors", open: "abc" }, { page: "edit", id: "abc" }, { page: "add", kind: "push" }, { page: "alerts" }] as const) {
+  assert.deepEqual(parseRoute("/maintenance"), { page: "maintenance" });
+  assert.deepEqual(parseRoute("/maintenance/new"), { page: "maintenance-new" });
+  assert.deepEqual(parseRoute("/maintenance/w-1/edit"), { page: "maintenance-edit", id: "w-1" });
+  assert.deepEqual(parseRoute("/maintenance/%3Cx%3E/edit"), { page: "missing" });
+  for (const r of [{ page: "monitors", open: "abc" }, { page: "edit", id: "abc" }, { page: "add", kind: "push" }, { page: "alerts" }, { page: "maintenance" }, { page: "maintenance-new" }, { page: "maintenance-edit", id: "w1" }] as const) {
     const url = new URL(href(r), "https://canary.example");
     assert.deepEqual(parseRoute(url.pathname, url.search), r);
   }
@@ -608,10 +653,11 @@ test("copying: clipboard first, then a temporary selected field, then asking the
       if (doc.activeElement === area) doc.activeElement = undefined;
     },
   };
+  const button = { focus: () => calls.push("restore") };
   const doc: { copyOk: boolean; activeElement?: unknown; canFocus: boolean; createElement: () => typeof area; body: { appendChild: () => void }; execCommand: (command: string) => boolean } = {
     copyOk: true,
     canFocus: true,
-    activeElement: undefined,
+    activeElement: button,
     createElement: () => area,
     body: { appendChild: () => calls.push("append") },
     execCommand: (command: string) => {
@@ -633,7 +679,7 @@ test("copying: clipboard first, then a temporary selected field, then asking the
     // The clipboard API refuses (plain http): the temporary field is selected and copied.
     assert.equal(await copyText("curl with token"), "selected");
     assert.equal(area.value, "curl with token");
-    assert.deepEqual(calls, ["append", "focus", "select", "copy", "remove"]);
+    assert.deepEqual(calls, ["append", "focus", "select", "copy", "remove", "restore"]);
     // The old copy command fails too: the caller must show the text.
     clear();
     doc.copyOk = false;
@@ -656,8 +702,9 @@ test("copying: clipboard first, then a temporary selected field, then asking the
     area.focus = () => calls.push("focus");
     assert.equal(await copyText("blocked"), "manual");
     assert.ok(!calls.includes("copy"), "no copy command runs on a field that has no focus");
-    // Inside an open dialog the field is put there and takes focus.
+    // Inside an open dialog the field is put there and takes focus; focus returns to the button after.
     clear();
+    doc.activeElement = button;
     const inside: string[] = [];
     area.focus = () => {
       calls.push("focus");
@@ -665,9 +712,624 @@ test("copying: clipboard first, then a temporary selected field, then asking the
     };
     assert.equal(await copyText("in dialog", { appendChild: () => inside.push("append") }), "selected");
     assert.deepEqual(inside, ["append"]);
-    assert.ok(calls.includes("copy"));
+    assert.deepEqual(calls, ["focus", "select", "copy", "remove", "restore"]);
+    // The temporary field goes into the open dialog that holds the section, never into the page body.
+    const dialog = { tag: "dialog" };
+    assert.equal(copyContainerFor({ closest: (sel: string) => (sel === "dialog" ? dialog : null) }), dialog);
+    assert.equal(copyContainerFor({ closest: () => null }), undefined);
+    assert.equal(copyContainerFor(null), undefined);
   } finally {
     delete (globalThis as { document?: unknown }).document;
     if (originalNav) Object.defineProperty(globalThis, "navigator", originalNav);
   }
+});
+
+test("session state: signed out addresses show sign-in; an open form keeps its dialog until cancelled", () => {
+  let s = INITIAL_SESSION;
+  // Signed out (auth is not "in"): every address, including the forms, gets the sign-in page.
+  for (const r of [parseRoute("/"), parseRoute("/settings"), parseRoute("/add"), parseRoute("/monitors/x/edit"), parseRoute("/alerts"), parseRoute("/monitors/x"), parseRoute("/maintenance/new"), parseRoute("/maintenance/w/edit")]) {
+    const next = refreshUnauthorized(s, r);
+    assert.equal(next.auth, "out", JSON.stringify(r));
+    assert.equal(next.expired, false, JSON.stringify(r));
+  }
+  // Signed in on a form: the dialog opens over it.
+  s = refreshSucceeded();
+  const opened = refreshUnauthorized(s, parseRoute("/monitors/x/edit"));
+  assert.deepEqual(opened, { auth: "in", expired: true, dismissed: false });
+  assert.equal(refreshUnauthorized(s, parseRoute("/maintenance/new")).expired, true);
+  // Signed in elsewhere: the sign-in page, not the dialog.
+  assert.equal(refreshUnauthorized(s, parseRoute("/alerts")).auth, "out");
+  // Cancel closes the dialog and later refreshes leave it closed, keeping the form signed in.
+  const cancelled = dialogCancelled(opened);
+  assert.equal(cancelled.expired, false);
+  assert.equal(cancelled.dismissed, true);
+  const later = refreshUnauthorized(cancelled, parseRoute("/monitors/x/edit"));
+  assert.equal(later.expired, false);
+  assert.equal(later.auth, "in");
+  // Pressing Save again opens it; signing in closes it and clears the dismissal.
+  const again = actionExpired(later);
+  assert.equal(again.expired, true);
+  assert.equal(again.dismissed, false);
+  assert.deepEqual(dialogSignedIn(), { auth: "in", expired: false, dismissed: false });
+  assert.equal(refreshSucceeded().dismissed, false);
+  assert.equal(adminDisabled().auth, "unset");
+  assert.equal(signedOut().auth, "out");
+  // A slow answer that started before signing out is stale and must be dropped.
+  let epoch = 0;
+  const started = epoch;
+  epoch = nextEpoch(epoch);
+  assert.equal(isStaleAnswer(started, epoch), true);
+  assert.equal(isStaleAnswer(epoch, epoch), false);
+});
+
+function windowOf(extra: Partial<import("../src/client/lib/types.ts").ApiMaintenanceWindow> = {}): import("../src/client/lib/types.ts").ApiMaintenanceWindow {
+  return {
+    id: "w1",
+    name: "Nightly restart",
+    monitor_ids: null,
+    mode: "repeating",
+    starts_at: null,
+    ends_at: null,
+    weekdays: [0, 1, 2, 3, 4, 5, 6],
+    local_start: "03:00",
+    duration_seconds: 900,
+    timezone: "UTC",
+    current: null,
+    created_at: 1,
+    updated_at: 1,
+    ...extra,
+  };
+}
+
+const T0 = Date.UTC(2026, 11, 23, 10, 13); // Wednesday 23 Dec 2026, 10:13 UTC
+
+test("maintenance time zones: wall-clock times resolve as the API schedules them, including daylight saving", () => {
+  assert.equal(resolveLocal("UTC", 2027, 1, 12, 8, 0), Date.UTC(2027, 0, 12, 8, 0));
+  // Berlin: winter is UTC+1, summer UTC+2.
+  assert.equal(zoneOffset("Europe/Berlin", Date.UTC(2027, 0, 12, 12, 0)), 3_600_000);
+  assert.equal(zoneOffset("Europe/Berlin", Date.UTC(2027, 6, 12, 12, 0)), 7_200_000);
+  assert.equal(resolveLocal("Europe/Berlin", 2027, 1, 12, 8, 0), Date.UTC(2027, 0, 12, 7, 0));
+  assert.equal(resolveLocal("Europe/Berlin", 2027, 7, 12, 8, 0), Date.UTC(2027, 6, 12, 6, 0));
+  // Fall back: 02:30 happens twice on 31 Oct 2027; the earlier instant is used.
+  assert.equal(resolveLocal("Europe/Berlin", 2027, 10, 31, 2, 30), Date.UTC(2027, 9, 31, 0, 30));
+  // Spring forward: 02:30 does not happen on 28 Mar 2027; it moves forward by the gap to 03:30 CEST.
+  assert.equal(resolveLocal("Europe/Berlin", 2027, 3, 28, 2, 30), Date.UTC(2027, 2, 28, 1, 30));
+  assert.equal(resolveLocal("Europe/Berlin", 2027, 3, 28, 1, 30), Date.UTC(2027, 2, 28, 0, 30));
+  assert.equal(resolveLocal("Europe/Berlin", 2027, 3, 28, 3, 30), Date.UTC(2027, 2, 28, 1, 30));
+  // New York and a half-hour zone.
+  assert.equal(resolveLocal("America/New_York", 2027, 1, 12, 8, 0), Date.UTC(2027, 0, 12, 13, 0));
+  assert.equal(resolveLocal("Asia/Kolkata", 2027, 1, 12, 8, 0), Date.UTC(2027, 0, 12, 2, 30));
+});
+
+test("maintenance occurrences: next start and running in the reader's time", () => {
+  // Daily at 03:00 UTC, now Wednesday 10:13 UTC: the next is Thursday 03:00.
+  const daily = windowOf();
+  assert.deepEqual(nextOccurrence(daily, T0), { start: Date.UTC(2026, 11, 24, 3, 0), end: Date.UTC(2026, 11, 24, 3, 15) });
+  // At 10:13 the next 03:00 is tomorrow morning: "tomorrow", not "tonight".
+  assert.equal(describeStatus(daily, T0).text, `Next · tomorrow 03:00`);
+  // In the evening, the same 03:00 is the coming night.
+  assert.equal(describeStatus(daily, Date.UTC(2026, 11, 23, 20, 0)).text, `Next · tonight 03:00`);
+  // At 01:00, a start 26 hours away (03:00 tomorrow) is tomorrow, not tonight; one in 2 hours is tonight.
+  assert.equal(startPhrase(Date.UTC(2026, 11, 24, 3, 0), Date.UTC(2026, 11, 23, 1, 0)), "tomorrow 03:00");
+  assert.equal(startPhrase(Date.UTC(2026, 11, 23, 3, 0), Date.UTC(2026, 11, 23, 1, 0)), "tonight 03:00");
+  // Tomorrow evening is "tomorrow 22:00", never tonight.
+  assert.equal(startPhrase(Date.UTC(2026, 11, 24, 22, 0), T0), "tomorrow 22:00");
+  assert.equal(startPhrase(Date.UTC(2026, 11, 23, 22, 0), T0), "tonight 22:00");
+  assert.equal(startPhrase(Date.UTC(2026, 11, 24, 9, 0), T0), "tomorrow 09:00");
+  // After End now on a daily window that started at 23:31, the next start is tomorrow's, never the ended one.
+  const lateDaily = windowOf({ local_start: "23:31", duration_seconds: 3600 });
+  const afterEnd = Date.UTC(2026, 11, 23, 23, 36);
+  assert.deepEqual(nextOccurrence(lateDaily, afterEnd), { start: Date.UTC(2026, 11, 24, 23, 31), end: Date.UTC(2026, 11, 25, 0, 31) });
+  assert.equal(describeStatus(lateDaily, afterEnd).text, `Next · tomorrow 23:31`);
+  // A window whose planned end has passed while the page is open is no longer "Running · ends in 0 s".
+  const ending = windowOf({ mode: "once", starts_at: T0 - 3_600_000, ends_at: T0, current: { starts_at: T0 - 3_600_000, ends_at: T0 } });
+  assert.equal(describeStatus(ending, T0).text, "Ended");
+  // A once window ended early has ends_at now and no next start.
+  assert.equal(describeStatus(windowOf({ mode: "once", starts_at: T0 - 600_000, ends_at: T0, current: null }), T0).text, "Ended");
+  // Weekly on Sunday at 01:00 UTC: next is Sunday 27 December.
+  const weekly = windowOf({ weekdays: [0], local_start: "01:00", duration_seconds: 3600 });
+  assert.equal(describeStatus(weekly, T0).text, "Next · Sun 27 Dec 01:00");
+  // A window in another zone: 03:00 Berlin (winter, UTC+1) is 02:00 UTC.
+  const berlin = windowOf({ timezone: "Europe/Berlin" });
+  assert.equal(nextOccurrence(berlin, T0)?.start, Date.UTC(2026, 11, 24, 2, 0));
+  // An occurrence that began before midnight and is active is running; the next one is the following night's.
+  const late = windowOf({ local_start: "23:30", duration_seconds: 3600, current: { starts_at: Date.UTC(2026, 11, 23, 23, 30), ends_at: Date.UTC(2026, 11, 24, 0, 30) } });
+  const lateNow = Date.UTC(2026, 11, 24, 0, 0); // 00:00 UTC on the 24th, inside the window that started 23:30 on the 23rd
+  assert.equal(describeStatus(late, lateNow).text, `Running · ends in 30${NBSP}min`);
+  assert.deepEqual(nextOccurrence(late, lateNow), { start: Date.UTC(2026, 11, 24, 23, 30), end: Date.UTC(2026, 11, 25, 0, 30) });
+  // Running: the API's current occurrence; ended once window has no next.
+  const running = windowOf({ mode: "once", starts_at: T0 - 3_600_000, ends_at: T0 + 22 * MIN, current: { starts_at: T0 - 3_600_000, ends_at: T0 + 22 * MIN } });
+  assert.equal(describeStatus(running, T0).text, `Running · ends in 22${NBSP}min`);
+  assert.equal(describeStatus(windowOf({ mode: "once", starts_at: T0 - 2 * 3_600_000, ends_at: T0 - 3_600_000 }), T0).text, "Ended");
+  // Plans in words, in the reader's own time.
+  const monitors = [monitor({ id: "m1", name: "API" }), monitor({ id: "m2", name: "Payments" })];
+  assert.equal(describePlan(windowOf({ mode: "once", starts_at: T0 - 9 * 3_600_000 - 13 * MIN, ends_at: T0 - 7 * 3_600_000 - 13 * MIN, monitor_ids: ["m1"] }), monitors, T0, "UTC"), "Once · today 01:00 to 03:00 · API");
+  assert.equal(describePlan(windowOf({ monitor_ids: ["m1", "m2", "gone"] }), monitors, T0, "UTC"), "Every day · 03:00 to 03:15 · API, Payments");
+  assert.equal(describePlan(windowOf({ weekdays: [0], local_start: "01:00", duration_seconds: 3600 }), monitors, T0, "UTC"), "Every Sunday · 01:00 to 02:00 · All monitors");
+  assert.equal(describePlan(windowOf({ weekdays: [1, 3], monitor_ids: ["gone"] }), monitors, T0, "UTC"), "Every Monday and Wednesday · 03:00 to 03:15 · No monitors left");
+  // A repeating window's plan is in its own zone, named when that differs from the reader's.
+  const berlinPlan = windowOf({ timezone: "Europe/Berlin", monitor_ids: ["m1"] });
+  assert.equal(describePlan(berlinPlan, monitors, T0, "UTC"), "Every day · 03:00 to 03:15 · Berlin time · API");
+  assert.equal(describePlan(berlinPlan, monitors, T0, "Europe/Berlin"), "Every day · 03:00 to 03:15 · API");
+  const nyMonday = windowOf({ weekdays: [1], local_start: "23:00", duration_seconds: 7200, timezone: "America/New_York" });
+  // Reader in Berlin: the weekday and clock stay New York's, so they belong together.
+  assert.equal(describePlan(nyMonday, monitors, T0, "Europe/Berlin"), "Every Monday · 23:00 to 01:00 · New York time · All monitors");
+  // Next stays in the reader's own time: Monday 23:00 New York is Tuesday 05:00 in Berlin.
+  const nyNext = nextOccurrence(nyMonday, T0)!;
+  assert.equal(describeStatus(nyMonday, T0).text, `Next · ${startPhrase(nyNext.start, T0)}`);
+  // A UTC window late on Sunday stays "Every Sunday" for a Berlin reader, named UTC time.
+  const sundayUtc = windowOf({ weekdays: [0], local_start: "23:30", duration_seconds: 3600, timezone: "UTC" });
+  assert.equal(describePlan(sundayUtc, monitors, T0, "Europe/Berlin"), "Every Sunday · 23:30 to 00:30 · UTC time · All monitors");
+  assert.equal(zoneName("America/New_York"), "New York time");
+  assert.ok(sameZone("Asia/Calcutta", "Asia/Kolkata", T0));
+  assert.ok(!sameZone("UTC", "Europe/Berlin", T0));
+  // Cross-midnight and future once windows.
+  assert.equal(rangePhrase(Date.UTC(2026, 11, 23, 23, 0), Date.UTC(2026, 11, 24, 1, 0), T0), "today 23:00 to 24 Dec 01:00");
+  assert.equal(startPhrase(Date.UTC(2027, 0, 12, 8, 0), T0), "Tue 12 Jan 2027 08:00");
+  assert.ok(timeZoneChoices("UTC").some((z) => z.label === "UTC (this device)"));
+  // A stored zone the browser's list leaves out (Asia/Kolkata where Chromium lists Asia/Calcutta) is still offered.
+  assert.ok(timeZoneChoices("UTC", "Asia/Kolkata").some((z) => z.value === "Asia/Kolkata"));
+});
+
+test("maintenance form: checks, request bodies and API refusals at their field", () => {
+  const form = { ...emptyWindowForm(T0, "UTC"), name: "Nightly restart" };
+  assert.equal(form.timezone, "UTC");
+  assert.deepEqual(form.length, { n: "15", unit: "minutes" });
+  const daily = buildWindowBody(form);
+  assert.ok("body" in daily);
+  assert.deepEqual(daily.body, { name: "Nightly restart", monitor_ids: null, mode: "repeating", weekdays: [0, 1, 2, 3, 4, 5, 6], local_start: "03:00", duration_seconds: 900, timezone: "UTC" });
+  const weekly = buildWindowBody({ ...form, repeat: "weekly", weekdays: [5, 1], at: "23:30", length: { n: "2", unit: "hours" }, scope: "some", monitorIds: ["m1", "m2"] });
+  assert.ok("body" in weekly);
+  assert.deepEqual(weekly.body, { name: "Nightly restart", monitor_ids: ["m1", "m2"], mode: "repeating", weekdays: [1, 5], local_start: "23:30", duration_seconds: 7200, timezone: "UTC" });
+  const once = buildWindowBody({ ...form, repeat: "once", starts: "2027-01-12T08:00", ends: "2027-01-12T12:00", scope: "all" });
+  assert.ok("body" in once);
+  assert.deepEqual(once.body, { name: "Nightly restart", monitor_ids: null, mode: "once", starts_at: Date.UTC(2027, 0, 12, 8, 0), ends_at: Date.UTC(2027, 0, 12, 12, 0) });
+  // Problems at their fields.
+  const bad = buildWindowBody({ ...form, name: " ", repeat: "weekly", weekdays: [], at: "25:00", length: { n: "30", unit: "seconds" }, timezone: "Mars/Olympus", scope: "some", monitorIds: [] });
+  assert.ok("problems" in bad);
+  assert.equal(bad.problems.name, "Give the window a name.");
+  assert.equal(bad.problems.weekdays, "Choose at least one day.");
+  assert.equal(bad.problems.at, "Starts at needs a time like 03:00.");
+  assert.equal(bad.problems.length, "Lasts 1 minute or more.");
+  assert.equal(bad.problems.timezone, "Choose a time zone from the list.");
+  assert.equal(bad.problems.monitors, "Choose at least one monitor, or pick All monitors.");
+  const onceBad = buildWindowBody({ ...form, repeat: "once", starts: "2027-01-12T12:00", ends: "2027-01-12T08:00" });
+  assert.ok("problems" in onceBad && onceBad.problems.ends === "Ends must be after it starts.");
+  const tooLong = buildWindowBody({ ...form, repeat: "once", starts: "2027-01-12T08:00", ends: "2028-06-12T08:00" });
+  assert.ok("problems" in tooLong && tooLong.problems.ends === "A once window can last at most 1 year.");
+  const tooLongRepeat = buildWindowBody({ ...form, length: { n: "200", unit: "hours" } });
+  assert.ok("problems" in tooLongRepeat && tooLongRepeat.problems.length === "Lasts 7 days or less.");
+  // API refusals: named fields go to their field, the window limit and not_active to the notice.
+  assert.deepEqual(windowProblem("invalid_request", "ends_at must be after starts_at"), { field: "ends", text: "Ends must be after it starts." });
+  assert.deepEqual(windowProblem("invalid_request", "weekdays must be a non-empty array of numbers 0 (Sunday) to 6 (Saturday)"), { field: "weekdays", text: "Choose at least one day." });
+  assert.deepEqual(windowProblem("invalid_request", "duration_seconds must be an integer between 60 and 604800"), { field: "length", text: "Lasts 1 minute or more, up to 7 days." });
+  assert.deepEqual(windowProblem("invalid_request", "monitor_ids must be null (all monitors) or a non-empty array of monitor ids").field, "monitors");
+  assert.equal(windowProblem("invalid_request", "at most 20 active or upcoming maintenance windows, and 40 stored in all (ended once windows are deleted a day after they end)").field, undefined);
+  assert.match(windowProblem("invalid_request", "at most 20 maintenance windows that have not ended").text, /at most 20 windows/);
+  assert.equal(windowProblem("not_active", "maintenance window is not active now").field, undefined);
+  // An edit form shows the stored schedule exactly.
+  const stored = windowOf({ mode: "once", starts_at: Date.UTC(2027, 0, 12, 8, 0), ends_at: Date.UTC(2027, 0, 12, 12, 0), weekdays: null, local_start: null, duration_seconds: null, timezone: null, monitor_ids: ["m1"] });
+  const editForm = windowFormFrom(stored, "UTC");
+  assert.equal(editForm.repeat, "once");
+  assert.equal(editForm.starts, "2027-01-12T08:00");
+  assert.equal(editForm.ends, "2027-01-12T12:00");
+  assert.equal(editForm.scope, "some");
+  assert.deepEqual(editForm.monitorIds, ["m1"]);
+  const storedRepeat = windowOf({ weekdays: [1, 3], local_start: "23:30", duration_seconds: 5400, timezone: "Europe/Berlin" });
+  const repForm = windowFormFrom(storedRepeat, "UTC");
+  assert.equal(repForm.repeat, "weekly");
+  assert.deepEqual(repForm.weekdays, [1, 3]);
+  assert.equal(repForm.at, "23:30");
+  assert.deepEqual(repForm.length, { n: "90", unit: "minutes" });
+  assert.equal(repForm.timezone, "Europe/Berlin");
+  assert.ok(LENGTH_UNITS.includes("hours"));
+});
+
+
+test("maintenance edits send only touched fields, so opening and saving shifts nothing", () => {
+  const storedOnce = windowOf({ mode: "once", starts_at: Date.UTC(2027, 0, 12, 8, 0, 14), ends_at: Date.UTC(2027, 0, 12, 12, 0, 37), weekdays: null, local_start: null, duration_seconds: null, timezone: null });
+  const form = windowFormFrom(storedOnce, "UTC");
+  const initial = form;
+  // No changes: nothing to send.
+  const same = buildWindowBody(form, { initial });
+  assert.ok("body" in same);
+  assert.deepEqual(same.body, {});
+  // Rename only: the stored seconds and instant are not rewritten.
+  const renamed = buildWindowBody({ ...form, name: "Office power work" }, { initial });
+  assert.ok("body" in renamed);
+  assert.deepEqual(renamed.body, { name: "Office power work" });
+  // Change only the end: the start is not sent.
+  const endChanged = buildWindowBody({ ...form, ends: "2027-01-12T13:00" }, { initial });
+  assert.ok("body" in endChanged);
+  assert.deepEqual(endChanged.body, { ends_at: Date.UTC(2027, 0, 12, 13, 0) });
+  // Repeating: rename only, change time only, change zone only.
+  const storedRepeat = windowOf({ weekdays: [1], local_start: "23:00", duration_seconds: 7200, timezone: "Asia/Kolkata" });
+  const rform = windowFormFrom(storedRepeat, "UTC");
+  const rname = buildWindowBody({ ...rform, name: "Renamed" }, { initial: rform });
+  assert.ok("body" in rname);
+  assert.deepEqual(rname.body, { name: "Renamed" });
+  const rat = buildWindowBody({ ...rform, at: "23:30" }, { initial: rform });
+  assert.ok("body" in rat);
+  assert.deepEqual(rat.body, { local_start: "23:30" });
+  const rzone = buildWindowBody({ ...rform, timezone: "UTC" }, { initial: rform });
+  assert.ok("body" in rzone);
+  assert.deepEqual(rzone.body, { timezone: "UTC" });
+  // Switching between once and repeating sends the mode and the new mode's fields.
+  const toOnce = buildWindowBody({ ...rform, repeat: "once", starts: "2027-02-01T08:00", ends: "2027-02-01T09:00" }, { initial: rform });
+  assert.ok("body" in toOnce);
+  assert.deepEqual(toOnce.body, { mode: "once", starts_at: Date.UTC(2027, 1, 1, 8, 0), ends_at: Date.UTC(2027, 1, 1, 9, 0) });
+  const toDaily = buildWindowBody({ ...form, repeat: "daily", at: "04:00", length: { n: "30", unit: "minutes" }, timezone: "UTC" }, { initial: form });
+  assert.ok("body" in toDaily);
+  assert.deepEqual(toDaily.body, { mode: "repeating", weekdays: [0, 1, 2, 3, 4, 5, 6], local_start: "04:00", duration_seconds: 1800, timezone: "UTC" });
+});
+
+test("a window whose monitors were deleted can still be saved; ids that are gone are dropped", () => {
+  const stored = windowOf({ monitor_ids: ["gone1", "m1"] });
+  const form = windowFormFrom(stored, "UTC");
+  const known = ["m1", "m2", "m3"];
+  // Renaming does not touch the monitor choice: nothing about monitors is sent, so the deleted id never blocks it.
+  const renamed = buildWindowBody({ ...form, name: "Renamed" }, { initial: form, knownMonitorIds: known });
+  assert.ok("body" in renamed);
+  assert.deepEqual(renamed.body, { name: "Renamed" });
+  // Choosing another monitor drops the deleted id and keeps the existing ones.
+  const added = buildWindowBody({ ...form, monitorIds: ["gone1", "m1", "m3"] }, { initial: form, knownMonitorIds: known });
+  assert.ok("body" in added);
+  assert.deepEqual(added.body, { monitor_ids: ["m1", "m3"] });
+  // When only deleted monitors are left, the person is asked to choose.
+  const noneLeft = buildWindowBody({ ...form, monitorIds: ["gone1", "gone2"] }, { initial: form, knownMonitorIds: known });
+  assert.ok("problems" in noneLeft);
+  assert.equal(noneLeft.problems.monitors, "The monitors this window chose were deleted. Choose at least one monitor, or pick All monitors.");
+  // A new window with no monitor chosen asks plainly.
+  const fresh = buildWindowBody({ ...emptyWindowForm(T0, "UTC"), name: "X", scope: "some", monitorIds: [] });
+  assert.ok("problems" in fresh && fresh.problems.monitors === "Choose at least one monitor, or pick All monitors.");
+  // The API's own refusal of an unknown monitor has its own message at the field.
+  assert.deepEqual(windowProblem("invalid_request", "monitor_ids contains an unknown monitor"), { field: "monitors", text: "One of the chosen monitors no longer exists. Choose again." });
+  assert.match(windowProblem("not_found", "maintenance window not found").text, /no longer exists/);
+});
+
+test("sign-out handling: the epoch moves, stale answers are dropped and a failure has a reason", () => {
+  // A signed-in model; a list request starts in its epoch.
+  let { model } = applySessionState(INITIAL_MODEL, refreshSucceeded());
+  const started = model.epoch;
+  assert.equal(answerAccepted(model, started), true);
+  // Signing out moves the epoch on and clears the page.
+  const out = applySessionState(model, signedOut());
+  assert.equal(out.cleared, true);
+  model = out.model;
+  assert.equal(model.epoch, started + 1);
+  // The answer to the request that started before signing out is dropped.
+  assert.equal(answerAccepted(model, started), false);
+  assert.equal(answerAccepted(model, model.epoch), true);
+  // Other transitions do not move the epoch or clear data.
+  const back = applySessionState(model, refreshSucceeded());
+  assert.equal(back.cleared, false);
+  assert.equal(back.model.epoch, model.epoch);
+  // A failed sign-out returns a reason, never undefined; a successful one returns undefined.
+  const failed = signOutWith(async () => {
+    throw new Error("offline");
+  }, () => "Canary could not be reached.");
+  return failed.then(async (reason) => {
+    assert.equal(reason, "Canary could not be reached.");
+    assert.ok(await signOutWith(async () => {}, () => "unused") === undefined);
+    // Even an empty description leaves a reason to show.
+    const empty = await signOutWith(async () => {
+      throw new Error("x");
+    }, () => "");
+    assert.ok(typeof empty === "string" && empty.length > 0);
+  });
+});
+
+
+test("every change of a window's schedule or monitors sends exactly the fields it changes", () => {
+  const known = ["m1", "m2", "m3"];
+  const weekly = windowOf({ weekdays: [1], local_start: "03:00", duration_seconds: 900, timezone: "UTC", monitor_ids: ["m1"] });
+  const weeklyForm = windowFormFrom(weekly, "UTC");
+  const once = windowOf({ mode: "once", starts_at: Date.UTC(2027, 1, 1, 8, 0), ends_at: Date.UTC(2027, 1, 1, 9, 0), weekdays: null, local_start: null, duration_seconds: null, timezone: null, monitor_ids: null });
+  const onceForm = windowFormFrom(once, "UTC");
+  const daily = windowOf({ weekdays: [0, 1, 2, 3, 4, 5, 6], local_start: "03:00", duration_seconds: 900, timezone: "UTC", monitor_ids: null });
+  const dailyForm = windowFormFrom(daily, "UTC");
+  const all = [0, 1, 2, 3, 4, 5, 6];
+
+  const plan = (stored: typeof weekly, initial: ReturnType<typeof windowFormFrom>, next: ReturnType<typeof windowFormFrom>) => {
+    const p = windowSavePlan(next, { initial, existing: stored, knownMonitorIds: known });
+    assert.ok(!("problems" in p), JSON.stringify(p));
+    return p;
+  };
+  // Weekly Monday → every day: the weekdays change and are sent (this was the blocker).
+  const toDaily = plan(weekly, weeklyForm, { ...weeklyForm, repeat: "daily" });
+  assert.equal(toDaily.request, "update");
+  assert.deepEqual("body" in toDaily ? toDaily.body : null, { weekdays: all });
+  // Every day → weekly on chosen days.
+  const toWeekly = plan(daily, dailyForm, { ...dailyForm, repeat: "weekly", weekdays: [2, 4] });
+  assert.deepEqual("body" in toWeekly ? toWeekly.body : null, { weekdays: [2, 4] });
+  // Changing one weekday.
+  const day = plan(weekly, weeklyForm, { ...weeklyForm, weekdays: [1, 5] });
+  assert.deepEqual("body" in day ? day.body : null, { weekdays: [1, 5] });
+  // Changing the time, the length, the zone.
+  const at = plan(weekly, weeklyForm, { ...weeklyForm, at: "04:30" });
+  assert.deepEqual("body" in at ? at.body : null, { local_start: "04:30" });
+  const len = plan(weekly, weeklyForm, { ...weeklyForm, length: { n: "30", unit: "minutes" } });
+  assert.deepEqual("body" in len ? len.body : null, { duration_seconds: 1800 });
+  const zone = plan(weekly, weeklyForm, { ...weeklyForm, timezone: "Europe/Berlin" });
+  assert.deepEqual("body" in zone ? zone.body : null, { timezone: "Europe/Berlin" });
+  // Monitors: all → chosen, chosen → all, and one choice for another.
+  const toSome = plan(daily, dailyForm, { ...dailyForm, scope: "some", monitorIds: ["m1", "m2"] });
+  assert.deepEqual("body" in toSome ? toSome.body : null, { monitor_ids: ["m1", "m2"] });
+  const toAll = plan(weekly, weeklyForm, { ...weeklyForm, scope: "all" });
+  assert.deepEqual("body" in toAll ? toAll.body : null, { monitor_ids: null });
+  const swap = plan(weekly, weeklyForm, { ...weeklyForm, monitorIds: ["m1", "m3"] });
+  assert.deepEqual("body" in swap ? swap.body : null, { monitor_ids: ["m1", "m3"] });
+  // Once → daily and weekly; daily and weekly → once.
+  const onceToDaily = plan(once, onceForm, { ...onceForm, repeat: "daily", at: "03:00", length: { n: "15", unit: "minutes" }, timezone: "UTC" });
+  assert.deepEqual("body" in onceToDaily ? onceToDaily.body : null, { mode: "repeating", weekdays: all, local_start: "03:00", duration_seconds: 900, timezone: "UTC" });
+  const onceToWeekly = plan(once, onceForm, { ...onceForm, repeat: "weekly", weekdays: [3], at: "23:00", length: { n: "2", unit: "hours" }, timezone: "Europe/Berlin" });
+  assert.deepEqual("body" in onceToWeekly ? onceToWeekly.body : null, { mode: "repeating", weekdays: [3], local_start: "23:00", duration_seconds: 7200, timezone: "Europe/Berlin" });
+  const dailyToOnce = plan(daily, dailyForm, { ...dailyForm, repeat: "once", starts: "2027-02-01T08:00", ends: "2027-02-01T09:00" });
+  assert.deepEqual("body" in dailyToOnce ? dailyToOnce.body : null, { mode: "once", starts_at: Date.UTC(2027, 1, 1, 8, 0), ends_at: Date.UTC(2027, 1, 1, 9, 0) });
+  const weeklyToOnce = plan(weekly, weeklyForm, { ...weeklyForm, repeat: "once", starts: "2027-02-01T08:00", ends: "2027-02-01T09:00" });
+  assert.deepEqual("body" in weeklyToOnce ? weeklyToOnce.body : null, { mode: "once", starts_at: Date.UTC(2027, 1, 1, 8, 0), ends_at: Date.UTC(2027, 1, 1, 9, 0) });
+  // A switch with another change sends both.
+  const both = plan(weekly, weeklyForm, { ...weeklyForm, name: "Renamed", repeat: "daily" });
+  assert.deepEqual("body" in both ? both.body : null, { name: "Renamed", weekdays: all });
+  // Changing only the name of a once window sends only the name.
+  const rename = plan(once, onceForm, { ...onceForm, name: "Renamed" });
+  assert.deepEqual("body" in rename ? rename.body : null, { name: "Renamed" });
+  // Truly equal: nothing to send.
+  const same = plan(weekly, weeklyForm, { ...weeklyForm });
+  assert.deepEqual(same, { request: "none" });
+});
+
+test("once windows that cannot be shown exactly can still be renamed", () => {
+  // Ended in the minute it started: stored 12:00:10 to 12:00:50, shown as 12:00 to 12:00.
+  const sameMinute = windowOf({ mode: "once", starts_at: Date.UTC(2027, 0, 12, 12, 0, 10), ends_at: Date.UTC(2027, 0, 12, 12, 0, 50), weekdays: null, local_start: null, duration_seconds: null, timezone: null });
+  const f1 = windowFormFrom(sameMinute, "UTC");
+  assert.equal(f1.starts, f1.ends);
+  const p1 = windowSavePlan({ ...f1, name: "Renamed" }, { initial: f1, existing: sameMinute });
+  assert.deepEqual(p1, { request: "update", body: { name: "Renamed" }, refreshMonitors: true });
+  // A window from the first 02:50 to the second 02:10 when clocks go back: the minute strings compare backwards.
+  const fallBack = windowOf({ mode: "once", starts_at: Date.UTC(2027, 9, 31, 0, 50), ends_at: Date.UTC(2027, 9, 31, 1, 10), weekdays: null, local_start: null, duration_seconds: null, timezone: null });
+  const f2 = windowFormFrom(fallBack, "UTC");
+  const p2 = windowSavePlan({ ...f2, name: "Renamed" }, { initial: f2, existing: fallBack });
+  assert.deepEqual(p2, { request: "update", body: { name: "Renamed" }, refreshMonitors: true });
+  // Changing a time does check the pair against the stored other end.
+  const p3 = windowSavePlan({ ...f1, starts: "2027-01-12T11:00" }, { initial: f1, existing: sameMinute });
+  assert.deepEqual(p3, { request: "update", body: { starts_at: Date.UTC(2027, 0, 12, 11, 0) }, refreshMonitors: true });
+  // Changing a time to after the stored end is refused, against the exact stored end.
+  const p4 = windowSavePlan({ ...f1, starts: "2027-01-12T13:00" }, { initial: f1, existing: sameMinute });
+  assert.ok("problems" in p4 && p4.problems.ends === "Ends must be after it starts.");
+});
+
+test("applying what a random edit sends gives back exactly the schedule the form shows", () => {
+  const zones = ["UTC", "Europe/Berlin", "America/New_York", "Asia/Kolkata"];
+  const known = ["m1", "m2", "m3"];
+  let seed = 20261223;
+  const rnd = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const pick = <T,>(list: readonly T[]): T => list[Math.floor(rnd() * list.length)];
+  const day = () => `2027-0${1 + Math.floor(rnd() * 8)}-1${Math.floor(rnd() * 9)}T${String(Math.floor(rnd() * 20)).padStart(2, "0")}:${pick(["00", "15", "30", "45"])}`;
+  const makeForm = () => {
+    const repeat = pick(["once", "daily", "weekly"] as const);
+    const days = [...new Set(Array.from({ length: 1 + Math.floor(rnd() * 6) }, () => Math.floor(rnd() * 7)))];
+    if (repeat === "weekly" && days.length === 7) days.pop();
+    const starts = day();
+    let ends = day();
+    if (new Date(ends).getTime() <= new Date(starts).getTime()) ends = day().replace("T", "T") + "";
+    if (new Date(ends).getTime() <= new Date(starts).getTime()) ends = starts.slice(0, 11) + "23:45";
+    const scope = pick(["all", "some"] as const);
+    return {
+      name: pick(["Nightly restart", "Weekly updates", "Office power work", "Patch"]),
+      repeat,
+      starts,
+      ends,
+      weekdays: repeat === "weekly" ? days : [0],
+      at: pick(["00:00", "03:00", "12:30", "23:30"]),
+      length: pick([{ n: "15", unit: "minutes" as const }, { n: "2", unit: "hours" as const }, { n: "48", unit: "hours" as const }]),
+      timezone: pick(zones),
+      scope,
+      monitorIds: scope === "some" ? [...new Set([pick(known), ...(rnd() > 0.5 ? [pick(known)] : [])])] : [],
+    };
+  };
+  const storedFrom = (f: ReturnType<typeof makeForm>) => {
+    const built = buildWindowBody(f, { knownMonitorIds: known });
+    assert.ok("body" in built);
+    const b = built.body as Record<string, unknown>;
+    return windowOf({
+      name: b.name as string,
+      monitor_ids: b.monitor_ids as string[] | null,
+      mode: b.mode as "once" | "repeating",
+      starts_at: (b.starts_at as number | undefined) ?? null,
+      ends_at: (b.ends_at as number | undefined) ?? null,
+      weekdays: (b.weekdays as number[] | undefined) ?? null,
+      local_start: (b.local_start as string | undefined) ?? null,
+      duration_seconds: (b.duration_seconds as number | undefined) ?? null,
+      timezone: (b.timezone as string | undefined) ?? null,
+    });
+  };
+  for (let i = 0; i < 400; i++) {
+    const opened = makeForm();
+    const stored = storedFrom(opened);
+    const initial = windowFormFrom(stored, "UTC");
+    const next = makeForm();
+    const p = windowSavePlan(next, { initial, existing: stored, knownMonitorIds: known });
+    assert.ok(!("problems" in p), JSON.stringify({ next, p }));
+    // Apply what was sent as the API does: set fields, and a mode switch clears the other mode's fields.
+    const applied = { ...stored };
+    const body = "body" in p ? p.body : {};
+    for (const [k, v] of Object.entries(body)) (applied as unknown as Record<string, unknown>)[k] = v;
+    if (body.mode === "once") Object.assign(applied, { weekdays: null, local_start: null, duration_seconds: null, timezone: null });
+    if (body.mode === "repeating") Object.assign(applied, { starts_at: null, ends_at: null });
+    // What the form shows, as the API would store it.
+    const expected = storedFrom(next);
+    const shown = windowFormFrom(applied, "UTC");
+    assert.equal(applied.name, expected.name);
+    assert.deepEqual(applied.monitor_ids === null ? null : [...applied.monitor_ids].sort(), expected.monitor_ids === null ? null : [...expected.monitor_ids].sort());
+    assert.equal(applied.mode, expected.mode);
+    if (expected.mode === "once") {
+      assert.equal(applied.starts_at, expected.starts_at);
+      assert.equal(applied.ends_at, expected.ends_at);
+    } else {
+      assert.deepEqual(applied.weekdays, expected.weekdays);
+      assert.equal(applied.local_start, expected.local_start);
+      assert.equal(applied.duration_seconds, expected.duration_seconds);
+      assert.equal(applied.timezone, expected.timezone);
+      assert.equal(shown.at, next.at);
+      assert.equal(shown.timezone, next.timezone);
+    }
+    assert.equal(shown.name, next.name);
+  }
+});
+
+test("long windows state their length; the list knows when the next start or end passes", () => {
+  assert.equal(lengthPhrase(48 * 3600), `48${NBSP}h`);
+  assert.equal(lengthPhrase(36 * 3600), `36${NBSP}h`);
+  assert.equal(lengthPhrase(7 * 86_400), `7${NBSP}d`);
+  const monitors = [monitor({ id: "m1", name: "API" })];
+  assert.equal(describePlan(windowOf({ local_start: "03:00", duration_seconds: 48 * 3600 }), monitors, T0, "UTC"), `Every day · 03:00, for 48${NBSP}h · All monitors`);
+  assert.equal(describePlan(windowOf({ weekdays: [1], local_start: "12:00", duration_seconds: 36 * 3600 }), monitors, T0, "UTC"), `Every Monday · 12:00, for 36${NBSP}h · All monitors`);
+  assert.equal(describePlan(windowOf({ local_start: "03:00", duration_seconds: 7 * 86_400 }), monitors, T0, "UTC"), `Every day · 03:00, for 7${NBSP}d · All monitors`);
+  assert.equal(describePlan(windowOf({ local_start: "03:00", duration_seconds: 900 }), monitors, T0, "UTC"), "Every day · 03:00 to 03:15 · All monitors");
+  // The next moment a row changes: a running window's end, else the next start; the earliest of all.
+  const start1 = T0 + 5_000;
+  const start2 = T0 + 3_000;
+  const end1 = T0 + 2_000;
+  const windows = [
+    windowOf({ id: "a", mode: "once", starts_at: start1, ends_at: start1 + 60_000 }),
+    windowOf({ id: "b", current: { starts_at: T0 - 1000, ends_at: end1 } }),
+    windowOf({ id: "c", weekdays: [new Date(start2).getUTCDay()], local_start: `${String(new Date(start2).getUTCHours()).padStart(2, "0")}:${String(new Date(start2).getUTCMinutes()).padStart(2, "0")}`, duration_seconds: 600 }),
+  ];
+  assert.equal(nextBoundary(windows, T0), end1);
+  // Once that start has passed, the running window is gone and the next start is chosen.
+  assert.equal(nextBoundary(windows, end1 + 1000), start1);
+  assert.equal(nextBoundary([], T0), null);
+});
+
+test("changing Starts or Ends clears the shared error; the save request refreshes monitors only on success", async () => {
+  const form = emptyWindowForm(T0, "UTC");
+  const problems = { starts: "Choose when the window starts.", ends: "Ends must be after it starts.", name: "Give the window a name.", monitors: "Choose at least one monitor, or pick All monitors." };
+  const a = changeWindowForm(form, problems, "starts", "2027-01-01T08:00");
+  assert.equal(a.problems.ends, undefined);
+  assert.equal(a.problems.starts, undefined);
+  assert.equal(a.problems.name, "Give the window a name.");
+  const b = changeWindowForm(form, problems, "ends", "2027-01-01T09:00");
+  assert.equal(b.problems.ends, undefined);
+  assert.equal(b.problems.starts, undefined);
+  const c = changeWindowForm(form, problems, "name", "X");
+  assert.equal(c.problems.name, undefined);
+  assert.ok(c.problems.ends);
+  const d = changeWindowForm(form, problems, "monitorIds", ["m1"]);
+  assert.equal(d.problems.monitors, undefined);
+  assert.equal(d.form.monitorIds[0], "m1");
+  // Saving: the request goes out, then the monitors are read again; a failure does not refresh.
+  const calls: string[] = [];
+  await saveWindowRequest({ create: async () => calls.push("create"), update: async () => calls.push("update"), refresh: () => calls.push("refresh") }, { request: "create", body: { name: "X" }, refreshMonitors: true });
+  assert.deepEqual(calls, ["create", "refresh"]);
+  calls.length = 0;
+  await saveWindowRequest({ create: async () => calls.push("create"), update: async () => calls.push("update"), refresh: () => calls.push("refresh") }, { request: "update", body: { name: "X" }, refreshMonitors: true });
+  assert.deepEqual(calls, ["update", "refresh"]);
+  calls.length = 0;
+  await assert.rejects(saveWindowRequest({ create: async () => { throw new Error("no"); }, update: async () => {}, refresh: () => calls.push("refresh") }, { request: "create", body: {}, refreshMonitors: true }));
+  assert.deepEqual(calls, []);
+});
+
+test("the page controller drops stale lists, clears data on sign-out, queues refreshes, aborts and reports a failed sign-out", async () => {
+  const deferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const m1 = monitor({ id: "m1", name: "One" });
+  const m2 = monitor({ id: "m2", name: "Two" });
+
+  // 1. A slow list that answers after signing out is dropped, and the request is aborted.
+  const d1 = deferred<ApiMonitor[]>();
+  let signals: (AbortSignal | undefined)[] = [];
+  const c1 = new AppController({
+    monitors: (signal) => {
+      signals.push(signal);
+      return d1.promise;
+    },
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  const p1 = c1.refresh();
+  c1.applySession(signedOut());
+  assert.equal(signals[0]?.aborted, true, "sign-out aborts the request in flight");
+  d1.resolve([m1]);
+  await p1;
+  assert.equal(c1.model.state.auth, "out");
+  assert.equal(c1.data.monitors, undefined, "stale list is not shown");
+
+  // 2. Signing out clears the list already shown.
+  const c2 = new AppController({ monitors: async () => [m1], signOut: async () => {}, describe: () => "failed" });
+  await c2.refresh();
+  assert.equal(c2.model.state.auth, "in");
+  assert.equal(c2.data.monitors?.[0].id, "m1");
+  assert.equal(await c2.signOut(), undefined);
+  assert.equal(c2.model.state.auth, "out");
+  assert.deepEqual(c2.data, {}, "sign-out clears the page's data");
+
+  // 3. A refresh asked for while one is running is queued and runs when the first finishes.
+  const first = deferred<ApiMonitor[]>();
+  let calls = 0;
+  const c3 = new AppController({
+    monitors: async () => {
+      calls++;
+      return calls === 1 ? first.promise : [m2];
+    },
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  const r1 = c3.refresh();
+  const r2 = c3.refresh();
+  first.resolve([m1]);
+  await Promise.all([r1, r2]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(calls, 2, "the queued refresh ran");
+  assert.equal(c3.data.monitors?.[0].id, "m2");
+
+  // 4. A failed sign-out keeps the session and the data, and returns the reason.
+  const c4 = new AppController({
+    monitors: async () => [m1],
+    signOut: async () => {
+      throw new Error("offline");
+    },
+    describe: () => "Canary could not be reached.",
+  });
+  await c4.refresh();
+  const reason = await c4.signOut();
+  assert.equal(reason, "Canary could not be reached.");
+  assert.equal(c4.model.state.auth, "in");
+  assert.equal(c4.data.monitors?.[0].id, "m1");
+
+  // 5. Signing in again after a sign-out starts a new request at once while the old one is still hanging.
+  const hung = deferred<ApiMonitor[]>();
+  signals = [];
+  let n = 0;
+  const c5 = new AppController({
+    monitors: (signal) => {
+      signals.push(signal);
+      n++;
+      return n === 1 ? hung.promise : Promise.resolve([m2]);
+    },
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  const old = c5.refresh();
+  assert.equal(await c5.signOut(), undefined);
+  c5.applySession(dialogSignedIn());
+  await c5.refresh();
+  assert.equal(n, 2, "the new request started without waiting for the hung one");
+  assert.equal(c5.model.state.auth, "in");
+  assert.equal(c5.data.monitors?.[0].id, "m2");
+  // The hung request finally failing changes nothing.
+  hung.reject(new ApiError(0, "aborted", "The request was cancelled."));
+  await old;
+  assert.equal(c5.model.state.auth, "in");
+  assert.equal(c5.data.monitors?.[0].id, "m2");
 });

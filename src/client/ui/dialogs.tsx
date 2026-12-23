@@ -3,7 +3,7 @@
 
 import type { ComponentChildren } from "preact";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
-import { api, problemText } from "../lib/api.ts";
+import { api, ApiError, problemText } from "../lib/api.ts";
 import { clock } from "../lib/format.ts";
 import { pauseSeconds, type Amount, type PauseChoice, type Unit } from "../lib/form.ts";
 import type { ApiMonitor } from "../lib/types.ts";
@@ -75,7 +75,7 @@ const CHOICES: { value: PauseChoice; word: string; note?: string }[] = [
 ];
 
 /** Pause one or more monitors: for a set time, or until resumed. */
-export function PauseDialog({ targets, onClose, onChanged, maintenance = false }: { targets: ApiMonitor[]; onClose(): void; onChanged(changed: ApiMonitor[]): void; maintenance?: boolean }) {
+export function PauseDialog({ targets, onClose, onChanged, maintenance = false, onExpired }: { targets: ApiMonitor[]; onClose(): void; onChanged(changed: ApiMonitor[]): void; maintenance?: boolean; onExpired?: () => void }) {
   const id = useId();
   const [choice, setChoice] = useState<PauseChoice>("1h");
   const [custom, setCustom] = useState<Amount>({ n: "2", unit: "hours" });
@@ -96,18 +96,25 @@ export function PauseDialog({ targets, onClose, onChanged, maintenance = false }
     setBusy(true);
     const done: ApiMonitor[] = [];
     const failed: string[] = [];
+    let unauthorized = false;
     await Promise.all(
       targets.map((m) =>
         api.pause(m.id, seconds ?? undefined).then(
           (changed) => done.push(changed),
-          (error: unknown) => failed.push(`${m.name}: ${problemText(error)}`),
+          (error: unknown) => {
+            // The session ended: offer sign-in over this dialog instead of an error; press Pause again after.
+            if (error instanceof ApiError && error.status === 401) {
+              unauthorized = true;
+              onExpired?.();
+            } else failed.push(`${m.name}: ${problemText(error)}`);
+          },
         ),
       ),
     );
     setBusy(false);
     onChanged(done);
     if (failed.length) setProblem(failed.join(" "));
-    else onClose();
+    else if (!unauthorized) onClose();
   }
 
   const ends = (c: PauseChoice) => {
@@ -176,7 +183,15 @@ export function PauseDialog({ targets, onClose, onChanged, maintenance = false }
 }
 
 /** Confirm a delete. */
-export function DeleteDialog({ onClose, onDelete, busy, problem }: { onClose(): void; onDelete(): void; busy: boolean; problem?: string }) {
+export function DeleteDialog({ onClose, onDelete, busy, problem, title = "Delete this monitor?", body = "Its history and waiting alerts are deleted with it. This cannot be undone.", confirm = "Delete monitor" }: {
+  onClose(): void;
+  onDelete(): void;
+  busy: boolean;
+  problem?: string;
+  title?: string;
+  body?: string;
+  confirm?: string;
+}) {
   const id = useId();
   return (
     <Modal titleId={`${id}-t`} onClose={onClose}>
@@ -187,16 +202,16 @@ export function DeleteDialog({ onClose, onDelete, busy, problem }: { onClose(): 
         }}
       >
         <h2 class="cn-h2" id={`${id}-t`}>
-          Delete this monitor?
+          {title}
         </h2>
-        <p class="cn-soft">Its history and waiting alerts are deleted with it. This cannot be undone.</p>
+        <p class="cn-soft">{body}</p>
         {problem ? <Notice lead="Not deleted." problem alert>{problem}</Notice> : null}
         <div class="cn-row-actions">
           <button type="button" class="cn-btn cn-btn-text" onClick={onClose}>
             Keep it
           </button>
           <button class="cn-btn cn-btn-danger" disabled={busy}>
-            Delete monitor
+            {confirm}
           </button>
         </div>
       </form>
