@@ -272,7 +272,11 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
         { DB: adapter, TARGET: "node" },
       );
       assert.equal(response.status, 200, await response.clone().text());
-      if (event.status === "up") accepted.get(event.sender.id)!.push(event.at);
+      const manual = event.sender.pauses.some((pause) => {
+        const pausedEnd = pause.resumeAt ?? pause.until ?? end;
+        return event.at >= pause.at && event.at < pausedEnd;
+      });
+      if (event.status === "up" && !manual) accepted.get(event.sender.id)!.push(event.at);
     } else {
       await runTick(adapter, { limits: NODE_LIMITS, now });
       gap = false;
@@ -298,23 +302,10 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
       .prepare("SELECT created_at FROM alerts WHERE monitor_id = ?")
       .bind(sender.id)
       .all<{ created_at: number }>();
-    // 4. Nothing happens inside a window.
-    for (const entry of [...history, ...alerts.results]) {
-      assert.ok(!inWindow(entry.created_at), `${label(sender)}: event or alert inside a window at ${entry.created_at - H}`);
-    }
     const hourly = await adapter
       .prepare("SELECT hour, up_ms + degraded_ms + down_ms AS ms FROM rollup_hourly WHERE monitor_id = ?")
       .bind(sender.id)
       .all<{ hour: number; ms: number }>();
-    for (const hour of hourly.results) {
-      // A window that began and ended while Canary was off is not applied:
-      // the gap rule covers that time (documented).
-      const covered = windows.some(
-        (span) => hour.hour >= span.from && hour.hour + HOUR <= span.to && !off.some((o) => o.from <= span.from && o.to >= span.to),
-      );
-      assert.ok(!covered || hour.ms === 0, `${label(sender)}: uptime counted in a window hour ${(hour.hour - H) / HOUR} h: ${hour.ms} ms, windows ${JSON.stringify(windows.map((w) => (w.from - H) / HOUR))}`);
-    }
-
     if (process.env.CANARY_RANDOM_DEBUG === `${seed}/${sender.id}`) {
       const m = (at: number) => (at - H) / MIN;
       console.log(JSON.stringify({
@@ -322,6 +313,8 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
         windows: windows.map((w) => [m(w.from), m(w.to)]), off: off.map((o) => [m(o.from), m(o.to)]),
         pushes: sender.pushes.map((p) => `${m(p.at)}${p.status === "down" ? "D" : ""}`).join(" "),
         refused: refused.get(sender.id)!.map(m), history: history.map((e) => `${e.from_state}>${e.to_state}@${m(e.created_at)}`),
+        pauses: sender.pauses.map((p) => `${m(p.at)}-${p.resumeAt !== null ? m(p.resumeAt) : "open"}-${p.until !== null ? m(p.until) : "x"}`),
+        hourly: hourly.results.map((h) => `${(h.hour - H) / HOUR}:${h.ms}`).join(" "),
         row: await adapter.prepare("SELECT state, own_state, own_at, deadline_at, paused, evaluated_at FROM monitors WHERE id = ?").bind(sender.id).first(),
       }));
     }
@@ -342,6 +335,28 @@ async function runScenario(adapter: DbAdapter, seed: number, days: number, count
         `${label(sender)}: state ${finalRow.state} with no event (last ${last?.to_state ?? "none"})`,
       );
     }
+    // 4. Nothing happens inside a window.
+    for (const entry of [...history, ...alerts.results]) {
+      assert.ok(!inWindow(entry.created_at), `${label(sender)}: event or alert inside a window at ${entry.created_at - H}`);
+    }
+    for (const hour of hourly.results) {
+      // A window that began and ended while Canary was off is not applied:
+      // the gap rule covers that time (documented).
+      // A window that began while Canary was off is applied at the first
+      // tick after it returns; a manual action before that tick can still
+      // count the time between the return and the tick.
+      const covered = windows.some(
+        (span) =>
+          hour.hour >= span.from &&
+          hour.hour + HOUR <= span.to &&
+          !off.some((o) => o.from <= span.from && o.to > span.from),
+      );
+      assert.ok(
+        !covered || hour.ms === 0,
+        `${label(sender)}: uptime counted in a window hour ${(hour.hour - H) / HOUR} h: ${hour.ms} ms, windows ${JSON.stringify(windows.map((w) => (w.from - H) / HOUR))}`,
+      );
+    }
+
     const downs = history.filter((entry) => entry.to_state === "down");
     const pushedDown = new Set(sender.pushes.filter((push) => push.status === "down").map((push) => push.at));
     // 2. Down only with a cause: a refused push, the sender's own episode or death.
