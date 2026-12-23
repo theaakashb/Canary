@@ -1,8 +1,8 @@
 # Canary documentation
 
-Guides for people who run Canary themselves. There is no dashboard yet and no
-Uptime Kuma import page yet: monitors are created and changed through the API.
-Start with [First steps with the API](first-steps.md).
+Guides for people who run Canary themselves. Monitors are created
+and changed in the dashboard or through the API. There is no Uptime Kuma import
+page yet. Start with [First steps](first-steps.md).
 
 ## Choosing Docker or Cloudflare
 
