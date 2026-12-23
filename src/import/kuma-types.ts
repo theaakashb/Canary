@@ -20,6 +20,8 @@ export interface CreateMonitorRequest {
   expected_status?: number | null;
   timeout_ms?: number;
   follow_redirects?: boolean;
+  /** Sent only for the Docker/Node target; the API refuses it on Cloudflare. */
+  ignore_tls?: boolean;
   notify_type?: "telegram" | "webhook";
   notify_webhook_url?: string;
   notify_telegram_bot_token?: string;
@@ -78,8 +80,9 @@ export interface MonitorPreview {
   /** Whether the monitor was paused in Uptime Kuma (itself or through a group). */
   paused: boolean;
   /**
-   * Uptime Kuma ignored TLS errors for this monitor (ignore_tls). Canary's API
-   * has no such field yet, so it is carried here and never sent.
+   * Uptime Kuma ignored TLS errors for this monitor (ignore_tls). For the
+   * Docker/Node target the draft carries `ignore_tls: true`; Cloudflare cannot
+   * skip certificate verification, so there it is only marked here.
    */
   ignoreTls: boolean;
   /**
@@ -157,7 +160,7 @@ export interface PlannedRequest {
    * is paused before the active ones fill the Cloudflare check budget.
    */
   paused: boolean;
-  /** Uptime Kuma ignored TLS errors (ignore_tls); not sent, the API has no field yet. */
+  /** Uptime Kuma ignored TLS errors (ignore_tls); in `body` only for the Docker/Node target. */
   ignoreTls: boolean;
 }
 

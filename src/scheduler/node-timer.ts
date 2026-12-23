@@ -1,5 +1,6 @@
 import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "./http-check.ts";
+import { insecureFetch } from "./insecure-fetch.ts";
 import { NODE_LIMITS, NODE_TICK_MS, type TickLimits } from "./limits.ts";
 import { runTick, type TickReport } from "./tick.ts";
 
@@ -15,6 +16,8 @@ export interface NodeSchedulerOptions {
   periodMs?: number;
   limits?: TickLimits;
   fetch?: FetchLike;
+  /** For monitors with `ignore_tls`; defaults to `insecureFetch`. */
+  insecureFetch?: FetchLike;
   onTick?: (report: TickReport) => void;
   onError?: (error: unknown) => void;
 }
@@ -37,7 +40,12 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
     timer = undefined;
     if (controller.signal.aborted) return;
     const started = Date.now();
-    running = runTick(adapter, { limits, fetch: options.fetch, signal: controller.signal })
+    running = runTick(adapter, {
+      limits,
+      fetch: options.fetch,
+      insecureFetch: options.insecureFetch ?? insecureFetch,
+      signal: controller.signal,
+    })
       .then((report) => options.onTick?.(report), onError)
       .finally(() => {
         running = undefined;
