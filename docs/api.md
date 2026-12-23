@@ -126,7 +126,7 @@ Visibility is one setting for the whole instance, `off` by default:
 
 - `state` is `up`, `degraded`, `down` or `null` (no data, or paused).
 - `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters, each between 0 and 1; all are 0 when there is no data.
-- Target URLs, push tokens, notification settings and the last 60 results are never public. The public endpoint does not return `ignore_tls`, and stored messages name neither it nor the path a check used; someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`. At `status` level, messages and check names are not public either.
+- Target URLs, push tokens, notification settings and the last 60 results are never public. The public endpoint does not return `ignore_tls`, and stored messages never name it, and the common failure messages read the same whether a check verified the certificate or not; someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`. At `status` level, messages and check names are not public either.
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/settings \

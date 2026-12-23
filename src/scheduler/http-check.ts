@@ -20,6 +20,7 @@ export interface CheckOutcome {
 
 export const CHECKED_METHODS = new Set(["GET", "HEAD"]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ERROR_MESSAGE_LIMIT = 200;
 
 export function effectiveTimeoutMs(row: Pick<MonitorRecord, "timeout_ms">, limits: Pick<TickLimits, "maxTimeoutMs">): number {
   const requested = Number.isFinite(row.timeout_ms) && row.timeout_ms > 0 ? row.timeout_ms : limits.maxTimeoutMs;
@@ -43,6 +44,13 @@ async function discardBody(response: Response): Promise<void> {
   }
 }
 
+
+/** The runtime's own error text, cut to a bounded length. */
+function errorText(error: unknown): string {
+  const cause = error instanceof Error && error.cause instanceof Error ? `: ${error.cause.message}` : "";
+  const text = error instanceof Error ? `${error.message}${cause}` : String(error);
+  return text.length > ERROR_MESSAGE_LIMIT ? `${text.slice(0, ERROR_MESSAGE_LIMIT)}…` : text;
+}
 
 /**
  * Run one HTTP(S) check. The timeout starts here, when the check itself
@@ -145,7 +153,11 @@ export async function runHttpCheck(
   } catch (error) {
     if (timedOut) return fail(`timeout after ${timeoutMs} ms`);
     if (options.signal?.aborted) return { result: null, subrequests };
-    // A fixed message, never the library's text: see failure.ts.
+    // Where an unverified path exists (Docker/Node), the two paths word the
+    // same failure differently, so common failures get a fixed message (see
+    // failure.ts). Elsewhere (Cloudflare) there is no path to hide, and the
+    // runtime's text names the cause.
+    if (options.insecureFetch === undefined) return fail(`network error: ${errorText(error)}`);
     return fail(failureMessage(error));
   } finally {
     clearTimeout(timer);

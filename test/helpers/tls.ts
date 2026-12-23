@@ -8,13 +8,13 @@ import { join } from "node:path";
  * this test run. The key is read into memory and its temporary directory
  * removed at once; nothing is committed.
  */
-export function makeCertificate(): { key: string; cert: string } {
+export function makeCertificate(bits = 2048): { key: string; cert: string } {
   const dir = mkdtempSync(join(tmpdir(), "canary-tls-"));
   try {
     execFileSync(
       "openssl",
       [
-        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1",
+        "req", "-x509", "-newkey", `rsa:${bits}`, "-nodes", "-sha256", "-days", "1",
         "-subj", "/CN=self-signed.example",
         "-addext", "subjectAltName=DNS:self-signed.example,IP:127.0.0.1,IP:127.0.0.2",
         "-keyout", join(dir, "key.pem"), "-out", join(dir, "cert.pem"),

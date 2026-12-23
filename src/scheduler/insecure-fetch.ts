@@ -64,7 +64,8 @@ export const insecureFetch: FetchLike = (input, init) =>
         // fetch fails on a 407 when no proxy is configured; do the same, so
         // both paths store the same message.
         if (status === 407) {
-          failed(new Error("proxy authentication required"));
+          // fetch's error for it has no message and no code.
+          failed(new Error(""));
           return;
         }
         // Response refuses statuses outside 200-599, which fetch still reports
@@ -88,7 +89,7 @@ export const insecureFetch: FetchLike = (input, init) =>
     // A 101 answer: Node would destroy the request without an error.
     req.on("upgrade", (_res, socket) => {
       socket.destroy();
-      failed(new Error("bad upgrade"));
+      failed(coded("bad upgrade", "UND_ERR_SOCKET"));
     });
     req.on("error", (error) => failed(error));
     // Anything else that ends the request without a response or an error

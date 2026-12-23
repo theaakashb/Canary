@@ -135,7 +135,7 @@ const CASES: { name: string; expected: string; timeoutMs?: number; url: () => Pr
   },
   {
     name: "407",
-    expected: FAILURE.other,
+    expected: "network error (Error)",
     url: () => tlsServer((socket) => socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")),
   },
   {
@@ -193,12 +193,18 @@ test("failures map by code or class to fixed messages, never the raw text", () =
   assert.equal(failureMessage(wrapped(coded("EHOSTUNREACH"))), FAILURE.unreachable);
   assert.equal(failureMessage(wrapped(coded("ENETUNREACH"))), FAILURE.unreachable);
   assert.equal(failureMessage(wrapped(new AggregateError([coded("ECONNREFUSED"), coded("ECONNREFUSED")]))), FAILURE.refused);
-  for (const code of ["DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]) {
+  // An unreachable IPv6 address and an IPv4 address that refuses: the refusal says more.
+  assert.equal(failureMessage(wrapped(new AggregateError([coded("ENETUNREACH"), coded("ECONNREFUSED")]))), FAILURE.refused);
+  for (const code of ["DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNSPECIFIED", "CRL_HAS_EXPIRED", "ERROR_IN_CERT_NOT_AFTER_FIELD"]) {
     assert.equal(failureMessage(wrapped(coded(code))), FAILURE.certificate, code);
   }
   assert.equal(failureMessage(wrapped(coded("ERR_SSL_WRONG_VERSION_NUMBER"))), FAILURE.tls);
   assert.equal(failureMessage(wrapped(coded("HPE_INVALID_CONSTANT"))), FAILURE.invalidResponse);
-  assert.equal(failureMessage(wrapped(coded("toString"))), FAILURE.other, "no inherited keys");
-  assert.equal(failureMessage(wrapped(new Error("bad port"))), FAILURE.other);
-  assert.equal(failureMessage("plain text"), FAILURE.other);
+  assert.equal(failureMessage(wrapped(coded("UND_ERR_RES_CONTENT_LENGTH_MISMATCH"))), FAILURE.invalidResponse);
+  // Unknown failures keep their code, or a short cause, never an address.
+  assert.equal(failureMessage(wrapped(coded("ERR_SOMETHING_NEW"))), "network error (ERR_SOMETHING_NEW)");
+  assert.equal(failureMessage(wrapped(coded("toString"))), "network error (Error)", "no inherited keys, no address");
+  assert.equal(failureMessage(wrapped(new Error("bad port"))), "network error (bad port)");
+  assert.equal(failureMessage(wrapped(new Error("connect to 10.0.0.5 failed"))), "network error (Error)");
+  assert.equal(failureMessage("plain text"), "network error (string)");
 });

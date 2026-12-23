@@ -45,7 +45,7 @@ interface TlsTarget {
   close(): Promise<void>;
 }
 
-async function startTlsTarget(credentials: { key: string; cert: string }, host: string): Promise<TlsTarget> {
+async function startTlsTarget(credentials: { key: string; cert: string; ciphers?: string }, host: string): Promise<TlsTarget> {
   let handshakes = 0;
   let reused = 0;
   let lastHeaders: Record<string, string | string[] | undefined> = {};
@@ -249,7 +249,7 @@ test("a 101 answer or a closed connection settles the check, and the scheduler c
   assert.equal(reports[0]?.results, 3);
   const upgrade = lastResult(await getMonitor(sqlite.adapter, "upgrade"));
   assert.equal(upgrade?.status, "down");
-  assert.equal(upgrade?.message, "network error");
+  assert.equal(upgrade?.message, "connection closed", "as fetch reports a 101");
   const closed = lastResult(await getMonitor(sqlite.adapter, "closed"));
   assert.equal(closed?.status, "down");
   assert.equal(closed?.message, "connection closed");
@@ -311,6 +311,36 @@ test("on Cloudflare a moved row with ignore_tls can still be renamed, paused and
   const off = await call(env, "PATCH", "/api/v1/monitors/moved", { ignore_tls: false });
   assert.equal(off.status, 200);
   assert.equal(((await off.json()) as { ignore_tls: boolean }).ignore_tls, false);
+});
+
+test("a certificate with a weak key reads as a certificate error, and ignore_tls accepts it", async () => {
+  // The server needs security level 0 to load a 1024-bit key at all; the
+  // client keeps Node's defaults, which refuse it as too weak.
+  const weak = await startTlsTarget({ ...makeCertificate(1024), ciphers: "DEFAULT@SECLEVEL=0" }, "127.0.0.1");
+  try {
+    const row = { ...(await insertMonitor(sqlite.adapter, pullSeed("weak", `${weak.base}/ok`, false))) };
+    const verified = await runHttpCheck(row, NODE, { fetch, insecureFetch });
+    assert.equal(verified.result?.message, "certificate error");
+    const unverified = await runHttpCheck({ ...row, ignore_tls: 1 }, NODE, { fetch, insecureFetch });
+    assert.equal(unverified.result?.status, "up", unverified.result?.message);
+  } finally {
+    await weak.close();
+  }
+});
+
+test("on Cloudflare (no insecure fetcher) a failure keeps the runtime's own text", async () => {
+  // The Workers runtime throws plain errors with no code or cause.
+  const row = { ...(await insertMonitor(sqlite.adapter, pullSeed("workers", "https://down.example/", false))) };
+  for (const text of [
+    "Network connection lost.",
+    "Network connection failed: failed to lookup address information: Name or service not known",
+    "Network connection failed: TLS handshake failed: invalid peer certificate: UnknownIssuer",
+  ]) {
+    const outcome = await runHttpCheck(row, { ...CLOUDFLARE_LIMITS, allowPrivateTargets: true }, {
+      fetch: () => Promise.reject(new Error(text)),
+    });
+    assert.equal(outcome.result?.message, `network error: ${text}`);
+  }
 });
 
 // ---------------------------------------------------------------------- API

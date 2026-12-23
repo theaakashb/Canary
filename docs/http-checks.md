@@ -29,11 +29,14 @@ Each check sends one request to the monitor's URL and records a result:
   follows at most 3 redirects; a fourth is a failure.
 - The timeout covers the whole check, redirects included, and starts when the
   check itself starts, not when it was queued.
-- A request that fails without a response stores a short fixed message, such
-  as "connection refused", "connection closed", "TLS error", "certificate
-  error", "invalid HTTP response", "could not resolve the name" or "network
-  error", never the raw error text, so addresses and library details stay
-  off the public page.
+- A request that fails without a response stores "network error" and the
+  cause. On **Docker / Node** the common causes use a short fixed message,
+  such as "connection refused", "connection closed", "TLS error",
+  "certificate error", "invalid HTTP response" or "could not resolve the
+  name", the same whether or not the monitor verifies certificates; a rarer
+  cause shows as "network error" with its error code, such as
+  `network error (ERR_SOMETHING)`, without addresses. On **Cloudflare** the
+  runtime's own error text is stored, cut to 200 characters.
 - Certificates are verified. A self-signed, expired or wrongly named
   certificate is a failure, unless the monitor sets `ignore_tls` (Docker /
   Node only, see below).
@@ -65,8 +68,9 @@ What it does and does not change:
   `HTTPS_PROXY`) are not used, the request always connects directly, and the
   ports `fetch` refuses to call (such as 6000) are not refused.
 - The admin API shows `ignore_tls` on the monitor. The public status endpoint
-  does not return it, and stored messages name neither the setting nor how
-  the check was made. That does not hide it completely: a monitor that is
+  does not return it, stored messages never name it, and the common failure
+  messages read the same with or without it. That does not hide it
+  completely: a rare failure may read differently, and a monitor that is
   `up` on a host known to have a self-signed certificate gives it away.
 - Changing the monitor's URL keeps the setting. Switch it off when the new
   host has a valid certificate.

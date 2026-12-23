@@ -1,11 +1,13 @@
-// The plain message stored for a check that failed without a response.
+// The message stored on Docker/Node for a check that failed without a
+// response.
 //
-// The raw text of `fetch` and `node:https` errors is never stored: it differs
-// between the verified and the unverified path (which would show, on the
-// public page at `details`, which monitors skip verification), and it carries
-// addresses and library details. Each failure maps by error code or class to
-// one of a few fixed messages, the same for both paths. Cases one path cannot
-// tell apart are merged.
+// There, `fetch` (verified) and `node:https` (unverified, `ignore_tls`) word
+// the same failure differently, which on the public page at `details` would
+// show which monitors skip verification. So the common failures map, by error
+// code or class, to one fixed message used by both paths. Anything else keeps
+// its error code, or a short code-like cause such as `bad port`, so the admin
+// still sees the cause; never an address. Cloudflare has no unverified path
+// and stores the runtime's own text (see http-check.ts).
 
 export const FAILURE = {
   dns: "could not resolve the name",
@@ -19,12 +21,12 @@ export const FAILURE = {
   other: "network error",
 } as const;
 
-export type FailureMessage = (typeof FAILURE)[keyof typeof FAILURE];
+type Failure = (typeof FAILURE)[keyof typeof FAILURE];
 
 /** The code the unverified path gives its own connect timeout, which mirrors fetch's. */
 export const CONNECT_TIMEOUT_CODE = "CANARY_CONNECT_TIMEOUT";
 
-const BY_CODE = new Map<string, FailureMessage>(Object.entries({
+const BY_CODE = new Map<string, Failure>(Object.entries({
   ENOTFOUND: FAILURE.dns,
   EAI_AGAIN: FAILURE.dns,
   EAI_FAIL: FAILURE.dns,
@@ -44,16 +46,15 @@ const BY_CODE = new Map<string, FailureMessage>(Object.entries({
   ECONNABORTED: FAILURE.closed,
   // Plain HTTP on the TLS port: ERR_SSL_WRONG_VERSION_NUMBER in fetch, EPROTO in node:https.
   EPROTO: FAILURE.tls,
-  ERR_TLS_CERT_ALTNAME_INVALID: FAILURE.certificate,
   // Malformed answers and oversized headers: undici's errors in fetch, llhttp's HPE_* in node:https.
   UND_ERR_HEADERS_OVERFLOW: FAILURE.invalidResponse,
-  UND_ERR_INVALID_ARG: FAILURE.invalidResponse,
+  UND_ERR_RES_CONTENT_LENGTH_MISMATCH: FAILURE.invalidResponse,
   UND_ERR_CONNECT_TIMEOUT: FAILURE.connectTimeout,
   [CONNECT_TIMEOUT_CODE]: FAILURE.connectTimeout,
   ETIMEDOUT: FAILURE.connectTimeout,
 }));
 
-const BY_CLASS = new Map<string, FailureMessage>(Object.entries({
+const BY_CLASS = new Map<string, Failure>(Object.entries({
   HTTPParserError: FAILURE.invalidResponse,
   HeadersOverflowError: FAILURE.invalidResponse,
   ResponseExceededMaxSizeError: FAILURE.invalidResponse,
@@ -61,13 +62,36 @@ const BY_CLASS = new Map<string, FailureMessage>(Object.entries({
   SocketError: FAILURE.closed,
 }));
 
-/** Certificate verification codes from OpenSSL, as Node reports them. */
-const CERTIFICATE_CODES = /^(?:CERT_|DEPTH_ZERO_SELF_SIGNED_CERT$|SELF_SIGNED_CERT_IN_CHAIN$|UNABLE_TO_|INVALID_CA$|PATH_LENGTH_EXCEEDED$|INVALID_PURPOSE$|HOSTNAME_MISMATCH$|ERR_TLS_CERT)/;
+/**
+ * Certificate verification failures. Node names them after OpenSSL's X509
+ * verify results (its table in crypto_common.cc), with `UNSPECIFIED` for
+ * every result it has no name for, such as a key or digest that is too weak.
+ * The errors carry nothing else that marks them as verification failures, so
+ * the whole table is matched, plus the hostname check's own code.
+ */
+const CERTIFICATE_CODES =
+  /^(?:UNABLE_TO_\w+|CERT_\w+|CRL_\w+|ERROR_IN_\w+|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|INVALID_CA|PATH_LENGTH_EXCEEDED|INVALID_PURPOSE|HOSTNAME_MISMATCH|UNSPECIFIED|ERR_TLS_CERT_ALTNAME_INVALID)$/;
 
-function classify(error: unknown): FailureMessage | null {
-  if (typeof error !== "object" || error === null) return null;
+/** Which of several failures (one per address tried) tells the admin most. */
+const USEFULNESS: readonly Failure[] = [
+  FAILURE.certificate,
+  FAILURE.tls,
+  FAILURE.invalidResponse,
+  FAILURE.closed,
+  FAILURE.refused,
+  FAILURE.connectTimeout,
+  FAILURE.unreachable,
+  FAILURE.dns,
+];
+
+function codeOf(error: object): string | null {
   const code = (error as { code?: unknown }).code;
-  if (typeof code === "string") {
+  return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : null;
+}
+
+function classify(error: object): Failure | null {
+  const code = codeOf(error);
+  if (code !== null) {
     const known = BY_CODE.get(code);
     if (known !== undefined) return known;
     if (CERTIFICATE_CODES.test(code)) return FAILURE.certificate;
@@ -78,18 +102,39 @@ function classify(error: unknown): FailureMessage | null {
   return typeof name === "string" ? (BY_CLASS.get(name) ?? null) : null;
 }
 
-/**
- * The stored message for an error thrown by a check's request. Looks through
- * the error, its causes and, for an AggregateError (several addresses tried),
- * the first error it holds.
- */
-export function failureMessage(error: unknown): FailureMessage {
-  let current: unknown = error;
-  for (let depth = 0; depth < 6 && typeof current === "object" && current !== null; depth++) {
+/** The error and its causes, outermost first. */
+function chain(error: unknown): object[] {
+  const errors: object[] = [];
+  let current = error;
+  while (errors.length < 6 && typeof current === "object" && current !== null) {
+    errors.push(current);
+    current = (current as { cause?: unknown }).cause;
+  }
+  return errors;
+}
+
+/** The stored message for an error thrown by a check's request on Docker/Node. */
+export function failureMessage(error: unknown): string {
+  const errors = chain(error);
+  for (const current of errors) {
     const found = classify(current);
     if (found !== null) return found;
-    const inner = current as { cause?: unknown; errors?: unknown };
-    current = inner.cause ?? (Array.isArray(inner.errors) ? inner.errors[0] : undefined);
+    // Several addresses tried for one name: the most useful of their failures.
+    const inner = (current as { errors?: unknown }).errors;
+    if (Array.isArray(inner)) {
+      const found = inner.map((item: unknown) => (typeof item === "object" && item !== null ? classify(item) : null));
+      const best = USEFULNESS.find((failure) => found.includes(failure));
+      if (best !== undefined) return best;
+    }
   }
-  return FAILURE.other;
+  // Unknown: name the innermost code, or a short cause with no address in it.
+  for (const current of [...errors].reverse()) {
+    const code = codeOf(current);
+    if (code !== null) return `${FAILURE.other} (${code})`;
+  }
+  const innermost = errors[errors.length - 1];
+  const text = innermost instanceof Error ? innermost.message.trim() : "";
+  if (/^[A-Za-z][A-Za-z ]{0,39}$/.test(text) && text !== "fetch failed") return `${FAILURE.other} (${text})`;
+  const name = innermost instanceof Error ? innermost.constructor.name : typeof error;
+  return `${FAILURE.other} (${name})`;
 }
