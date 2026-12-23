@@ -7,12 +7,12 @@ import { after, before, beforeEach, test } from "node:test";
 import { Hono } from "hono";
 import worker from "../src/cloudflare.ts";
 import { app } from "../src/app.ts";
-import { SCHEDULER_SCHEMA_SQL, applyMigrations } from "../src/db/schema.ts";
+import { MIGRATIONS, SCHEDULER_SCHEMA_SQL, applyMigrations } from "../src/db/schema.ts";
 import { createSqliteAdapter } from "../src/db/sqlite.ts";
-import type { DbAdapter } from "../src/db/types.ts";
+import type { DbAdapter, DbStatement } from "../src/db/types.ts";
 import { createNodeApp, startServer } from "../src/node.ts";
 import { createPushRoutes } from "../src/push/routes.ts";
-import { readSchedulerLastRunAt } from "../src/scheduler/last-run.ts";
+import { readSchedulerContext, readSchedulerLastRunAt } from "../src/scheduler/last-run.ts";
 import type { MonitorRecord, SubCheck } from "../src/state/engine.ts";
 import {
   createD1Backend,
@@ -134,6 +134,32 @@ both("a missing status means up and ping is stored as latency", async (adapter) 
   assert.equal(results2.at(-1)?.latency_ms, 0);
 });
 
+both("an empty status counts as up, as in Uptime Kuma", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { push_token: TOKEN });
+  const response = await call(app, adapter, pathFor(TOKEN, "?status=&msg=OK&ping="));
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as Record<string, unknown>;
+  assert.equal(body.state, "up");
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.own_state, "up");
+  assert.equal(row.own_message, "OK");
+});
+
+both("ping accepts a trailing ms, as Uptime Kuma's parseFloat does", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { push_token: TOKEN });
+  for (const [query, expected] of [
+    ["?status=up&msg=first&ping=12ms", 12],
+    ["?status=up&msg=second&ping=12.5MS", 12.5],
+    ["?status=up&msg=third&ping=7%20ms", 7],
+  ] as [string, number][]) {
+    const response = await call(app, adapter, pathFor(TOKEN, query));
+    assert.equal(response.status, 200, query);
+    const row = await getMonitor(adapter, monitor.id);
+    const results = JSON.parse(row.results) as { latency_ms: number | null }[];
+    assert.equal(results.at(-1)?.latency_ms, expected, query);
+  }
+});
+
 both("an unknown token gives 404 and writes nothing", async (adapter) => {
   await insertMonitor(adapter, { push_token: TOKEN });
   const recorder = recordingAdapter(adapter);
@@ -150,9 +176,11 @@ both("bad input gives 400 and writes nothing", async (adapter) => {
   await insertMonitor(adapter, { push_token: TOKEN });
   const cases: [string, string][] = [
     ["unknown status", "?status=weird"],
-    ["empty status", "?status="],
     ["negative ping", "?ping=-1"],
+    ["negative ping with ms", "?ping=-1ms"],
     ["non-numeric ping", "?ping=abc"],
+    ["non-numeric ping with ms", "?ping=abms"],
+    ["bare ms ping", "?ping=ms"],
     ["blank ping", "?ping=%20"],
     ["empty check name", "?check="],
     ["check name with slash", "?check=bad%2Fname"],
@@ -238,6 +266,92 @@ both("a POST to the path token form works too", async (adapter) => {
   const response = await call(app, adapter, pathFor(TOKEN, "?status=down&msg=gone"), { method: "POST" });
   assert.equal(response.status, 200);
   assert.equal((await getMonitor(adapter, monitor.id)).own_state, "down");
+});
+
+both("one trailing slash after the token is accepted", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { push_token: TOKEN });
+  const get = await call(app, adapter, `/api/push/${TOKEN}/?status=degraded&msg=slow`);
+  assert.equal(get.status, 200);
+  assert.equal((await getMonitor(adapter, monitor.id)).own_state, "degraded");
+  const post = await call(app, adapter, `/api/push/${TOKEN}/?status=down&msg=gone`, { method: "POST" });
+  assert.equal(post.status, 200);
+  assert.equal((await getMonitor(adapter, monitor.id)).own_state, "down");
+  // POST /api/push/ with a Bearer token works too.
+  const bearer = await call(app, adapter, "/api/push/?status=up&msg=OK", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${TOKEN}` },
+  });
+  assert.equal(bearer.status, 200);
+  assert.equal((await getMonitor(adapter, monitor.id)).own_state, "up");
+});
+
+both("only one trailing slash is accepted, and no deeper path is routed", async (adapter) => {
+  await insertMonitor(adapter, { push_token: TOKEN });
+  const recorder = recordingAdapter(adapter);
+  for (const [method, path] of [
+    ["GET", `/api/push/${TOKEN}//?status=up`],
+    ["GET", `/api/push/${TOKEN}/extra?status=up`],
+    ["GET", `/api/push/${TOKEN}/extra/?status=up`],
+    ["POST", `/api/push/${TOKEN}//?status=up`],
+    ["POST", `/api/push/${TOKEN}/extra?status=up`],
+    ["POST", "/api/push//?status=up"],
+  ] as [string, string][]) {
+    const response = await call(app, recorder.adapter, path, { method });
+    assert.equal(response.status, 404, `${method} ${path}`);
+  }
+  assert.equal(recorder.rowsWritten(), 0);
+  assert.equal(recorder.batchCount(), 0);
+});
+
+both("a pull monitor's token cannot authorise a push", async (adapter) => {
+  const monitor = await insertMonitor(adapter, {
+    type: "pull",
+    url: "https://example.invalid/health",
+    push_token: TOKEN,
+  });
+  const recorder = recordingAdapter(adapter);
+  const response = await call(app, recorder.adapter, pathFor(TOKEN, "?status=up&msg=OK"));
+  assert.equal(response.status, 404);
+  assert.equal(recorder.rowsWritten(), 0);
+  assert.equal(recorder.batchCount(), 0);
+  assert.equal((await getMonitor(adapter, monitor.id)).state, null);
+});
+
+both("GET /api/push does not accept a Bearer token", async (adapter) => {
+  await insertMonitor(adapter, { push_token: TOKEN });
+  const recorder = recordingAdapter(adapter);
+  const headerCases: Record<string, string>[] = [{ Authorization: `Bearer ${TOKEN}` }, {}];
+  for (const headers of headerCases) {
+    const response = await call(app, recorder.adapter, "/api/push?status=up", { method: "GET", headers });
+    assert.equal(response.status, 404);
+  }
+  assert.equal(recorder.rowsWritten(), 0);
+  assert.equal(recorder.batchCount(), 0);
+});
+
+both("every push response is no-store", async (adapter) => {
+  await insertMonitor(adapter, { push_token: TOKEN, interval_seconds: 3600, push_limit_per_hour: 1 });
+  const ok = await call(app, adapter, pathFor(TOKEN, "?status=up&msg=one"));
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get("cache-control"), "no-store");
+  const bad = await call(app, adapter, pathFor(TOKEN, "?status=weird"));
+  assert.equal(bad.status, 400);
+  assert.equal(bad.headers.get("cache-control"), "no-store");
+  const unknown = await call(app, adapter, pathFor("no-such-token", "?status=up"));
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.headers.get("cache-control"), "no-store");
+  const second = await call(app, adapter, pathFor(TOKEN, "?status=up&msg=two"));
+  assert.equal(second.status, 200);
+  // A third own push is over the hourly allowance of 2 (half an interval has
+  // not passed): 429.
+  const limited = await call(app, adapter, pathFor(TOKEN, "?status=up&msg=three"));
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get("cache-control"), "no-store");
+  await insertMonitor(adapter, { push_token: "push-token-conflict" });
+  const { adapter: losing } = losingAdapter(adapter, 4);
+  const conflict = await call(app, losing, pathFor("push-token-conflict", "?status=down&msg=lost"));
+  assert.equal(conflict.status, 503);
+  assert.equal(conflict.headers.get("cache-control"), "no-store");
 });
 
 // ------------------------------------------------------- duplicates and limits
@@ -460,6 +574,58 @@ both("readSchedulerLastRunAt reads the scheduler's stored last run", async (adap
   assert.equal(await readSchedulerLastRunAt(adapter), H + 5000);
 });
 
+both("the scheduler reader only treats a missing table as no record", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { push_token: TOKEN });
+  const failed = (): DbStatement => {
+    const statement: DbStatement = {
+      bind: () => statement,
+      first: () => Promise.reject(new Error("database is locked")),
+      all: () => Promise.reject(new Error("database is locked")),
+      run: () => Promise.reject(new Error("database is locked")),
+    };
+    return statement;
+  };
+  const schedulerFails: DbAdapter = {
+    prepare(query: string) {
+      return query.includes("scheduler_state") ? failed() : adapter.prepare(query);
+    },
+    batch: (statements) => adapter.batch(statements),
+  };
+  await assert.rejects(readSchedulerLastRunAt(schedulerFails), /database is locked/);
+  await assert.rejects(readSchedulerContext(schedulerFails), /database is locked/);
+  const recorder = recordingAdapter(schedulerFails);
+  const originalError = console.error;
+  console.error = () => {};
+  let response: Response;
+  try {
+    response = await call(app, recorder.adapter, pathFor(TOKEN, "?status=up&msg=OK"));
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(response.status, 500);
+  assert.equal(recorder.rowsWritten(), 0);
+  assert.equal(recorder.batchCount(), 0);
+  assert.equal((await getMonitor(adapter, monitor.id)).state, null);
+});
+
+both("a push to a paused monitor returns 200 and writes nothing", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { push_token: TOKEN, paused: 1 });
+  const recorder = recordingAdapter(adapter);
+  const response = await call(app, recorder.adapter, pathFor(TOKEN, "?status=up&msg=OK"));
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as Record<string, unknown>;
+  assert.equal(body.ok, true);
+  assert.equal(body.written, false);
+  assert.equal(body.changed, false);
+  assert.equal(body.state, null);
+  assert.equal(recorder.rowsWritten(), 0);
+  assert.equal(recorder.batchCount(), 0);
+  const row = await getMonitor(adapter, monitor.id);
+  assert.equal(row.state, null);
+  assert.equal(row.own_state, null);
+  assert.equal(row.deadline_at, null);
+});
+
 both("a push deadline missed while Canary was not running goes to no data", async (adapter) => {
   const monitor = await insertMonitor(adapter, { push_token: TOKEN, ...WEBHOOK });
   await createSchedulerState(adapter, H);
@@ -524,7 +690,11 @@ test("the real Node server opens and migrates its one database at startup", asyn
     const setup = createSqliteAdapter(databasePath);
     try {
       const applied = await setup.prepare("SELECT id FROM schema_migrations").all<{ id: string }>();
-      assert.ok(applied.results.length > 0, "the server ran the migrations at startup");
+      assert.deepEqual(
+        applied.results.map((row) => row.id),
+        MIGRATIONS.map((migration) => migration.id),
+        "the server ran every migration at startup",
+      );
       await insertMonitor(setup, { push_token: TOKEN });
     } finally {
       setup.close();

@@ -29,6 +29,7 @@ import {
   type TargetImportLimits,
 } from "./kuma-types.ts";
 import type { RawMonitor, RawNotification, RawSnapshot } from "./kuma-parse.ts";
+import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
 
 /** Copy a draft's notification settings onto another draft (pair joining). */
 function copyNotificationFields(target: CreateMonitorRequest, source: CreateMonitorRequest): void {
@@ -747,12 +748,22 @@ function buildMonitorPreview(
   reportCommonDroppedSettings(raw, gaps);
 
   if (type === "push") {
+    let keptPushToken: string | null = null;
     if (typeof raw.pushToken === "string" && raw.pushToken.trim().length > 0) {
+      const token = raw.pushToken.trim();
       secrets.pushToken = true;
-      if (includeSecrets) secretValues(secrets).pushToken = raw.pushToken.trim();
-      gaps.push(
-        "The Uptime Kuma push token cannot be kept: Canary's create API has no field for it, so a new token will be issued and senders must be updated.",
-      );
+      if (includeSecrets) secretValues(secrets).pushToken = token;
+      if (!includeSecrets) {
+        gaps.push(
+          "The Uptime Kuma push token cannot be kept because secrets were not opted in, so a new token will be issued and senders must be updated.",
+        );
+      } else if (isValidPushToken(token)) {
+        keptPushToken = token;
+      } else {
+        gaps.push(
+          `The Uptime Kuma push token cannot be kept: it must be ${PUSH_TOKEN_MIN_LENGTH} to ${PUSH_TOKEN_MAX_LENGTH} characters from letters, digits, '_' and '-', so a new token will be issued and senders must be updated.`,
+        );
+      }
     } else if (raw.pushToken !== null && raw.pushToken !== undefined && typeof raw.pushToken !== "string") {
       gaps.push("The Uptime Kuma push token could not be read; Canary issues a new token anyway.");
     }
@@ -762,6 +773,7 @@ function buildMonitorPreview(
       interval_seconds: interval,
       grace_seconds: 0,
     };
+    if (keptPushToken !== null) draft.push_token = keptPushToken;
     const retriesInfo = pushGraceSeconds(raw, interval, changes, gaps, warnings);
     draft.grace_seconds = retriesInfo.grace;
     kumaAlertAfterSeconds = retriesInfo.kumaAlertAfter;
@@ -1170,6 +1182,11 @@ export function buildCreateRequests(preview: KumaPreview, options: BuildRequestO
       main.paused && health.paused ? "both" : main.paused ? "main" : health.paused ? "health" : null;
     // The Health half is not created, so its own "created and paused" line does not apply.
     const droppedFromHealth = health.gaps.filter((gap) => !gap.startsWith("This monitor is paused in Uptime Kuma."));
+    if (health.draft.push_token !== undefined) {
+      droppedFromHealth.push(
+        `The push token cannot be kept on the joined monitor: "${health.name}"'s sender must push to "${main.name}"'s token with check=${pair.subCheckName} (see the sender change).`,
+      );
+    }
     const healthGrace = health.draft.grace_seconds;
     if (healthGrace > 0) {
       droppedFromHealth.unshift(

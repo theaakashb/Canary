@@ -26,6 +26,8 @@ export interface CreateMonitorRequest {
   notify_telegram_chat_id?: string;
   notify_telegram_thread_id?: string;
   notify_telegram_silent?: boolean;
+  /** An existing push token to keep, only with secret opt-in. */
+  push_token?: string;
 }
 
 export interface MonitorChange {

@@ -1,11 +1,22 @@
 // Shared parts of the network gate: which paths skip it and the 403 page.
 
+const PUSH_TOKEN_SEGMENT = /^[A-Za-z0-9_-]+$/;
+
 /**
  * Push senders can be anywhere, so the push endpoint is outside the gate and
- * relies on its token alone. Everything else is inside.
+ * relies on its token alone. Only the exact shapes the push routes serve skip
+ * it: `/api/push` and `/api/push/` for a Bearer token, and `/api/push/<token>`
+ * with at most one trailing slash, where the token uses only push-token
+ * characters (`A-Z`, `a-z`, `0-9`, `_`, `-`). Deeper paths, double slashes,
+ * percent-encoding and other spellings stay inside the gate.
  */
 export function isPushPath(pathname: string): boolean {
-  return pathname === "/api/push" || pathname.startsWith("/api/push/");
+  if (pathname === "/api/push" || pathname === "/api/push/") return true;
+  const prefix = "/api/push/";
+  if (!pathname.startsWith(prefix)) return false;
+  const rest = pathname.slice(prefix.length);
+  const segment = rest.endsWith("/") ? rest.slice(0, -1) : rest;
+  return PUSH_TOKEN_SEGMENT.test(segment);
 }
 
 /**

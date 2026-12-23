@@ -61,7 +61,8 @@ interface ParseFailure {
 function parsePushQuery(params: URLSearchParams): ParsedPush | ParseFailure {
   const statusRaw = params.get("status");
   let status: MonitorState;
-  if (statusRaw === null) {
+  // Uptime Kuma reads an empty status= as up (`request.query.status || "up"`).
+  if (statusRaw === null || statusRaw === "") {
     status = "up";
   } else if (PUSH_STATES.has(statusRaw as MonitorState)) {
     status = statusRaw as MonitorState;
@@ -72,8 +73,12 @@ function parsePushQuery(params: URLSearchParams): ParsedPush | ParseFailure {
   const pingRaw = params.get("ping");
   let latencyMs: number | null = null;
   if (pingRaw !== null && pingRaw !== "") {
-    const value = Number(pingRaw);
-    if (pingRaw.trim() === "" || !Number.isFinite(value) || value < 0) {
+    const trimmed = pingRaw.trim();
+    // Uptime Kuma parses ping with parseFloat(), so a sender that writes
+    // `ping=12ms` was accepted there. Accept one optional `ms` suffix.
+    const numberText = /ms$/i.test(trimmed) ? trimmed.slice(0, -2).trim() : trimmed;
+    const value = Number(numberText);
+    if (trimmed === "" || numberText === "" || !Number.isFinite(value) || value < 0) {
       return { error: "ping must be a non-negative number" };
     }
     latencyMs = value;
@@ -122,8 +127,8 @@ function successResponse(c: PushContext, outcome: MutationOutcome): Response {
 
 /**
  * Create the push sub-app, meant to be mounted at `/api/push`.
- * `GET|POST /:token` reads the token from the path; `POST /` reads it from
- * `Authorization: Bearer <token>`.
+ * `GET|POST /:token` reads the token from the path, with one optional trailing
+ * slash; `POST /` reads it from `Authorization: Bearer <token>`.
  */
 export function createPushRoutes(options: PushRouteOptions = {}): Hono<{ Bindings: PushBindings }> {
   const now = options.now ?? Date.now;
@@ -179,7 +184,9 @@ export function createPushRoutes(options: PushRouteOptions = {}): Hono<{ Binding
   };
 
   routes.get("/:token", handle);
+  routes.get("/:token/", handle);
   routes.post("/:token", handle);
+  routes.post("/:token/", handle);
   routes.post("/", handle);
   return routes;
 }

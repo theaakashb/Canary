@@ -12,7 +12,7 @@ import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
 import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
 import worker from "../src/cloudflare.ts";
-import type { DbAdapter } from "../src/db/types.ts";
+import type { DbAdapter, DbStatement } from "../src/db/types.ts";
 import { applyPush, evaluateMonitor, resumeDueMonitors } from "../src/state/engine.ts";
 import {
   createD1Backend,
@@ -507,6 +507,17 @@ both("monitor validation rejects malformed and type-mismatched fields", async (b
     [{ ...base, notify_type: "webhook" }, /webhook_url is required/],
     [{ ...base, notify_type: "webhook", notify_webhook_url: "ftp://example.invalid" }, /http or https/],
     [{ ...base, notify_telegram_bot_token: "" }, /must not be empty/],
+    [{ ...base, push_token: "short" }, /push_token must be 10 to 32/],
+    [{ ...base, push_token: "a".repeat(33) }, /push_token must be 10 to 32/],
+    [{ ...base, push_token: "has space 123" }, /push_token must be 10 to 32/],
+    [{ ...base, push_token: "token/with/slash" }, /push_token must be 10 to 32/],
+    [{ ...base, push_token: "token.with.dot" }, /push_token must be 10 to 32/],
+    [{ ...base, push_token: 1234567890 }, /push_token must be a string/],
+    [{ ...base, push_token: null }, /push_token must be a string/],
+    [
+      { ...base, type: "pull", url: "https://example.invalid", push_token: "ValidToken123" },
+      /push_token is only allowed for push/,
+    ],
   ];
   for (const [body, pattern] of invalid) {
     const response = await call(env, "POST", "/api/v1/monitors", { token: ADMIN_TOKEN, body });
@@ -539,6 +550,138 @@ both("monitor validation rejects malformed and type-mismatched fields", async (b
     headers: { "content-type": "application/json" },
   });
   assert.equal(badJson.status, 400);
+});
+
+both("a push monitor can be created with its own push token", async (backend) => {
+  const env = envFor(backend);
+  const token = "ExistingKumaToken123";
+  const created = await call(env, "POST", "/api/v1/monitors", {
+    token: ADMIN_TOKEN,
+    body: { name: "Watchdog - Own Token", type: "push", interval_seconds: 60, push_token: token },
+  });
+  assert.equal(created.status, 201);
+  const monitor = (await created.json()) as Record<string, unknown>;
+  assert.equal(monitor.push_token, token);
+  assert.equal((await getMonitor(backend.adapter, monitor.id as string)).push_token, token);
+
+  // The token authorises pushes and is shown by the admin API, never publicly.
+  const push = await call(env, "GET", `/api/push/${token}?status=up&msg=OK`);
+  assert.equal(push.status, 200);
+  assert.equal((await getMonitor(backend.adapter, monitor.id as string)).state, "up");
+  const fetched = await call(env, "GET", `/api/v1/monitors/${monitor.id as string}`, { token: ADMIN_TOKEN });
+  assert.equal(((await fetched.json()) as { push_token: string }).push_token, token);
+  await call(env, "PATCH", "/api/v1/settings", { token: ADMIN_TOKEN, body: { visibility: "details" } });
+  const publicText = await (await call(env, "GET", "/api/status")).text();
+  assert.ok(!publicText.includes(token), "the push token is never public");
+
+  // 10-character (Uptime Kuma 1.x) and 32-character (2.x) tokens are accepted.
+  for (const accepted of ["abcdefghij", "Z".repeat(32), "token_with-dashes_1"]) {
+    const response = await call(env, "POST", "/api/v1/monitors", {
+      token: ADMIN_TOKEN,
+      body: { name: `Watchdog - ${accepted.length}`, type: "push", interval_seconds: 60, push_token: accepted },
+    });
+    assert.equal(response.status, 201, accepted);
+    assert.equal(((await response.json()) as { push_token: string }).push_token, accepted);
+  }
+
+  // A token already in use is refused without naming the monitor or echoing
+  // the token.
+  const duplicate = await call(env, "POST", "/api/v1/monitors", {
+    token: ADMIN_TOKEN,
+    body: { name: "Watchdog - Duplicate", type: "push", interval_seconds: 60, push_token: token },
+  });
+  assert.equal(duplicate.status, 409);
+  const duplicateText = await duplicate.text();
+  assert.deepEqual(JSON.parse(duplicateText), {
+    error: "push_token_in_use",
+    message: "push_token is already in use",
+  });
+  assert.ok(!duplicateText.includes(token));
+  assert.ok(!duplicateText.includes(monitor.id as string));
+  assert.ok(!duplicateText.includes("Watchdog - Own Token"));
+  const rows = await backend.adapter
+    .prepare("SELECT id FROM monitors WHERE push_token = ?")
+    .bind(token)
+    .all<{ id: string }>();
+  assert.equal(rows.results.length, 1);
+
+  // Two creates racing: one wins, the other gets the same generic 409. The
+  // unique constraint decides when both pass the existence check.
+  const raceToken = "RaceToken1234567890";
+  const raced = await Promise.all([
+    call(env, "POST", "/api/v1/monitors", {
+      token: ADMIN_TOKEN,
+      body: { name: "Watchdog - Race A", type: "push", interval_seconds: 60, push_token: raceToken },
+    }),
+    call(env, "POST", "/api/v1/monitors", {
+      token: ADMIN_TOKEN,
+      body: { name: "Watchdog - Race B", type: "push", interval_seconds: 60, push_token: raceToken },
+    }),
+  ]);
+  assert.deepEqual(raced.map((response) => response.status).sort(), [201, 409]);
+  const raceRows = await backend.adapter
+    .prepare("SELECT id FROM monitors WHERE push_token = ?")
+    .bind(raceToken)
+    .all<{ id: string }>();
+  assert.equal(raceRows.results.length, 1);
+  // Force the race branch deterministically: the pre-check says the token is
+  // free, and the insert's UNIQUE constraint refuses it.
+  const optimistic: DbAdapter = {
+    prepare(query: string): DbStatement {
+      if (query.includes("SELECT 1 AS found FROM monitors")) {
+        const statement: DbStatement = {
+          bind: () => statement,
+          first: () => Promise.resolve(null),
+          all: () => Promise.resolve({ success: true, results: [], meta: { changes: 0, rows_written: 0, rows_read: 0, last_row_id: 0 } }),
+          run: () => Promise.resolve({ success: true, results: [], meta: { changes: 0, rows_written: 0, rows_read: 0, last_row_id: 0 } }),
+        };
+        return statement;
+      }
+      return backend.adapter.prepare(query);
+    },
+    batch: (statements) => backend.adapter.batch(statements),
+  };
+  const racedUnique = await call({ ...env, DB: optimistic }, "POST", "/api/v1/monitors", {
+    token: ADMIN_TOKEN,
+    body: { name: "Watchdog - Race C", type: "push", interval_seconds: 60, push_token: raceToken },
+  });
+  assert.equal(racedUnique.status, 409);
+  assert.deepEqual(await racedUnique.json(), {
+    error: "push_token_in_use",
+    message: "push_token is already in use",
+  });
+
+  // The token is create-only and never logged.
+  const patched = await call(env, "PATCH", `/api/v1/monitors/${monitor.id as string}`, {
+    token: ADMIN_TOKEN,
+    body: { push_token: "NewToken123456" },
+  });
+  assert.equal(patched.status, 400);
+  assert.match(await patched.text(), /unknown field: push_token/);
+
+  const logged: string[] = [];
+  const original = { log: console.log, warn: console.warn, error: console.error, info: console.info };
+  const capture = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  console.log = capture;
+  console.warn = capture;
+  console.error = capture;
+  console.info = capture;
+  try {
+    const again = await call(env, "POST", "/api/v1/monitors", {
+      token: ADMIN_TOKEN,
+      body: { name: "Watchdog - Log Check", type: "push", interval_seconds: 60, push_token: token },
+    });
+    assert.equal(again.status, 409);
+    await again.text();
+  } finally {
+    console.log = original.log;
+    console.warn = original.warn;
+    console.error = original.error;
+    console.info = original.info;
+  }
+  for (const line of logged) assert.ok(!line.includes(token), line);
 });
 
 // -------------------------------------------------------------------- limits

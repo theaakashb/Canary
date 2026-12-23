@@ -363,6 +363,13 @@ both("with both routes mounted, push stays outside the gate and everything else 
     headers: { authorization: `Bearer ${token}` },
   });
   assert.equal(bearer.status, 200, "an outsider can push with a Bearer token");
+  const bearerSlash = await callGate(backend, backend.adapter, "/api/push/", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(bearerSlash.status, 200, "an outsider can push with a Bearer token and one trailing slash");
+  const trailingSlash = await callGate(backend, backend.adapter, `/api/push/${token}/?status=up&msg=OK`);
+  assert.equal(trailingSlash.status, 200, "an outsider can push with one trailing slash after the token");
   for (const [method, path] of [
     ["GET", "/api/health"],
     ["GET", "/api/v1/monitors"],
@@ -371,6 +378,12 @@ both("with both routes mounted, push stays outside the gate and everything else 
     ["GET", "/api/PUSH/x"],
     ["GET", "/api/pushx"],
     ["GET", "/api/status"],
+    ["GET", `/api/push/${token}//`],
+    ["GET", `/api/push/${token}/extra`],
+    ["GET", `/api/push/${token}/extra/`],
+    ["POST", `/api/push/${token}/extra`],
+    ["POST", "/api/push//"],
+    ["GET", `/api/push/${token}%2Fextra`],
   ] as [string, string][]) {
     const response = await callGate(backend, backend.adapter, path, { method });
     assert.equal(response.status, 403, `outsider ${method} ${path}`);
