@@ -17,9 +17,13 @@ export const SUBCHECK_LIMIT = 20;
 export const DEDUPE_WINDOW_MS = 30_000;
 /**
  * A scheduler that last ran longer ago than this is taken as "Canary was not
- * running" from its last run until now. Two 1-minute ticks of slack.
+ * running" from its last run until now. On Cloudflare one tick can fail (its
+ * write fails, or it is killed while holding its 90 s lease, so the next tick
+ * is skipped too): the last run is then 180 s old at the next tick that runs.
+ * 240 s covers that plus 60 s of cron jitter. The cost: a real outage shorter
+ * than this is not seen, so a deadline that passed in it counts as missed.
  */
-export const OUTAGE_GAP_MS = 120_000;
+export const OUTAGE_GAP_MS = 240_000;
 /** Consecutive pull failures that make a monitor `down`. */
 export const PULL_FAILURES_FOR_DOWN = 2;
 /** One initial attempt plus up to three retries after a lost race. */
@@ -160,7 +164,8 @@ export interface MutationOutcome {
    * pushed before and is waiting for its next push.
    */
   awaitingMainPush?: boolean;
-  reason?: "not_found" | "conflict" | "invalid" | "rate_limited";
+  /** `stale`: a pull result older than the row's last result, or for check settings since changed. */
+  reason?: "not_found" | "conflict" | "invalid" | "rate_limited" | "stale";
   message?: string;
   retryAfterSeconds?: number;
 }
@@ -182,6 +187,12 @@ export interface PullResultInput {
   message?: string;
   at: number;
   latencyMs?: number | null;
+  /**
+   * `pullCheckKey` of the row the check ran for. When set and the row's
+   * check settings changed since, the result is dropped: it answers for the
+   * old target.
+   */
+  checkedKey?: string;
 }
 
 /** Facts from outside the monitor row that an evaluation needs. */
@@ -192,6 +203,12 @@ export interface EngineContext {
    * running from then until now.
    */
   lastRunAt: number | null;
+  /**
+   * A not-running window the scheduler found but has not yet closed for every
+   * monitor, because a tick evaluates a bounded number. Monitors evaluated
+   * before its end still get it, also after `lastRunAt` has moved on.
+   */
+  pendingOutage?: { from: number; to: number } | null;
 }
 
 export type MonitorOperation =
@@ -321,6 +338,32 @@ export function outageWindow(lastRunAt: number | null, now: number): { from: num
   return { from: lastRunAt, to: now };
 }
 
+/**
+ * The not-running window an evaluation at `now` applies: a new gap since the
+ * last run, a pending one the scheduler has not closed for every monitor, or
+ * both merged.
+ */
+export function contextOutage(context: EngineContext, now: number): { from: number; to: number } | null {
+  const fresh = outageWindow(context.lastRunAt, now);
+  const pending = context.pendingOutage ?? null;
+  if (pending === null) return fresh;
+  if (fresh === null) return { from: pending.from, to: Math.min(pending.to, now) };
+  return { from: Math.min(pending.from, fresh.from), to: now };
+}
+
+/** The settings a pull check's result depends on; a result is dropped when they changed during the check. */
+export function pullCheckKey(row: MonitorRecord): string {
+  return JSON.stringify([
+    row.type,
+    row.url,
+    row.method,
+    row.expected_status,
+    row.timeout_ms,
+    row.latency_threshold_ms,
+    row.follow_redirects,
+  ]);
+}
+
 function parseSubchecks(raw: string): SubCheck[] {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -380,7 +423,8 @@ export function isEvaluationDue(row: MonitorRecord, now: number, context: Engine
   if (next !== null && next <= now) return true;
   if (row.paused || row.evaluated_at === null || row.evaluated_at >= now) return false;
   const hasTime = row.state !== null || row.up_ms > 0 || row.degraded_ms > 0 || row.down_ms > 0;
-  return hasTime && outageWindow(context.lastRunAt, now) !== null;
+  const outage = contextOutage(context, now);
+  return hasTime && outage !== null && row.evaluated_at < outage.to;
 }
 
 interface RollupRow {
@@ -661,8 +705,8 @@ function advance(draft: MonitorWrite, now: number, context: EngineContext): void
   const start = row.evaluated_at;
   if (now <= start) return;
 
-  const outage = outageWindow(context.lastRunAt, now);
-  const duringOutage = (at: number): boolean => outage !== null && at >= outage.from;
+  const outage = contextOutage(context, now);
+  const duringOutage = (at: number): boolean => outage !== null && at >= outage.from && at <= outage.to;
   const transitions: Transition[] = [];
   const overdue: Transition[] = [];
 
@@ -887,6 +931,12 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
   if (!isState(input.status)) return skip(invalidOutcome("unknown status"));
   if (row.paused) return skip(baseOutcome(row));
   const now = input.at;
+  // A result older than the stored one (a tick that outlived its lease), or
+  // for a target since edited, says nothing about the monitor as it is now.
+  const changed = input.checkedKey !== undefined && input.checkedKey !== pullCheckKey(row);
+  if (changed || (row.own_at !== null && now < row.own_at)) {
+    return skip({ ...baseOutcome(row), ok: false, reason: "stale" });
+  }
   const message = truncateMessage(input.message);
 
   const draft = createDraft(row);

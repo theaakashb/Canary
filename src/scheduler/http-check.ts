@@ -95,6 +95,8 @@ export async function runHttpCheck(
       const response = await options.fetch(url.href, {
         method,
         redirect: "manual",
+        // Never answered from Cloudflare's cache: a cached 200 would hide a dead target.
+        cache: "no-store",
         signal: controller.signal,
         headers: { "user-agent": "Canary uptime monitor", accept: "*/*" },
       });

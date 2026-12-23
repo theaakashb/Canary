@@ -2,24 +2,32 @@ import type { DbAdapter, DbStatement } from "../db/types.ts";
 import {
   RETENTION,
   commitOperations,
+  contextOutage,
   hourStart,
   isEvaluationDue,
+  pullCheckKey,
   type EngineContext,
   type MonitorRecord,
   type MutationOutcome,
   type OperationRequest,
 } from "../state/engine.ts";
 import { effectiveTimeoutMs, runHttpCheck, type CheckResult, type FetchLike } from "./http-check.ts";
+import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
 
 /**
  * Rows deleted per table in one retention run, which happens in the first
- * tick of each clock hour. Each is above the steady rate for the supported
- * budget (about 60 hourly rollups an hour, 60 daily rollups a day); a backlog
- * after a gap drains at the difference. Measured on local D1, a deleted row
- * costs 1 row written whatever its indexes, so one run writes at most 140.
+ * tick of each clock hour, for `monitors` monitors. Every monitor with data
+ * closes one hourly rollup an hour and one daily rollup a day, whatever its
+ * interval, so the limits grow with the monitors: twice the steady rate plus
+ * a margin, and a backlog after a gap drains at the difference. Events have
+ * no steady rate per monitor; 30 an hour is far above normal state changes.
+ * Measured on local D1, a deleted row costs 1 row written whatever its
+ * indexes: a run writes at most 2N + 20 + ⌈N / 12⌉ + 5 + 30 rows.
  */
-export const RETENTION_BATCH = { hourly: 100, daily: 10, events: 30 } as const;
+export function retentionBatch(monitors: number): { hourly: number; daily: number; events: number } {
+  return { hourly: 2 * monitors + 20, daily: Math.ceil(monitors / 12) + 5, events: 30 };
+}
 
 export interface TickOptions {
   limits: TickLimits;
@@ -47,6 +55,10 @@ export interface TickReport {
   /** Results recorded. */
   results: number;
   evaluations: number;
+  /** Evaluations due but left for a later tick by `limits.maxEvaluations`. */
+  evaluationsDeferred: number;
+  /** Pull results dropped as stale: the monitor was edited during its check, or has a newer result. */
+  stale: number;
   subrequests: number;
   /** Monitors whose row was written. */
   written: number;
@@ -107,45 +119,66 @@ async function runPool<T>(items: readonly T[], concurrency: number, work: (item:
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, runner));
 }
 
-/** Deletes past retention, bounded per run, through index range scans only. */
-export function retentionStatements(adapter: DbAdapter, now: number): DbStatement[] {
+/**
+ * Deletes past retention, oldest first and bounded per run. The rollups are
+ * found through each monitor's primary-key range, so a run reads about one
+ * row per monitor plus the expired rows.
+ */
+export function retentionStatements(adapter: DbAdapter, now: number, monitors: number): DbStatement[] {
+  const batch = retentionBatch(monitors);
   return [
     adapter
       .prepare(
         `DELETE FROM rollup_hourly WHERE rowid IN (
-           SELECT r.rowid FROM monitors m JOIN rollup_hourly r ON r.monitor_id = m.id AND r.hour < ? LIMIT ?)`,
+           SELECT r.rowid FROM monitors m JOIN rollup_hourly r ON r.monitor_id = m.id AND r.hour < ?
+           ORDER BY r.hour LIMIT ?)`,
       )
-      .bind(now - RETENTION.hourlyMs, RETENTION_BATCH.hourly),
+      .bind(now - RETENTION.hourlyMs, batch.hourly),
     adapter
       .prepare(
         `DELETE FROM rollup_daily WHERE rowid IN (
-           SELECT r.rowid FROM monitors m JOIN rollup_daily r ON r.monitor_id = m.id AND r.day < ? LIMIT ?)`,
+           SELECT r.rowid FROM monitors m JOIN rollup_daily r ON r.monitor_id = m.id AND r.day < ?
+           ORDER BY r.day LIMIT ?)`,
       )
-      .bind(now - RETENTION.dailyMs, RETENTION_BATCH.daily),
+      .bind(now - RETENTION.dailyMs, batch.daily),
     adapter
       .prepare(
         `DELETE FROM events WHERE id IN (
            SELECT id FROM events WHERE created_at < ? ORDER BY created_at LIMIT ?)`,
       )
-      .bind(now - RETENTION.eventsMs, RETENTION_BATCH.events),
+      .bind(now - RETENTION.eventsMs, batch.events),
   ];
 }
 
 /**
- * Store the tick's start as the last-run time and release the lease if this
- * tick still holds it. It runs in the tick's write batch, so it applies only
- * when that batch succeeds. One row written.
+ * Store the tick's start as the last-run time (never moving it back), record
+ * the not-running window still open for some monitors, and release the lease
+ * — the last two only if this tick still holds the lease. It runs in the
+ * tick's write batch, so it applies only when that batch succeeds. One row
+ * written.
  */
-function finishStatement(adapter: DbAdapter, startedAt: number, leaseId: string): DbStatement {
+function finishStatement(
+  adapter: DbAdapter,
+  startedAt: number,
+  leaseId: string,
+  pending: { from: number; to: number } | null,
+): DbStatement {
   return adapter
     .prepare(
       `UPDATE scheduler_state SET
          last_run_at = MAX(COALESCE(last_run_at, 0), ?),
+         gap_from = CASE WHEN lease_id = ? THEN ? ELSE gap_from END,
+         gap_to = CASE WHEN lease_id = ? THEN ? ELSE gap_to END,
          lease_until = CASE WHEN lease_id = ? THEN 0 ELSE lease_until END,
          lease_id = CASE WHEN lease_id = ? THEN NULL ELSE lease_id END
        WHERE id = 1`,
     )
-    .bind(startedAt, leaseId, leaseId);
+    .bind(startedAt, leaseId, pending?.from ?? null, leaseId, pending?.to ?? null, leaseId, leaseId);
+}
+
+/** Order for evaluations: the oldest `evaluated_at` first, so none starves under the cap. */
+function byEvaluatedAt(a: MonitorRecord, b: MonitorRecord): number {
+  return (a.evaluated_at ?? 0) - (b.evaluated_at ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
 /**
@@ -178,6 +211,8 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     deferred: 0,
     results: 0,
     evaluations: 0,
+    evaluationsDeferred: 0,
+    stale: 0,
     subrequests: 0,
     written: 0,
     conflicts: 0,
@@ -192,16 +227,16 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
          WHERE scheduler_state.lease_until <= ?`,
       )
       .bind(leaseId, startedAt + limits.leaseMs, startedAt),
-    adapter.prepare("SELECT last_run_at FROM scheduler_state WHERE id = 1"),
+    adapter.prepare("SELECT last_run_at, gap_from, gap_to FROM scheduler_state WHERE id = 1"),
     adapter.prepare("SELECT * FROM monitors WHERE paused = 0"),
   ]);
   if ((claim?.meta.changes ?? 0) === 0) return report;
   report.ran = true;
 
   try {
-    const lastRunAt = (state?.results[0]?.last_run_at as number | null | undefined) ?? null;
+    const context: EngineContext = schedulerContext(state?.results[0]);
+    const lastRunAt = context.lastRunAt;
     report.lastRunAt = lastRunAt;
-    const context: EngineContext = { lastRunAt };
     const rows = new Map<string, MonitorRecord>();
     for (const row of (monitors?.results ?? []) as unknown as MonitorRecord[]) rows.set(row.id, { ...row });
 
@@ -209,7 +244,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     report.due = plan.checks.length + plan.deferred.length;
     report.deferred = plan.deferred.length;
 
-    const results = new Map<string, CheckResult>();
+    const results = new Map<string, { result: CheckResult; key: string }>();
     await runPool(plan.checks, limits.concurrency, async (row) => {
       const timeoutMs = effectiveTimeoutMs(row, limits);
       if (options.signal?.aborted || clock() - wallStart + timeoutMs > limits.deadlineMs) {
@@ -219,37 +254,49 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       report.checks += 1;
       const outcome = await runHttpCheck(row, limits, { fetch: doFetch, signal: options.signal, now: clock });
       report.subrequests += outcome.subrequests;
-      if (outcome.result) results.set(row.id, outcome.result);
+      if (outcome.result) results.set(row.id, { result: outcome.result, key: pullCheckKey(row) });
       else report.deferred += 1;
     });
 
     const requests: OperationRequest[] = [];
+    const evaluations: MonitorRecord[] = [];
     for (const row of rows.values()) {
-      const result = results.get(row.id);
-      if (result) {
+      const checked = results.get(row.id);
+      if (checked) {
+        const { result, key } = checked;
         requests.push({
           monitorId: row.id,
           operation: {
             kind: "pull",
-            input: { status: result.status, message: result.message, at: startedAt, latencyMs: result.latencyMs },
+            input: { status: result.status, message: result.message, at: startedAt, latencyMs: result.latencyMs, checkedKey: key },
           },
         });
       } else if (isEvaluationDue(row, startedAt, context)) {
-        requests.push({ monitorId: row.id, operation: { kind: "evaluate", at: startedAt } });
+        evaluations.push(row);
       }
     }
+    evaluations.sort(byEvaluatedAt);
+    const evaluated = evaluations.slice(0, limits.maxEvaluations);
+    const waiting = evaluations.slice(limits.maxEvaluations);
+    for (const row of evaluated) requests.push({ monitorId: row.id, operation: { kind: "evaluate", at: startedAt } });
     report.results = results.size;
-    report.evaluations = requests.length - results.size;
+    report.evaluations = evaluated.length;
+    report.evaluationsDeferred = waiting.length;
 
-    const extraStatements = [finishStatement(adapter, startedAt, leaseId)];
+    // A gap that some monitors still have to close stays recorded, so they
+    // get it on later ticks after the last-run time has moved on.
+    const outage = contextOutage(context, startedAt);
+    const open = outage !== null && waiting.some((row) => row.evaluated_at !== null && row.evaluated_at < outage.to);
+    const extraStatements = [finishStatement(adapter, startedAt, leaseId, open ? outage : null)];
     if (lastRunAt === null || hourStart(lastRunAt) !== hourStart(startedAt)) {
-      extraStatements.push(...retentionStatements(adapter, startedAt));
+      extraStatements.push(...retentionStatements(adapter, startedAt, rows.size));
       report.retention = true;
     }
     const outcomes: MutationOutcome[] = await commitOperations(adapter, requests, context, { rows, extraStatements });
     for (const outcome of outcomes) {
       if (outcome.written) report.written += 1;
       if (outcome.reason === "conflict") report.conflicts += 1;
+      if (outcome.reason === "stale") report.stale += 1;
     }
     return report;
   } catch (error) {

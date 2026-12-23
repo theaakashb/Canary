@@ -19,6 +19,10 @@ Each check sends one request to the monitor's URL and records a result:
   monitor `down`.
 - The latency is the time until the response headers arrive. Canary never reads
   the response body, so a large or endless body costs nothing.
+- Checks are never answered from a cache: on Cloudflare each request bypasses
+  Cloudflare's cache, so a dead target cannot look `up` from a cached copy.
+- If a monitor's URL or check settings change while it is being checked, that
+  result is dropped and the new settings are checked on the next tick.
 - Only `GET` and `HEAD` are sent.
 - Redirects are not followed unless the monitor enables them. Without that, a
   `301` or `302` is a failure unless it is the expected status. With it, Canary
@@ -71,4 +75,13 @@ dropped without a result and the others are saved.
 
 Each tick also deletes old data, once an hour and a little at a time: hourly
 uptime after 7 days, daily uptime after 1 year, and state changes after 90
-days.
+days. The amount grows with the number of monitors, so it keeps up however
+many there are.
+
+## When Canary itself was not running
+
+If no tick has finished for more than 4 minutes, Canary treats that time as
+not running: a push deadline that passed then is not reported as missed, and
+the sender gets a full interval and grace from when Canary is back. One failed
+tick is not enough. On Cloudflare a tick evaluates at most 60 monitors, oldest
+first, so with many monitors this catching up can take a few ticks.

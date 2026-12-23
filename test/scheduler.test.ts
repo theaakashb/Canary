@@ -3,13 +3,13 @@ import { after, before, beforeEach, test } from "node:test";
 import { INITIAL_SCHEMA_SQL, applyMigrations } from "../src/db/schema.ts";
 import { createSqliteAdapter } from "../src/db/sqlite.ts";
 import type { DbAdapter, DbResult, DbStatement } from "../src/db/types.ts";
-import { HOUR_MS, RETENTION, type MonitorRecord, type ResultEntry } from "../src/state/engine.ts";
+import { HOUR_MS, OUTAGE_GAP_MS, RETENTION, applyPush, type MonitorRecord, type ResultEntry } from "../src/state/engine.ts";
 import { runHttpCheck, type FetchLike } from "../src/scheduler/http-check.ts";
-import { readSchedulerLastRunAt } from "../src/scheduler/last-run.ts";
+import { readSchedulerContext, readSchedulerLastRunAt } from "../src/scheduler/last-run.ts";
 import { CLOUDFLARE_LIMITS, NODE_LIMITS, type TickLimits } from "../src/scheduler/limits.ts";
 import { startNodeScheduler } from "../src/scheduler/node-timer.ts";
 import { checkTarget, isPrivateHostname } from "../src/scheduler/target.ts";
-import { RETENTION_BATCH, planChecks, runTick, type TickReport } from "../src/scheduler/tick.ts";
+import { planChecks, retentionBatch, runTick, type TickReport } from "../src/scheduler/tick.ts";
 import {
   createD1Backend,
   createSqliteBackend,
@@ -62,7 +62,9 @@ beforeEach(async () => {
   for (const backend of [d1, sqlite]) {
     await resetBackend(backend.adapter);
     await backend.adapter
-      .prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0 WHERE id = 1")
+      .prepare(
+        "UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1",
+      )
       .run();
   }
   targets.reset();
@@ -242,7 +244,7 @@ function failingWriteAdapter(adapter: DbAdapter): DbAdapter {
   };
 }
 
-both("a tick whose write fails leaves the last run and the gap for the next tick, and frees the lease", async (adapter) => {
+both("a tick whose write fails leaves the last run for the next tick, and frees the lease", async (adapter) => {
   await insertPull(adapter, "gap", targets.url("/ok?m=gap"), H - MIN);
   await insertMonitor(adapter, {
     id: "quiet",
@@ -251,7 +253,7 @@ both("a tick whose write fails leaves the last run and the gap for the next tick
     state: "up",
     last_state: "up",
     own_at: H,
-    deadline_at: H + 5 * MIN,
+    deadline_at: H + 10 * MIN,
     evaluated_at: H,
     open_hour: H,
   });
@@ -262,13 +264,14 @@ both("a tick whose write fails leaves the last run and the gap for the next tick
   assert.equal(state.lease_id, null, "the lease is released after the failed write");
   assert.equal((await getMonitor(adapter, "gap")).own_at, H - MIN);
 
-  // Three minutes later the next tick sees a gap since the last stored run and
-  // evaluates every monitor, including one that is not otherwise due.
-  const report = await tick(adapter, H + 3 * MIN, CF);
+  // If Canary then stops for longer than the gap limit, the next tick sees the
+  // gap since the last stored run and evaluates every monitor, including one
+  // that is not otherwise due.
+  const report = await tick(adapter, H + 5 * MIN, CF);
   assert.equal(report.lastRunAt, H - MIN);
   assert.equal(report.results, 1);
   assert.equal(report.evaluations, 1);
-  assert.equal((await getMonitor(adapter, "quiet")).evaluated_at, H + 3 * MIN);
+  assert.equal((await getMonitor(adapter, "quiet")).evaluated_at, H + 5 * MIN);
 });
 
 both("monitors that are not due are not written; deadlines, expiries and hour ends are", async (adapter) => {
@@ -445,9 +448,21 @@ both("a slow target does not use up the timeout of a queued check", async (adapt
 
 both("a check that cannot finish before the tick's deadline waits for the next tick", async (adapter) => {
   const tight: TickLimits = { ...CF, concurrency: 1, deadlineMs: TIMEOUT + 50 };
-  await insertPull(adapter, "first", targets.url("/slow?ms=100&m=first"), H - 2 * MIN);
+  await insertPull(adapter, "first", targets.url("/ok?m=first"), H - 2 * MIN);
   await insertPull(adapter, "second", targets.url("/ok?m=second"), H - MIN);
-  const report = await tick(adapter, H, tight);
+  // A virtual clock: only the first check takes time (100 ms), so the
+  // database's own latency cannot move the deadline.
+  let virtual = 0;
+  const report = await runTick(adapter, {
+    limits: tight,
+    now: H,
+    clock: () => virtual,
+    fetch: async (input, init) => {
+      const response = await fetch(input, init);
+      virtual += 100;
+      return response;
+    },
+  });
   assert.equal(report.checks, 1);
   assert.equal(report.deferred, 1);
   assert.equal(hitsFor("second"), 0);
@@ -608,6 +623,8 @@ function baseRow(): MonitorRecord {
 // ------------------------------------------------------------- retention
 
 both("retention deletes run once an hour, bounded, and keep recent rows", async (adapter, backend) => {
+  // One monitor: 2 × 1 + 20 hourly, ⌈1 / 12⌉ + 5 daily and 30 events per run.
+  const RETENTION_BATCH = retentionBatch(1);
   await insertMonitor(adapter, { id: "kept", type: "push" });
   const now = H + 30 * DAY;
   const statements: DbStatement[] = [];
@@ -658,7 +675,7 @@ both("retention deletes run once an hour, bounded, and keep recent rows", async 
     // does not count the index entries of a delete.
     const deleted = RETENTION_BATCH.hourly + RETENTION_BATCH.daily + RETENTION_BATCH.events;
     assert.equal(recorder.rowsWritten(), 2 + deleted);
-    assert.equal(deleted, 140);
+    assert.equal(deleted, 58);
   }
 });
 
@@ -739,4 +756,323 @@ test("one 1-minute pull monitor across a clock hour, in D1 rows written [d1]", a
   // retention run at the new hour has nothing to delete.
   assert.equal(recorder.rowsWritten(), 3 * 60 + 4);
   assert.equal(recorder.batchCount(), 2 * 60);
+});
+
+// ------------------------------------------------- one failed tick is not an outage
+
+/** A daily push job, pushed at `pushedAt`, whose next push is due 30 s after `base`. */
+async function insertDailyPush(adapter: DbAdapter, id: string, base: number): Promise<void> {
+  const deadline = base + 30 * SEC;
+  const period = (86_400 + 60) * SEC;
+  await insertMonitor(adapter, {
+    id,
+    type: "push",
+    interval_seconds: 86_400,
+    grace_seconds: 60,
+    own_state: "up",
+    state: "up",
+    last_state: "up",
+    own_at: deadline - period,
+    deadline_at: deadline,
+    evaluated_at: base - MIN,
+    open_hour: Math.floor((base - MIN) / HOUR_MS) * HOUR_MS,
+    notify_type: "webhook",
+    notify_webhook_url: "https://example.invalid/hook",
+  });
+}
+
+both("a tick killed while holding its lease does not make Canary think it was down", async (adapter) => {
+  const T = H + 10 * MIN;
+  await insertDailyPush(adapter, "daily", T);
+  await setLastRun(adapter, T - MIN);
+  // The tick at T took its lease and died: the lease outlives the next minute.
+  await adapter
+    .prepare("UPDATE scheduler_state SET lease_id = 'killed', lease_until = ? WHERE id = 1")
+    .bind(T + CLOUDFLARE_LIMITS.leaseMs)
+    .run();
+  assert.equal((await tick(adapter, T + MIN, CF)).ran, false, "the next tick is blocked by the lease");
+  // The one after runs late by cron jitter, 180.3 s after the last stored run.
+  const report = await tick(adapter, T + 2 * MIN + 300, CF);
+  assert.equal(report.ran, true);
+  const row = await getMonitor(adapter, "daily");
+  assert.equal(row.state, "down", "the missed push is reported now, not a day later");
+  assert.equal(row.own_message, "missed push");
+  assert.equal((await getAlerts(adapter, "daily")).length, 1);
+});
+
+both("a failed write followed by a late tick does not make Canary think it was down", async (adapter) => {
+  const T = H + 10 * MIN;
+  await insertDailyPush(adapter, "daily", T);
+  await setLastRun(adapter, T - MIN);
+  await assert.rejects(tick(failingWriteAdapter(adapter), T, CF), /out of writes/);
+  await tick(adapter, T + MIN + 300, CF);
+  const row = await getMonitor(adapter, "daily");
+  assert.equal(row.state, "down");
+  assert.equal((await getAlerts(adapter, "daily")).length, 1);
+});
+
+both("a real outage longer than the gap limit still turns a missed deadline into no data", async (adapter) => {
+  const T = H + 10 * MIN;
+  await insertDailyPush(adapter, "daily", T);
+  await setLastRun(adapter, T - MIN);
+  const now = T - MIN + OUTAGE_GAP_MS + 10 * SEC;
+  const report = await tick(adapter, now, CF);
+  assert.equal(report.evaluations, 1);
+  const row = await getMonitor(adapter, "daily");
+  assert.equal(row.state, null, "no data: the sender may have been refused while Canary was down");
+  assert.equal(row.deadline_at, now + (86_400 + 60) * SEC);
+  assert.equal((await getEvents(adapter, "daily")).length, 0);
+  assert.equal(OUTAGE_GAP_MS, 240_000);
+  // Lease, plus one blocked tick, plus one tick, plus 60 s of jitter.
+  assert.ok(MIN + CLOUDFLARE_LIMITS.leaseMs + MIN <= OUTAGE_GAP_MS - MIN + 30 * SEC);
+});
+
+// ------------------------------------------------------------- caching
+
+test("checks are never answered from a cache", async () => {
+  const seen: RequestInit[] = [];
+  const recording: FetchLike = async (_input, init) => {
+    seen.push(init);
+    return new Response("ok");
+  };
+  await runHttpCheck({ ...baseRow(), url: "https://example.com/robots.txt" }, CLOUDFLARE_LIMITS, { fetch: recording });
+  await runHttpCheck(
+    { ...baseRow(), url: "https://example.com/a", follow_redirects: 1 },
+    CLOUDFLARE_LIMITS,
+    {
+      fetch: async (input, init) => {
+        seen.push(init);
+        return input.endsWith("/a")
+          ? new Response(null, { status: 302, headers: { location: "/b.js" } })
+          : new Response("ok");
+      },
+    },
+  );
+  assert.equal(seen.length, 3);
+  for (const init of seen) assert.equal(init.cache, "no-store");
+  // Node's fetch accepts the option too.
+  const outcome = await runHttpCheck({ ...baseRow(), url: targets.url("/ok?m=no-store") }, NODE, { fetch });
+  assert.equal(outcome.result?.status, "up");
+});
+
+// ---------------------------------------------- writes racing a tick
+
+both("a monitor edited during its check does not get the old target's result", async (adapter) => {
+  await insertPull(adapter, "edited", "https://old.example.com/", H - MIN, { fail_count: 1 });
+  await setLastRun(adapter, H - 30 * SEC);
+  const report = await tick(adapter, H, CF, {
+    fetch: async () => {
+      // The API changes the URL (and the row's rev) while the old one is checked.
+      await adapter
+        .prepare("UPDATE monitors SET url = 'https://new.example.com/', rev = 'edited' WHERE id = 'edited'")
+        .run();
+      return new Response(null, { status: 500 });
+    },
+  });
+  assert.equal(report.stale, 1);
+  const row = await getMonitor(adapter, "edited");
+  assert.equal(row.state, "up", "the second failure from the old URL is not recorded");
+  assert.equal(row.fail_count, 1);
+  assert.equal(row.own_at, H - MIN, "still due, so the new URL is checked next tick");
+  assert.equal((await getEvents(adapter, "edited")).length, 0);
+});
+
+both("a result older than the stored one is dropped", async (adapter) => {
+  await insertPull(adapter, "newer", "https://example.com/", H - MIN);
+  await setLastRun(adapter, H - 30 * SEC);
+  const report = await tick(adapter, H, CF, {
+    fetch: async () => {
+      // A newer tick recorded a result while this one was still checking.
+      await adapter
+        .prepare("UPDATE monitors SET own_at = ?, own_state = 'down', state = 'down', rev = 'newer' WHERE id = 'newer'")
+        .bind(H + MIN)
+        .run();
+      return new Response("ok");
+    },
+  });
+  assert.equal(report.stale, 1);
+  const row = await getMonitor(adapter, "newer");
+  assert.equal(row.own_at, H + MIN);
+  assert.equal(row.state, "down");
+});
+
+both("a push during a tick is kept, and the tick's evaluation is retried on top of it", async (adapter) => {
+  await insertMonitor(adapter, {
+    id: "pushed",
+    type: "push",
+    own_state: "up",
+    state: "up",
+    last_state: "up",
+    own_at: H - 2 * MIN,
+    deadline_at: H - 50 * SEC,
+    evaluated_at: H - MIN,
+    open_hour: H - HOUR_MS,
+    notify_type: "webhook",
+    notify_webhook_url: "https://example.invalid/hook",
+  });
+  await insertPull(adapter, "puller", "https://example.com/", H - MIN);
+  await setLastRun(adapter, H - 30 * SEC);
+  const report = await tick(adapter, H, CF, {
+    fetch: async () => {
+      await applyPush(adapter, "pushed", { status: "up", message: "late but here", at: H - SEC }, { lastRunAt: H - 30 * SEC });
+      return new Response("ok");
+    },
+  });
+  assert.equal(report.conflicts, 0);
+  const row = await getMonitor(adapter, "pushed");
+  assert.equal(row.own_message, "late but here");
+  assert.equal(row.evaluated_at, H, "the tick's evaluation landed after the push");
+  // The push itself records the deadline it missed, then its recovery; the
+  // retried evaluation adds nothing on top.
+  const events = await getEvents(adapter, "pushed");
+  assert.deepEqual(events.map((event) => event.to_state), ["down", "up"]);
+});
+
+both("finishing a tick never frees a lease taken by a newer tick, nor moves the last run back", async (adapter) => {
+  await insertPull(adapter, "slowpoke", "https://example.com/", H - MIN);
+  await setLastRun(adapter, H - 30 * SEC);
+  await tick(adapter, H, CF, {
+    fetch: async () => {
+      // This tick outlived its lease; a newer tick took it and stored a later run.
+      await adapter
+        .prepare("UPDATE scheduler_state SET lease_id = 'newer', lease_until = ?, last_run_at = ? WHERE id = 1")
+        .bind(H + 3 * MIN, H + 2 * MIN)
+        .run();
+      return new Response("ok");
+    },
+  });
+  const state = await schedulerRow(adapter);
+  assert.equal(state.lease_id, "newer");
+  assert.equal(state.lease_until, H + 3 * MIN);
+  assert.equal(state.last_run_at, H + 2 * MIN);
+});
+
+test("the response body is cancelled, not left open", async () => {
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(1024));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const outcome = await runHttpCheck({ ...baseRow() }, CLOUDFLARE_LIMITS, { fetch: async () => new Response(body) });
+  assert.equal(outcome.result?.status, "up");
+  assert.equal(cancelled, true);
+});
+
+// ------------------------------------------------------ bounded evaluations
+
+async function insertPushAtHourEnd(adapter: DbAdapter, count: number): Promise<string[]> {
+  const ids: string[] = [];
+  const statements: DbStatement[] = [];
+  for (let index = 0; index < count; index++) {
+    const id = `p${String(index).padStart(3, "0")}`;
+    ids.push(id);
+    statements.push(
+      adapter
+        .prepare(
+          `INSERT INTO monitors (id, name, type, interval_seconds, grace_seconds, own_state, state, last_state, own_at,
+             deadline_at, evaluated_at, open_hour, up_ms, rev, created_at, updated_at)
+           VALUES (?, 'Watchdog - Example', 'push', 3600, 60, 'up', 'up', 'up', ?, ?, ?, ?, ?, 'r', 0, 0)`,
+        )
+        // Shuffled ages within the hour, so "oldest first" is not id order.
+        .bind(id, H - 40 * MIN, H + 30 * MIN, H - 30 * MIN + ((index * 37) % count) * SEC, H - HOUR_MS, MIN),
+    );
+  }
+  await adapter.batch(statements);
+  return ids;
+}
+
+both("a tick evaluates at most 60 monitors on Cloudflare, oldest first, and the rest next tick", async (adapter) => {
+  const ids = await insertPushAtHourEnd(adapter, 100);
+  await setLastRun(adapter, H - 30 * SEC);
+  const first = await tick(adapter, H + 5 * SEC, CF);
+  assert.equal(first.evaluations, 60);
+  assert.equal(first.evaluationsDeferred, 40);
+  const rows = await Promise.all(ids.map((id) => getMonitor(adapter, id)));
+  const done = rows.filter((row) => row.evaluated_at === H + 5 * SEC);
+  const waiting = rows.filter((row) => row.evaluated_at !== H + 5 * SEC);
+  assert.equal(done.length, 60);
+  // The oldest 60 went first: every waiting monitor was evaluated later than every done one.
+  const before = (id: string) => H - 30 * MIN + ((Number(id.slice(1)) * 37) % 100) * SEC;
+  const doneAges = done.map((row) => before(row.id));
+  const waitingAges = waiting.map((row) => before(row.id));
+  assert.ok(Math.max(...doneAges) < Math.min(...waitingAges));
+
+  const second = await tick(adapter, H + MIN + 5 * SEC, CF);
+  assert.equal(second.evaluations, 40);
+  assert.equal(second.evaluationsDeferred, 0);
+  for (const id of ids) assert.equal((await getHourlyRollups(adapter, id)).length, 1, `${id} closed its hour`);
+});
+
+both("a gap is closed for every monitor when one tick cannot evaluate them all", async (adapter) => {
+  // 100 push monitors whose deadlines passed while Canary was not running.
+  const statements: DbStatement[] = [];
+  for (let index = 0; index < 100; index++) {
+    statements.push(
+      adapter
+        .prepare(
+          `INSERT INTO monitors (id, name, type, interval_seconds, grace_seconds, own_state, state, last_state, own_at,
+             deadline_at, evaluated_at, open_hour, rev, created_at, updated_at)
+           VALUES (?, 'Watchdog - Example', 'push', 60, 10, 'up', 'up', 'up', ?, ?, ?, ?, 'r', 0, 0)`,
+        )
+        .bind(`g${String(index).padStart(3, "0")}`, H + 9 * MIN + index * 100, H + 10 * MIN + index * 100, H + 9 * MIN + index * 100, H),
+    );
+  }
+  await adapter.batch(statements);
+  await setLastRun(adapter, H + 9 * MIN + 30 * SEC);
+  const back = H + 30 * MIN;
+  const first = await tick(adapter, back, CF);
+  assert.equal(first.evaluations, 60);
+  let context = await readSchedulerContext(adapter);
+  assert.deepEqual(context.pendingOutage, { from: H + 9 * MIN + 30 * SEC, to: back });
+  assert.equal(context.lastRunAt, back);
+
+  const second = await tick(adapter, back + MIN, CF);
+  assert.equal(second.evaluations, 40);
+  context = await readSchedulerContext(adapter);
+  assert.equal(context.pendingOutage, null);
+  for (let index = 0; index < 100; index++) {
+    const id = `g${String(index).padStart(3, "0")}`;
+    const row = await getMonitor(adapter, id);
+    assert.equal(row.state, null, `${id}: its deadline fell in the gap, so no data`);
+    assert.equal((await getEvents(adapter, id)).length, 0, `${id}: no missed push`);
+  }
+});
+
+// --------------------------------------------------- retention keeps up
+
+both("retention keeps up with 150 monitors, oldest rows first", async (adapter) => {
+  const now = H + 30 * DAY;
+  const statements: DbStatement[] = [];
+  for (let index = 0; index < 150; index++) {
+    const id = `r${String(index).padStart(3, "0")}`;
+    statements.push(
+      adapter
+        .prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES (?, 'Watchdog - Example', 'push', 3600, 'r', 0, 0)")
+        .bind(id),
+    );
+    // Three hours past retention each: 450 rows, more than one run's 320.
+    for (let hour = 1; hour <= 3; hour++) {
+      statements.push(
+        adapter
+          .prepare("INSERT INTO rollup_hourly (monitor_id, hour, up_ms) VALUES (?, ?, 1)")
+          .bind(id, now - RETENTION.hourlyMs - hour * HOUR_MS),
+      );
+    }
+  }
+  await adapter.batch(statements);
+  assert.equal(retentionBatch(150).hourly, 320);
+  await setLastRun(adapter, now - MIN);
+  await tick(adapter, now, CF);
+  const left = await adapter
+    .prepare("SELECT COUNT(*) AS n, MIN(hour) AS oldest FROM rollup_hourly")
+    .first<{ n: number; oldest: number }>();
+  assert.equal(left?.n, 130);
+  // Oldest first: both older hours went entirely (300 rows), then 20 of the newest.
+  assert.equal(left?.oldest, now - RETENTION.hourlyMs - HOUR_MS);
+  await tick(adapter, now + HOUR_MS, CF);
+  assert.equal((await adapter.prepare("SELECT COUNT(*) AS n FROM rollup_hourly").first<{ n: number }>())?.n, 0);
 });

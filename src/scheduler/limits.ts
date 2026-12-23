@@ -7,6 +7,12 @@ export interface TickLimits {
    * included. A check reserves `1 + maxRedirects` when it follows redirects.
    */
   subrequests: number;
+  /**
+   * Evaluations (deadlines, expiries, hour ends, gap closing) written in one
+   * tick at most, oldest `evaluated_at` first, so a tick's CPU stays bounded
+   * and a tick killed for CPU does not face the same work again.
+   */
+  maxEvaluations: number;
   /** Checks running at once. */
   concurrency: number;
   /** A monitor's `timeout_ms` is cut to this. */
@@ -41,6 +47,7 @@ export const CLOUDFLARE_RESERVED_SUBREQUESTS = 10;
 export const CLOUDFLARE_LIMITS: TickLimits = {
   maxChecks: 40,
   subrequests: CLOUDFLARE_SUBREQUESTS - CLOUDFLARE_RESERVED_SUBREQUESTS,
+  maxEvaluations: 60,
   concurrency: 6,
   maxTimeoutMs: 8_000,
   maxRedirects: 3,
@@ -54,6 +61,7 @@ export const CLOUDFLARE_LIMITS: TickLimits = {
 export const NODE_LIMITS: TickLimits = {
   maxChecks: Number.POSITIVE_INFINITY,
   subrequests: Number.POSITIVE_INFINITY,
+  maxEvaluations: 1000,
   concurrency: 16,
   maxTimeoutMs: 30_000,
   maxRedirects: 3,

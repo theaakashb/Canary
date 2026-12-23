@@ -12,8 +12,12 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
   last_run_at INTEGER,
   -- The tick holding the lease, and until when (epoch ms). 0 means free.
   lease_id TEXT,
-  lease_until INTEGER NOT NULL DEFAULT 0
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  -- A not-running window not yet closed for every monitor, because a tick
+  -- evaluates a bounded number; NULL when there is none.
+  gap_from INTEGER,
+  gap_to INTEGER
 );
 
-INSERT OR IGNORE INTO scheduler_state (id, last_run_at, lease_id, lease_until)
-  VALUES (1, NULL, NULL, 0);
+INSERT OR IGNORE INTO scheduler_state (id, last_run_at, lease_id, lease_until, gap_from, gap_to)
+  VALUES (1, NULL, NULL, 0, NULL, NULL);
