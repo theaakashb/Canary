@@ -9,8 +9,11 @@ export interface ApiBindings {
   ADMIN_TOKEN?: string;
   /** Set by the Node entrypoint; defaults to the Cloudflare target when absent. */
   TARGET?: ApiTarget;
-  /** Set by the Node entrypoint: when this process started serving (epoch ms). */
+  /** Set by the Node entrypoint: when this process started serving, and when its last scheduler tick failed (epoch ms). */
   STARTED_AT?: number;
+  TICK_FAILED_AT?: number;
+  /** The self-heartbeat's URL. The API only says whether it is set, never what it is. */
+  HEARTBEAT_URL?: string;
 }
 
 export type AdminAuthVia = "bearer" | "cookie";

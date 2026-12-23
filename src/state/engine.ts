@@ -5,6 +5,12 @@ export type MonitorType = "push" | "pull";
 
 export const HOUR_MS = 3_600_000;
 export const DAY_MS = 86_400_000;
+/**
+ * The `settings` row with the admin list's copy of every monitor's settled
+ * days (see src/api/history.ts). A write that adds to a day the copy holds
+ * marks it stale.
+ */
+export const DAYS_SNAPSHOT_KEY = "days_snapshot";
 export const RESULTS_LIMIT = 60;
 /** Messages are cut to this many Unicode characters (code points). */
 export const MESSAGE_LIMIT = 512;
@@ -118,6 +124,8 @@ export interface MonitorRecord {
   follow_redirects: number;
   /** 1 when the check skips TLS certificate verification for its own host (Docker/Node only). */
   ignore_tls: number;
+  /** The admin list's group, or null for none (migration 0009). Never public. */
+  group_name: string | null;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url: string | null;
@@ -129,6 +137,13 @@ export interface MonitorRecord {
   paused: number;
   /** When a paused monitor resumes by itself (epoch ms); null means open-ended. */
   paused_until: number | null;
+  /**
+   * When the monitor's effective state last became `up`, from down, degraded
+   * or no data (epoch ms); null if it has not. Backup mode reads it as
+   * `aliveSince`; written in the row update of the change itself, so it costs
+   * no extra write.
+   */
+  up_since: number | null;
   state: MonitorState | null;
   /**
    * The last effective state the monitor had, kept while `state` is no data
@@ -1132,6 +1147,7 @@ export function planOperation(
   if (plan.kind === "write") {
     plan.write.row.rev = crypto.randomUUID();
     plan.write.row.updated_at = operationTime(operation);
+    if (plan.write.row.state === "up" && row.state !== "up") plan.write.row.up_since = operationTime(operation);
   }
   return plan;
 }
@@ -1151,7 +1167,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
            subchecks = ?, results = ?, evaluated_at = ?, deadline_at = ?,
            open_hour = ?, up_ms = ?, degraded_ms = ?, down_ms = ?,
            push_hour_start = ?, push_hour_count = ?, paused = ?, paused_until = ?,
-           interval_seconds = ?, grace_seconds = ?, rev = ?, updated_at = ?
+           interval_seconds = ?, grace_seconds = ?, up_since = ?, rev = ?, updated_at = ?
          WHERE id = ? AND rev = ?`,
       )
       .bind(
@@ -1175,6 +1191,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
         row.paused_until ?? null,
         row.interval_seconds,
         row.grace_seconds,
+        row.up_since ?? null,
         row.rev,
         row.updated_at,
         row.id,
@@ -1211,6 +1228,30 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
              down_ms = rollup_daily.down_ms + excluded.down_ms`,
         )
         .bind(rollup.monitor_id, rollup.bucket, rollup.up_ms, rollup.degraded_ms, rollup.down_ms, row.id, row.rev),
+    );
+  }
+
+  // An hour of a day that has already ended, closed late (a pause across
+  // midnight, a gap of Canary itself, a late push): the admin list's copy of
+  // the settled days may hold that day, so mark it to be read again. Only
+  // such writes carry this statement; it reads the one settings row and
+  // writes it only when the copy holds the day and is not marked yet.
+  let oldestDay: number | null = null;
+  for (const rollup of write.daily.values()) {
+    if (rollup.bucket < dayStart(row.updated_at) && (oldestDay === null || rollup.bucket < oldestDay)) {
+      oldestDay = rollup.bucket;
+    }
+  }
+  if (oldestDay !== null) {
+    statements.push(
+      adapter
+        .prepare(
+          `UPDATE settings SET value = json_set(value, '$.stale', 1)
+           WHERE key = ? AND json_valid(value) AND json_extract(value, '$.cutoff') > ?
+             AND json_extract(value, '$.stale') IS NULL
+             AND EXISTS (SELECT 1 FROM monitors WHERE id = ? AND rev = ?)`,
+        )
+        .bind(DAYS_SNAPSHOT_KEY, oldestDay, row.id, row.rev),
     );
   }
 

@@ -72,6 +72,13 @@ and one broken bot token then cannot silence both.
 
 ## Step 2: the backup stays quiet while the main one runs
 
+Backup mode is best left off until the backup's monitors are copied from the
+main one automatically (not built yet). From the moment you switch it on,
+nobody tells you about a monitor that exists only on the backup while the
+main Canary is alive: its alerts are held and then deleted as if the main one
+had reported them. Until the copy exists, make every monitor on the backup by
+hand on both Canaries.
+
 On the backup, set `standby_for` to the id of its `Home Canary` monitor:
 
 ```sh
@@ -90,8 +97,9 @@ alerts.
 | What happens | What you get |
 |---|---|
 | The main Canary or its machine dies, home is fine | `Home Canary`: "Silent. Other senders still report, so the main Canary or its machine is down." Then normal alerts from the backup |
-| Home internet or power is out | One message: "Silent, and nothing else at home reports: probably internet or power." Public sites still alert; missed pushes wait until some sender reports again. One message when home is back |
+| Home internet or power is out | One message: "Silent, and nothing else at home reports: probably internet or power." It says how many push monitors wait. Public sites still alert; missed pushes wait until some sender reports again, or are sent if that message could not go out. One message when home is back |
 | A home server dies, the main Canary is fine | The main Canary alerts; the backup stays quiet |
+| A home server dies while home is cut off | The backup reports it when the main Canary is back, if it is still failing |
 | The main Canary cannot deliver its alerts | It reports itself `degraded`, and the backup alerts |
 | The backup dies, or runs out of quota | The main Canary's `Cloud Canary` alerts, and the main one carries on |
 | Both run but cannot see each other | Both alert. You may get a message twice, never none |
@@ -99,17 +107,36 @@ alerts.
 How it decides:
 
 - **The main one is alive** while `Home Canary` is `up` and within its
-  deadline. Then the backup holds other monitors' alerts. A held alert is
-  deleted once the main one has been heard 5 minutes after the change, because
-  it had that long to send it itself. A failure just before the main one dies
-  is therefore still sent.
-- **In every other case the backup sends**: `Home Canary` silent past its
-  deadline, `degraded`, never heard, paused, or deleted.
+  deadline. The backup holds other monitors' alerts until the main one has
+  been alive without a break for 5 minutes (for a push monitor), or its
+  interval plus 5 minutes (for a web check, since the main one may check up to
+  one interval later). Then:
+  - if the change came after the main one last became `up`, the main one was
+    there the whole time, so the alert is deleted;
+  - if the change came while the main one was not alive, it may never have
+    been able to tell it: the alert is sent if the monitor is still failing,
+    and deleted if it has recovered and the backup never told you about it.
+- **In every other case the backup sends**, with one exception: `Home Canary`
+  silent past its deadline, `degraded`, never heard, paused, or deleted all
+  mean send now.
+- **The dark exception.** When `Home Canary` is silent, nothing else reports,
+  and another sender that was due stopped too, the alerts of missed pushes
+  wait until a sender reports again. They wait only if the owner was told
+  that they wait: `Home Canary`'s own `down` message is still on its way, or
+  it was delivered with the "missed pushes wait" text and the number of push
+  monitors waiting. If that message said "This backup is alerting", was given
+  up, or could not be sent (no channel on `Home Canary`), or home went dark
+  after it went out, they are sent. A sender that has been silent since long
+  before the main one went quiet is no evidence of a home outage.
 - **Recoveries follow failures.** If the backup told you something failed, it
   also tells you when it recovers, even if the main one is back by then.
 - **`Home Canary`'s own alerts are never held.**
 - Every message from the backup starts with "Backup Canary:"; a webhook gets
-  `"backup": true`.
+  `"backup": true` and `"note"`.
+- **One broken alert channel at home keeps the backup alerting.** The main
+  Canary reports itself `degraded` while a send is failing and for an hour
+  after it gives one up, so the backup treats it as not alive and sends its
+  own copy meanwhile.
 
 What it does not cover:
 
@@ -117,14 +144,14 @@ What it does not cover:
   private addresses.
 - Senders that report only to the main Canary: the backup never hears them.
 - Monitors that exist only on the backup: while the main one is alive, their
-  alerts are held and deleted as well, so keep only monitors there that the
-  main one also watches.
+  alerts are held and deleted as well.
 - Copying settings: make and change the backup's monitors yourself, on both
-  Canaries.
+  Canaries, until the copy exists.
 - Which senders are at home: the backup counts every push monitor as one. A
   sender elsewhere that keeps reporting makes it say the main Canary died,
   even when your home internet is out.
 - Both Canaries, or Telegram itself, down at once: you hear nothing. Only a
-  third service could cover that.
+  third service could cover that. Two alert services that are both down at
+  the same time for longer than a few retries lose the alerts raised then.
 - After a home outage, the main Canary may still send late alerts for checks
   that failed meanwhile.

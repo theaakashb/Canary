@@ -51,6 +51,9 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `POST` | `/api/v1/monitors/:id/pause` | Pause one monitor. Optional `{"duration_seconds": n}` for a timed pause. |
 | `POST` | `/api/v1/monitors/:id/resume` | Resume one monitor. |
 | `POST` | `/api/v1/monitors/:id/test-alert` | Send a test alert through the monitor's notification channel. See [Test alerts](#test-alerts). |
+| `GET` | `/api/v1/monitors/:id/uptime` | Uptime over 24 hours, 7 and 30 days, and the latest state changes. See [Uptime figures](#uptime-figures). |
+| `GET` | `/api/v1/monitors/:id/history` | Hourly figures for 7 days and daily figures for a year. See [Uptime figures](#uptime-figures). |
+| `GET` | `/api/v1/installation` | The installation's facts and limits. See [Installation](#installation). |
 | `POST` | `/api/v1/monitors/pause` | Pause every monitor, with the same optional duration body. |
 | `POST` | `/api/v1/monitors/resume` | Resume every monitor. |
 | `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null}`. |
@@ -85,6 +88,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `notify_telegram_thread_id` | `null` | Optional. |
 | `notify_telegram_silent` | `false` | Boolean. |
 | `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
+| `group` | `null` | Optional group name for the admin list; `null` or empty is no group. White space is trimmed and each run of it becomes one space; at most 64 characters; control and format characters are refused, except the zero-width joiner that emoji use; text that is not valid Unicode, or has no visible character, is refused too. If another monitor's group matches ignoring case, its spelling is used (`"web"` joins `"Web"`), so the answer shows the stored spelling. Omitted on `PATCH` keeps it. Never public. |
 
 Unknown fields are refused with 400. A created push monitor gets a random `push_token` unless you supply one (which must be random too), returned in the admin API so you can configure the sender; it is never public and never logged. A `push_token` already in use is refused with 409 `push_token_in_use`, without naming the monitor that has it. `push_token` cannot be changed on `PATCH`. Pull monitors have `push_token: null`.
 
@@ -124,6 +128,58 @@ The message says what went wrong in Canary's own words with the HTTP status, and
 ### Last delivery failure
 
 Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch ms>, "alerts": <alerts its last refused send carried, at least 1>, "error": <message>}` for the last time Canary gave up delivering its alerts (after 5 attempts over about 15 minutes, or at once when retrying cannot help). It stays until the next give-up replaces it, and holds no secret.
+
+## Uptime figures
+
+Days are UTC days and hours are clock hours, as Canary stores them. A **figure** is `{"up_ms", "degraded_ms", "down_ms"}`: the time credited to each state in that day or hour. A day or hour without data is `null`, never a figure of zeros. **Shares** are `{"up", "degraded", "down"}`, fractions of the time with data that add up to 1, or `null` when there is none: paused time, time before the first result, time Canary was not running and pull time past its deadline are not uptime.
+
+Every admin monitor answer (list, one monitor, and the answers of create, update, pause and resume) also has:
+
+| Field | Notes |
+|---|---|
+| `days_start` | UTC midnight of the first day, 29 days before today. |
+| `days` | 30 figures or `null`, oldest first; the last is today so far, the open hour included. |
+| `uptime_30d` | Shares over those 30 days. |
+
+The list is cheap to poll: the settled days of every monitor come from one stored copy, rebuilt when the day changes, when a late write changes a day it holds, and at least every 6 hours, and only today (and yesterday, in the hour after midnight) is read live. See *Admin page reads* in [SPEC.md](SPEC.md).
+
+`GET /api/v1/monitors/:id/uptime`:
+
+```json
+{
+  "uptime": {"24h": {"up": 0.998, "degraded": 0.002, "down": 0}, "7d": {...}, "30d": {...}},
+  "changes": [{"at": 1766400000000, "from": "down", "to": "up", "message": "", "since_change_ms": 3900000}]
+}
+```
+
+`24h` covers the current hour plus the 23 before it, so 23 to 24 hours, and `7d` the current hour plus the 167 before it; `30d` the same 30 days as `uptime_30d`. `changes` holds the 20 newest state changes, newest first, from the 90 days Canary keeps; `from` is `null` for a monitor's first known state, and `message` is the check's message at the change. Pausing, resuming and "no data" are not state changes and are not listed. On a change to `up`, `since_change_ms` is the time on the clock since the monitor stopped being up, as in the recovery alert, or `null` when that change is no longer stored or is more than 40 changes back.
+
+`GET /api/v1/monitors/:id/history`:
+
+```json
+{"hours_start": 1765800000000, "hours": [null, {"up_ms": 3600000, "degraded_ms": 0, "down_ms": 0}], "days_start": 1734912000000, "days": [null]}
+```
+
+`hours` has 168 entries (Canary keeps hourly figures 7 days), `days` 365 (daily figures are kept a year), oldest first, the last being the current hour and today. Use it for the bars older than the last 60 results; it reads about one row per entry, so fetch it when the bars are shown, not on every refresh.
+
+## Installation
+
+`GET /api/v1/installation` gives the facts the settings page shows, and the limits for form hints:
+
+```json
+{
+  "platform": "cloudflare",
+  "min_interval_seconds": 60,
+  "max_timeout_ms": 8000,
+  "max_push_limit_per_hour": 120,
+  "web_checks_per_minute": {"used": 12.5, "allowed": 40},
+  "results_per_minute": {"used": 14, "allowed": 50},
+  "unverified_certificates": false,
+  "heartbeat_configured": true
+}
+```
+
+On Docker/Node `platform` is `"node"`, the limits are 10, 30000 and 86400, `allowed` is `null` (no budget) and `unverified_certificates` is `true`. `used` is the checks a minute the budget counts now (a pull monitor that follows redirects counts 4, an open-ended pause nothing, a timed pause its rate) and may be fractional. `heartbeat_configured` says whether `HEARTBEAT_URL` is set; the URL is never returned, and Canary does not store when it last sent one.
 
 ## Pausing
 

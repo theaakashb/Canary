@@ -10,24 +10,50 @@ import type { ApiEnv } from "./types.ts";
  */
 export const HEALTH_MAX_TICK_AGE_MS = 240_000;
 
+/**
+ * A last tick further in the future than this is not healthy: the clock went
+ * back, or the stored time cannot be trusted. The scheduler never moves the
+ * last-run time back, so the check stays unavailable until real time catches
+ * up with it.
+ */
+export const HEALTH_MAX_FUTURE_MS = 300_000;
+
+/**
+ * On Node and Docker, a server that started serving less than this ago is
+ * healthy before its first tick completes, if the database answers and no
+ * tick has failed since the start. The first tick starts at once; a container
+ * that starts and whose ticks fail is therefore unhealthy within seconds of
+ * the start, not after four minutes.
+ */
+export const HEALTH_START_GRACE_MS = 60_000;
+
 /** The one database read may take this long; a slower database is unhealthy. */
 export const HEALTH_READ_TIMEOUT_MS = 2_000;
 
 /**
- * Whether Canary is working at `now`: one row read by primary key. A process
- * that started serving less than `HEALTH_MAX_TICK_AGE_MS` ago (`startedAt`,
- * Node only) is healthy before its first tick, so a container that has just
- * started, or a database whose last tick is old, is not reported unhealthy
- * at once. A Worker has no such start: without a recent tick it is unhealthy.
+ * Whether Canary is working at `now`: one row read by primary key. `startedAt`
+ * is when this Node process started serving; a Worker has none.
  */
-export async function isHealthy(db: DbAdapter | undefined, now: number, startedAt?: number): Promise<boolean> {
-  if (startedAt !== undefined && now - startedAt <= HEALTH_MAX_TICK_AGE_MS) {
-    // Still check that the database answers.
-    return db !== undefined && (await lastRun(db)) !== undefined;
-  }
+export async function isHealthy(
+  db: DbAdapter | undefined,
+  now: number,
+  startedAt?: number,
+  tickFailedAt?: number,
+): Promise<boolean> {
   if (db === undefined) return false;
   const last = await lastRun(db);
-  return typeof last === "number" && now - last <= HEALTH_MAX_TICK_AGE_MS;
+  if (last === undefined) return false;
+  if (typeof last === "number" && now - last <= HEALTH_MAX_TICK_AGE_MS && last - now <= HEALTH_MAX_FUTURE_MS) return true;
+  // A process that just started, before its first tick completes.
+  if (
+    startedAt !== undefined &&
+    now >= startedAt &&
+    now - startedAt <= HEALTH_START_GRACE_MS &&
+    !(tickFailedAt !== undefined && tickFailedAt >= startedAt)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** The last-run time; null before the first tick; undefined when the read failed or timed out. */
@@ -48,7 +74,7 @@ async function lastRun(db: DbAdapter): Promise<number | null | undefined> {
  * and nothing else, so a caller learns only whether Canary is working.
  */
 export async function healthRoute(c: Context<ApiEnv>): Promise<Response> {
-  const healthy = await isHealthy(c.env?.DB, Date.now(), c.env?.STARTED_AT);
+  const healthy = await isHealthy(c.env?.DB, Date.now(), c.env?.STARTED_AT, c.env?.TICK_FAILED_AT);
   return c.json(
     { status: healthy ? "ok" : "unavailable" },
     healthy ? 200 : 503,

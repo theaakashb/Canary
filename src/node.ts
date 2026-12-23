@@ -76,11 +76,19 @@ export function openNodeDatabase(path: string): NodeDatabase {
  * opened here, at startup. Requests wait for the migrations and answer 500
  * while the database is unusable.
  */
+/** Shared with the scheduler so the health check knows a tick failed since the start. */
+export interface HealthState {
+  startedAt: number;
+  tickFailedAt?: number;
+}
+
 export function startServer(options: {
   port?: number;
   staticRoot?: string;
   databasePath?: string;
   database?: NodeDatabase;
+  /** Defaults to now, and no failed tick. */
+  healthState?: HealthState;
 } = {}): ReturnType<typeof serve> {
   const port = options.port ?? Number(process.env.PORT ?? 3000);
   const nodeApp = createNodeApp(options.staticRoot);
@@ -89,7 +97,7 @@ export function startServer(options: {
   if (!admin.ok) {
     console.error(`Canary: ${adminTokenProblemMessage(admin.reason)}`);
   }
-  const startedAt = Date.now();
+  const health = options.healthState ?? { startedAt: Date.now() };
   const policy = {
     ...nodeGatePolicy(),
     publicStatusVisible: () => isPublicStatusVisible(db),
@@ -107,8 +115,10 @@ export function startServer(options: {
       ...bindings,
       DB: db,
       ADMIN_TOKEN: process.env.ADMIN_TOKEN,
+      HEARTBEAT_URL: process.env.HEARTBEAT_URL,
       TARGET: "node",
-      STARTED_AT: startedAt,
+      STARTED_AT: health.startedAt,
+      TICK_FAILED_AT: health.tickFailedAt,
     };
     return nodeApp.fetch(request, env);
   }, policy);
@@ -160,8 +170,15 @@ function installShutdownHandlers(
 async function main(): Promise<void> {
   const database = openNodeDatabase(databasePathFromEnv());
   await database.ready;
-  const server = startServer({ database });
-  const scheduler = startNodeScheduler(database.db!, { heartbeatUrl: process.env.HEARTBEAT_URL });
+  const health: HealthState = { startedAt: Date.now() };
+  const server = startServer({ database, healthState: health });
+  const scheduler = startNodeScheduler(database.db!, {
+    heartbeatUrl: process.env.HEARTBEAT_URL,
+    onError: (error) => {
+      health.tickFailedAt = Date.now();
+      console.error("scheduler tick failed:", error);
+    },
+  });
   installShutdownHandlers(server, scheduler, database.db!);
 }
 

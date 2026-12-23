@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import worker from "../src/cloudflare.ts";
-import { HEALTH_MAX_TICK_AGE_MS, HEALTH_READ_TIMEOUT_MS } from "../src/api/health.ts";
+import { HEALTH_MAX_FUTURE_MS, HEALTH_MAX_TICK_AGE_MS, HEALTH_READ_TIMEOUT_MS, HEALTH_START_GRACE_MS } from "../src/api/health.ts";
 import { applyMigrations } from "../src/db/schema.ts";
 import { createSqliteAdapter, type SqliteAdapter } from "../src/db/sqlite.ts";
 import { createNodeApp } from "../src/node.ts";
@@ -47,6 +47,11 @@ test("health: ok while the last tick is at most 4 minutes old, and only says so"
     [now - 30_000, OK],
     [now - HEALTH_MAX_TICK_AGE_MS + 5_000, OK],
     [now - HEALTH_MAX_TICK_AGE_MS - 5_000, UNAVAILABLE],
+    // A last tick slightly ahead (clock skew) is still fine; far ahead is not.
+    [now + 30_000, OK],
+    [now + HEALTH_MAX_FUTURE_MS - 5_000, OK],
+    [now + HEALTH_MAX_FUTURE_MS + 5_000, UNAVAILABLE],
+    [now + 3_600_000, UNAVAILABLE],
     [null, UNAVAILABLE],
   ] as const) {
     const db = await migrated(lastRunAt);
@@ -58,14 +63,24 @@ test("health: ok while the last tick is at most 4 minutes old, and only says so"
   }
 });
 
-test("health: a Node process that just started is ok before its first tick, but not without a database", async () => {
+test("health: a Node process that just started is ok before its first tick, but not without a database or after a failed tick", async () => {
   const nodeApp = createNodeApp(staticRoot);
   const now = Date.now();
   for (const lastRunAt of [null, now - 3_600_000]) {
     const db = await migrated(lastRunAt);
     assert.deepEqual(await health(nodeApp, { DB: db, TARGET: "node", STARTED_AT: now - 10_000 }), OK);
-    // Past its first 4 minutes without a tick: not ok.
-    assert.deepEqual(await health(nodeApp, { DB: db, TARGET: "node", STARTED_AT: now - HEALTH_MAX_TICK_AGE_MS - 5_000 }), UNAVAILABLE);
+    // Past its first minute without a tick: not ok.
+    assert.deepEqual(await health(nodeApp, { DB: db, TARGET: "node", STARTED_AT: now - HEALTH_START_GRACE_MS - 5_000 }), UNAVAILABLE);
+    // A tick that failed since the start: the grace does not apply.
+    assert.deepEqual(
+      await health(nodeApp, { DB: db, TARGET: "node", STARTED_AT: now - 10_000, TICK_FAILED_AT: now - 5_000 }),
+      UNAVAILABLE,
+    );
+    // A failure before this start does not count against it.
+    assert.deepEqual(
+      await health(nodeApp, { DB: db, TARGET: "node", STARTED_AT: now - 10_000, TICK_FAILED_AT: now - 60_000 }),
+      OK,
+    );
     db.close();
   }
   assert.deepEqual(await health(nodeApp, { TARGET: "node", STARTED_AT: now }), UNAVAILABLE);

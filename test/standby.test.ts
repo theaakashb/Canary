@@ -9,7 +9,12 @@ import { alertContent } from "../src/alerts/format.ts";
 import { DEGRADED_MESSAGE } from "../src/alerts/heartbeat.ts";
 import { CLOUDFLARE_ALERT_LIMITS, DELIVERY_TROUBLE_MS, NODE_ALERT_LIMITS, type AlertLimits } from "../src/alerts/limits.ts";
 import { runScheduledTick, type ScheduledTickReport } from "../src/alerts/run.ts";
-import { HOLD_MS, STILL_REPORTING_MARGIN_MS as STILL_MARGIN, standbyView, type StandbyMonitor } from "../src/alerts/standby.ts";
+import {
+  HOLD_MS,
+  STILL_REPORTING_MARGIN_MS as STILL_MARGIN,
+  standbyView,
+  type StandbyMonitor,
+} from "../src/alerts/standby.ts";
 import { setStandbyForStatement } from "../src/api/settings.ts";
 import { applyMigrations } from "../src/db/schema.ts";
 import { createSqliteAdapter } from "../src/db/sqlite.ts";
@@ -31,9 +36,14 @@ import { startTargets, type FakeTargets } from "./helpers/targets.ts";
  *   60 s, grace 240 s: silent past 5 minutes), named by `standby_for`;
  * - `x`, `y`: push monitors whose senders report to both Canaries (deadline
  *   2 minutes);
- * - `site`: a pull check of a public site.
+ * - `site`: a pull check of a public site (every minute unless a test says
+ *   otherwise).
  *
- * Each has its own webhook, so the messages of each are counted apart.
+ * Each has its own webhook, so the messages of each are counted apart. The
+ * pushes of minute m arrive 20 s (main) or 15 s (senders) before the tick of
+ * minute m. So x or y last pushed in minute m is missed at the tick of minute
+ * m + 2 (its deadline is m + 2 minutes minus 15 s), and main last heard in
+ * minute m is missed at the tick of minute m + 5.
  */
 
 const SEC = 1000;
@@ -101,24 +111,44 @@ function states(message: Record<string, unknown>): string[] {
   return (message.alerts as { from: string | null; to: string }[]).map((alert) => `${alert.from}>${alert.to}`);
 }
 
-async function setup(adapter: DbAdapter, options: { standby?: boolean } = {}): Promise<void> {
+interface SetupOptions {
+  standby?: boolean;
+  /** false: no x and y, the fast senders. */
+  fast?: boolean;
+  /** false: the main-watching monitor has no alert channel. */
+  mainChannel?: boolean;
+  siteInterval?: number;
+  /** Extra push monitors: id, interval and grace in seconds. */
+  extra?: readonly { id: string; interval: number; grace: number }[];
+}
+
+async function setup(adapter: DbAdapter, options: SetupOptions = {}): Promise<void> {
   await insertMonitor(adapter, {
     id: MAIN,
     name: "Home Canary - Example",
     interval_seconds: 60,
     grace_seconds: 240,
     push_token: "home-canary-token-01",
-    ...webhook("main"),
+    ...(options.mainChannel === false ? {} : webhook("main")),
   });
-  for (const id of ["x", "y"]) {
+  for (const id of options.fast === false ? [] : ["x", "y"]) {
     await insertMonitor(adapter, { id, name: `Watchdog - ${id.toUpperCase()}`, interval_seconds: 60, grace_seconds: 60, ...webhook(id) });
+  }
+  for (const extra of options.extra ?? []) {
+    await insertMonitor(adapter, {
+      id: extra.id,
+      name: `Watchdog - ${extra.id}`,
+      interval_seconds: extra.interval,
+      grace_seconds: extra.grace,
+      ...webhook(extra.id),
+    });
   }
   await insertMonitor(adapter, {
     id: "site",
     name: "Site - Example",
     type: "pull",
     url: targets.url("/ok?m=site"),
-    interval_seconds: 60,
+    interval_seconds: options.siteInterval ?? 60,
     timeout_ms: SHORT,
     ...webhook("site"),
   });
@@ -175,12 +205,12 @@ async function waiting(adapter: DbAdapter, id: string): Promise<number> {
 
 async function deliveryState(adapter: DbAdapter, id: string) {
   return adapter
-    .prepare("SELECT attempts, tried_upto, skipped, sent_state, failed_at FROM alert_status WHERE monitor_id = ?")
+    .prepare("SELECT attempts, tried_upto, skipped, sent_state, sent_note, failed_at FROM alert_status WHERE monitor_id = ?")
     .bind(id)
-    .first<{ attempts: number; tried_upto: number | null; skipped: number; sent_state: string | null; failed_at: number | null }>();
+    .first<{ attempts: number; tried_upto: number | null; skipped: number; sent_state: string | null; sent_note: string | null; failed_at: number | null }>();
 }
 
-// ------------------------------------------------------------ unset, and setup
+// ------------------------------------------------------------ unset, and rule 1
 
 both("without standby_for nothing is held and messages are unchanged", async (adapter) => {
   await setup(adapter, { standby: false });
@@ -194,77 +224,105 @@ both("without standby_for nothing is held and messages are unchanged", async (ad
   assert.equal(await waiting(adapter, "x"), 0);
 });
 
-// ------------------------------------------------------------ the plan's table
-
-both("a home server down while the main Canary is fine: the backup stays quiet", async (adapter) => {
+both("a home server down while the main Canary is fine: held for 5 minutes (pull: interval + 5), then deleted", async (adapter) => {
   await setup(adapter);
   await minutes(adapter, 0, 2, () => ALL);
-  // x stops after minute 2 (missed at minute 4), and the public site fails at
-  // minutes 3 and 4 (down at 4): the main Canary reports both.
+  // Site fails from minute 3: down at the tick of minute 4 (created 4:00). x
+  // stops after minute 2: missed at the tick of minute 4 too (created 4:00).
+  // The main Canary is alive throughout, up since 0:00 minus 20 s.
   await siteFails(adapter, true);
-  await minutes(adapter, 3, 4, () => ({ main: true, senders: ["y"] }));
-  assert.equal(await waiting(adapter, "x"), 1);
-  assert.equal(await waiting(adapter, "site"), 1);
-  // Held: no claim, no attempt, no delivery row.
-  assert.equal(await deliveryState(adapter, "x"), null);
-  // Dropped once the main Canary is heard 5 minutes after the change, not before.
-  await minutes(adapter, 5, 9, () => ({ main: true, senders: ["y"] }));
-  assert.equal(await waiting(adapter, "x"), 1, "main heard at 8:40, under 5 minutes after 4:00");
-  const report = await minute(adapter, 10, { main: true, senders: ["y"] });
-  assert.equal(report.alerts?.heldDropped, 2);
-  assert.equal(await waiting(adapter, "x"), 0);
-  assert.equal(await waiting(adapter, "site"), 0);
-  // Recoveries are held and dropped the same way.
+  await minutes(adapter, 3, 8, () => ({ main: true, senders: ["y"] }));
+  // x: 4:00 + 5 min = 9:00. Site: 4:00 + 1 min interval + 5 min = 10:00.
+  assert.equal(await waiting(adapter, "x"), 1, "x still held at minute 8");
+  assert.equal(await waiting(adapter, "site"), 1, "site still held at minute 8");
+  assert.equal(await deliveryState(adapter, "x"), null, "never claimed while held");
+  const nine = await minute(adapter, 9, { main: true, senders: ["y"] });
+  assert.equal(nine.alerts?.heldDropped, 1);
+  assert.equal(await waiting(adapter, "x"), 0, "x deleted at 9:00");
+  assert.equal(await waiting(adapter, "site"), 1, "site still held at minute 9: under 6 minutes after 4:00");
+  const ten = await minute(adapter, 10, { main: true, senders: ["y"] });
+  assert.equal(ten.alerts?.heldDropped, 1);
+  assert.equal(await waiting(adapter, "site"), 0, "site deleted at 10:00");
+  // Recoveries are held and dropped the same way: site up at 11:00 (mature
+  // 17:00), x up at 12:00 minus 15 s (mature 17:00).
   await siteFails(adapter, false);
-  await minutes(adapter, 11, 20, () => ALL);
+  await minutes(adapter, 11, 17, (m) => ({ main: true, senders: [...(m >= 12 ? ["x"] : []), "y"] }));
   assert.equal(fake.requests.length, 0, "the backup sent nothing");
   assert.equal(await waiting(adapter, "x") + (await waiting(adapter, "site")), 0);
   assert.equal(await deliveryState(adapter, "x"), null);
 });
 
+both("a pull check's hold grows with its interval: a change is not deleted before main could check it", async (adapter) => {
+  // Site every 10 minutes: H = 10 + 5 = 15 minutes.
+  await setup(adapter, { siteInterval: 600 });
+  await minute(adapter, 0, { main: true, senders: ["x", "y"] });
+  // One failure already counted, so the check at minute 10 makes it down.
+  await siteFails(adapter, true);
+  await adapter.prepare("UPDATE monitors SET fail_count = 1 WHERE id = 'site'").run();
+  // Main keeps reporting until minute 19, then says it cannot deliver.
+  await minutes(adapter, 1, 18, () => ({ main: true, senders: ["x", "y"] }));
+  assert.equal(await waiting(adapter, "site"), 1);
+  assert.equal(messages("site").length, 0, "held at minute 18, under 15 minutes after the change at 10:00");
+  // Main degraded at minute 19: not alive, so the backup sends at once.
+  const report = await minute(adapter, 19, { main: "degraded", senders: ["x", "y"] });
+  assert.equal(report.alerts?.sent, 2, "site and the main-watching monitor");
+  assert.deepEqual(messages("site").map(states), [["up>down"]]);
+});
+
 both("the main Canary down, the rest of home fine: one message, then normal alerts", async (adapter) => {
   await setup(adapter);
   await minutes(adapter, 0, 2, () => ALL);
-  // The board dies after minute 2; the senders keep reporting.
-  await minutes(adapter, 3, 9, () => ({ senders: ["x", "y"] }));
+  // The board dies after minute 2; the senders keep reporting. Main is
+  // missed at the tick of minute 7.
+  await minutes(adapter, 3, 7, () => ({ senders: ["x", "y"] }));
   const [silent] = messages("main");
   assert.deepEqual(states(silent), ["up>down"]);
   assert.equal(silent.backup, true);
   assert.match(String(silent.note), /Other senders still report, so the main Canary or its machine is down/);
+  assert.equal((await deliveryState(adapter, MAIN))?.sent_note, "alerting");
   // Then the backup alerts as usual: the public site, and a sender that stops.
   await siteFails(adapter, true);
-  await minutes(adapter, 10, 11, () => ({ senders: ["x", "y"] }));
-  await minutes(adapter, 12, 15, () => ({ senders: ["y"] }));
+  await minutes(adapter, 8, 9, () => ({ senders: ["x", "y"] }));
+  await minutes(adapter, 10, 12, () => ({ senders: ["y"] }));
+  // Site down at minute 10, x missed at minute 12.
   assert.deepEqual(messages("site").map(states), [["up>down"]]);
   assert.deepEqual(messages("x").map(states), [["up>down"]]);
   assert.equal(messages("x")[0].backup, true);
   assert.equal(messages("main").length, 1);
 });
 
-both("home internet or power out: one message, missed pushes wait, one message when back", async (adapter) => {
+both("home internet or power out: one message saying pushes wait, and one when back; nothing held is sent", async (adapter) => {
   await setup(adapter);
   await minutes(adapter, 0, 2, () => ALL);
-  // Nothing at home reports for 40 minutes; the public site stays up.
-  await minutes(adapter, 3, 42, () => ({}));
+  // Nothing at home reports for 40 minutes; the public site stays up. x and
+  // y are missed at the tick of minute 4, main at the tick of minute 7.
+  await minutes(adapter, 3, 7, () => ({}));
   const [silent] = messages("main");
   assert.deepEqual(states(silent), ["up>down"]);
   assert.match(String(silent.note), /nothing else at home reports: probably internet or power/);
+  assert.match(String(silent.note), /2 push monitors/);
+  assert.equal((await deliveryState(adapter, MAIN))?.sent_note, "dark");
+  await minutes(adapter, 8, 42, () => ({}));
   assert.equal(messages("x").length + messages("y").length, 0, "missed pushes wait");
   assert.equal(await waiting(adapter, "x"), 1);
-  // Everything is back.
-  await minutes(adapter, 43, 50, () => ALL);
+  // Everything is back at minute 43: main alive since 42:40, x and y up at 42:45.
+  await minutes(adapter, 43, 47, () => ALL);
   assert.equal(messages("main").length, 2);
   assert.deepEqual(states(messages("main")[1]), ["down>up"]);
   assert.match(String(messages("main")[1].note), /reports again/);
   assert.equal(fake.requests.length, 2, "two messages from the backup in all");
-  assert.equal(await waiting(adapter, "x") + (await waiting(adapter, "y")), 0);
+  assert.equal(await waiting(adapter, "x") + (await waiting(adapter, "y")), 4, "down and recovery still held at 47:00, under 5 minutes since 42:40");
+  await minute(adapter, 48, ALL);
+  assert.equal(await waiting(adapter, "x") + (await waiting(adapter, "y")), 0, "recovered, nothing sent: deleted");
+  assert.equal(fake.requests.length, 2);
 });
 
 both("home dark: a public site that fails still alerts, and missed pushes go once a sender reports", async (adapter) => {
   await setup(adapter);
   await minutes(adapter, 0, 2, () => ALL);
   await siteFails(adapter, true);
-  await minutes(adapter, 3, 10, () => ({}));
+  await minutes(adapter, 3, 7, () => ({}));
+  // Site down at 4:00, held while main was alive, then sent at 7:00 when main was missed.
   assert.deepEqual(messages("site").map(states), [["up>down"]]);
   assert.equal(messages("x").length + messages("y").length, 0);
   // The connection is back but the board is still dead: y reports again,
@@ -279,41 +337,76 @@ both("both run but cannot see each other: the backup alerts, doubles allowed", a
   await minutes(adapter, 0, 2, () => ALL);
   // The main Canary's heartbeat no longer reaches the backup, though it runs.
   await minutes(adapter, 3, 8, () => ({ senders: ["x", "y"] }));
-  await minutes(adapter, 9, 12, () => ({ senders: ["y"] }));
+  await minutes(adapter, 9, 11, () => ({ senders: ["y"] }));
   assert.equal(messages("main").length, 1);
   assert.deepEqual(messages("x").map(states), [["up>down"]]);
 });
 
-// ------------------------------------------------------------ unclear cases
+// ------------------------------------------------------------ blocker 1: a long outage at home
+
+for (const outage of [10, 90] as const) {
+  both(`blocker 1: a server that dies during a ${outage}-minute home outage is reported when the main one returns`, async (adapter) => {
+    await setup(adapter);
+    await minutes(adapter, 0, 2, () => ALL);
+    // Internet out at home: nothing reaches the backup, main keeps running.
+    // x is dead for good; y and main come back at minute 3 + outage.
+    const back = 3 + outage;
+    await minutes(adapter, 3, back - 1, () => ({}));
+    assert.equal(messages("main").length, 1);
+    assert.match(String(messages("main")[0].note), /2 push monitors/);
+    // Main is back at `back` (alive since back:00 minus 20 s), y pushes too, x never does.
+    await minutes(adapter, back, back + 4, () => ({ main: true, senders: ["y"] }));
+    assert.equal(messages("x").length, 0, "still held: main alive for under 5 minutes since it returned");
+    assert.equal(await waiting(adapter, "x"), 1);
+    // back:00 minus 20 s + 5 minutes is at back + 5 minutes: the tick of back + 5.
+    await minute(adapter, back + 5, { main: true, senders: ["y"] });
+    assert.deepEqual(messages("x").map(states), [["up>down"]], "still failing: sent");
+    assert.equal(messages("y").length, 0, "recovered and nothing about its failure was sent: deleted");
+    assert.equal(messages("main").length, 2);
+    assert.deepEqual(states(messages("main")[1]), ["down>up"]);
+  });
+}
+
+// ------------------------------------------------------------ rule 1: the other cases
+
+both("main stops being alive during the hold: the held alerts go out at once", async (adapter) => {
+  await setup(adapter);
+  await minutes(adapter, 0, 2, () => ALL);
+  // x stops after minute 2: missed at 4:00, held while main is alive.
+  await minutes(adapter, 3, 7, () => ({ main: true, senders: ["y"] }));
+  assert.equal(messages("x").length, 0);
+  // At minute 8 the main Canary says it cannot deliver: not alive.
+  await minute(adapter, 8, { main: "degraded", senders: ["y"] });
+  assert.deepEqual(messages("x").map(states), [["up>down"]]);
+  assert.deepEqual(messages("main").map(states), [["up>degraded"]]);
+});
 
 both("a failure just before the main Canary dies is still reported", async (adapter) => {
   await setup(adapter);
   await minutes(adapter, 0, 2, () => ALL);
-  // x is missed at minute 4, while the main Canary is alive: held.
-  await minutes(adapter, 3, 6, () => ({ main: true, senders: ["y"] }));
-  assert.equal(messages("x").length, 0);
-  // The main Canary was last heard at 5:40, under 5 minutes after 4:00, and
-  // is silent past its deadline at minute 11.
-  await minutes(adapter, 7, 10, () => ({ senders: ["y"] }));
-  assert.equal(messages("x").length, 0);
-  await minute(adapter, 11, { senders: ["y"] });
+  // x is missed at 4:00, while the main Canary is alive: held (mature at 9:00).
+  // Main was last heard in minute 4 (4:00 minus 20 s) and is missed at 9:00.
+  await minutes(adapter, 3, 4, () => ({ main: true, senders: ["y"] }));
+  await minutes(adapter, 5, 9, () => ({ senders: ["y"] }));
   assert.deepEqual(messages("x").map(states), [["up>down"]]);
   assert.equal(messages("main").length, 1);
 });
 
 both("a flapping main Canary: nothing is lost and its own alerts are never held", async (adapter) => {
   await setup(adapter);
-  // Heard up to 4:40 (down at 10), from 14:40 to 15:40 (down at 21), and from 29:40.
+  // Heard in minutes 0 to 5 (missed at 10), 15 and 16 (missed at 21), and from 30.
   const alive = (m: number): boolean => m <= 5 || (m >= 15 && m <= 16) || m >= 30;
-  // x stops after minute 1: missed at 3 while the main Canary is alive, held.
-  // The site fails at 15 and 16 (down at 16, held), and is back at 25.
+  // x stops after minute 1: missed at 3:00 while the main Canary is alive,
+  // deleted at 8:00. The site fails at 15 and 16 (down at 16:00), main is
+  // missed at 21:00, so the site alert is sent at 21; the site is back at 25.
   for (let m = 0; m <= 35; m++) {
     if (m === 15) await siteFails(adapter, true);
     if (m === 25) await siteFails(adapter, false);
     await minute(adapter, m, { main: alive(m), senders: m <= 1 ? ["x", "y"] : ["y"] });
   }
   assert.deepEqual(messages("main").map(states), [["up>down"], ["down>up"], ["up>down"], ["down>up"]]);
-  assert.deepEqual(messages("x").map(states), [["up>down"]]);
+  assert.deepEqual(messages("x").map(states), []);
+  assert.equal(await waiting(adapter, "x"), 0);
   assert.deepEqual(messages("site").map(states), [["up>down"], ["down>up"]]);
 });
 
@@ -338,10 +431,10 @@ for (const how of ["deleted", "paused"] as const) {
   both(`standby_for naming a ${how} monitor: the backup sends`, async (adapter) => {
     await setup(adapter);
     await minutes(adapter, 0, 2, () => ALL);
-    await minutes(adapter, 3, 3, () => ({ main: true, senders: ["y"] }));
+    await minute(adapter, 3, { main: true, senders: ["y"] });
     // x is missed at minute 4, while the main-watching monitor is gone.
     await adapter.prepare(how === "deleted" ? "DELETE FROM monitors WHERE id = ?" : "UPDATE monitors SET paused = 1 WHERE id = ?").bind(MAIN).run();
-    await minutes(adapter, 4, 5, () => ({ senders: ["y"] }));
+    await minute(adapter, 4, { senders: ["y"] });
     assert.deepEqual(messages("x").map(states), [["up>down"]]);
     assert.equal(messages("x")[0].backup, true);
   });
@@ -350,24 +443,27 @@ for (const how of ["deleted", "paused"] as const) {
 both("a failure the backup reported is followed by its recovery, even with the main Canary back", async (adapter) => {
   await setup(adapter);
   await minutes(adapter, 0, 2, () => ALL);
-  // The main Canary is gone at minute 7; x is missed at minute 9: sent.
-  await minutes(adapter, 3, 7, () => ({ senders: ["x", "y"] }));
-  await minutes(adapter, 8, 11, () => ({ senders: ["y"] }));
+  // Main silent from minute 3: missed at the tick of minute 7. x stops after
+  // minute 6: missed at 8:00, sent at once (main not alive).
+  await minutes(adapter, 3, 6, () => ({ senders: ["x", "y"] }));
+  await minutes(adapter, 7, 8, () => ({ senders: ["y"] }));
   assert.deepEqual(messages("x").map(states), [["up>down"]]);
   assert.equal((await deliveryState(adapter, "x"))?.sent_state, "down");
-  // The main Canary is back at 12, x at 14: the recovery is still sent.
+  // The main Canary is back at minute 12; x recovers at minute 14: still sent.
+  await minutes(adapter, 9, 11, () => ({ senders: ["y"] }));
   await minutes(adapter, 12, 13, () => ({ main: true, senders: ["y"] }));
   await minutes(adapter, 14, 16, () => ALL);
   assert.deepEqual(messages("x").map(states), [["up>down"], ["down>up"]]);
-  // After that, x is held again.
-  await minutes(adapter, 17, 30, () => ({ main: true, senders: ["y"] }));
+  // After that, x is held again: it stops after 16, missed at 18, deleted at 23.
+  await minutes(adapter, 17, 25, () => ({ main: true, senders: ["y"] }));
   assert.equal(messages("x").length, 2);
+  assert.equal(await waiting(adapter, "x"), 0);
 });
 
 both("holding uses no attempt: alerts held for a long time are still sent at the first attempt", async (adapter) => {
   await setup(adapter);
   await minutes(adapter, 0, 2, () => ALL);
-  // Home dark from minute 3: x and y are missed at 4 and held for 20 minutes.
+  // Home dark from minute 3: x and y are missed at 4:00 and held for 20 minutes.
   await minutes(adapter, 3, 24, () => ({}));
   assert.equal(await waiting(adapter, "x"), 1);
   assert.equal(await deliveryState(adapter, "x"), null, "no claim while held");
@@ -380,8 +476,153 @@ both("holding uses no attempt: alerts held for a long time are still sent at the
     tried_upto: null,
     skipped: 0,
     sent_state: "down",
+    sent_note: null,
     failed_at: null,
   });
+});
+
+// ------------------------------------------------------------ rule 2: dark only when announced
+
+both("blocker 2: a slower sender that misses after the main one went quiet is sent, not held", async (adapter) => {
+  // slow pushes every 15 minutes (interval and grace 900 s: missed after 30 minutes).
+  await setup(adapter, { fast: false, extra: [{ id: "slow", interval: 900, grace: 900 }] });
+  await minutes(adapter, 0, 2, (m) => ({ main: true, senders: m === 0 ? ["slow"] : [] }));
+  // Everything at home stops after minute 2. slow last pushed in minute 0, so it
+  // is missed at minute 30. Main is missed at minute 7, when slow is not due
+  // yet: the message says this backup is alerting, not that pushes wait.
+  await minutes(adapter, 3, 30, () => ({}));
+  const [silent] = messages("main");
+  assert.deepEqual(states(silent), ["up>down"]);
+  assert.equal((await deliveryState(adapter, MAIN))?.sent_note, "silent");
+  assert.match(String(silent.note), /This backup is alerting/);
+  assert.doesNotMatch(String(silent.note), /wait/);
+  // slow's missed push is sent when it is missed: the owner was not told it would wait.
+  assert.deepEqual(messages("slow").map(states), [["up>down"]]);
+});
+
+both("blocker 2: a main message given up while the alert service is down does not keep pushes held", async (adapter) => {
+  await setup(adapter);
+  await minutes(adapter, 0, 2, () => ALL);
+  // The backup's alert service fails for every monitor from minute 3.
+  for (const name of ["main", "x", "y", "site"]) fake.mode(name, "fail");
+  await minutes(adapter, 3, 22, () => ({}));
+  // Main's down message (raised at minute 7) was tried at 7, 8, 10, 14 and 22 and given up.
+  const mainState = await deliveryState(adapter, MAIN);
+  assert.equal(mainState?.sent_note, null);
+  assert.notEqual(mainState?.failed_at, null);
+  assert.equal(await waiting(adapter, MAIN), 0);
+  assert.equal(await waiting(adapter, "x"), 1, "still held while main's message was on its way");
+  assert.equal(fake.hooks("/hook/main").length, 5, "five failed tries");
+  assert.equal(fake.hooks("/hook/x").length, 0, "x was not tried while main's message was on its way");
+  // x and y are sent from minute 23 (main's message given up), fail at 23,
+  // 24 and 26, and are delivered at 30 once the service is back.
+  await minutes(adapter, 23, 27, () => ({}));
+  assert.equal(fake.hooks("/hook/x").length, 3, "tried at 23, 24 and 26 while the service is down");
+  for (const name of ["main", "x", "y", "site"]) fake.mode(name, "ok");
+  await minutes(adapter, 28, 31, () => ({}));
+  for (const id of ["x", "y"]) {
+    assert.equal(await waiting(adapter, id), 0);
+    assert.deepEqual({ ...(await deliveryState(adapter, id)) }, {
+      attempts: 0,
+      tried_upto: null,
+      skipped: 0,
+      sent_state: "down",
+      sent_note: null,
+      failed_at: null,
+    });
+    assert.deepEqual(messages(id).map(states), Array(4).fill(["up>down"]), "tried at 23, 24, 26 and delivered at 30");
+  }
+  assert.equal(fake.hooks("/hook/main").length, 5, "the main message was never delivered");
+});
+
+both("blocker 2: a main-watching monitor with no channel holds nothing", async (adapter) => {
+  await setup(adapter, { mainChannel: false });
+  await minutes(adapter, 0, 2, () => ALL);
+  // Home dark from minute 3: x and y missed at 4:00 (held while main is alive
+  // until 6:40), main missed at 7:00. Main has no channel, so no message tells
+  // the owner that pushes wait: x and y are sent at minute 7.
+  await minutes(adapter, 3, 6, () => ({}));
+  assert.equal(messages("x").length, 0);
+  await minute(adapter, 7, {});
+  assert.deepEqual(messages("x").map(states), [["up>down"]]);
+  assert.deepEqual(messages("y").map(states), [["up>down"]]);
+});
+
+both("home turning dark after the message went out holds nothing", async (adapter) => {
+  await setup(adapter);
+  await minutes(adapter, 0, 2, () => ALL);
+  // Main is silent from minute 3 (missed at 7); x and y keep reporting until
+  // minute 7. At minute 7 they still report, so the message says "other
+  // senders still report", and they are missed at minute 9: sent.
+  await minutes(adapter, 3, 7, () => ({ senders: ["x", "y"] }));
+  const [silent] = messages("main");
+  assert.match(String(silent.note), /Other senders still report/);
+  assert.equal((await deliveryState(adapter, MAIN))?.sent_note, "alerting");
+  await minutes(adapter, 8, 9, () => ({}));
+  assert.deepEqual(messages("x").map(states), [["up>down"]]);
+  assert.deepEqual(messages("y").map(states), [["up>down"]]);
+});
+
+both("a sender silent since long before the main one went quiet is no evidence of a home outage", async (adapter) => {
+  // y pushes only in minute 0 and dies; h pushes once an hour.
+  await setup(adapter, { fast: false, extra: [{ id: "y", interval: 60, grace: 60 }, { id: "h", interval: 3600, grace: 60 }] });
+  await minutes(adapter, 0, 10, (m) => ({ main: true, senders: m === 0 ? ["y", "h"] : [] }));
+  // y was missed at minute 2 and dropped at minute 7 (main alive). Main stops
+  // after minute 10: missed at minute 15. h last pushed in minute 0 and is not
+  // due until minute 60. So nothing else reports, but nothing stopped with
+  // main either: not dark.
+  await minutes(adapter, 11, 15, () => ({}));
+  const [silent] = messages("main");
+  assert.deepEqual(states(silent), ["up>down"]);
+  assert.equal((await deliveryState(adapter, MAIN))?.sent_note, "silent");
+  assert.equal(silent.note, "Silent. This backup is alerting.");
+});
+
+both("a public site that fails while home is dark waits while main is alive, then goes out", async (adapter) => {
+  await setup(adapter);
+  await minutes(adapter, 0, 2, () => ALL);
+  // Site down at minute 4 while main is alive (until 6:40): held; at minute 7
+  // main is missed and home is dark, so the pull check is sent.
+  await siteFails(adapter, true);
+  await minutes(adapter, 3, 6, () => ({}));
+  assert.equal(messages("site").length, 0);
+  await minute(adapter, 7, {});
+  assert.deepEqual(messages("site").map(states), [["up>down"]]);
+});
+
+// ------------------------------------------------------------ blocker 3: long intervals
+
+for (const minutesPerCheck of [10, 30, 60] as const) {
+  both(`blocker 3: a site checked every ${minutesPerCheck} min, main noticing 9 min later and degraded, is still reported`, async (adapter) => {
+    await setup(adapter, { siteInterval: minutesPerCheck * 60 });
+    await minute(adapter, 0, { main: true, senders: ["x", "y"] });
+    // One failure already counted, so the check at minute `minutesPerCheck`
+    // makes the site down. Main keeps reporting for 9 more minutes, then
+    // says it cannot deliver its alerts (its own send failed).
+    await siteFails(adapter, true);
+    await adapter.prepare("UPDATE monitors SET fail_count = 1 WHERE id = 'site'").run();
+    const downAt = minutesPerCheck;
+    const degradedAt = downAt + 9;
+    await minutes(adapter, 1, degradedAt - 1, () => ({ main: true, senders: ["x", "y"] }));
+    assert.equal(await waiting(adapter, "site"), 1, "held: under interval + 5 minutes after the change");
+    assert.equal(messages("site").length, 0);
+    await minute(adapter, degradedAt, { main: "degraded", senders: ["x", "y"] });
+    assert.deepEqual(messages("site").map(states), [["up>down"]]);
+  });
+}
+
+both("blocker 3: a site checked every 10 min while the main one dies in that window is reported", async (adapter) => {
+  await setup(adapter, { siteInterval: 600 });
+  await minute(adapter, 0, { main: true, senders: ["x", "y"] });
+  await siteFails(adapter, true);
+  await adapter.prepare("UPDATE monitors SET fail_count = 1 WHERE id = 'site'").run();
+  // Site down at minute 10. Main's last push is in minute 10, so it is missed
+  // at minute 15, before the 15 minutes of H (25:00).
+  await minutes(adapter, 1, 10, () => ({ main: true, senders: ["x", "y"] }));
+  await minutes(adapter, 11, 14, () => ({ senders: ["x", "y"] }));
+  assert.equal(messages("site").length, 0);
+  await minute(adapter, 15, { senders: ["x", "y"] });
+  assert.deepEqual(messages("site").map(states), [["up>down"]]);
 });
 
 // ------------------------------------------------------------ restarts
@@ -399,9 +640,12 @@ test("a restart while alerts are held [sqlite file]", async () => {
     adapter.close();
     adapter = createSqliteAdapter(path);
     await applyMigrations(adapter);
-    // After the restart the main Canary is silent: x is sent at minute 11.
-    await minutes(adapter, 7, 12, () => ({ senders: ["y"] }));
-    assert.deepEqual(messages("x").map(states), [["up>down"]]);
+    // After the restart main is still alive: x is deleted at minute 9 (4:00 + 5).
+    await minutes(adapter, 7, 8, () => ({ main: true, senders: ["y"] }));
+    assert.equal(await waiting(adapter, "x"), 1);
+    await minute(adapter, 9, { main: true, senders: ["y"] });
+    assert.equal(await waiting(adapter, "x"), 0);
+    assert.equal(fake.requests.length, 0);
     adapter.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -429,16 +673,16 @@ test("a restart while alerts are held [d1, persisted]", async () => {
   try {
     await setup(backend.adapter);
     await minutes(backend.adapter, 0, 2, () => ALL);
-    await minutes(backend.adapter, 3, 5, () => ({ main: true, senders: ["y"] }));
+    await minutes(backend.adapter, 3, 4, () => ({ main: true, senders: ["y"] }));
     assert.equal(await waiting(backend.adapter, "x"), 1);
     await backend.close();
     backend = await open();
-    // The main Canary keeps reporting after the restart: x is dropped at 10.
-    await minutes(backend.adapter, 6, 9, () => ({ main: true, senders: ["y"] }));
-    assert.equal(await waiting(backend.adapter, "x"), 1);
-    await minute(backend.adapter, 10, { main: true, senders: ["y"] });
-    assert.equal(await waiting(backend.adapter, "x"), 0);
-    assert.equal(fake.requests.length, 0);
+    // Main's last push was in minute 4: it is missed at minute 9, the same
+    // tick x would be deleted on (4:00 + 5). Not alive, so x is sent.
+    await minutes(backend.adapter, 5, 8, () => ({ senders: ["y"] }));
+    assert.equal(messages("x").length, 0);
+    await minute(backend.adapter, 9, { senders: ["y"] });
+    assert.deepEqual(messages("x").map(states), [["up>down"]]);
   } finally {
     await backend.close();
     await rm(dir, { recursive: true, force: true });
@@ -567,24 +811,41 @@ both("a batch waiting for a retry makes the heartbeat degraded until it is deliv
   assert.equal(delivered.degraded, false);
 });
 
+// ------------------------------------------------------------ unit checks
+
 test("HOLD_MS is the plan's 5 minutes", () => {
   assert.equal(HOLD_MS, 5 * MIN);
 });
 
-test("home counts as dark only when another sender missed its deadline too", () => {
-  const base = { type: "push" as const, paused: 0, interval_seconds: 60, grace_seconds: 240 };
+test("home counts as dark only when another sender that was due stopped too", () => {
+  const base: StandbyMonitor = {
+    id: "",
+    type: "push",
+    paused: 0,
+    state: "up",
+    own_state: "up",
+    own_message: null,
+    own_at: H,
+    interval_seconds: 60,
+    grace_seconds: 240,
+    notify_type: "webhook",
+    up_since: H,
+  };
   const map = (...monitors: StandbyMonitor[]) => new Map(monitors.map((monitor) => [monitor.id, monitor]));
-  const main = { ...base, id: MAIN, state: "down" as const, own_state: "down" as const, own_message: "missed push", own_at: H };
-  const daily = { ...base, id: "daily", interval_seconds: 86_400, state: "up" as const, own_state: "up" as const, own_message: null, own_at: H - 3_600_000 };
+  const main: StandbyMonitor = { ...base, id: MAIN, state: "down", own_state: "down", own_message: "missed push", own_at: H };
   const now = H + 6 * MIN;
-  // A daily sender that is not due yet says nothing: unclear, so not dark.
+  // A daily sender not due yet says nothing: unclear, so not dark.
+  const daily: StandbyMonitor = { ...base, id: "daily", own_at: H - 3_600_000, interval_seconds: 86_400, grace_seconds: 60 };
   assert.equal(standbyView(MAIN, map(main, daily), now)?.dark, false);
-  // Once it has missed its own deadline too, and nobody reported since: dark.
-  const missedDaily = { ...daily, state: "down" as const, own_state: "down" as const, own_message: "missed push" };
+  // Once it has missed its own deadline too: its deadline was after main's last push, so dark.
+  const missedDaily: StandbyMonitor = { ...daily, state: "down", own_state: "down", own_message: "missed push" };
   assert.equal(standbyView(MAIN, map(main, missedDaily), now)?.dark, true);
-  // A sender heard a minute after the main one went quiet: not dark.
-  const heard = { ...daily, own_at: H + STILL_MARGIN + 1 };
-  const view = standbyView(MAIN, map(main, missedDaily, { ...heard, id: "heard" }), now);
+  // Silent since long before main went quiet: no evidence of a home outage.
+  const old: StandbyMonitor = { ...missedDaily, own_at: H - 3_600_000, interval_seconds: 60 };
+  assert.equal(standbyView(MAIN, map(main, old), now)?.dark, false);
+  // A sender heard a minute after the main one went quiet: not dark, it reports.
+  const heard: StandbyMonitor = { ...base, id: "heard", own_at: H + STILL_MARGIN + 1 };
+  const view = standbyView(MAIN, map(main, missedDaily, heard), now);
   assert.deepEqual([view?.dark, view?.reporting, view?.alive], [false, true, false]);
   // Unset: off.
   assert.equal(standbyView(null, map(main), now), null);

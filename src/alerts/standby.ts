@@ -2,31 +2,49 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 
 /*
  * Backup mode. With the setting `standby_for` naming a push monitor (the one
- * the main Canary's self-heartbeat reaches), this Canary is a quiet backup:
+ * the main Canary's self-heartbeat reaches), this Canary is a quiet backup.
+ * Every decision is made again each tick from stored rows only, so nothing
+ * is kept in memory: it survives restarts and is the same on D1 and SQLite.
  *
- * - While the main one is alive (that monitor `up` and within its deadline),
- *   alerts of other monitors are held: not claimed, not sent, no attempt used.
- *   A held alert is deleted only once the main one has been heard at least
- *   `HOLD_MS` after the change, because the main one then had that long to
- *   see and report the change itself. A failure just before the main one dies
- *   is therefore still sent once its silence is noticed.
- * - In every other case this Canary sends: the main one silent past its
- *   deadline, `degraded` (it cannot deliver its alerts), never heard, paused,
- *   deleted, or no longer a push monitor.
- * - When the main one is silent and no other sender has reported since
- *   ("dark": probably the home connection or power), the alerts of push
- *   monitors wait until some sender is heard again, so one message says what
- *   happened instead of one per silent sender. Pull checks still alert.
- * - A monitor whose failure this Canary delivered is never held, so its
- *   recovery is reported too.
+ * The main Canary is ALIVE while that monitor is unpaused, `up`, and within
+ * its deadline (last own push + interval + grace). `aliveSince` is when it
+ * last became `up` (the monitor's `up_since` column, written in the row
+ * update of that change, so it costs no extra write).
+ *
+ * RULE 1, holding and dropping. With H = 5 minutes for a push monitor (both
+ * Canaries see the same deadline) and the monitor's interval + 5 minutes for
+ * a pull check (the main one may notice up to one interval later):
+ *
+ * - Main not alive: send now, except rule 2.
+ * - Main alive: hold until it has been alive without a break for H, counted
+ *   from the later of the change and `aliveSince`. Then:
+ *   - change at or after `aliveSince`: the main one was there the whole
+ *     time, so delete the alert;
+ *   - change before `aliveSince`: the main one may never have been able to
+ *     tell it. Send it if the monitor is still failing; delete it if it has
+ *     recovered and nothing about that failure was sent.
+ * - Held alerts are never claimed, so they use no attempt and no row. If the
+ *   main one stops being alive during the hold, they go out at once.
+ * - A monitor whose last delivered state is not `up` is never held: a
+ *   failure this backup reported is always followed by its recovery.
  * - The main-watching monitor's own alerts are never held.
  *
- * Nothing here is kept in memory: every decision is made again each tick from
- * the stored rows, so it survives restarts and is the same on D1 and SQLite.
+ * RULE 2, dark. Home is dark when the main one missed its deadline, no other
+ * sender has reported since it went quiet, and at least one other sender that
+ * was still within its deadline when the main one was last heard has missed
+ * its own deadline now. A sender silent since long before the main one went
+ * quiet is no evidence of a home outage. In the dark, the alerts of push
+ * monitors that missed their push wait, but only while the owner was told
+ * they wait: the main one's own `down` message is still on its way (queued,
+ * with attempts left), or its last delivered message said so (`sent_note`
+ * "dark"). In every other case they are sent.
  */
 
-/** A held alert is deleted once the main Canary was heard this long after the change. */
+/** H for a push monitor: how long the main Canary has to report a change. */
 export const HOLD_MS = 5 * 60_000;
+
+/** Added to a pull monitor's interval for H. */
+export const HOLD_PULL_MARGIN_MS = 5 * 60_000;
 
 /**
  * Another sender counts as still reporting when it was heard this long after
@@ -39,28 +57,39 @@ export const STILL_REPORTING_MARGIN_MS = 60_000;
 /** The monitor columns delivery reads for backup mode, besides the notification settings. */
 export type StandbyMonitor = Pick<
   MonitorRecord,
-  "id" | "type" | "paused" | "state" | "own_state" | "own_message" | "own_at" | "interval_seconds" | "grace_seconds"
+  | "id"
+  | "type"
+  | "paused"
+  | "state"
+  | "own_state"
+  | "own_message"
+  | "own_at"
+  | "interval_seconds"
+  | "grace_seconds"
+  | "notify_type"
+  | "up_since"
 >;
 
+/** The main one missed its own push deadline: it is silent, not pushed `down`. */
+export function missed(monitor: StandbyMonitor): boolean {
+  return monitor.own_state === "down" && monitor.own_message === "missed push";
+}
+
+function deadlineOf(monitor: StandbyMonitor): number | null {
+  return monitor.own_at === null ? null : monitor.own_at + (monitor.interval_seconds + monitor.grace_seconds) * 1000;
+}
+
 export interface StandbyView {
-  /** The main-watching monitor; its alerts are never held. */
+  /** The main-watching monitor. */
   mainId: string;
-  /** The main Canary is up and within its deadline: other monitors' alerts are held. */
+  /** It is up and within its deadline: other monitors' alerts are held. */
   alive: boolean;
   /** When the main Canary was last heard, or null if never. */
   heardAt: number | null;
-  /**
-   * The main one missed its deadline, no other sender has reported since,
-   * and at least one other sender has missed its own deadline too.
-   */
+  /** Home is dark: the main one is silent, nobody reported since, and another sender stopped too. */
   dark: boolean;
   /** Another sender was heard after the main one went quiet. */
   reporting: boolean;
-}
-
-/** Whether a push monitor is silent past its own deadline: its last push missed. */
-function missed(monitor: StandbyMonitor): boolean {
-  return monitor.own_state === "down" && monitor.own_message === "missed push";
 }
 
 /**
@@ -80,63 +109,146 @@ export function standbyView(
     return { mainId, alive: false, heardAt: null, dark: false, reporting: false };
   }
   const heardAt = main.own_at;
-  const deadline = heardAt === null ? null : heardAt + (main.interval_seconds + main.grace_seconds) * 1000;
-  const alive = main.state === "up" && deadline !== null && now <= deadline;
+  const deadline = deadlineOf(main);
+  // The engine marks a push monitor missed at the tick where now reaches its deadline.
+  const alive = main.state === "up" && deadline !== null && now < deadline;
+  const silent = missed(main) && heardAt !== null && deadline !== null && now >= deadline;
   let reporting = false;
-  let otherMissed = false;
+  let stoppedToo = false;
   for (const monitor of monitors.values()) {
     if (monitor.id === mainId || monitor.type !== "push" || monitor.paused || monitor.own_at === null) continue;
     if (heardAt !== null && monitor.own_at > heardAt + STILL_REPORTING_MARGIN_MS) reporting = true;
-    if (missed(monitor)) otherMissed = true;
+    // Still within its deadline when the main one was last heard, and missed now.
+    if (heardAt !== null && missed(monitor) && (deadlineOf(monitor) ?? 0) > heardAt) stoppedToo = true;
   }
-  // Senders that are simply not due yet say nothing: then it is unclear, and this Canary sends.
-  const dark = !alive && heardAt !== null && missed(main) && otherMissed && !reporting;
+  const dark = silent && heardAt !== null && stoppedToo && !reporting;
   return { mainId, alive, heardAt, dark, reporting };
 }
 
-export type HoldDecision =
-  /** Send as usual. */
-  | { hold: false }
-  /** Keep the queue for a later tick; delete its alerts up to `dropTo` (0: none), which the main one reported. */
-  | { hold: true; dropTo: number };
+/**
+ * Whether the owner was told that missed pushes wait (rule 2): the main
+ * monitor's own `down` message is still on its way (queued, a usable channel,
+ * with attempts left), or its last delivered message said so (`sent_note`
+ * "dark"). `mainHasChannel` is false when the main monitor has no channel or
+ * one delivery always refuses.
+ */
+export function darkAnnounced(
+  view: StandbyView,
+  states: ReadonlyMap<string, { attempts: number; tried_upto: number | null; sent_note: string | null }>,
+  waiting: readonly { monitor_id: string; to_state: MonitorState }[],
+  maxAttempts: number,
+  mainHasChannel: boolean,
+): boolean {
+  const state = states.get(view.mainId);
+  if (state?.sent_note === "dark") return true;
+  if (!mainHasChannel) return false;
+  if (!waiting.some((row) => row.monitor_id === view.mainId && row.to_state === "down")) return false;
+  if (state === undefined) return true; // queued, no send tried yet
+  if (state.tried_upto === null) return true; // no batch open
+  return state.attempts < maxAttempts;
+}
+
+export interface HoldInput {
+  view: StandbyView;
+  monitor: StandbyMonitor;
+  /** The waiting alerts carried by one message, oldest first. */
+  rows: readonly { id: number; created_at: number }[];
+  /** A batch is already being sent for this monitor: it is finished as usual. */
+  open: boolean;
+  /** The last state this Canary delivered for the monitor. */
+  sentState: MonitorState | null;
+  /** When the main one last became up; null when unknown or not alive. */
+  aliveSince: number | null;
+  now: number;
+  /** Rule 2: the owner was told that missed pushes wait. */
+  darkAnnounced: boolean;
+}
+
+export interface HoldDecision {
+  /** Send the queue now, all of it. */
+  send: boolean;
+  /** Waiting alerts to delete without a count: the main Canary reported them. */
+  dropIds: number[];
+  /** The queue waits because home is dark (rule 2). */
+  dark: boolean;
+}
+
+const SEND: HoldDecision = { send: true, dropIds: [], dark: false };
 
 /**
- * Whether one monitor's waiting alerts (oldest first) are held. `open` says
- * whether a batch is already being sent: it is finished as usual, so a
- * message the backup started always ends. `sentState` is the last state this
- * Canary delivered for the monitor.
+ * Whether one monitor's waiting alerts are held, and which are deleted now.
+ * The caller handles an open batch itself, never calling this for one.
  */
-export function holdDecision(
-  view: StandbyView | null,
-  monitor: Pick<StandbyMonitor, "id" | "type">,
-  rows: readonly { id: number; created_at: number }[],
-  open: boolean,
-  sentState: MonitorState | null,
-): HoldDecision {
-  if (view === null || monitor.id === view.mainId || open) return { hold: false };
+export function holdDecision(input: HoldInput): HoldDecision {
+  const { view, monitor, rows, open, sentState, now } = input;
+  if (open) return SEND;
+  if (monitor.id === view.mainId) return SEND;
   // This Canary reported a failure: report the rest, up to the recovery.
-  if (sentState !== null && sentState !== "up") return { hold: false };
-  if (view.dark && monitor.type === "push") return { hold: true, dropTo: 0 };
-  if (!view.alive || view.heardAt === null) return { hold: false };
-  let dropTo = 0;
-  for (const row of rows) {
-    if (row.created_at + HOLD_MS > view.heardAt) break;
-    dropTo = row.id;
+  if (sentState !== null && sentState !== "up") return SEND;
+  if (view.alive) {
+    const aliveSince = input.aliveSince ?? Number.NEGATIVE_INFINITY;
+    const hold = monitor.type === "push" ? HOLD_MS : monitor.interval_seconds * 1000 + HOLD_PULL_MARGIN_MS;
+    const failing = monitor.state !== "up";
+    const dropIds: number[] = [];
+    for (const row of rows) {
+      if (now < Math.max(row.created_at, aliveSince) + hold) continue; // still held
+      if (row.created_at >= aliveSince) {
+        // The main one was alive the whole time and had its chance to report it.
+        dropIds.push(row.id);
+      } else if (failing) {
+        // Raised before the main one became alive again: it may never have been able to tell it.
+        return SEND;
+      } else {
+        // Recovered, and nothing about that failure was sent.
+        dropIds.push(row.id);
+      }
+    }
+    return { send: false, dropIds, dark: false };
   }
-  return { hold: true, dropTo };
+  if (view.dark && input.darkAnnounced && monitor.type === "push" && missed(monitor)) {
+    return { send: false, dropIds: [], dark: true };
+  }
+  return SEND;
+}
+
+/** Which note a message from the backup carries, and its text. */
+export type NoteKind = "back" | "degraded" | "down" | "dark" | "alerting" | "silent";
+
+export interface MainNote {
+  kind: NoteKind;
+  text: string;
 }
 
 /**
  * The line added to the main-watching monitor's own message: what its newest
- * change means for this backup, from what it sees now.
+ * change means for this backup, from what it sees now. `darkWaiting` is the
+ * number of push monitors whose missed pushes wait in the dark.
  */
-export function mainNote(view: StandbyView, main: StandbyMonitor | undefined, latest: MonitorState): string {
-  if (latest === "up") return "The main Canary reports again. This backup holds its alerts again.";
-  if (latest === "degraded") return "The main Canary reports degraded: it may not be able to deliver its alerts. This backup is alerting.";
-  if (main === undefined || !missed(main)) return "The main Canary reports down. This backup is alerting.";
-  if (view.dark) {
-    return "Silent, and nothing else at home reports: probably internet or power. This backup alerts for its web checks; missed pushes wait until a sender reports again.";
+export function mainNote(view: StandbyView, main: StandbyMonitor | undefined, latest: MonitorState, darkWaiting: number): MainNote {
+  if (latest === "up") {
+    return { kind: "back", text: "The main Canary reports again. This backup holds its alerts again." };
   }
-  if (view.reporting) return "Silent. Other senders still report, so the main Canary or its machine is down. This backup is alerting.";
-  return "Silent. This backup is alerting.";
+  if (latest === "degraded") {
+    return { kind: "degraded", text: "The main Canary reports degraded: it may not be able to deliver its alerts. This backup is alerting." };
+  }
+  if (main === undefined || !missed(main)) {
+    return { kind: "down", text: "The main Canary reports down. This backup is alerting." };
+  }
+  if (view.dark) {
+    const waiting =
+      darkWaiting > 0
+        ? ` Missed pushes wait until a sender reports again: ${darkWaiting} push ${darkWaiting === 1 ? "monitor" : "monitors"}.`
+        : "";
+    return {
+      kind: "dark",
+      text: `Silent, and nothing else at home reports: probably internet or power. This backup alerts for its web checks.${waiting}`,
+    };
+  }
+  if (view.reporting) {
+    return {
+      kind: "alerting",
+      text: "Silent. Other senders still report, so the main Canary or its machine is down. This backup is alerting.",
+    };
+  }
+  return { kind: "silent", text: "Silent. This backup is alerting." };
 }

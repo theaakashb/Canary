@@ -12,7 +12,14 @@ import {
   RETRY_SHARE,
   type AlertLimits,
 } from "./limits.ts";
-import { holdDecision, mainNote, standbyView, type StandbyMonitor } from "./standby.ts";
+import {
+  darkAnnounced,
+  holdDecision,
+  mainNote,
+  standbyView,
+  type NoteKind,
+  type StandbyMonitor,
+} from "./standby.ts";
 
 /*
  * Alert delivery, after a tick's write batch has succeeded.
@@ -50,7 +57,8 @@ import { holdDecision, mainNote, standbyView, type StandbyMonitor } from "./stan
  *
  * Backup mode (`standby_for`, see `standby.ts`) holds queues before any of
  * this: a held queue is not claimed, so it uses no attempt, no send and no
- * row, and the alerts the main Canary reported are deleted without a count.
+ * row; the alerts the main Canary reported are deleted without a count. A
+ * message from the backup records what it told (`sent_state`, `sent_note`).
  */
 
 export interface DeliveryOptions {
@@ -91,9 +99,10 @@ export interface DeliveryReport {
   deferred: number;
   /** Queues another sender had already claimed. */
   lostClaims: number;
-  /** Backup mode: queues held while the main Canary is alive, and alerts deleted because it reported them. */
+  /** Backup mode: queues held this tick, alerts deleted because the main Canary reported them, and queues waiting in the dark. */
   held: number;
   heldDropped: number;
+  heldDark: number;
   /**
    * Alerts cannot be delivered: a send failed and its batch still waits for a
    * retry, or a batch was given up in the last `DELIVERY_TROUBLE_MS`. Only
@@ -131,8 +140,9 @@ interface StateRow {
   dest: string | null;
   claimed_at: number | null;
   skipped: number;
-  /** The last state delivered for the monitor (migration 0008). */
+  /** The last state delivered for the monitor, and which note came with that message (migration 0008). */
   sent_state: MonitorState | null;
+  sent_note: string | null;
   failed_at: number | null;
 }
 
@@ -232,8 +242,9 @@ interface Finish {
   giveUp: { error: string; alerts: number } | null;
   /** Bring the batch's next attempt forward: its destination answered for another monitor. */
   bringForward: boolean;
-  /** Set when a send was delivered: the newest state it told. */
+  /** Set when a send was delivered: the newest state it told, and the note that came with it. */
   sentState: MonitorState | null;
+  sentNote: string | null;
 }
 
 function finishStatements(adapter: DbAdapter, finish: Finish, now: number): DbStatement[] {
@@ -250,8 +261,8 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number): DbSt
       adapter
         .prepare(
           // The skipped count is taken from the rows deleted in the same batch.
-          `INSERT INTO alert_status (monitor_id, skipped, failed_at, failed_alerts, error, sent_state)
-           SELECT ?, (SELECT COUNT(*) FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?), ?, ?, ?, ?
+          `INSERT INTO alert_status (monitor_id, skipped, failed_at, failed_alerts, error, sent_state, sent_note)
+           SELECT ?, (SELECT COUNT(*) FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?), ?, ?, ?, ?, ?
            WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
            ON CONFLICT (monitor_id) DO UPDATE SET
              skipped = CASE WHEN ? THEN 0 ELSE alert_status.skipped + excluded.skipped END,
@@ -264,7 +275,8 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number): DbSt
              failed_at = COALESCE(excluded.failed_at, alert_status.failed_at),
              failed_alerts = CASE WHEN excluded.failed_at IS NULL THEN alert_status.failed_alerts ELSE excluded.failed_alerts END,
              error = COALESCE(excluded.error, alert_status.error),
-             sent_state = COALESCE(excluded.sent_state, alert_status.sent_state)`,
+             sent_state = COALESCE(excluded.sent_state, alert_status.sent_state),
+             sent_note = CASE WHEN ? THEN excluded.sent_note ELSE alert_status.sent_note END`,
         )
         .bind(
           id,
@@ -274,6 +286,7 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number): DbSt
           finish.giveUp?.alerts ?? 0,
           finish.giveUp?.error ?? null,
           finish.sentState,
+          finish.sentNote,
           id,
           delivered ? 1 : 0,
           ended ? 1 : 0,
@@ -282,6 +295,7 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number): DbSt
           finish.bringForward ? 1 : 0,
           queue.state?.next_attempt_at ?? 0,
           finish.notBefore,
+          delivered ? 1 : 0,
         ),
     );
   }
@@ -325,6 +339,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     lostClaims: 0,
     held: 0,
     heldDropped: 0,
+    heldDark: 0,
     trouble: false,
   };
 
@@ -355,10 +370,10 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     adapter.prepare(
       `SELECT id, name, notify_type, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
               notify_telegram_thread_id, notify_telegram_silent,
-              type, paused, state, own_state, own_message, own_at, interval_seconds, grace_seconds FROM monitors`,
+              type, paused, state, own_state, own_message, own_at, interval_seconds, grace_seconds, up_since FROM monitors`,
     ),
     adapter.prepare(
-      "SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, failed_at FROM alert_status",
+      "SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, sent_note, failed_at FROM alert_status",
     ),
     adapter.prepare("SELECT value FROM settings WHERE key = 'standby_for'"),
   ]);
@@ -371,6 +386,13 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   }
   const standbyFor = (standbyRows?.results[0] as { value: string } | undefined)?.value ?? null;
   const view = standbyView(standbyFor, monitors, now);
+  const aliveSince = view?.alive ? (monitors.get(view.mainId)?.up_since ?? null) : null;
+  const mainMonitor = view === null ? undefined : monitors.get(view.mainId);
+  const mainDestination = mainMonitor === undefined ? null : destinationOf(mainMonitor);
+  const darkOK =
+    view !== null && view.dark
+      ? darkAnnounced(view, states, waitingRows, MAX_ATTEMPTS, mainDestination !== null && !("error" in mainDestination))
+      : false;
 
   const byMonitor = new Map<string, AlertRow[]>();
   for (const row of waitingRows) {
@@ -410,7 +432,16 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const finishOf = (queue: Queue): Finish => {
     let entry = finishes.get(queue);
     if (!entry) {
-      entry = { queue, dropTo: 0, end: null, notBefore: 0, giveUp: null, bringForward: false, sentState: null };
+      entry = {
+        queue,
+        dropTo: 0,
+        end: null,
+        notBefore: 0,
+        giveUp: null,
+        bringForward: false,
+        sentState: null,
+        sentNote: null,
+      };
       finishes.set(queue, entry);
     }
     return entry;
@@ -450,6 +481,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   /** Backup mode: held alerts to delete without a count, the main Canary having reported them. */
   const heldDrops: DbStatement[] = [];
   const heldQueues = new Set<Queue>();
+  let darkWaiting = 0;
   for (const queue of queues) {
     if (queue.older > 0) {
       finishOf(queue).dropTo = queue.trimTo;
@@ -461,17 +493,37 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       report.disabled += queue.rows.length + queue.older;
       continue;
     }
-    const decision = holdDecision(view, queue.monitor, queue.rows, queue.open, queue.state?.sent_state ?? null);
-    if (decision.hold) {
-      heldQueues.add(queue);
-      report.held += 1;
-      if (decision.dropTo > 0) {
-        report.heldDropped += queue.rows.filter((row) => row.id <= decision.dropTo).length;
+    const decision =
+      view === null
+        ? { send: true, dropIds: [], dark: false }
+        : holdDecision({
+            view,
+            monitor: queue.monitor,
+            rows: queue.rows,
+            open: queue.open,
+            sentState: queue.state?.sent_state ?? null,
+            aliveSince,
+            now,
+            darkAnnounced: darkOK,
+          });
+    if (!decision.send) {
+      if (decision.dropIds.length > 0) {
+        report.heldDropped += decision.dropIds.length;
         heldDrops.push(
           adapter
-            .prepare("DELETE FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?")
-            .bind(queue.monitor.id, decision.dropTo),
+            .prepare(
+              `DELETE FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id IN (${decision.dropIds.map(() => "?").join(", ")})`,
+            )
+            .bind(queue.monitor.id, ...decision.dropIds),
         );
+      }
+      if (decision.dropIds.length < queue.rows.length) {
+        heldQueues.add(queue);
+        report.held += 1;
+        if (decision.dark) {
+          report.heldDark += 1;
+          darkWaiting += 1;
+        }
       }
       continue;
     }
@@ -556,6 +608,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   });
 
   const outcomes = new Map<Queue, SendOutcome>();
+  const notes = new Map<Queue, NoteKind | null>();
   await runPool(claimed, limits.concurrency, async (queue) => {
     const items: AlertItem[] = queue.rows.map((row) => ({
       id: row.id,
@@ -565,15 +618,12 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       spell: spells.get(row.id) ?? null,
     }));
     const skipped = (queue.state?.skipped ?? 0) + queue.older;
-    const standby =
-      view === null
-        ? null
-        : {
-            note:
-              queue.monitor.id === view.mainId
-                ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state)
-                : null,
-          };
+    const note =
+      view !== null && queue.monitor.id === view.mainId
+        ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting)
+        : null;
+    notes.set(queue, note?.kind ?? null);
+    const standby = view === null ? null : { note: note?.text ?? null };
     const content = alertContent({ id: queue.monitor.id, name: queue.monitor.name }, items, skipped, standby);
     const outcome = await sendToDestination(queue.destination as Destination, content, {
       fetch: doFetch,
@@ -596,6 +646,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     if (outcome.ok) {
       finishOf(queue).end = "delivered";
       finishOf(queue).sentState = queue.rows[queue.rows.length - 1].to_state;
+      finishOf(queue).sentNote = notes.get(queue) ?? null;
       report.sent += 1;
       report.delivered += queue.rows.length;
       answered.add(queue.key);
@@ -647,6 +698,7 @@ function emptyState(queue: Queue): StateRow {
     claimed_at: null,
     skipped: 0,
     sent_state: null,
+    sent_note: null,
     failed_at: null,
   };
 }

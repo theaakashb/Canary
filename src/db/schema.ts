@@ -230,15 +230,33 @@ ALTER TABLE monitors ADD COLUMN ignore_tls INTEGER NOT NULL DEFAULT 0;
 
 /**
  * `migrations/0008_standby.sql`; a test asserts the two stay identical.
- * Numbered 0008 and recorded by id, so it applies with or without 0007.
+ * Numbered 0008 and recorded by id, so it applies with or without 0007 and 0009.
  */
 export const STANDBY_SCHEMA_SQL = `-- Migration number: 0008
--- Backup mode: the last state this Canary delivered for each monitor, so a
--- backup that reported a failure also reports the recovery. Written in the
--- same row update that ends a delivered batch, so it adds no rows.
--- Numbered 0008 and recorded by id, so it applies with or without 0007.
+-- Backup mode.
+-- monitors.up_since: when a monitor's state last became \`up\` (from down,
+-- degraded or no data), read as when the main Canary last became alive.
+-- Written in the row update of the change itself, so no extra row.
+-- alert_status.sent_state and sent_note: what the last delivered message told
+-- for each monitor: the newest state it carried, and for the main-watching
+-- monitor which note came with it (dark, alerting, ...), so a backup can tell
+-- whether it announced that missed pushes wait. Written in the same row
+-- update that ends a delivered batch, so it adds no rows.
+-- Numbered 0008 and recorded by id, so it applies with or without 0007 and 0009.
 
+ALTER TABLE monitors ADD COLUMN up_since INTEGER;
 ALTER TABLE alert_status ADD COLUMN sent_state TEXT;
+ALTER TABLE alert_status ADD COLUMN sent_note TEXT;
+`;
+
+/** `migrations/0009_monitor_group.sql`; a test asserts the two stay identical. */
+export const MONITOR_GROUP_SCHEMA_SQL = `-- Migration number: 0009
+-- An optional group name per monitor, for the admin list. NULL means no
+-- group. There is no groups table: a group exists while a monitor has it.
+-- Admin only: the public status endpoint never returns it. Not indexed and
+-- written only when a monitor is created or changed, never per check.
+
+ALTER TABLE monitors ADD COLUMN group_name TEXT;
 `;
 
 export interface Migration {
@@ -261,6 +279,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0005_alerts", sql: ALERTS_SCHEMA_SQL },
   { id: "0006_ignore_tls", sql: IGNORE_TLS_SCHEMA_SQL },
   { id: "0008_standby", sql: STANDBY_SCHEMA_SQL },
+  { id: "0009_monitor_group", sql: MONITOR_GROUP_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */
