@@ -2,22 +2,26 @@
 // admin token is sent once, to sign in, and never kept.
 
 import { ApiError } from "./problem.ts";
-import type { ApiInstallation, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
+import type { ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
 
 export { ApiError, problemText } from "./problem.ts";
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   let response: Response;
+  const limit = AbortSignal.timeout(20_000);
   try {
-    response = await fetch(`/api/v1${path}`, {
+    // Written as an object literal cast so the same file type-checks under the DOM and the Node fetch types.
+    const init = {
       method,
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "same-origin",
       cache: "no-store",
-      signal: AbortSignal.timeout(20_000),
-    });
+      signal: signal ? AbortSignal.any([limit, signal]) : limit,
+    } as RequestInit;
+    response = await fetch(`/api/v1${path}`, init);
   } catch {
+    if (signal?.aborted) throw new ApiError(0, "aborted", "The request was cancelled.");
     throw new ApiError(0, "offline", "Canary could not be reached.");
   }
   if (response.status === 204) return undefined as T;
@@ -43,7 +47,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 export const api = {
   signIn: (token: string) => call<{ expires_at: number }>("POST", "/session", { token }),
   signOut: () => call<void>("DELETE", "/session"),
-  monitors: () => call<{ monitors: ApiMonitor[] }>("GET", "/monitors").then((r) => r.monitors),
+  monitors: (signal?: AbortSignal) => call<{ monitors: ApiMonitor[] }>("GET", "/monitors", undefined, signal).then((r) => r.monitors),
   create: (body: Record<string, unknown>) => call<ApiMonitor>("POST", "/monitors", body),
   update: (id: string, body: Record<string, unknown>) => call<ApiMonitor>("PATCH", `/monitors/${encodeURIComponent(id)}`, body),
   remove: (id: string) => call<void>("DELETE", `/monitors/${encodeURIComponent(id)}`),
@@ -55,4 +59,9 @@ export const api = {
   settings: () => call<{ visibility: Visibility }>("GET", "/settings"),
   saveSettings: (visibility: Visibility) => call<{ visibility: Visibility }>("PATCH", "/settings", { visibility }),
   installation: () => call<ApiInstallation>("GET", "/installation"),
+  windows: () => call<{ windows: ApiMaintenanceWindow[] }>("GET", "/maintenance-windows").then((r) => r.windows),
+  createWindow: (body: Record<string, unknown>) => call<ApiMaintenanceWindow>("POST", "/maintenance-windows", body),
+  updateWindow: (id: string, body: Record<string, unknown>) => call<ApiMaintenanceWindow>("PATCH", `/maintenance-windows/${encodeURIComponent(id)}`, body),
+  removeWindow: (id: string) => call<void>("DELETE", `/maintenance-windows/${encodeURIComponent(id)}`),
+  endWindow: (id: string) => call<ApiMaintenanceWindow>("POST", `/maintenance-windows/${encodeURIComponent(id)}/end`),
 };

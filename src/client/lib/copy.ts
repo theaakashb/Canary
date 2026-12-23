@@ -16,6 +16,10 @@ interface Area {
   remove(): void;
 }
 
+interface Focusable {
+  focus?(): void;
+}
+
 interface CopyDocument {
   createElement(tag: "textarea"): Area;
   body: { appendChild(node: Area): void };
@@ -27,6 +31,15 @@ interface CopyDocument {
 /** Where the temporary field is put: an open modal dialog when there is one, else the page body. */
 export interface CopyContainer {
   appendChild(node: Area): void;
+}
+
+/**
+ * The open dialog that holds `el`, if any. The temporary field must go inside
+ * it: the modal dialog's focus trap keeps a field in the page behind it from
+ * taking focus, and a copy from an unfocused field copies nothing.
+ */
+export function copyContainerFor(el: { closest(selector: string): unknown } | null | undefined): CopyContainer | undefined {
+  return (el?.closest("dialog") as CopyContainer | undefined) ?? undefined;
 }
 
 interface CopyNavigator {
@@ -45,8 +58,10 @@ export async function copyText(text: string, container?: CopyContainer): Promise
   }
   const doc = (globalThis as unknown as { document?: CopyDocument }).document;
   let area: Area | undefined;
+  let restore: Focusable | undefined;
   try {
     if (!doc) return "manual";
+    const before = doc.activeElement as Focusable | undefined;
     area = doc.createElement("textarea");
     area.value = text;
     area.setAttribute("readonly", "");
@@ -63,10 +78,13 @@ export async function copyText(text: string, container?: CopyContainer): Promise
     // it does, while a field put in the page behind the dialog cannot take focus.
     if (doc.activeElement !== area) return "manual";
     const ok = typeof doc.execCommand === "function" && doc.execCommand("copy");
+    // A successful copy through the temporary field must give focus back to the button that was pressed.
+    if (ok && before && before !== area && typeof before.focus === "function") restore = before;
     return ok ? "selected" : "manual";
   } catch {
     return "manual";
   } finally {
     area?.remove();
+    restore?.focus?.();
   }
 }

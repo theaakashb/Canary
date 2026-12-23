@@ -5,7 +5,7 @@
 import type { JSX } from "preact";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText } from "../lib/api.ts";
-import { copyText, type CopyContainer } from "../lib/copy.ts";
+import { copyContainerFor, copyText } from "../lib/copy.ts";
 import { clock, duration, every, ms, pct, sentence, thousands, when } from "../lib/format.ts";
 import {
   KIND_NAME,
@@ -149,7 +149,16 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   }
   const stops = "No checks, no alerts, and the time does not count for uptime.";
   if (kind === "maintenance") {
-    notices.push(<Notice key="mt" lead={d ? `In maintenance ${d}.` : "In maintenance."}>{m.maintenance ? `Window: ${m.maintenance.name}. ` : ""}{stops}</Notice>);
+    notices.push(
+      <Notice key="mt" lead={d ? `In maintenance ${d}.` : "In maintenance."}>
+        {m.maintenance ? (
+          <>
+            Window: <a href={`/maintenance/${encodeURIComponent(m.maintenance.id)}/edit`}>{m.maintenance.name}</a>.{" "}
+          </>
+        ) : null}
+        {stops}
+      </Notice>,
+    );
   }
   if (kind === "paused") {
     notices.push(
@@ -181,7 +190,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       actions.put(await api.resume(m.id));
       setSaid({ ok: true, text: "Resumed." });
     } catch (error) {
-      setSaid({ ok: false, text: problemText(error) });
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else setSaid({ ok: false, text: problemText(error) });
     } finally {
       setBusy(false);
     }
@@ -377,7 +387,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 
       {push ? <HowToPush token={m.push_token} /> : null}
 
-      {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} maintenance={m.pause_reason !== undefined} /> : null}
+      {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} maintenance={m.pause_reason !== undefined} onExpired={actions.sessionExpired} /> : null}
     </>
   );
 }
@@ -410,8 +420,7 @@ export function HowToPush({ token, edit = false }: { token: string | null; edit?
   async function copy() {
     if (!token) return;
     // The field must sit inside the open modal dialog, or the dialog's focus trap keeps it from taking focus.
-    const dialog = section.current?.closest("dialog") ?? undefined;
-    const result = await copyText(command, dialog as unknown as CopyContainer | undefined);
+    const result = await copyText(command, copyContainerFor(section.current));
     if (result === "manual") {
       setSaid(undefined);
       setRevealed(true);

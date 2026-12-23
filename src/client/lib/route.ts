@@ -8,6 +8,9 @@ export type Route =
   | { page: "alerts" }
   | { page: "settings" }
   | { page: "import" }
+  | { page: "maintenance" }
+  | { page: "maintenance-new" }
+  | { page: "maintenance-edit"; id: string }
   | { page: "missing" };
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -19,6 +22,8 @@ export function parseRoute(pathname: string, search = ""): Route {
   if (path === "/alerts") return { page: "alerts" };
   if (path === "/settings") return { page: "settings" };
   if (path === "/import") return { page: "import" };
+  if (path === "/maintenance") return { page: "maintenance" };
+  if (path === "/maintenance/new") return { page: "maintenance-new" };
   if (path === "/add") return { page: "add", kind: q.get("type") === "push" ? "push" : "pull" };
   const parts = path.split("/").slice(1).map((p) => {
     try {
@@ -29,6 +34,7 @@ export function parseRoute(pathname: string, search = ""): Route {
   });
   if (parts[0] === "monitors" && parts.length === 2 && ID.test(parts[1])) return { page: "monitors", open: parts[1] };
   if (parts[0] === "monitors" && parts.length === 3 && parts[2] === "edit" && ID.test(parts[1])) return { page: "edit", id: parts[1] };
+  if (parts[0] === "maintenance" && parts.length === 3 && parts[2] === "edit" && ID.test(parts[1])) return { page: "maintenance-edit", id: parts[1] };
   return { page: "missing" };
 }
 
@@ -46,6 +52,12 @@ export function href(route: Route): string {
       return "/settings";
     case "import":
       return "/import";
+    case "maintenance":
+      return "/maintenance";
+    case "maintenance-new":
+      return "/maintenance/new";
+    case "maintenance-edit":
+      return `/maintenance/${encodeURIComponent(route.id)}/edit`;
     case "missing":
       return "/";
   }
@@ -53,7 +65,7 @@ export function href(route: Route): string {
 
 /** Screens that hold a form with typed changes: a refresh must not replace them. */
 export function isFormPage(route: Route): boolean {
-  return route.page === "add" || route.page === "edit" || route.page === "settings" || route.page === "import";
+  return route.page === "add" || route.page === "edit" || route.page === "settings" || route.page === "import" || route.page === "maintenance-new" || route.page === "maintenance-edit";
 }
 
 export type SessionAction = "sign-in-page" | "sign-in-dialog";
@@ -68,8 +80,9 @@ export function onUnauthorized(route: Route, signedIn: boolean): SessionAction {
 }
 
 /** Which header link is the current page. */
-export function section(route: Route): "monitors" | "alerts" | "settings" | undefined {
+export function section(route: Route): "monitors" | "maintenance" | "alerts" | "settings" | undefined {
   if (route.page === "monitors") return "monitors";
   if (route.page === "alerts" || route.page === "settings") return route.page;
+  if (route.page === "maintenance" || route.page === "maintenance-new" || route.page === "maintenance-edit") return "maintenance";
   return undefined;
 }
