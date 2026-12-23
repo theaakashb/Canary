@@ -5,48 +5,57 @@ and manage monitors with the admin API. This page walks through the first
 monitors and an alert destination. Every field and endpoint is listed in
 [API and public status](api.md).
 
-Set two shell variables first: your Canary address, and the admin token from
-your environment or `.env`. Replace both values with your own.
+Set two shell variables first: your Canary address and the admin token. The
+token is read into the variable, so it is never typed on a command line or
+saved in your shell history.
+
+On Docker, in the folder that holds `.env`:
 
 ```sh
 export CANARY_URL=http://127.0.0.1:3000
-export ADMIN_TOKEN=paste-your-admin-token-here
+export ADMIN_TOKEN="$(sed -n 's/^ADMIN_TOKEN=//p' .env)"
 ```
 
-On Cloudflare, set `CANARY_URL` to `https://canary.your-subdomain.workers.dev`
-(or your custom domain). On Docker, `http://127.0.0.1:3000` is the port
-published by `compose.example.yml`. The token goes in the `Authorization`
-header only, never in a URL. Check that the server answers:
+On Cloudflare, use your Worker's address, and paste the token when `read`
+waits (nothing is shown while you paste; press Enter after it):
+
+```sh
+export CANARY_URL=https://canary.your-subdomain.workers.dev
+read -rs ADMIN_TOKEN && export ADMIN_TOKEN
+```
+
+Replace `your-subdomain` with yours, or use your custom domain. The token goes
+in the `Authorization` header only, never in a URL. Check that the server
+answers:
 
 ```sh
 curl "$CANARY_URL/api/health"
 ```
 
-The answer is `{"status":"ok"}`. All the admin requests below need the
-network gate to let you in: from the same machine on Docker that is automatic,
-and on Cloudflare your device must be in `ALLOWED_CLIENTS` (see
-[Access](access.md)).
+The answer is `{"status":"ok"}`. The admin requests below also need the
+network gate to let you in. On Docker, the default list lets in the host
+itself: its requests reach the container from Docker's gateway, a private
+address. If you set `ALLOWED_CLIENTS`, keep the private ranges in it (see
+[Who can reach Canary](docker.md#who-can-reach-canary)). On Cloudflare, your
+device must be in `ALLOWED_CLIENTS` (see [Access](access.md)).
 
 ## Create a web monitor
 
 A web monitor (type `pull`) checks an HTTP or HTTPS address on its interval.
-This one checks `https://example.com/` every 60 seconds:
+This one checks `https://example.com/` every 60 seconds, and keeps the new
+monitor's `id` in a variable for the next commands:
 
 ```sh
-curl -sS -X POST "$CANARY_URL/api/v1/monitors" \
+MONITOR=$(curl -sS -X POST "$CANARY_URL/api/v1/monitors" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"Website - Example","type":"pull","interval_seconds":60,"url":"https://example.com/"}'
+  -d '{"name":"Website - Example","type":"pull","interval_seconds":60,"url":"https://example.com/"}')
+export MONITOR_ID="$(printf '%s' "$MONITOR" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')"
+echo "$MONITOR_ID"
 ```
 
-The answer is the new monitor, including its `id`. Copy that id into a
-variable so the next commands can use it:
-
-```sh
-export MONITOR_ID=paste-the-id-here
-```
-
-Read it back:
+The last line prints the id. If it prints nothing, run `echo "$MONITOR"` to see
+Canary's error. Read the monitor back:
 
 ```sh
 curl -sS "$CANARY_URL/api/v1/monitors/$MONITOR_ID" \
@@ -61,38 +70,36 @@ runs once a minute; on Docker it runs every 10 seconds.
 ## Create a push monitor
 
 A push monitor (type `push`) waits for your script or device to send a
-heartbeat. It becomes `down` if no heartbeat arrives within its interval plus
-grace. This one expects a heartbeat every 5 minutes and allows 60 seconds of
-grace:
+heartbeat. This one expects a heartbeat every 5 minutes and allows 60 seconds
+of grace. Its push token is kept in a variable:
 
 ```sh
-curl -sS -X POST "$CANARY_URL/api/v1/monitors" \
+PUSH_MONITOR=$(curl -sS -X POST "$CANARY_URL/api/v1/monitors" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"Backup - Example","type":"push","interval_seconds":300,"grace_seconds":60}'
+  -d '{"name":"Backup - Example","type":"push","interval_seconds":300,"grace_seconds":60}')
+export PUSH_TOKEN="$(printf '%s' "$PUSH_MONITOR" | sed -n 's/.*"push_token":"\([^"]*\)".*/\1/p')"
 ```
 
-The answer includes a random `push_token`. Treat it as a secret: anyone with
-it can mark the monitor up, degraded or down. Copy it into a variable:
+The push token is a secret: anyone with it can mark the monitor up, degraded
+or down, from anywhere, because push paths are outside the access list. To
+copy it into your sender's settings, show it with `printf '%s\n' "$PUSH_TOKEN"`.
 
-```sh
-export PUSH_TOKEN=paste-the-push-token-here
-```
-
-Send a heartbeat with the token in a header, so it stays out of URLs and proxy
-logs:
+**A new push monitor watches nothing until its first push.** Until then it
+shows no data (`state` is `null`) and raises no alert, however long the sender
+stays silent. Send the first heartbeat now, with the token in a header so it
+stays out of URLs and proxy logs:
 
 ```sh
 curl -sS -X POST -H "Authorization: Bearer $PUSH_TOKEN" \
   "$CANARY_URL/api/push?status=up&msg=OK&ping=42"
 ```
 
-The answer is `{"ok":true,...}`. The push path is outside the access list, so
-senders can be anywhere. Uptime Kuma style URLs
-(`/api/push/<token>?status=up&msg=OK&ping=`) still work; see
-[Push checks](push.md) for sub-checks, TTL and limits. If your sender is in
-Uptime Kuma and you want to reuse its push token, pass it as `push_token` when
-creating the monitor (10 to 32 random characters).
+The answer is `{"ok":true,"state":"up",...}`. From now on the monitor becomes
+`down` if no heartbeat arrives within its interval plus grace. Uptime Kuma
+style URLs (`/api/push/<token>?status=up&msg=OK&ping=`) also work; see
+[Push checks](push.md) for sub-checks, TTL and limits. To reuse an Uptime Kuma
+push token, pass it as `push_token` when creating the monitor.
 
 ## Create a monitor with a self-signed certificate
 

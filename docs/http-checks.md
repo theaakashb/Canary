@@ -1,8 +1,8 @@
 # HTTP checks
 
-How Canary checks HTTP(S) endpoints ("pull" monitors) and when. Creating
-monitors through the API is not available yet; this guide describes how a
-monitor's settings are used once it exists.
+How Canary checks HTTP(S) endpoints ("pull" monitors) and when. Create
+monitors through the API, as shown in [First steps with the API](first-steps.md);
+this guide describes how a monitor's settings are used.
 
 ## What a check does
 

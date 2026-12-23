@@ -67,6 +67,9 @@ It listens on port 3000 by default and serves the same page and API:
 curl http://localhost:3000/api/health
 ```
 
+The admin API answers 503 `admin_disabled` until `ADMIN_TOKEN` is set to at
+least 32 characters; see [docs/first-steps.md](docs/first-steps.md).
+
 Set `PORT` to change the port, for example `PORT=8080 npm start`.
 
 Docker commands are in [CONTRIBUTING.md](CONTRIBUTING.md#running-locally) and

@@ -7,11 +7,26 @@ branch. Both apply the database migrations before they deploy.
 
 ## Connect your fork
 
+A first deploy needs both required secrets, `ALLOWED_CLIENTS` and
+`ADMIN_TOKEN`, and secrets can only be set on a Worker that exists. So create
+the Worker first, set the secrets, and only then connect the repository:
+
 1. Fork this repository on GitHub.
-2. In the Cloudflare dashboard, go to **Workers & Pages**, create an
-   application and import your fork's repository. The Worker name must be
-   `canary`, the name in `cloudflare.config.ts`.
-3. Under **Settings** > **Build**, set:
+2. In the Cloudflare dashboard, go to **Workers & Pages**, select **Create
+   application**, start from the **Hello World** template, name the Worker
+   `canary` (the name in `cloudflare.config.ts`) and deploy it. This
+   placeholder answers "Hello World" to anyone until Canary replaces it; it
+   holds no data.
+3. In that Worker, under **Settings** > **Variables and secrets**, add two
+   secrets for production:
+   - `ALLOWED_CLIENTS`: who may reach Canary, as described in
+     [Access](access.md). Without it, every deploy stops with "The following
+     required secrets have not been set".
+   - `ADMIN_TOKEN`: at least 32 random characters, no whitespace. It is
+     required too: `cf`'s `bindings.secret()` has no optional form. To run
+     without the admin API, still set a long random value and keep it nowhere.
+4. Under **Settings** > **Builds**, select **Connect**, choose your fork, and
+   set:
 
    | Setting | Value |
    |---|---|
@@ -22,29 +37,19 @@ branch. Both apply the database migrations before they deploy.
    | API token | One with the permissions below |
 
    Previews need no build command: `npm run deploy:preview` builds by itself.
-   Workers Builds installs the dependencies itself. Turn on **Enable Preview
-   Builds** under **Branch control** only if you want Previews; read
+   Workers Builds installs the dependencies itself. Leave **Enable Preview
+   Builds** under **Branch control** off unless you want Previews; read
    [Who can run code with the build token](#who-can-run-code-with-the-build-token)
    first.
-4. Set `ALLOWED_CLIENTS` for production under **Settings** > **Variables and
-   secrets** before the first production build, as described in
-   [Access](access.md). It is a required secret: while the Worker does not
-   have it, the deploy stops with "The following required secrets have not
-   been set".
-5. Set `ADMIN_TOKEN` for production the same way, before the first production
-   build that includes the admin API: at least 32 characters, no whitespace.
-   It is also a required secret: `cf`'s `bindings.secret()` has no optional
-   form, so while the Worker does not have it every production deploy stops
-   with the same "required secrets have not been set" error, even though
-   Canary itself only disables the admin API without it. To run without the
-   admin API you must still set a value; a long random token you keep nowhere
-   leaves the API unusable.
-6. For Previews, set `ALLOWED_CLIENTS` again under **Settings** > **Variables
-   and secrets** > **Previews Base**. Previews do not inherit production
-   secrets: without it, a Preview refuses every visitor, as production does.
-   A change to the Previews Base reaches only Previews created after it.
-   Set `ADMIN_TOKEN` there too, with a value different from production's: a
-   Preview upload needs every required secret.
+5. Add **D1 Edit** to the build token, as described in
+   [Build token permissions](#build-token-permissions). A build that runs
+   before that stops at the migration step and deploys nothing; the Hello
+   World placeholder stays. Retry the build once the permission is there.
+6. For Previews only: set `ALLOWED_CLIENTS` and `ADMIN_TOKEN` again under
+   **Settings** > **Variables and secrets** > **Previews Base**, with an
+   `ADMIN_TOKEN` different from production's. Previews do not inherit
+   production secrets, and a Preview upload needs every required secret. A
+   change to the Previews Base reaches only Previews created after it.
 
 ## What the commands do
 
