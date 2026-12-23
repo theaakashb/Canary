@@ -69,7 +69,10 @@ export interface NodeGatePolicy {
 
 export function nodeGatePolicy(
   env: { ALLOWED_CLIENTS?: string; TRUSTED_PROXIES?: string } = process.env,
-  hostnames: HostnameCache = new HostnameCache(systemLookup),
+  // Node shares one pending lookup between concurrent requests: the system
+  // lookup settles on its own timeout, not with the request that started it,
+  // so a burst on a cold cache cannot queue lookups behind each other.
+  hostnames: HostnameCache = new HostnameCache(systemLookup, { sharePending: true }),
 ): NodeGatePolicy {
   const allowed = parseClientList(env.ALLOWED_CLIENTS);
   const trustedProxies = parseClientList(env.TRUSTED_PROXIES, { allowEveryone: false });
