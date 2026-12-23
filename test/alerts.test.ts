@@ -942,12 +942,14 @@ both("on a destination that fails for others, an untried batch goes before their
 });
 
 both("a wait longer than any Canary sets counts as due (the clock went back)", async (adapter) => {
-  await downAlert(adapter, "m1", webhook("ok"));
-  await adapter
-    .prepare("INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest) VALUES ('m1', 1, ?, 999999, 'x')")
-    .bind(H + 30 * 24 * 60 * MIN)
-    .run();
-  assert.equal((await deliver(adapter, H)).sent, 1);
+  await downAlert(adapter, "m1", webhook("flaky"));
+  fake.mode("flaky", "fail");
+  await deliver(adapter, H);
+  // The clock goes back 30 days: the stored wait now looks 30 days long.
+  fake.mode("flaky", "ok");
+  const back = H - 30 * 24 * 60 * MIN;
+  assert.equal((await deliver(adapter, back)).sent, 1);
+  await adapter.prepare("UPDATE alert_status SET next_attempt_at = 0 WHERE monitor_id = 'm1'").run();
   // The test alert's rate limit is not stuck either.
   await adapter.prepare("UPDATE alert_status SET test_at = ? WHERE monitor_id = 'm1'").bind(H + 30 * 24 * 60 * MIN).run();
   assert.deepEqual(await sendTestAlert(adapter, "m1", { limits: NODE_ALERTS, now: H }), { ok: true });
@@ -996,4 +998,30 @@ both("trimming by an overlapping tick does not make the next message claim drops
   await deliver(adapter, H + 2 * MIN);
   const [call] = fake.hooks();
   assert.equal((call as { skipped: number }).skipped, 0);
+});
+
+both("a batch still in flight for another sender is not brought forward", async (adapter) => {
+  await insertMonitor(adapter, { id: "p", ...webhook("shared") });
+  await insertMonitor(adapter, { id: "x", ...webhook("shared") });
+  await storeAlert(adapter, "p", "up", "down", H);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let sendsOfP = 0;
+  const fetchFor = async (_url: string, init: RequestInit): Promise<Response> => {
+    if (String(init.body).includes('"id":"p"')) {
+      sendsOfP += 1;
+      await gate;
+    }
+    return new Response(null, { status: 200 });
+  };
+  // Sender A claims p and hangs in its send.
+  const a = deliver(adapter, H, { fetch: fetchFor });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // Sender B, 10 s later, delivers x on the same destination; C follows.
+  await storeAlert(adapter, "x", "up", "down", H + 5 * SEC);
+  await deliver(adapter, H + 10 * SEC, { fetch: fetchFor });
+  await Promise.race([deliver(adapter, H + 20 * SEC, { fetch: fetchFor }), new Promise((resolve) => setTimeout(resolve, 300))]);
+  assert.equal(sendsOfP, 1, "p was sent again while its first send was in flight");
+  release();
+  await a;
 });
