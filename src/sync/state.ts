@@ -52,6 +52,8 @@ export interface SyncOutState {
   last_copy: SyncCopySummary | null;
   /** Monitors whose name could not be looked up at the last attempt, with when first seen. */
   unknown: UnknownLookup[];
+  /** Home origins the backup has routes for, from its last answer. Never shown or logged. */
+  home_routes?: string[];
   /** Set while the copy is off or misconfigured, so the first copy after it works again sends all. */
   needs_copy: boolean;
 }
@@ -154,6 +156,10 @@ function parseNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+export function parseHomeOrigins(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
 function parseUnknown(value: unknown): UnknownLookup[] {
   if (!Array.isArray(value)) return [];
   const out: UnknownLookup[] = [];
@@ -182,6 +188,7 @@ export function parseSyncOut(raw: string | null | undefined): SyncOutState | nul
       last_error: parseError(value.last_error),
       last_copy: parseCopySummary(value.last_copy),
       unknown: parseUnknown(value.unknown),
+      home_routes: parseHomeOrigins(value.home_routes),
       needs_copy: value.needs_copy === true,
     };
   } catch {

@@ -21,6 +21,7 @@ import {
   requireAdmin,
   sessionCookieHeader,
 } from "./auth.ts";
+import { homeRouteOrigins } from "../home-routes.ts";
 import { budgetUsage, checkCheckBudget, limitsFor, type BudgetMonitor } from "./limits.ts";
 import {
   adminMonitor,
@@ -439,6 +440,7 @@ async function getInstallation(c: Context<ApiEnv>): Promise<Response> {
   if (unavailable) return unavailable;
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
   const used = budgetUsage(await budgetMonitors(c.env.DB!, null));
+  const homeOrigins = homeRouteOrigins(c.env);
   return c.json(
     {
       platform: limits.target,
@@ -450,6 +452,7 @@ async function getInstallation(c: Context<ApiEnv>): Promise<Response> {
       keyword_checks_per_minute: { used: used.keyword, allowed: limits.maxKeywordPerMinute },
       keyword_body_limit_bytes: limits.keywordBodyLimitBytes,
       unverified_certificates: limits.target === "node",
+      ...(homeOrigins.length > 0 ? { home_routes: homeOrigins } : {}),
       heartbeat_configured: typeof c.env.HEARTBEAT_URL === "string" && c.env.HEARTBEAT_URL.trim() !== "",
     },
     200,

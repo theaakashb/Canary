@@ -144,6 +144,8 @@ export interface ApiInstallation {
   keyword_body_limit_bytes?: number;
   unverified_certificates: boolean;
   heartbeat_configured?: boolean;
+  /** Home addresses this Canary has a route to (Cloudflare only). */
+  home_routes?: string[];
 }
 
 export interface ApiSyncSkipped {

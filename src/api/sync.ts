@@ -11,6 +11,7 @@ import { syncStale } from "../sync/client.ts";
 import { authorizeSyncRequest, checkSyncToken, syncTokenProblemMessage } from "../sync/token.ts";
 import { checkSyncUrl, hasSyncUrl, syncUrlProblemMessage } from "../sync/url.ts";
 import { copyIsOn } from "../sync/active.ts";
+import { homeRouteOrigins } from "../home-routes.ts";
 import {
   acquireSyncLock,
   readSyncIn,
@@ -54,12 +55,15 @@ export async function syncCopyHandler(c: Context<ApiEnv>, now = Date.now()): Pro
   } catch {
     return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
   }
+  const homeRoutes = homeRouteOrigins(c.env);
   const result = await applySync(c.env.DB, body, {
     target: c.env.TARGET ?? "cloudflare",
     now,
+    homeRoutes,
   });
   if (result.status === 200) resetPublicStatusCache();
-  return c.json(result.body, result.status as 200, NO_STORE);
+  // In refusals too, so the main Canary learns why a home monitor no longer fits.
+  return c.json({ ...result.body, ...(homeRoutes.length > 0 ? { home_routes: homeRoutes } : {}) }, result.status as 200, NO_STORE);
 }
 
 export interface SyncStatus {

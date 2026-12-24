@@ -122,9 +122,14 @@ export async function classifyPull(
   row: Pick<MonitorRecord, "url" | "ignore_tls">,
   resolveHost?: ResolveHost,
   backupOrigins: readonly (string | null | undefined)[] = [],
+  homeRoutes: readonly string[] = [],
 ): Promise<PullClass> {
   if (row.url === null) return "copy";
   if (isBackupSelf(row.url, backupOrigins)) return "backup";
+  // The backup reaches this origin through its own route, where the VPC
+  // service decides about certificates: `ignore_tls` does not matter there.
+  const any = checkTarget(row.url, true);
+  if (any.ok && homeRoutes.includes(any.url.origin)) return "copy";
   const target = checkTarget(row.url, false);
   if (!target.ok) return "home";
   if (row.ignore_tls !== 0) return "self-signed";
@@ -161,6 +166,8 @@ export async function buildSnapshot(
   options: {
     resolveHost?: ResolveHost;
     backupOrigins?: readonly (string | null | undefined)[];
+    /** Origins the backup said it has home routes for. */
+    homeRoutes?: readonly string[];
     unknownSince?: ReadonlyMap<string, number>;
     now?: number;
   } = {},
@@ -174,7 +181,7 @@ export async function buildSnapshot(
   // Resolve hostnames together, so a slow DNS answer does not add up per monitor.
   const checks = await Promise.all(
     rows.map(async (row): Promise<PullClass> =>
-      row.type === "pull" ? classifyPull(row, options.resolveHost, origins) : "copy",
+      row.type === "pull" ? classifyPull(row, options.resolveHost, origins, options.homeRoutes) : "copy",
     ),
   );
   for (let index = 0; index < rows.length; index += 1) {
@@ -300,7 +307,7 @@ function validTimeZone(value: unknown): value is string {
   }
 }
 
-function parseMonitor(raw: unknown, index: number, limits: TargetLimits): { ok: true; value: SyncMonitorPayload } | { ok: false; code: string; message: string } {
+function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRoutes: readonly string[]): { ok: true; value: SyncMonitorPayload } | { ok: false; code: string; message: string } {
   const where = `monitor ${index}`;
   if (!isRecord(raw)) return { ok: false, code: "invalid_copy", message: `${where} must be an object` };
   const unknown = unknownField(raw, MONITOR_FIELDS);
@@ -330,8 +337,9 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits): { ok: 
   if (typeof alerts !== "boolean") return bad("alerts");
   if (type === "pull") {
     if (typeof url !== "string" || url.length === 0 || url.length > 2048) return bad("url");
-    const target = checkTarget(url, limits.target === "node");
+    const target = checkTarget(url, true);
     if (!target.ok) return bad("url");
+    if (!homeRoutes.includes(target.url.origin) && !checkTarget(url, limits.target === "node").ok) return bad("url");
     if (push_token !== null) return bad("push_token");
     if (method !== "GET" && method !== "HEAD") return bad("method");
     if (keyword !== null && method === "HEAD") return bad("keyword");
@@ -406,7 +414,7 @@ function parseWindow(raw: unknown, index: number): { ok: true; value: SyncWindow
  * newer format, an extra field, a value out of range) is refused without
  * echoing the body: an error never contains a push token or another secret.
  */
-export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseResult {
+export function parseSyncPayload(raw: unknown, limits: TargetLimits, homeRoutes: readonly string[] = []): SyncParseResult {
   if (!isRecord(raw)) return fail("invalid_copy", "The copy must be a JSON object.");
   const unknown = unknownField(raw, TOP_FIELDS);
   if (unknown !== null) return fail("unsupported_field", `This backup does not understand the field: ${unknown}. Update the backup Canary first.`);
@@ -430,7 +438,7 @@ export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseR
   const monitors: SyncMonitorPayload[] = [];
   const monitorIds = new Set<string>();
   for (let index = 0; index < raw.monitors.length; index += 1) {
-    const parsed = parseMonitor(raw.monitors[index], index, limits);
+    const parsed = parseMonitor(raw.monitors[index], index, limits, homeRoutes);
     if (!parsed.ok) return parsed;
     if (monitorIds.has(parsed.value.id)) return fail("invalid_copy", `monitor ${index} has a duplicate id.`);
     monitorIds.add(parsed.value.id);

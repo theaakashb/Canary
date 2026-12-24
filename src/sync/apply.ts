@@ -49,6 +49,8 @@ import {
 export interface SyncApplyOptions {
   target: ApiTarget;
   now: number;
+  /** Origins this backup has home routes for. */
+  homeRoutes?: readonly string[];
 }
 
 export interface SyncApplyResult {
@@ -405,7 +407,7 @@ export async function applySync(
 ): Promise<SyncApplyResult> {
   const now = options.now;
   const limits = limitsFor(options.target);
-  const parsed = parseSyncPayload(rawBody, limits);
+  const parsed = parseSyncPayload(rawBody, limits, options.homeRoutes);
   if (!parsed.ok) {
     await recordRefusal(adapter, now, { code: parsed.code, message: parsed.message }, null);
     return refusal(400, parsed.code, parsed.message);
