@@ -20,6 +20,7 @@ import {
 import {
   GROUP_ORDER,
   GROUP_TITLE,
+  certificateExpiryLine,
   monitorTypeLabel,
   pushTokenChoiceNote,
   type DetailLine,
@@ -46,6 +47,7 @@ let sharedController: ImportController | null = null;
 let sharedNotify: (() => void) | null = null;
 let sharedActions: Actions | null = null;
 let sharedLoaded: Loaded | null = null;
+let sharedSignInTick: number | null = null;
 
 function bytesText(size: number): string {
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KiB`;
@@ -88,7 +90,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
   const [draftCorrections, setDraftCorrections] = useState<Record<number, Correction>>({});
   const fileInput = useRef<HTMLInputElement>(null);
   const stoppedRef = useRef<HTMLDivElement>(null);
-  const signInTick = useRef(data.signInTick);
   sharedActions = actions;
   sharedNotify = () => setTick((t) => t + 1);
   if (sharedController === null) {
@@ -124,10 +125,11 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
     c.setTarget(target);
   }, [target]);
 
-  // After the session ends, signing in again carries on with the same run.
+  // After the session ends, signing in again carries on with the same run,
+  // whether the person signed in over this page or from another page.
   useEffect(() => {
-    if (data.signInTick === signInTick.current) return;
-    signInTick.current = data.signInTick;
+    if (sharedSignInTick === data.signInTick) return;
+    sharedSignInTick = data.signInTick;
     void c.onSignIn();
   }, [data.signInTick]);
 
@@ -265,6 +267,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
   const hasPushChoice = pushTokenCount > 0;
   const currentOutcome = c.busy && c.run ? c.run.outcomes.find((o) => o.status === "pending") : undefined;
   const noAlerts = c.withoutAlerts();
+  const certExpiry = preview && plan ? certificateExpiryLine(preview, plan.requests.map((r) => r.sourceIds[0]!)) : null;
 
   return (
     <div class="cn-stack">
@@ -407,6 +410,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
           ) : null}
 
           {noAlerts > 0 ? <p class="cn-hint cn-import-no-alerts">{countText(noAlerts, "monitor")} will have no alerts.</p> : null}
+          {certExpiry !== null ? <p class="cn-hint cn-import-no-alerts">{certExpiry}</p> : null}
 
           <section class="cn-table-card cn-import-card" aria-label="Monitors in this file">
             {GROUP_ORDER.map((group) => {
@@ -475,7 +479,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                     {c.busy ? "Importing…" : "Check the list and continue"}
                   </button>
                 )}
-                {c.run.outcomes.some((o) => o.status === "unknown" || o.status === "refused") ? (
+                {c.run.outcomes.some((o) => o.status === "unknown") ? (
                   <button type="button" class="cn-btn cn-btn-outline" disabled={c.busy} onClick={() => void c.skipStopped()}>
                     Skip this monitor and continue
                   </button>
@@ -591,7 +595,7 @@ function MonitorRow({
             <>
               {view.pair !== null && m.pairRole === "main" ? (
                 <label class="cn-import-pair">
-                  <input type="checkbox" checked={view.pairJoined} disabled={!joinable || frozen} onChange={onPair} />
+                  <input type="checkbox" checked={view.pairJoined} disabled={!joinable || frozen || view.pairBlockedByMain} onChange={onPair} />
                   <span>Combine with “{view.pair.healthName}”?</span>
                 </label>
               ) : null}

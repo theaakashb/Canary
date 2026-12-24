@@ -3,6 +3,7 @@
 // itself. Kept as a controller like AppController so the page's rules are
 // tested without a browser.
 
+import { ApiError, problemText } from "./problem.ts";
 import { buildPreview, type ImportTarget, type KumaPreview, type RawSnapshot } from "../../import/kuma.ts";
 import {
   allImported,
@@ -10,11 +11,15 @@ import {
   cloneRun,
   createImportRun,
   defaultSelection,
-  duplicateReason,
   importPhase,
   joinablePairs,
+  matchFileMonitors,
+  matchUnknownMonitor,
+  pairsWithExistingMain,
   planImport,
+  previewKey,
   runImport,
+  type FileMonitorKey,
   skipOutcome as skipRunOutcome,
   type Correction,
   type ImportApi,
@@ -66,6 +71,8 @@ export class ImportController {
   busy = false;
   /** Rows the person ticked after seeing "Already in Canary". */
   confirmedDuplicates = new Set<string>();
+  /** Health halves the person ticked on their own after seeing the main monitor exists. */
+  confirmedSoloHealth = new Set<string>();
   /** The preview and plan as they were when Import was pressed. */
   frozen?: PreviewSnapshot;
   runPreview?: KumaPreview;
@@ -93,29 +100,56 @@ export class ImportController {
     this.notify();
   }
 
+  private matchedFile(): Map<string, ApiMonitor> {
+    if (!this.preview) return new Map();
+    const keys = this.preview.monitors.map(previewKey).filter((k): k is FileMonitorKey => k !== null);
+    return matchFileMonitors(keys, this.existing);
+  }
+
+  private healthOfMatchedMain(): Set<string> {
+    if (!this.preview) return new Set();
+    const blocked = pairsWithExistingMain(this.preview, this.existing);
+    const health = new Set<string>();
+    for (const pair of this.preview.pairSuggestions) if (blocked.has(pair.id)) health.add(pair.healthSourceId);
+    return health;
+  }
+
   /**
    * Rows that now exist in Canary are unticked unless the person ticked that
-   * row after seeing "Already in Canary". Returns true when the selection changed.
+   * row after seeing "Already in Canary"; a Health half whose main monitor
+   * exists is unticked too unless ticked on its own. Returns true when the
+   * selection changed.
    */
   private reconcileSelection(): boolean {
     if (!this.preview) return false;
+    const matches = this.matchedFile();
+    const healthBlocked = this.healthOfMatchedMain();
     let changed = false;
     for (const monitor of this.preview.monitors) {
       if (monitor.action !== "create") continue;
-      const exists = duplicateReason(monitor, this.existing) !== null;
-      if (!exists) {
-        this.confirmedDuplicates.delete(monitor.sourceId);
-        continue;
+      const id = monitor.sourceId;
+      if (matches.has(id)) {
+        if (this.selected.has(id) && !this.confirmedDuplicates.has(id)) {
+          this.selected.delete(id);
+          changed = true;
+        }
+      } else {
+        this.confirmedDuplicates.delete(id);
       }
-      if (this.selected.has(monitor.sourceId) && !this.confirmedDuplicates.has(monitor.sourceId)) {
-        this.selected.delete(monitor.sourceId);
-        changed = true;
+      if (healthBlocked.has(id)) {
+        if (this.selected.has(id) && !this.confirmedSoloHealth.has(id)) {
+          this.selected.delete(id);
+          changed = true;
+        }
+      } else {
+        this.confirmedSoloHealth.delete(id);
       }
     }
-    if (changed) {
-      const joinable = this.joinable();
-      for (const pair of this.preview.pairSuggestions) {
-        if (!joinable.has(pair.id)) this.joined.delete(pair.id);
+    const joinable = this.joinable();
+    for (const pair of this.preview.pairSuggestions) {
+      if (this.joined.has(pair.id) && !joinable.has(pair.id)) {
+        this.joined.delete(pair.id);
+        changed = true;
       }
     }
     return changed;
@@ -147,6 +181,7 @@ export class ImportController {
     this.busy = false;
     this.reported = new Set();
     this.confirmedDuplicates = new Set();
+    this.confirmedSoloHealth = new Set();
     this.preview = buildPreview(snapshot, { target: this.target, includeSecrets: false, includePushTokens: false });
     this.selected = defaultSelection(this.preview, this.existing);
     this.notify();
@@ -167,6 +202,7 @@ export class ImportController {
     this.busy = false;
     this.reported = new Set();
     this.confirmedDuplicates = new Set();
+    this.confirmedSoloHealth = new Set();
     this.notify();
   }
 
@@ -178,6 +214,7 @@ export class ImportController {
     this.runPreview = undefined;
     this.runPlan = undefined;
     this.confirmedDuplicates = new Set();
+    this.confirmedSoloHealth = new Set();
     this.reconcileSelection();
     this.notify();
   }
@@ -205,7 +242,7 @@ export class ImportController {
   }
 
   joinable(): Set<string> {
-    return this.preview ? joinablePairs(this.preview, this.selected) : new Set<string>();
+    return this.preview ? joinablePairs(this.preview, this.selected, this.existing) : new Set<string>();
   }
 
   toggleMonitor(sourceId: string): void {
@@ -214,10 +251,11 @@ export class ImportController {
     if (next.has(sourceId)) {
       next.delete(sourceId);
       this.confirmedDuplicates.delete(sourceId);
+      this.confirmedSoloHealth.delete(sourceId);
     } else {
       next.add(sourceId);
-      const monitor = this.preview?.monitors.find((m) => m.sourceId === sourceId);
-      if (monitor && duplicateReason(monitor, this.existing) !== null) this.confirmedDuplicates.add(sourceId);
+      if (this.matchedFile().has(sourceId)) this.confirmedDuplicates.add(sourceId);
+      if (this.healthOfMatchedMain().has(sourceId)) this.confirmedSoloHealth.add(sourceId);
     }
     this.selected = next;
     const joinable = this.joinable();
@@ -231,7 +269,7 @@ export class ImportController {
     if (this.run !== undefined || this.busy) return;
     const next = new Set(this.joined);
     if (next.has(id)) next.delete(id);
-    else next.add(id);
+    else if (this.joinable().has(id)) next.add(id);
     this.joined = next;
     this.notify();
   }
@@ -392,6 +430,7 @@ export class ImportController {
     this.reported = new Set();
     const allowExisting = new Set(this.confirmedDuplicates);
     this.confirmedDuplicates = new Set();
+    this.confirmedSoloHealth = new Set();
     await this.execute(createImportRun(live.plan.requests, this.existing, allowExisting));
   }
 
@@ -426,18 +465,45 @@ export class ImportController {
     this.notify();
   }
 
-  /** Skip the monitor that stopped the run (for example one that always answers 5xx) and continue. */
+  /** Skip the unknown monitor that stopped the run, after reading the list once more. */
   async skipStopped(): Promise<boolean> {
     if (!this.run || this.busy) return false;
-    const index = this.run.outcomes.findIndex((o) => o.status === "unknown" || o.status === "refused");
+    const index = this.run.outcomes.findIndex((o) => o.status === "unknown");
     if (index < 0) return false;
+    let current: ApiMonitor[];
+    try {
+      current = await this.deps.api.list();
+    } catch (error) {
+      const working = cloneRun(this.run);
+      working.stop =
+        error instanceof ApiError && error.status === 401
+          ? { kind: "session", message: "Your session ended. Sign in again to continue." }
+          : error instanceof ApiError && error.status === 0
+            ? { kind: "connection", message: "Canary could not be reached. Check the connection and try again." }
+            : { kind: "server", message: problemText(error) };
+      this.run = working;
+      this.notify();
+      return false;
+    }
     const working = cloneRun(this.run);
-    working.outcomes[index]!.status = "skipped";
-    working.outcomes[index]!.skipReason = "Skipped by you.";
-    working.outcomes[index]!.error = undefined;
-    working.outcomes[index]!.errorCode = undefined;
-    working.outcomes[index]!.errorStatus = undefined;
+    const outcome = working.outcomes[index]!;
+    const request = working.requests[index]!;
+    const newSinceLast = current.filter((m) => !working.seenIds.has(m.id) && !working.createdIds.has(m.id));
+    const match = matchUnknownMonitor(request.body, newSinceLast);
+    if (match !== undefined) {
+      outcome.status = "created";
+      outcome.monitor = match;
+      outcome.recovered = true;
+      working.createdIds.add(match.id);
+    } else {
+      outcome.status = "skipped";
+      outcome.skipReason = "Skipped by you.";
+    }
+    outcome.error = undefined;
+    outcome.errorCode = undefined;
+    outcome.errorStatus = undefined;
     working.stop = undefined;
+    working.seenIds = new Set(current.map((m) => m.id));
     await this.execute(working);
     return true;
   }

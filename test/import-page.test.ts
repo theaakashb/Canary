@@ -29,8 +29,8 @@ import {
 } from "../src/client/lib/import.ts";
 import {
   DIFFERENCE_KINDS,
-  alertLossFromParts,
   buildMonitorViews,
+  certificateExpiryLine,
   differenceKindText,
   differencesFor,
   fileNotes,
@@ -56,6 +56,7 @@ import {
   type CreateMonitorRequest,
   type KumaImportOptions,
   type KumaPreview,
+  type MonitorPreview,
   type SqlJsStatic,
 } from "../src/import/kuma.ts";
 
@@ -1057,10 +1058,12 @@ test("differences are said once for all, in plain words, with no monitor prefixe
   assert.ok(differences.some((d) => d.includes("Example Group")));
   const expiryPreview = backupPreview([httpBackup(1, "Expiry Site", { expiryNotification: true })], { includeSecrets: true, includePushTokens: true });
   assert.ok(
-    differencesFor(expiryPreview, { target: "cloudflare", includeSecrets: true, keepPushTokens: true }).some((d) =>
+    !differencesFor(expiryPreview, { target: "cloudflare", includeSecrets: true, keepPushTokens: true }).some((d) =>
       d.includes("Certificate expiry alerts are not imported"),
     ),
+    "certificate expiry is said once in the visible line, not the closed section",
   );
+  assert.equal(certificateExpiryLine(expiryPreview, [expiryPreview.monitors[0]!.sourceId]), "1 monitor won't alert when the certificate expires.");
   assert.equal(new Set(differences).size, differences.length, "no repeated line");
   for (const line of differences) {
     assert.ok(!line.startsWith("Example Web:") && !line.startsWith("Private Example:") && !line.startsWith("DNS Example:"), `no monitor prefix: ${line}`);
@@ -1422,18 +1425,100 @@ test("every kind of importer difference has words on the page", async () => {
   }
 });
 
-test("every alerting kind has its own row sentence", () => {
+function bareMonitor(overrides: Partial<MonitorPreview>): MonitorPreview {
+  return {
+    sourceId: "m1",
+    name: "Example",
+    sourceType: "http",
+    action: "create",
+    paused: false,
+    ignoreTls: false,
+    kumaAlertAfterSeconds: null,
+    skipReason: null,
+    draft: { name: "Example", type: "pull", interval_seconds: 60, grace_seconds: 0, url: "https://example.test/" },
+    changes: [],
+    warnings: [],
+    gaps: [],
+    secrets: {
+      pushToken: false,
+      telegramBotToken: false,
+      webhookUrl: false,
+      basicAuth: false,
+      headers: false,
+      urlCredentials: false,
+      urlQuery: false,
+      oauthClientSecret: false,
+      clientCertificate: false,
+    },
+    pairId: null,
+    pairRole: null,
+    ...overrides,
+  };
+}
+
+test("every alerting kind has words once alone and once shared by several monitors", () => {
+  const emptyCtx = {
+    target: "cloudflare" as const,
+    includeSecrets: true,
+    keepPushTokens: true,
+    existing: [],
+    noRedirect: new Set<string>(),
+    joined: new Set<string>(),
+    joinable: new Set<string>(),
+  };
   for (const kind of DIFFERENCE_KINDS.filter(isAlertingKind)) {
-    if (kind.type === "change") {
-      assert.ok(kind.expect.includes("2xx"), "changed codes say the new rule");
+    assert.ok(kind.where.length > 0, kind.id);
+    // A kind whose words mention alerts must carry the alerting flag.
+    if (kind.type === "gap" || kind.type === "warning") {
+      const text = `${kind.sample} ${kind.expect}`.toLowerCase();
+      if (/alert|notification|telegram|webhook|expiry/.test(text)) {
+        assert.equal(kind.alerting, true, `${kind.id} touches alerting but has no flag`);
+      }
+    }
+    if (kind.type === "change" || kind.type === "page") continue;
+    if (kind.aggregate) {
+      const preview: KumaPreview = {
+        sourceFormat: "kuma-backup-v1",
+        target: "cloudflare",
+        includeSecrets: true,
+        monitors: [bareMonitor({ sourceId: "a", gaps: [kind.sample] }), bareMonitor({ sourceId: "b", gaps: [kind.sample] })],
+        pairSuggestions: [],
+        warnings: [],
+        gaps: [],
+        summary: { total: 2, create: 2, skip: 0, pairs: 0 },
+      };
+      const { views } = buildMonitorViews(preview, emptyCtx);
+      assert.ok(views.every((v) => v.group === "ready"), "certificate expiry leaves rows Ready");
+      assert.ok(views.every((v) => !v.details.some((d) => d.text.includes("Certificate expiry"))), "not repeated in Details");
+      assert.equal(certificateExpiryLine(preview, ["a", "b"]), "2 monitors won't alert when the certificate expires.");
       continue;
     }
-    if (kind.type === "page") continue;
-    const note =
-      kind.type === "warning"
-        ? alertLossFromParts({ gaps: [], warnings: [kind.sample], keptChannels: 1 })
-        : alertLossFromParts({ gaps: [kind.sample], warnings: [], keptChannels: kind.id === "gap-additional-notification" ? 1 : 0 });
-    assert.ok(note.length > 0, `alerting kind has no row sentence: ${kind.id}`);
+    for (const count of [1, 3]) {
+      const monitors = Array.from({ length: count }, (_, i) =>
+        bareMonitor({
+          sourceId: `m${i}`,
+          gaps: kind.type === "gap" ? [kind.sample] : [],
+          warnings: kind.type === "warning" ? [kind.sample] : [],
+          draft: { name: `Example ${i}`, type: "pull", interval_seconds: 60, grace_seconds: 0, url: `https://example-${i}.test/` },
+        }),
+      );
+      const preview: KumaPreview = {
+        sourceFormat: "kuma-backup-v1",
+        target: "cloudflare",
+        includeSecrets: true,
+        monitors,
+        pairSuggestions: [],
+        warnings: [],
+        gaps: [],
+        summary: { total: count, create: count, skip: 0, pairs: 0 },
+      };
+      const { views } = buildMonitorViews(preview, emptyCtx);
+      for (const view of views) {
+        assert.equal(view.group, "look", `${kind.id} alone=${count} puts the row in Needs a look`);
+        assert.ok(view.note.length > 0, `${kind.id} has a row sentence`);
+        assert.ok(view.details.some((d) => d.keep === true), `${kind.id} keeps its line in Details when shared`);
+      }
+    }
   }
 });
 
@@ -1902,9 +1987,9 @@ test("a second alert channel, an unsupported service or an inactive channel is o
   const two = byName("Two Channels");
   assert.equal(two.group, "look");
   assert.equal(two.note, "1 of 2 alert channels imported");
-  assert.ok(two.details.some((d) => d.text.includes("Only one alert channel per monitor is imported") && d.keep === true), "alert line stays in Details");
+  assert.ok(two.details.some((d) => d.text.includes('Alert channel "Second Hook" was not imported; Canary supports one alert channel per monitor.') && d.keep === true), "alert line stays in Details and names the channel");
   const again = byName("Two Channels Again");
-  assert.ok(again.details.some((d) => d.text.includes("Only one alert channel per monitor is imported") && d.keep === true), "shared alert line stays in Details for every row");
+  assert.ok(again.details.some((d) => d.text.includes('Alert channel "Second Hook" was not imported; Canary supports one alert channel per monitor.') && d.keep === true), "shared alert line stays in Details for every row");
   assert.equal(byName("Discord Only").group, "look");
   assert.equal(byName("Discord Only").note, "Alert service not supported");
   assert.equal(byName("Discord Beside Telegram").group, "look");
@@ -1963,4 +2048,360 @@ test("an interval above one year is explained as the longest interval, not the s
   assert.ok(details.includes("because that is the longest interval here"), details);
   const changed = view.details.find((d) => d.label === "Changed")!;
   assert.ok(!changed.text.includes("shortest interval"), changed.text);
+});
+
+test("two file monitors with the same name are both created, and one existing monitor matches only one", async () => {
+  const preview = backupPreview(
+    [pushBackup(1, "Backup", { pushToken: "backup-one" }), pushBackup(2, "Backup", { pushToken: "backup-two" })],
+    { includePushTokens: true },
+  );
+  const plan = planImport(preview, [], defaultSelection(preview, []), new Set());
+  assert.equal(plan.requests.length, 2);
+  const server: ApiMonitor[] = [];
+  const api: ImportApi = {
+    async create(body) {
+      const monitor = existingMonitor({ id: `c-${server.length + 1}`, name: body.name, type: "push", push_token: body.push_token ?? null });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const run = createImportRun(plan.requests, []);
+  await runImport(run, api);
+  assert.deepEqual(run.outcomes.map((o) => o.status), ["created", "created"], "the first create does not make the second look already there");
+  assert.equal(server.length, 2);
+
+  // One Canary monitor named Backup matches only one of the two file monitors.
+  const existing = [existingMonitor({ id: "old", name: "Backup", type: "push", push_token: "old-token" })];
+  const selection = defaultSelection(preview, existing);
+  assert.equal(selection.size, 1, "one of the two is matched and unticked");
+  const views = buildMonitorViews(preview, {
+    target: "cloudflare",
+    includeSecrets: true,
+    keepPushTokens: true,
+    existing,
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views;
+  assert.deepEqual(views.map((v) => v.note), ["Already in Canary", ""]);
+  const planWithExisting = planImport(preview, existing, selection, new Set());
+  assert.equal(planWithExisting.requests.length, 1, "the second same-name monitor is still new");
+});
+
+test("a pair whose main half is already in Canary untickes its Health half and says why", async () => {
+  const preview = backupPreview(
+    [pushBackup(1, "Watchdog - Pair", { pushToken: "main-token" }), pushBackup(2, "Watchdog - Pair Health", { interval: 30, pushToken: "health-token" })],
+    { includePushTokens: true },
+  );
+  const pair = preview.pairSuggestions[0]!;
+  const existing = [existingMonitor({ id: "old-main", name: "Watchdog - Pair", type: "push", push_token: "main-token" })];
+  const selection = defaultSelection(preview, existing);
+  const healthId = preview.monitors.find((m) => m.pairRole === "health")!.sourceId;
+  const mainId = preview.monitors.find((m) => m.pairRole === "main")!.sourceId;
+  assert.equal(selection.has(mainId), false);
+  assert.equal(selection.has(healthId), false, "the Health half is unticked with its main");
+  const ctx = {
+    target: "cloudflare" as const,
+    includeSecrets: true,
+    keepPushTokens: true,
+    existing,
+    noRedirect: new Set<string>(),
+    joined: new Set([pair.id]),
+    joinable: new Set([pair.id]),
+  };
+  const healthView = buildMonitorViews(preview, ctx).views.find((v) => v.monitor.pairRole === "health")!;
+  assert.equal(healthView.group, "look");
+  assert.equal(healthView.note, "Its main monitor is already in Canary. Tick it only if you want it on its own.".replace("Canary", "Canary"));
+  assert.ok(!healthView.pairJoined, "a blocked pair is not combined");
+  assert.equal(joinablePairs(preview, new Set([mainId, healthId]), existing).size, 0, "cannot combine when the main exists");
+  assert.equal(planImport(preview, existing, selection, new Set([pair.id])).requests.length, 0, "the default selection creates nothing for the blocked pair");
+
+  // After Change my choice: the pair was created by the run, and the Health half stays out.
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({
+      version: "1",
+      monitorList: [
+        { id: 1, name: "Watchdog - Pair", type: "push", interval: 60, pushToken: "main-token", maxretries: 0, active: true },
+        { id: 2, name: "Watchdog - Pair Health", type: "push", interval: 30, pushToken: "health-token", maxretries: 0, active: true },
+      ],
+    }),
+    options({ includePushTokens: true }),
+  );
+  const server: ApiMonitor[] = [];
+  let created = 0;
+  const api: ImportApi = {
+    async create(body) {
+      created += 1;
+      const monitor = existingMonitor({ id: `c-${created}`, name: body.name, type: "push", push_token: body.push_token ?? null });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const controller = new ImportController({
+    api,
+    target: "cloudflare",
+    origin: "https://canary.example",
+    existing: [],
+    onCreated: (m) => controller.setExisting([...server, m]),
+  });
+  controller.setSnapshot(snapshot);
+  controller.setKeepPushTokens(true);
+  controller.togglePair(controller.preview!.pairSuggestions[0]!.id);
+  await controller.start();
+  assert.equal(created, 1, "only the combined main was created");
+  controller.changeChoice();
+  const health = controller.preview!.monitors.find((m) => m.pairRole === "health")!;
+  assert.equal(controller.selected.has(health.sourceId), false, "after Change my choice the Health half is unticked");
+  const after = buildMonitorViews(controller.preview!, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: true,
+    existing: controller.existing,
+    noRedirect: new Set(),
+    joined: controller.joined,
+    joinable: controller.joinable(),
+  }).views.find((v) => v.monitor.sourceId === health.sourceId)!;
+  assert.equal(after.note, "Its main monitor is already in Canary. Tick it only if you want it on its own.");
+  assert.equal(controller.current()!.plan.requests.length, 0, "importing the same file again creates no extra Health monitor");
+
+  // Second tab: B combined the pair, A created the main first; B's start untickes Health and creates nothing.
+  const serverB = [existingMonitor({ id: "main-by-a", name: "Watchdog - Pair", type: "push", push_token: "main-token" })];
+  let createdB = 0;
+  const apiB: ImportApi = {
+    async create(body) {
+      createdB += 1;
+      return existingMonitor({ id: `b-${createdB}`, name: body.name, type: "push", push_token: body.push_token ?? null });
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...serverB];
+    },
+  };
+  const second = new ImportController({ api: apiB, target: "cloudflare", origin: "https://canary.example", existing: [] });
+  second.setSnapshot(snapshot);
+  second.setKeepPushTokens(true);
+  second.togglePair(second.preview!.pairSuggestions[0]!.id);
+  await second.start();
+  assert.equal(createdB, 0, "the second tab does not create the Health half alone");
+  assert.equal(second.selected.has(health.sourceId), false);
+});
+
+test("Skip this monitor skips the unknown one, and a 502 that created it is recovered instead", async () => {
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({
+      version: "1",
+      monitorList: [pushBackup(1, "Refused Push"), pushBackup(2, "Stuck Push"), pushBackup(3, "Last Push")],
+    }),
+    options(),
+  );
+  const server: ApiMonitor[] = [];
+  let stuckCreates = 0;
+  let lastCreates = 0;
+  const api: ImportApi = {
+    async create(body) {
+      if (body.name === "Refused Push") throw new ApiError(400, "invalid_request", "bad request");
+      if (body.name === "Stuck Push") {
+        stuckCreates += 1;
+        const monitor = existingMonitor({ id: "stuck-1", name: body.name, type: "push" });
+        server.push(monitor);
+        throw new ApiError(502, "bad_gateway", "Bad gateway");
+      }
+      lastCreates += 1;
+      const monitor = existingMonitor({ id: "last-1", name: body.name, type: "push" });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const controller = new ImportController({ api, target: "cloudflare", origin: "https://canary.example", existing: [] });
+  controller.setSnapshot(snapshot);
+  await controller.start();
+  assert.equal(controller.run?.outcomes[0]!.status, "refused");
+  assert.equal(controller.run?.outcomes[1]!.status, "unknown");
+  assert.equal(controller.run?.outcomes[2]!.status, "pending");
+  assert.equal(await controller.skipStopped(), true);
+  assert.equal(controller.run?.outcomes[0]!.status, "refused", "the refused monitor was not the one skipped");
+  assert.equal(controller.run?.outcomes[1]!.status, "created", "the list showed the 502 had created it");
+  assert.equal(controller.run?.outcomes[1]!.recovered, true);
+  assert.equal(controller.run?.outcomes[2]!.status, "created");
+  assert.equal(stuckCreates, 1, "no duplicate");
+  assert.equal(lastCreates, 1);
+  assert.equal(controller.phase(), "finished-refused");
+});
+
+test("keywords are used only for Uptime Kuma's keyword type, and the reading limit is shown", () => {
+  const plain = backupPreview([httpBackup(1, "Plain Web", { keyword: "old keyword", invertKeyword: true })]);
+  const view = buildMonitorViews(plain, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views[0]!;
+  assert.equal(view.monitor.action, "create", "an old invert flag on a plain web monitor is ignored");
+  assert.equal(view.monitor.draft?.keyword, undefined, "an old keyword on a plain web monitor is ignored");
+  assert.ok(!view.details.some((d) => d.label === "Keyword"));
+
+  const keyword = backupPreview([{ id: 1, name: "Keyword Site", type: "keyword", interval: 60, url: "https://kw.example.test/", keyword: "Ready", maxretries: 0, active: true }]);
+  const cloudflare = buildMonitorViews(keyword, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views[0]!;
+  const kwLine = cloudflare.details.find((d) => d.label === "Keyword")!;
+  assert.ok(kwLine.text.includes("reading the first 64 KB"), kwLine.text);
+  assert.ok(kwLine.text.includes("Counts toward the 4 keyword checks a minute on Cloudflare"));
+  const node = buildMonitorViews(keyword, {
+    target: "node",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views[0]!;
+  assert.ok(node.details.find((d) => d.label === "Keyword")!.text.includes("reading the first 1 MB"));
+});
+
+test("a private address note wins over an alert-channel note, and shared warnings stay in Details", () => {
+  const notifications = [
+    { id: 1, name: "Off Telegram", config: JSON.stringify({ type: "telegram", telegramBotToken: "100200300:synthetic-bot-token-ok", telegramChatID: "100200300" }), active: 1 },
+  ];
+  const preview = backupPreview(
+    [
+      httpBackup(1, "Private One", { url: "http://192.168.1.50/one", notificationIDList: { "1": true } }),
+      httpBackup(2, "Private Two", { url: "http://192.168.1.50/two", notificationIDList: { "1": true } }),
+    ],
+    { includeSecrets: false },
+    notifications,
+  );
+  const views = buildMonitorViews(preview, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views;
+  for (const view of views) {
+    assert.equal(view.group, "look");
+    assert.equal(view.note, "Private address not reachable");
+    assert.ok(view.details.some((d) => d.text.includes("private or local address") && d.keep === true), "shared private warning stays in Details");
+  }
+});
+
+test("Import pressed untickes rows that turned out to exist, and first list read skips them", async () => {
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({ version: "1", monitorList: [httpBackup(1, "Site One"), httpBackup(2, "Site Two")] }),
+    options(),
+  );
+  const existingNow = [existingMonitor({ id: "old-1", name: "Site One", type: "pull", url: "https://site-1.example.test/", interval_seconds: 60, follow_redirects: true })];
+  let created = 0;
+  const api: ImportApi = {
+    async create(body) {
+      created += 1;
+      return existingMonitor({ id: `c-${created}`, name: body.name, type: "pull", url: body.url ?? null, interval_seconds: 60, follow_redirects: true });
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...existingNow];
+    },
+  };
+  const controller = new ImportController({ api, target: "cloudflare", origin: "https://canary.example", existing: [] });
+  controller.setSnapshot(snapshot);
+  // The list gained Site One after the file was read, before Import was pressed.
+  await controller.start();
+  assert.equal(controller.selected.has(controller.preview!.monitors[0]!.sourceId), false, "the row is unticked when Import reads the list");
+  assert.equal(created, 1, "only Site Two was created");
+  assert.equal(controller.run?.outcomes.length, 1);
+  assert.equal(controller.run?.outcomes[0]!.status, "created");
+  assert.equal(controller.run?.outcomes[0]!.name, "Site Two");
+
+  // The run's own first list read also skips an existing monitor, even before any create.
+  const preview = backupPreview([httpBackup(1, "Site One")]);
+  const plan = planImport(preview, [], defaultSelection(preview, []), new Set());
+  let creates = 0;
+  let listCalls = 0;
+  const run = createImportRun(plan.requests, []);
+  await runImport(run, {
+    async create() {
+      creates += 1;
+      throw new Error("must not create");
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      listCalls += 1;
+      return existingNow;
+    },
+  });
+  assert.equal(listCalls, 1, "the first read already skipped it; no create read followed");
+  assert.equal(creates, 0);
+  assert.equal(run.outcomes[0]!.status, "skipped");
+});
+
+test("ticking a duplicate after the mark is not kept for a second run", async () => {
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({ version: "1", monitorList: [pushBackup(1, "Backup", { pushToken: "new-token" })] }),
+    options({ includePushTokens: true }),
+  );
+  const existing = [existingMonitor({ id: "old", name: "Backup", type: "push", push_token: "old-token" })];
+  const server = [...existing];
+  let creates = 0;
+  const api: ImportApi = {
+    async create(body) {
+      creates += 1;
+      const monitor = existingMonitor({ id: `c-${creates}`, name: body.name, type: "push", push_token: body.push_token ?? null });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const controller = new ImportController({ api, target: "cloudflare", origin: "https://canary.example", existing });
+  controller.setSnapshot(snapshot);
+  controller.setKeepPushTokens(true);
+  const id = controller.preview!.monitors[0]!.sourceId;
+  assert.equal(controller.selected.has(id), false);
+  controller.toggleMonitor(id);
+  assert.equal(controller.selected.has(id), true);
+  await controller.start();
+  assert.equal(creates, 1);
+  controller.changeChoice();
+  assert.equal(controller.selected.has(id), false, "the confirmation does not carry to a second run");
+  await controller.start();
+  assert.equal(creates, 1, "the second run creates nothing");
 });

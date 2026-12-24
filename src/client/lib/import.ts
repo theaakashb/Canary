@@ -60,36 +60,110 @@ export function fileSizeProblem(size: number, sqlite: boolean): string | null {
   return null;
 }
 
-/** Why a monitor in the file matches one Canary already has, if it does. */
-export function duplicateReason(monitor: MonitorPreview, existing: readonly ApiMonitor[]): string | null {
-  if (monitor.action !== "create" || monitor.draft === null) return null;
-  const name = monitor.draft.name.trim().toLowerCase();
-  if (existing.some((m) => m.name.trim().toLowerCase() === name)) {
-    return `A monitor named "${monitor.draft.name}" already exists in Canary.`;
-  }
-  if (monitor.draft.type === "pull" && monitor.draft.url !== undefined) {
-    const url = monitor.draft.url.trim();
-    if (existing.some((m) => m.type === "pull" && (m.url ?? "").trim() === url)) {
-      return "A monitor with this address already exists in Canary.";
-    }
-  }
-  return null;
+export interface FileMonitorKey {
+  sourceId: string;
+  name: string;
+  type: "pull" | "push";
+  url?: string | null;
 }
 
-/** Every create monitor that is not a duplicate is ticked when a file is read. */
+/** The key a file monitor is matched by. */
+export function previewKey(monitor: MonitorPreview): FileMonitorKey | null {
+  if (monitor.action !== "create" || monitor.draft === null) return null;
+  return {
+    sourceId: monitor.sourceId,
+    name: monitor.draft.name,
+    type: monitor.draft.type,
+    url: monitor.draft.url ?? null,
+  };
+}
+
+export function requestKey(request: PlannedRequest): FileMonitorKey {
+  return {
+    sourceId: request.sourceIds[0] ?? request.body.name,
+    name: request.body.name,
+    type: request.body.type,
+    url: request.body.url ?? null,
+  };
+}
+
+function keysMatch(file: FileMonitorKey, monitor: ApiMonitor): boolean {
+  if (monitor.name.trim().toLowerCase() === file.name.trim().toLowerCase()) return true;
+  return file.type === "pull" && monitor.type === "pull" && (monitor.url ?? "").trim() === (file.url ?? "").trim();
+}
+
+/**
+ * What "Already in Canary" means, in one place: match file monitors against
+ * Canary monitors this run did not create, each Canary monitor at most once.
+ * Two monitors of the same name in the file against one in Canary gives one
+ * match and one new monitor.
+ */
+export function matchFileMonitors(
+  file: readonly FileMonitorKey[],
+  existing: readonly ApiMonitor[],
+  excludeIds: ReadonlySet<string> = new Set(),
+): Map<string, ApiMonitor> {
+  const available = existing.filter((m) => !excludeIds.has(m.id));
+  const used = new Set<string>();
+  const matches = new Map<string, ApiMonitor>();
+  for (const key of file) {
+    const match = available.find((m) => !used.has(m.id) && keysMatch(key, m));
+    if (match !== undefined) {
+      used.add(match.id);
+      matches.set(key.sourceId, match);
+    }
+  }
+  return matches;
+}
+
+export function duplicateText(key: FileMonitorKey, match: ApiMonitor): string {
+  if (match.name.trim().toLowerCase() === key.name.trim().toLowerCase()) {
+    return `A monitor named "${key.name}" already exists in Canary.`;
+  }
+  return "A monitor with this address already exists in Canary.";
+}
+
+/** Why a single monitor in the file matches one Canary already has, if it does. */
+export function duplicateReason(monitor: MonitorPreview, existing: readonly ApiMonitor[]): string | null {
+  const key = previewKey(monitor);
+  if (key === null) return null;
+  const match = matchFileMonitors([key], existing).get(key.sourceId);
+  return match === undefined ? null : duplicateText(key, match);
+}
+
+/** Pairs whose main half is already in Canary: the Health half is not ticked and cannot be combined. */
+export function pairsWithExistingMain(preview: KumaPreview, existing: readonly ApiMonitor[], excludeIds: ReadonlySet<string> = new Set()): Set<string> {
+  const keys = preview.monitors.map(previewKey).filter((k): k is FileMonitorKey => k !== null);
+  const matches = matchFileMonitors(keys, existing, excludeIds);
+  const blocked = new Set<string>();
+  for (const pair of preview.pairSuggestions) {
+    if (matches.has(pair.mainSourceId)) blocked.add(pair.id);
+  }
+  return blocked;
+}
+
+/** Every create monitor that is not a duplicate is ticked when a file is read; the Health half of a matched main is not. */
 export function defaultSelection(preview: KumaPreview, existing: readonly ApiMonitor[]): Set<string> {
+  const keys = preview.monitors.map(previewKey).filter((k): k is FileMonitorKey => k !== null);
+  const matches = matchFileMonitors(keys, existing);
+  const blocked = pairsWithExistingMain(preview, existing);
+  const untick = new Set<string>();
+  for (const pair of preview.pairSuggestions) {
+    if (blocked.has(pair.id)) untick.add(pair.healthSourceId);
+  }
   return new Set(
     preview.monitors
-      .filter((m) => m.action === "create" && duplicateReason(m, existing) === null)
+      .filter((m) => m.action === "create" && !matches.has(m.sourceId) && !untick.has(m.sourceId))
       .map((m) => m.sourceId),
   );
 }
 
-/** Suggested pairs that can be joined right now: both halves are ticked. */
-export function joinablePairs(preview: KumaPreview, selected: ReadonlySet<string>): Set<string> {
+/** Suggested pairs that can be joined right now: both halves are ticked and the main half is not already in Canary. */
+export function joinablePairs(preview: KumaPreview, selected: ReadonlySet<string>, existing: readonly ApiMonitor[] = []): Set<string> {
+  const blocked = pairsWithExistingMain(preview, existing);
   return new Set(
     preview.pairSuggestions
-      .filter((pair) => selected.has(pair.mainSourceId) && selected.has(pair.healthSourceId))
+      .filter((pair) => !blocked.has(pair.id) && selected.has(pair.mainSourceId) && selected.has(pair.healthSourceId))
       .map((pair) => pair.id),
   );
 }
@@ -168,7 +242,7 @@ export function planImport(
   joinedPairs: ReadonlySet<string>,
   options: PlanOptions = {},
 ): ImportPlanView {
-  const joinable = joinablePairs(preview, selected);
+  const joinable = joinablePairs(preview, selected, existing);
   const confirmed = [...joinedPairs].filter((id) => joinable.has(id));
   const plan = buildCreateRequests(preview, { joinPairs: confirmed });
   const noRedirect = options.noRedirect ?? new Set<string>();
@@ -179,15 +253,26 @@ export function planImport(
     (pair) => confirmed.includes(pair.id) && selected.has(pair.mainSourceId) && selected.has(pair.healthSourceId),
   );
   const created = new Set(requests.flatMap((request) => request.sourceIds));
+  const previewKeys = preview.monitors.map(previewKey).filter((k): k is FileMonitorKey => k !== null);
+  const matches = matchFileMonitors(previewKeys, existing);
+  const blocked = pairsWithExistingMain(preview, existing);
+  const healthOfBlocked = new Set<string>();
+  for (const pair of preview.pairSuggestions) if (blocked.has(pair.id)) healthOfBlocked.add(pair.healthSourceId);
   const notSelected: NotImported[] = preview.monitors
     .filter((m) => m.action === "create" && !created.has(m.sourceId))
-    .map((m) => ({
-      sourceId: m.sourceId,
-      name: m.name,
-      reason:
-        duplicateReason(m, existing) ??
-        (selected.has(m.sourceId) ? "Not imported because its suggested pair was not joined." : "Not chosen in the preview."),
-    }));
+    .map((m) => {
+      const key = previewKey(m);
+      const match = matches.get(m.sourceId);
+      const reason =
+        match !== undefined && key !== null
+          ? duplicateText(key, match)
+          : healthOfBlocked.has(m.sourceId)
+            ? "Its main monitor is already in Canary."
+            : selected.has(m.sourceId)
+              ? "Not imported because its suggested pair was not joined."
+              : "Not chosen in the preview.";
+      return { sourceId: m.sourceId, name: m.name, reason };
+    });
 
   const limits = importLimitsFor(preview.target);
   const existingBudget = existing.map(toBudgetMonitor);
@@ -269,7 +354,12 @@ export interface ImportStop {
 export interface ImportRun {
   requests: PlannedRequest[];
   outcomes: ImportOutcome[];
+  /** Monitors in Canary before the run started. */
   baselineIds: Set<string>;
+  /** Monitors in the list at the last read. */
+  seenIds: Set<string>;
+  /** Monitors this run created; left out of the "already in Canary" comparison. */
+  createdIds: Set<string>;
   /** Rows the person ticked after seeing "Already in Canary": these may be created. */
   allowExisting: Set<string>;
   stop?: ImportStop;
@@ -301,6 +391,8 @@ export function createImportRun(
       paused: false,
     })),
     baselineIds: new Set(baseline.map((m) => m.id)),
+    seenIds: new Set(baseline.map((m) => m.id)),
+    createdIds: new Set(),
     allowExisting: new Set(allowExisting),
   };
 }
@@ -310,17 +402,19 @@ export function cloneRun(run: ImportRun): ImportRun {
     requests: run.requests.map((request) => ({ ...request, body: { ...request.body }, sourceIds: [...request.sourceIds] })),
     outcomes: run.outcomes.map((outcome) => ({ ...outcome, sourceIds: [...outcome.sourceIds] })),
     baselineIds: new Set(run.baselineIds),
+    seenIds: new Set(run.seenIds),
+    createdIds: new Set(run.createdIds),
     allowExisting: new Set(run.allowExisting),
     stop: run.stop ? { ...run.stop } : undefined,
   };
 }
 
-function sameCreatedMonitor(request: CreateMonitorRequest, monitor: ApiMonitor): boolean {
-  if (monitor.type !== request.type) return false;
-  if (monitor.name.trim() !== request.name.trim()) return false;
-  if (request.type === "pull") return (monitor.url ?? "").trim() === (request.url ?? "").trim();
-  if (request.push_token !== undefined) return monitor.push_token === request.push_token;
-  return true;
+/** An unknown answer finds its own monitor: by kept push token, else name and type among new ids. */
+export function matchUnknownMonitor(request: CreateMonitorRequest, candidates: readonly ApiMonitor[]): ApiMonitor | undefined {
+  if (request.push_token !== undefined) {
+    return candidates.find((m) => m.push_token === request.push_token);
+  }
+  return candidates.find((m) => m.type === request.type && m.name.trim() === request.name.trim());
 }
 
 export function remainingCount(run: ImportRun): number {
@@ -392,33 +486,45 @@ async function prepareRun(run: ImportRun, api: ImportApi): Promise<boolean> {
     run.stop = stopFor(error);
     return false;
   }
-  const ownIds = new Set(run.outcomes.filter((o) => o.status === "created" && o.monitor !== undefined).map((o) => o.monitor!.id));
+  // Unknown answers find their own monitor first: by kept push token, else by
+  // name and type among monitors new since the last list read.
+  const newSinceLast = current.filter((m) => !run.seenIds.has(m.id) && !run.createdIds.has(m.id));
   for (let i = 0; i < run.outcomes.length; i++) {
     const outcome = run.outcomes[i]!;
+    if (outcome.status !== "unknown") continue;
     const request = run.requests[i]!;
-    if (outcome.status !== "unknown" && outcome.status !== "pending" && outcome.status !== "refused") continue;
-    const allowed = run.allowExisting.has(request.sourceIds[0] ?? "");
-    if (outcome.status === "unknown") {
-      const match = current.find((m) => !run.baselineIds.has(m.id) && !ownIds.has(m.id) && sameCreatedMonitor(request.body, m));
-      if (match !== undefined) {
-        outcome.status = "created";
-        outcome.monitor = match;
-        outcome.error = undefined;
-        outcome.errorCode = undefined;
-        outcome.errorStatus = undefined;
-        outcome.recovered = true;
-        ownIds.add(match.id);
-      } else {
-        // The list has been read: it was not created, so it can be tried again.
-        outcome.status = "pending";
-        outcome.error = undefined;
-        outcome.errorCode = undefined;
-        outcome.errorStatus = undefined;
-      }
-      continue;
+    const match = matchUnknownMonitor(request.body, newSinceLast);
+    if (match !== undefined) {
+      newSinceLast.splice(newSinceLast.indexOf(match), 1);
+      outcome.status = "created";
+      outcome.monitor = match;
+      outcome.error = undefined;
+      outcome.errorCode = undefined;
+      outcome.errorStatus = undefined;
+      outcome.recovered = true;
+      run.createdIds.add(match.id);
+    } else {
+      outcome.status = "pending";
+      outcome.error = undefined;
+      outcome.errorCode = undefined;
+      outcome.errorStatus = undefined;
     }
-    const match = current.find((m) => sameCreatedMonitor(request.body, m));
-    if (match !== undefined && !allowed) {
+  }
+  // Then match the remaining file monitors against monitors this run did not
+  // create, one Canary monitor at most once.
+  const waiting: number[] = [];
+  for (let i = 0; i < run.outcomes.length; i++) {
+    const status = run.outcomes[i]!.status;
+    if (status === "pending" || status === "refused") waiting.push(i);
+  }
+  const keys = waiting.map((i) => requestKey(run.requests[i]!));
+  const matches = matchFileMonitors(keys, current, run.createdIds);
+  for (const i of waiting) {
+    const outcome = run.outcomes[i]!;
+    const request = run.requests[i]!;
+    const key = requestKey(request);
+    const allowed = run.allowExisting.has(request.sourceIds[0] ?? "");
+    if (matches.has(key.sourceId) && !allowed) {
       outcome.status = "skipped";
       outcome.skipReason = "Already in Canary: another tab or import created it.";
       outcome.error = undefined;
@@ -426,13 +532,19 @@ async function prepareRun(run: ImportRun, api: ImportApi): Promise<boolean> {
       outcome.errorStatus = undefined;
     }
   }
+  run.seenIds = new Set(current.map((m) => m.id));
   return true;
 }
 
-/** Skip a monitor already in Canary, unless the person ticked it after seeing the mark. */
-function alreadyThere(run: ImportRun, request: PlannedRequest, current: readonly ApiMonitor[]): boolean {
-  if (run.allowExisting.has(request.sourceIds[0] ?? "")) return false;
-  return current.some((m) => sameCreatedMonitor(request.body, m));
+/** The pending/refused file monitors that match monitors this run did not create. */
+function alreadyThere(run: ImportRun, current: readonly ApiMonitor[]): Map<string, ApiMonitor> {
+  const waiting: number[] = [];
+  for (let i = 0; i < run.outcomes.length; i++) {
+    const status = run.outcomes[i]!.status;
+    if (status === "pending" || status === "refused") waiting.push(i);
+  }
+  const keys = waiting.map((i) => requestKey(run.requests[i]!));
+  return matchFileMonitors(keys, current, run.createdIds);
 }
 
 async function pauseOutcome(run: ImportRun, index: number, api: ImportApi): Promise<ImportStop | undefined> {
@@ -520,17 +632,21 @@ export async function runImport(run: ImportRun, api: ImportApi, options: RunOpti
       options.onUpdate?.(run);
       return run;
     }
-    if (alreadyThere(run, request, current)) {
+    const key = requestKey(request);
+    const allowed = run.allowExisting.has(request.sourceIds[0] ?? "");
+    if (alreadyThere(run, current).has(key.sourceId) && !allowed) {
       outcome.status = "skipped";
       outcome.skipReason = "Already in Canary: another tab or import created it.";
+      run.seenIds = new Set(current.map((m) => m.id));
       options.onUpdate?.(run);
       continue;
     }
+    run.seenIds = new Set(current.map((m) => m.id));
     try {
       const monitor = await api.create(request.body);
       outcome.status = "created";
       outcome.monitor = monitor;
-      run.baselineIds.add(monitor.id);
+      run.createdIds.add(monitor.id);
       options.onUpdate?.(run);
     } catch (error) {
       const status = errorStatus(error);

@@ -257,6 +257,7 @@ export interface TargetImportLimits {
   maxPullPerMinute: number | null;
   maxTotalPerMinute: number | null;
   maxKeywordPerMinute: number | null;
+  keywordBodyLimitBytes: number;
 }
 
 /**
@@ -298,6 +299,7 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
       maxPullPerMinute: null,
       maxTotalPerMinute: null,
       maxKeywordPerMinute: null,
+      keywordBodyLimitBytes: 1_048_576,
     };
   }
   return {
@@ -312,6 +314,7 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
     maxPullPerMinute: 40,
     maxTotalPerMinute: 50,
     maxKeywordPerMinute: 4,
+    keywordBodyLimitBytes: 65_536,
   };
 }
 

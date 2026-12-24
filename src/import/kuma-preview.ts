@@ -726,7 +726,7 @@ function buildMonitorPreview(
   if (lenientBoolean(raw.upsideDown) === true) {
     return skip("This monitor is inverted (upside_down): up and down are swapped in Uptime Kuma, and Canary cannot express that.");
   }
-  if (lenientBoolean(raw.invertKeyword) === true) {
+  if (type === "keyword" && lenientBoolean(raw.invertKeyword) === true) {
     return skip("This monitor is inverted (invert_keyword): it alerts when the keyword is missing, and Canary only checks that a keyword appears.");
   }
   if (typeof raw.name !== "string" || raw.name.trim().length === 0) {
@@ -756,19 +756,24 @@ function buildMonitorPreview(
   const interval = adjustInterval(raw.interval, limits, changes);
   reportCommonDroppedSettings(raw, gaps);
 
+  // Uptime Kuma uses the keyword columns only for its keyword monitor type;
+  // a plain web monitor with an old keyword or invert flag is still a plain
+  // web monitor.
   let keyword: string | null = null;
-  if (raw.keyword !== null && raw.keyword !== undefined) {
-    if (typeof raw.keyword !== "string") return skip("Keyword could not be read.", name);
-    if (raw.keyword.length > 0) {
-      if (!raw.keyword.isWellFormed()) return skip("Keyword is not valid Unicode text.", name);
-      if (/\p{Cc}/u.test(raw.keyword)) return skip("Keyword contains control characters.", name);
-      if (Array.from(raw.keyword).length > KEYWORD_MAX_LENGTH) {
-        return skip(`Keyword is longer than Canary's ${KEYWORD_MAX_LENGTH}-character limit.`, name);
+  if (type === "keyword") {
+    if (raw.keyword !== null && raw.keyword !== undefined) {
+      if (typeof raw.keyword !== "string") return skip("Keyword could not be read.", name);
+      if (raw.keyword.length > 0) {
+        if (!raw.keyword.isWellFormed()) return skip("Keyword is not valid Unicode text.", name);
+        if (/\p{Cc}/u.test(raw.keyword)) return skip("Keyword contains control characters.", name);
+        if (Array.from(raw.keyword).length > KEYWORD_MAX_LENGTH) {
+          return skip(`Keyword is longer than Canary's ${KEYWORD_MAX_LENGTH}-character limit.`, name);
+        }
+        keyword = raw.keyword;
       }
-      keyword = raw.keyword;
     }
+    if (keyword === null) return skip("Keyword monitor has no keyword text.", name);
   }
-  if (type === "keyword" && keyword === null) return skip("Keyword monitor has no keyword text.", name);
 
   if (type === "push") {
     let keptPushToken: string | null = null;
