@@ -31,6 +31,11 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
  *   main one stops being alive during the hold, they go out at once.
  * - A monitor whose last delivered state is not `up` is never held: a
  *   failure this backup reported is always followed by its recovery.
+ * - A waiting failure is never deleted when this backup's last message about
+ *   the monitor was a recovery (`sent_state` `up`) and the failure came less
+ *   than H after the later of the monitor's `up_since` and `aliveSince`: the
+ *   main one may not have seen that recovery, so it may say nothing. It is
+ *   sent instead. One double is accepted; silence is not.
  * - The main-watching monitor's own alerts are never held.
  *
  * RULE 2, dark. Home is dark when the main one missed its deadline, no other
@@ -170,8 +175,10 @@ export function darkAnnounced(
 /**
  * What backup mode holds on this Canary, decided in one place. First match wins:
  * - `none`: `standby_for` is unset or `SYNC_URL` is set; or a copy waits for
- *   confirmation (`sync_in.pending_confirm`); or the copy was received before
- *   and is off now. Nothing is held: alerts go out at once.
+ *   confirmation (`sync_in.pending_confirm`); or the owner confirmed a new or
+ *   empty main and no copy from it has succeeded yet
+ *   (`sync_in.confirmed_awaiting_copy`); or the copy was received before and
+ *   is off now. Nothing is held: alerts go out at once.
  * - `main`: the copy is not on here and no copy was ever received
  *   (`sync_in.last_success_at` is empty). Backup mode holds, drops and sends
  *   monitors made by hand exactly as it did before the copy existed.
@@ -183,13 +190,15 @@ export interface BackupHoldInput {
   standbyFor: string | null;
   syncUrlSet: boolean;
   pendingConfirm: boolean;
+  /** The owner confirmed a new or empty main; its first successful copy has not arrived yet. */
+  confirmedAwaitingCopy: boolean;
   copyOn: boolean;
   receivedCopy: boolean;
 }
 
 export function backupHold(input: BackupHoldInput): BackupHold {
   if (input.standbyFor === null || input.syncUrlSet) return "none";
-  if (input.pendingConfirm) return "none";
+  if (input.pendingConfirm || input.confirmedAwaitingCopy) return "none";
   if (!input.copyOn && !input.receivedCopy) return "main";
   if (input.copyOn) return "copy";
   return "none";
@@ -201,7 +210,7 @@ export interface HoldInput {
   hold: BackupHold;
   monitor: StandbyMonitor;
   /** The waiting alerts carried by one message, oldest first. */
-  rows: readonly { id: number; created_at: number }[];
+  rows: readonly { id: number; created_at: number; to_state: MonitorState }[];
   /** A batch is already being sent for this monitor: it is finished as usual. */
   open: boolean;
   /** The last state this Canary delivered for the monitor. */
@@ -245,9 +254,17 @@ export function holdDecision(input: HoldInput): HoldDecision {
     const aliveSince = input.aliveSince ?? Number.NEGATIVE_INFINITY;
     const hold = monitor.type === "push" ? view.holdMs : monitor.interval_seconds * 1000 + view.holdMs;
     const failing = monitor.state !== "up";
+    // This backup's last message about the monitor said it recovered. The
+    // main one has seen that recovery only once it was alive, with the
+    // monitor up, for H. A failure before that (for example as the main one
+    // returns) may go untold by it, so it is sent, never deleted. Later
+    // failures follow the usual rule, so this does not repeat for ever.
+    const toldUp = sentState === "up";
+    const seenUpAt = Math.max(monitor.up_since ?? Number.NEGATIVE_INFINITY, aliveSince) + hold;
     const dropIds: number[] = [];
     for (const row of rows) {
       if (now < Math.max(row.created_at, aliveSince) + hold) continue; // still held
+      if (toldUp && row.to_state !== "up" && row.created_at < seenUpAt) return SEND;
       if (row.created_at >= aliveSince) {
         // The main one was alive the whole time and had its chance to report it.
         dropIds.push(row.id);
@@ -297,9 +314,20 @@ export function mainNote(
   latest: MonitorState,
   darkWaiting: number,
   unwatched: { home: number; selfSigned: number } = { home: 0, selfSigned: 0 },
+  hold: BackupHold = "main",
+  pendingConfirm = false,
 ): MainNote {
   if (latest === "up") {
-    return { kind: "back", text: "The main Canary reports again. This backup holds its alerts again." };
+    if (hold !== "none") {
+      return { kind: "back", text: "The main Canary reports again. This backup holds its alerts again." };
+    }
+    if (pendingConfirm) {
+      return {
+        kind: "back",
+        text: "The main Canary reports again. A copy waits for confirmation in Settings; this backup keeps alerting.",
+      };
+    }
+    return { kind: "back", text: "The main Canary reports again. This backup is alerting." };
   }
   if (latest === "degraded") {
     return { kind: "degraded", text: "The main Canary reports degraded: it may not be able to deliver its alerts or copy its settings. This backup is alerting." };

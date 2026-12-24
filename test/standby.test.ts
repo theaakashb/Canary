@@ -465,9 +465,12 @@ both("a failure the backup reported is followed by its recovery, even with the m
   await minutes(adapter, 12, 13, () => ({ main: true, senders: ["y"] }));
   await minutes(adapter, 14, 16, () => ALL);
   assert.deepEqual(messages("x").map(states), [["up>down"], ["down>up"]]);
-  // After that, x is held again: it stops after 16, missed at 18, deleted at 23.
+  // x stops after 16, missed at 18. The backup's last message about x was
+  // its recovery, so the failure is sent at 18:00 + 5:30 (the tick of minute
+  // 24) instead of deleted: one double is accepted, silence is not.
   await minutes(adapter, 17, 25, () => ({ main: true, senders: ["y"] }));
-  assert.equal(messages("x").length, 2);
+  assert.deepEqual(messages("x").map(states), [["up>down"], ["down>up"], ["up>down"]]);
+  assert.equal((await deliveryState(adapter, "x"))?.sent_state, "down");
   assert.equal(await waiting(adapter, "x"), 0);
 });
 

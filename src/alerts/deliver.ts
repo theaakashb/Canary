@@ -391,10 +391,12 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const aliveSince = view?.alive ? (monitors.get(view.mainId)?.up_since ?? null) : null;
   const mainMonitor = view === null ? undefined : monitors.get(view.mainId);
   const syncState = parseSyncIn((syncRows?.results[0] as { value: string } | undefined)?.value ?? null);
+  const pendingConfirm = syncState.pending_confirm !== null;
   const hold = backupHold({
     standbyFor,
     syncUrlSet: options.syncUrlSet === true,
-    pendingConfirm: syncState.pending_confirm !== null,
+    pendingConfirm,
+    confirmedAwaitingCopy: syncState.confirmed_awaiting_copy !== null,
     copyOn,
     receivedCopy: syncState.last_success_at !== null,
   });
@@ -659,7 +661,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     const skipped = (queue.state?.skipped ?? 0) + queue.older;
     const note =
       view !== null && queue.monitor.id === view.mainId
-        ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting, unwatched)
+        ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting, unwatched, hold, pendingConfirm)
         : null;
     notes.set(queue, note?.kind ?? null);
     const standby = view === null ? null : { note: note?.text ?? null };

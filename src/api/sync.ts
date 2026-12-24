@@ -209,6 +209,7 @@ export async function confirmSyncHandler(c: Context<ApiEnv>, now = Date.now()): 
       main_id: fields.main_id,
       allow_empty: state.allow_empty || fields.allow_empty === true,
       pending_confirm: null,
+      confirmed_awaiting_copy: fields.main_id,
       last_error: null,
     };
     await c.env.DB.batch([syncInStatement(c.env.DB, next), releaseSyncLockStatement(c.env.DB, lockId)]);
