@@ -7,6 +7,9 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import worker from "../src/cloudflare.ts";
+import { HEALTH_MAX_FUTURE_MS, HEALTH_MAX_TICK_AGE_MS, HEALTH_READ_TIMEOUT_MS, HEALTH_START_GRACE_MS } from "../src/api/health.ts";
+import { applyMigrations } from "../src/db/schema.ts";
+import { createSqliteAdapter, type SqliteAdapter } from "../src/db/sqlite.ts";
 import { createNodeApp } from "../src/node.ts";
 
 let staticRoot: string;
@@ -22,22 +25,99 @@ after(async () => {
   await rm(staticRoot, { recursive: true, force: true });
 });
 
-test("health route responds with ok", async () => {
-  const nodeApp = createNodeApp(staticRoot);
-  const response = await nodeApp.request("/api/health");
-  assert.equal(response.status, 200);
+async function migrated(lastRunAt: number | null): Promise<SqliteAdapter> {
+  const adapter = createSqliteAdapter(":memory:");
+  await applyMigrations(adapter);
+  await adapter.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(lastRunAt).run();
+  return adapter;
+}
+
+async function health(app: { request(path: string, init?: RequestInit, env?: unknown): Response | Promise<Response> }, env: unknown) {
+  const response = await app.request("/api/health", {}, env);
   assert.match(response.headers.get("content-type") ?? "", /application\/json/);
-  assert.deepEqual(await response.json(), { status: "ok" });
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  return { status: response.status, body: await response.json() };
+}
+
+const OK = { status: 200, body: { status: "ok" } };
+const UNAVAILABLE = { status: 503, body: { status: "unavailable" } };
+
+test("health: ok while the last tick is at most 4 minutes old, and only says so", async () => {
+  const nodeApp = createNodeApp(staticRoot);
+  const now = Date.now();
+  for (const [lastRunAt, expected] of [
+    [now - 30_000, OK],
+    [now - HEALTH_MAX_TICK_AGE_MS + 5_000, OK],
+    [now - HEALTH_MAX_TICK_AGE_MS - 5_000, UNAVAILABLE],
+    // A last tick slightly ahead (clock skew) is still fine; far ahead is not.
+    [now + 30_000, OK],
+    [now + HEALTH_MAX_FUTURE_MS - 5_000, OK],
+    [now + HEALTH_MAX_FUTURE_MS + 5_000, UNAVAILABLE],
+    [now + 3_600_000, UNAVAILABLE],
+    [null, UNAVAILABLE],
+  ] as const) {
+    const db = await migrated(lastRunAt);
+    // A process that started long ago, and a Worker, which has no start.
+    for (const env of [{ DB: db, TARGET: "node", STARTED_AT: now - 3_600_000 }, { DB: db }]) {
+      assert.deepEqual(await health(nodeApp, env), expected, `${lastRunAt} ${JSON.stringify(Object.keys(env))}`);
+    }
+    db.close();
+  }
+});
+
+test("health: a Node process that just started is ok before its first tick, but not without a database or after a failed tick", async () => {
+  const nodeApp = createNodeApp(staticRoot);
+  const now = Date.now();
+  for (const lastRunAt of [null, now - 3_600_000]) {
+    const db = await migrated(lastRunAt);
+    assert.deepEqual(await health(nodeApp, { DB: db, TARGET: "node", STARTED_AT: now - 10_000 }), OK);
+    // Past its first minute without a tick: not ok.
+    assert.deepEqual(await health(nodeApp, { DB: db, TARGET: "node", STARTED_AT: now - HEALTH_START_GRACE_MS - 5_000 }), UNAVAILABLE);
+    // A tick that failed since the start: the grace does not apply.
+    assert.deepEqual(
+      await health(nodeApp, { DB: db, TARGET: "node", STARTED_AT: now - 10_000, TICK_FAILED_AT: now - 5_000 }),
+      UNAVAILABLE,
+    );
+    // A failure before this start does not count against it.
+    assert.deepEqual(
+      await health(nodeApp, { DB: db, TARGET: "node", STARTED_AT: now - 10_000, TICK_FAILED_AT: now - 60_000 }),
+      OK,
+    );
+    db.close();
+  }
+  assert.deepEqual(await health(nodeApp, { TARGET: "node", STARTED_AT: now }), UNAVAILABLE);
+  assert.deepEqual(await health(nodeApp, undefined), UNAVAILABLE);
+});
+
+test("health: a database that fails or hangs is unavailable", async () => {
+  const nodeApp = createNodeApp(staticRoot);
+  const failing = {
+    prepare: () => {
+      throw new Error("D1_ERROR: daily limit exceeded");
+    },
+    batch: () => Promise.reject(new Error("no")),
+  };
+  assert.deepEqual(await health(nodeApp, { DB: failing, TARGET: "node", STARTED_AT: Date.now() }), UNAVAILABLE);
+  const hanging = {
+    prepare: () => ({ bind: () => hanging.prepare(), first: () => new Promise(() => undefined) }),
+    batch: () => new Promise(() => undefined),
+  };
+  const started = Date.now();
+  assert.deepEqual(await health(nodeApp, { DB: hanging }), UNAVAILABLE);
+  assert.ok(Date.now() - started < HEALTH_READ_TIMEOUT_MS + 1_000);
 });
 
 test("cloudflare entrypoint serves the health route", async () => {
-  const response = await worker.fetch(
-    new Request("https://example.com/api/health"),
-    { ALLOWED_CLIENTS: "*" } as Env,
-    {} as ExecutionContext,
-  );
+  const request = () => new Request("https://example.com/api/health") as Parameters<typeof worker.fetch>[0];
+  const db = await migrated(Date.now() - 60_000);
+  const response = await worker.fetch(request(), { ALLOWED_CLIENTS: "*", DB: db } as unknown as Env, {} as ExecutionContext);
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { status: "ok" });
+  db.close();
+  // Without a database, or before the first tick: unavailable.
+  const missing = await worker.fetch(request(), { ALLOWED_CLIENTS: "*" } as Env, {} as ExecutionContext);
+  assert.equal(missing.status, 503);
+  assert.deepEqual(await missing.json(), { status: "unavailable" });
 });
 
 test("node entrypoint serves the SPA page", async () => {

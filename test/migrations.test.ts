@@ -11,6 +11,7 @@ import {
   MIGRATIONS,
   IGNORE_TLS_SCHEMA_SQL,
   MAINTENANCE_WINDOWS_SCHEMA_SQL,
+  STANDBY_SCHEMA_SQL,
   MONITOR_GROUP_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
@@ -30,6 +31,7 @@ const ALL_IDS = [
   "0005_alerts",
   "0006_ignore_tls",
   "0007_maintenance_windows",
+  "0008_standby",
   "0009_monitor_group",
 ];
 
@@ -49,6 +51,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(ignoreTls.trim(), IGNORE_TLS_SCHEMA_SQL.trim());
   const maintenance = await readFile(join(dir, "0007_maintenance_windows.sql"), "utf8");
   assert.equal(maintenance.trim(), MAINTENANCE_WINDOWS_SCHEMA_SQL.trim());
+  const standby = await readFile(join(dir, "0008_standby.sql"), "utf8");
+  assert.equal(standby.trim(), STANDBY_SCHEMA_SQL.trim());
   const monitorGroup = await readFile(join(dir, "0009_monitor_group.sql"), "utf8");
   assert.equal(monitorGroup.trim(), MONITOR_GROUP_SCHEMA_SQL.trim());
   assert.deepEqual(
@@ -248,7 +252,7 @@ for (const backend of ["sqlite", "d1"] as const) {
           .prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, next_attempt_at) VALUES ('m', 'up', 'down', 'x', 1, 1)")
           .run();
       await insertAlert();
-      assert.deepEqual(await applyMigrations(adapter), ["0005_alerts", "0006_ignore_tls", "0007_maintenance_windows", "0009_monitor_group"]);
+      assert.deepEqual(await applyMigrations(adapter), ["0005_alerts", "0006_ignore_tls", "0007_maintenance_windows", "0008_standby", "0009_monitor_group"]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");
       // The previous version only inserts alerts, the same statement as the
@@ -268,10 +272,11 @@ for (const backend of ["sqlite", "d1"] as const) {
 test("0005 applies after 0006 on D1, keeping stored alerts unsent", async () => {
   const d1 = await createD1Backend({ migrate: false });
   try {
-    await applyMigrations(d1.adapter, MIGRATIONS.filter((m) => m.id !== "0005_alerts"));
+    // 0008 adds columns to 0005's table, so it waits for 0005 too.
+    await applyMigrations(d1.adapter, MIGRATIONS.filter((m) => m.id !== "0005_alerts" && m.id !== "0008_standby"));
     await d1.adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES ('m', 'Watchdog - Example', 'push', 60, 'r', 0, 0)").run();
     await d1.adapter.prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, next_attempt_at) VALUES ('m', 'up', 'down', 'x', 1, 1)").run();
-    assert.deepEqual(await applyMigrations(d1.adapter), ["0005_alerts"]);
+    assert.deepEqual(await applyMigrations(d1.adapter), ["0005_alerts", "0008_standby"]);
     assert.deepEqual(await alertSchema(d1.adapter), { index: false, status: true });
     const row = await d1.adapter.prepare("SELECT sent_at FROM alerts").first<{ sent_at: number | null }>();
     assert.equal(row?.sent_at, 0);
@@ -281,15 +286,16 @@ test("0005 applies after 0006 on D1, keeping stored alerts unsent", async () => 
 });
 
 test("0005 applies after 0006, as on production, which has 0006 without 0005", async () => {
-  const withoutFive = MIGRATIONS.filter((m) => m.id !== "0005_alerts");
+  // 0008 adds columns to 0005's table, so it comes after 0005 in both cases.
+  const withoutFive = MIGRATIONS.filter((m) => m.id !== "0005_alerts" && m.id !== "0008_standby");
   const later = createSqliteAdapter(":memory:");
   const together = createSqliteAdapter(":memory:");
   try {
     // 0006 first, then 0005 lands with this version.
     await applyMigrations(later, withoutFive);
-    assert.deepEqual(await applyMigrations(later), ["0005_alerts"]);
+    assert.deepEqual(await applyMigrations(later), ["0005_alerts", "0008_standby"]);
     // Both in order on a new database.
-    assert.deepEqual((await applyMigrations(together)).slice(4, 6), ["0005_alerts", "0006_ignore_tls"]);
+    assert.deepEqual((await applyMigrations(together)).slice(4, 8), ["0005_alerts", "0006_ignore_tls", "0007_maintenance_windows", "0008_standby"]);
     for (const adapter of [later, together]) {
       const column = await adapter
         .prepare("SELECT dflt_value, \"notnull\" AS not_null FROM pragma_table_info('monitors') WHERE name = 'ignore_tls'")

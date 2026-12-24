@@ -106,9 +106,15 @@ docker compose ps
 curl http://127.0.0.1:3000/api/health
 ```
 
-The health answer is `{"status":"ok"}`. Open http://127.0.0.1:3000 in a browser
-and sign in with the admin token to use the dashboard; the API does the same,
-and [First steps with the API](first-steps.md) walks through it.
+The health answer is `{"status":"ok"}`. It turns to 503
+`{"status":"unavailable"}`, and the container to `unhealthy`, when the
+scheduler has not completed a tick for over 4 minutes, for example because the
+database no longer accepts writes. A board without a clock battery can also
+show as unhealthy for a while after a power cut, until its clock catches up
+with the last stored tick; an automatic restarter may restart the container
+until then. Open http://127.0.0.1:3000 in a browser and sign in with the admin
+token to use the dashboard; the API does the same, and
+[First steps with the API](first-steps.md) walks through it.
 
 ## Who can reach Canary
 

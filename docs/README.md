@@ -28,6 +28,7 @@ in the dashboard or through the API, or imported from
 - [API and public status](api.md) — admin token, session cookie, monitor endpoints, limits, pausing and public visibility.
 - [Push checks](push.md) — push heartbeats, sub-checks, TTL and limits.
 - [HTTP checks](http-checks.md) — how pull monitors are checked and scheduled.
+- [Two Canaries](two-canaries.md) — two Canaries that watch each other, and a quiet backup that alerts only while the main one cannot.
 - [Deploying to Cloudflare from GitHub](deploy.md) — deploy `main` and branch Previews from GitHub with Workers Builds.
 - [Importing from Uptime Kuma](import.md) — export `kuma.db` safely, preview monitors, secrets and push tokens, Watchdog pairs, retry and limits.
 - [Specification](SPEC.md) — the v1 design reference, not a user guide.

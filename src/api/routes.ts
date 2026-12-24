@@ -42,7 +42,7 @@ import {
   publicStatusCache,
   resetPublicStatusCache,
 } from "./public-cache.ts";
-import { getVisibility, isVisibility, setVisibilityStatement } from "./settings.ts";
+import { getStandbyFor, getVisibility, isVisibility, setStandbyForStatement, setVisibilityStatement } from "./settings.ts";
 import { resetVisibilityCache } from "./visibility.ts";
 import {
   deleteMaintenanceWindow,
@@ -270,8 +270,8 @@ function signOut(c: Context<ApiEnv>): Response {
 async function getSettings(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
-  const visibility = await getVisibility(c.env.DB!);
-  return c.json({ visibility }, 200, { "Cache-Control": "no-store" });
+  const [visibility, standbyFor] = await Promise.all([getVisibility(c.env.DB!), getStandbyFor(c.env.DB!)]);
+  return c.json({ visibility, standby_for: standbyFor }, 200, { "Cache-Control": "no-store" });
 }
 
 async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
@@ -284,20 +284,40 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   }
   const fields = body.value as Record<string, unknown>;
   for (const key of Object.keys(fields)) {
-    if (key !== "visibility") return errorResponse(c, 400, "invalid_request", `unknown field: ${key}`);
+    if (key !== "visibility" && key !== "standby_for") return errorResponse(c, 400, "invalid_request", `unknown field: ${key}`);
   }
-  if (!isVisibility(fields.visibility)) {
+  if (!("visibility" in fields) && !("standby_for" in fields)) {
+    return errorResponse(c, 400, "invalid_request", "give visibility or standby_for");
+  }
+  if ("visibility" in fields && !isVisibility(fields.visibility)) {
     return errorResponse(c, 400, "invalid_request", "visibility must be 'off', 'status' or 'details'");
   }
-  // The visibility and the stored public snapshot's copy change together, so
-  // turning visibility off or down applies to the next public request.
-  await c.env.DB!.batch([
-    setVisibilityStatement(c.env.DB!, fields.visibility),
-    markPublicSnapshotDirty(c.env.DB!, fields.visibility),
-  ]);
-  resetVisibilityCache();
-  resetPublicStatusCache();
-  return c.json({ visibility: fields.visibility }, 200, { "Cache-Control": "no-store" });
+  const db = c.env.DB!;
+  const statements = [];
+  if ("standby_for" in fields) {
+    const id = fields.standby_for;
+    if (id !== null) {
+      // Checked now; at sending time a monitor that is gone, paused or no
+      // longer a push monitor makes this Canary send everything.
+      const monitor = typeof id === "string" ? await getMonitorRow(db, id) : null;
+      if (monitor === null || monitor.type !== "push") {
+        return errorResponse(c, 400, "invalid_request", "standby_for must be the id of a push monitor, or null");
+      }
+    }
+    statements.push(setStandbyForStatement(db, id as string | null));
+  }
+  if (isVisibility(fields.visibility)) {
+    // The visibility and the stored public snapshot's copy change together, so
+    // turning visibility off or down applies to the next public request.
+    statements.push(setVisibilityStatement(db, fields.visibility), markPublicSnapshotDirty(db, fields.visibility));
+  }
+  await db.batch(statements);
+  if (isVisibility(fields.visibility)) {
+    resetVisibilityCache();
+    resetPublicStatusCache();
+  }
+  const [visibility, standbyFor] = await Promise.all([getVisibility(db), getStandbyFor(db)]);
+  return c.json({ visibility, standby_for: standbyFor }, 200, { "Cache-Control": "no-store" });
 }
 
 // ----------------------------------------------------------------- monitors
