@@ -39,12 +39,48 @@ export function escapeXml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
-const NAME_LIMIT = 26;
+/** Room for the name on the badge at 13 px: 220 wide less 14 px padding on each side. */
+const NAME_ROOM_PX = 190;
+const ELLIPSIS_PX = 11;
 
-/** The name cut to fit a small badge, by characters, with an ellipsis when it was cut. */
+/** A rough width of one character at 13 px: wide scripts and emoji are full width, capital letters and digits less. */
+function charPx(cp: number): number {
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 13;
+  }
+  if ("MW@%".includes(String.fromCodePoint(cp))) return 11;
+  if (cp >= 0x41 && cp <= 0x5a) return 9;
+  if (cp >= 0x61 && cp <= 0x7a) return 7.5;
+  if (cp >= 0x30 && cp <= 0x39) return 7.5;
+  return 5;
+}
+
+/** The name cut to fit a small badge by its width, with an ellipsis when it was cut. */
 export function badgeName(name: string): string {
   const chars = Array.from(name);
-  return chars.length <= NAME_LIMIT ? name : `${chars.slice(0, NAME_LIMIT - 1).join("")}…`;
+  const total = chars.reduce((sum, ch) => sum + charPx(ch.codePointAt(0)!), 0);
+  if (total <= NAME_ROOM_PX) return name;
+  let used = 0;
+  let out = "";
+  for (const ch of chars) {
+    const width = charPx(ch.codePointAt(0)!);
+    if (used + width + ELLIPSIS_PX > NAME_ROOM_PX) break;
+    out += ch;
+    used += width;
+  }
+  return `${out}…`;
 }
 
 /**
@@ -77,6 +113,11 @@ export function badgeHeaders(cacheControl: string): Record<string, string> {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
+    // Shared caches in front of a Docker or Cloudflare installation must not keep a badge past the answer:
+    // only the browser holds it, for the snapshot's remaining cache time. The public answer has no SVG extension
+    // that a CDN would cache by default.
+    "CDN-Cache-Control": "no-store",
+    "Cloudflare-CDN-Cache-Control": "no-store",
   };
 }
 
@@ -84,6 +125,12 @@ export function badgeHeaders(cacheControl: string): Record<string, string> {
 export function badgeNotFound(): Response {
   return new Response("Not Found", {
     status: 404,
-    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+      "CDN-Cache-Control": "no-store",
+      "Cloudflare-CDN-Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
   });
 }

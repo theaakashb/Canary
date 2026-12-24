@@ -29,11 +29,12 @@ import {
   nextBoundary,
   nextRefreshDelay,
   planWindowSave,
+  autoReadFailure,
   lengthPhrase,
 } from "../src/client/lib/maintenance.ts";
 import { AppController } from "../src/client/lib/app-state.ts";
-import { badgeUrl, historyBarHeight, historyBars, historySummary, historyView } from "../src/client/lib/history.ts";
-import { ApiError, api } from "../src/client/lib/api.ts";
+import { badgeUrl, historyBarHeight, historyBars, historySummary, historyView, showsBadge } from "../src/client/lib/history.ts";
+import { ApiError, api, serverNow, serverSkew } from "../src/client/lib/api.ts";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -1360,31 +1361,94 @@ test("the client needs nothing newer than Safari 16.4: no AbortSignal.any or tim
   assert.ok(files.some((f) => f.endsWith("lib/api.ts")));
 });
 
-test("the API call times out and cancels through one AbortController, without AbortSignal.any", async () => {
+test("the API call's 20-second limit and cancel cover the whole answer, body included", async (t) => {
   const originalFetch = globalThis.fetch;
   const originalAny = Object.getOwnPropertyDescriptor(AbortSignal, "any");
   const originalTimeout = Object.getOwnPropertyDescriptor(AbortSignal, "timeout");
-  let seen: AbortSignal | undefined;
   Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
   Object.defineProperty(AbortSignal, "timeout", { value: undefined, configurable: true });
-  (globalThis as unknown as { fetch: unknown }).fetch = (_url: string, init: RequestInit) => {
-    seen = init.signal ?? undefined;
-    return new Promise((_resolve, reject) => {
-      seen?.addEventListener("abort", () => reject(new Error("aborted")));
-    });
-  };
+  const hanging = () => new Response(new ReadableStream({ start() {} }), { status: 200, headers: { "content-type": "application/json" } });
   try {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    // 1. A response whose headers arrive and whose body never ends is reported offline at 20 s.
+    (globalThis as unknown as { fetch: unknown }).fetch = async () => hanging();
+    const p1 = api.monitors();
+    await Promise.resolve();
+    await Promise.resolve();
+    t.mock.timers.tick(20_000);
+    await assert.rejects(p1, (error: unknown) => error instanceof ApiError && error.code === "offline");
+    // 2. A request that never answers at all is reported offline at 20 s.
+    (globalThis as unknown as { fetch: unknown }).fetch = () => new Promise(() => {});
+    const p2 = api.monitors();
+    t.mock.timers.tick(20_000);
+    await assert.rejects(p2, (error: unknown) => error instanceof ApiError && error.code === "offline");
+    // 3. A body cut off by the network is a lost connection, never an empty answer.
+    (globalThis as unknown as { fetch: unknown }).fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"monitors": ['));
+            controller.error(new Error("network stopped"));
+          },
+        }),
+        { status: 200 },
+      );
+    await assert.rejects(api.monitors(), (error: unknown) => error instanceof ApiError && error.code === "offline");
+    // 4. Cancelling aborts at once, without waiting for the limit, even while the body is being read.
+    (globalThis as unknown as { fetch: unknown }).fetch = async () => hanging();
     const cancel = new AbortController();
-    const pending = api.monitors(cancel.signal);
-    assert.ok(seen && !seen.aborted, "a signal reaches fetch");
+    const p3 = api.monitors(cancel.signal);
+    await Promise.resolve();
+    await Promise.resolve();
     cancel.abort();
-    await assert.rejects(pending, (error: unknown) => error instanceof ApiError && error.code === "aborted");
-    assert.equal(seen?.aborted, true, "cancelling aborts the request's own signal");
+    await assert.rejects(p3, (error: unknown) => error instanceof ApiError && error.code === "aborted");
   } finally {
+    t.mock.timers.reset();
     (globalThis as unknown as { fetch: unknown }).fetch = originalFetch;
     if (originalAny) Object.defineProperty(AbortSignal, "any", originalAny);
     if (originalTimeout) Object.defineProperty(AbortSignal, "timeout", originalTimeout);
   }
+});
+
+test("clock skew has the right sign, ignores a wrong or old Date header, and automatic read failures stay quiet", () => {
+  // Server clock 5 minutes behind this device: skew is negative and the server's now is 5 minutes earlier.
+  const client = Date.UTC(2027, 0, 12, 12, 0);
+  const skew = serverSkew(client - 300_000, client);
+  assert.equal(skew, -300_000);
+  assert.equal(serverNow(client, skew), client - 300_000);
+  // Server clock ahead: positive.
+  assert.equal(serverNow(client, serverSkew(client + 120_000, client)), client + 120_000);
+  // Missing, unreadable or more than 5 minutes off: ignored, the device clock is used unchanged.
+  assert.equal(serverSkew(null, client), 0);
+  assert.equal(serverSkew(client + 10 * 60_000, client), 0);
+  assert.equal(serverSkew(client - 10 * 60_000, client), 0);
+  assert.equal(serverNow(client, 0), client);
+  // Automatic reads of the windows: an ended session goes through the quiet refresh; other errors are load problems.
+  assert.equal(autoReadFailure({ status: 401 }), "refresh");
+  assert.equal(autoReadFailure({ status: 500 }), "problem");
+  assert.equal(autoReadFailure(new Error("offline")), "problem");
+  assert.equal(autoReadFailure(null), "problem");
+  // Copy badge only while public status is on.
+  assert.equal(showsBadge("status"), true);
+  assert.equal(showsBadge("details"), true);
+  assert.equal(showsBadge("off"), false);
+  assert.equal(showsBadge(undefined), false);
+});
+
+test("the maintenance page and the side page wire the tested helpers in place", () => {
+  const root = join(import.meta.dirname, "..", "src", "client", "ui");
+  const maintenance = readFileSync(join(root, "maintenance.tsx"), "utf8");
+  // The list reads the windows again when the next start or end passes, on the server's clock.
+  assert.ok(maintenance.includes("nextRefreshDelay(windows, serverNow(Date.now(), skew))"), "boundary refresh scheduled");
+  assert.ok(maintenance.includes("setTimeout(again,"), "the scheduled read is started");
+  // Save passes the values the form opened with.
+  assert.ok(maintenance.includes("planWindowSave(v!, isEdit ? initial : null, existing ?? undefined, monitors)"), "opened values passed to Save");
+  // Automatic reads keep a cancelled sign-in dialog closed.
+  assert.ok(maintenance.includes('autoReadFailure(error) === "refresh"'), "automatic 401 uses the quiet refresh");
+  const side = readFileSync(join(root, "side.tsx"), "utf8");
+  assert.ok(side.includes("showsBadge(visibility)"), "Copy badge follows public visibility");
+  assert.ok(side.includes('historyView("hours", history.value'), "hourly strip gets the history data");
+  assert.ok(side.includes('historyView("days", history.value'), "daily strip gets the history data");
 });
 
 test("window edits use the stored exact end when only Starts changes; save plans and refresh delays", () => {
@@ -1496,7 +1560,7 @@ test("controller: a cancelled request is not an error, a good read clears the er
 });
 
 
-test("history bars: one bar per hour or day, no data distinct, and the counts said in words", () => {
+test("history bars: failures and time in words, no data said as such, never No failures without data", () => {
   const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
   const slow = { up_ms: 3_000_000, degraded_ms: 600_000, down_ms: 0 };
   const bad = { up_ms: 3_000_000, degraded_ms: 0, down_ms: 600_000 };
@@ -1505,27 +1569,44 @@ test("history bars: one bar per hour or day, no data distinct, and the counts sa
   assert.equal(historyBarHeight("degraded"), "50%");
   assert.equal(historyBarHeight("down"), undefined);
   assert.equal(historyBarHeight("none"), undefined);
-  // Hours: 2 down, 1 degraded, 3 without data, the rest up.
-  const hours = [...Array(162).fill(up), bad, bad, slow, null, null, null];
-  assert.equal(historySummary("hours", historyBars(hours)), "2 hours down, 1 hour degraded and 3 hours without data.");
-  // Days: singulars and the no-failure case.
-  const days = [...Array(362).fill(up), bad, null, null];
-  assert.equal(historySummary("days", historyBars(days)), "1 day down and 2 days without data.");
-  assert.equal(historySummary("hours", historyBars(Array(168).fill(up))), "No failures in the last 7 days.");
-  assert.equal(historySummary("days", historyBars(Array(365).fill(up))), "No failures in the last year.");
-  assert.equal(historySummary("hours", historyBars([...Array(165).fill(up), null, null, null])), "No failures in the last 7 days. 3 hours without data.");
-  // The view: hours in the reader's zone, days as UTC days and said so.
+  // A short failure does not read as the whole hour or day down: 10 days with a 42-second failure each.
+  const brief = { up_ms: 86_400_000 - 42_000, degraded_ms: 0, down_ms: 42_000 };
+  const tenDays = [...Array(355).fill(up), ...Array(10).fill(brief)];
+  assert.equal(historySummary("days", tenDays), `10 days with a failure, 7${NBSP}min down in all.`);
+  const twoHours = [...Array(166).fill(up), bad, bad];
+  assert.equal(historySummary("hours", twoHours), `2 hours with a failure, 20${NBSP}min down in all.`);
+  // With degraded and no-data bars too.
+  const mixedHours = [...Array(162).fill(up), bad, bad, slow, null, null, null];
+  assert.equal(historySummary("hours", mixedHours), `2 hours with a failure, 20${NBSP}min down in all, 1 hour degraded and 3 hours without data.`);
+  const mixedDays = [...Array(362).fill(up), brief, null, null];
+  assert.equal(historySummary("days", mixedDays), `1 day with a failure, 42${NBSP}s down in all and 2 days without data.`);
+  // Good data only: No failures is allowed.
+  assert.equal(historySummary("hours", Array(168).fill(up)), "No failures in the last 7 days.");
+  assert.equal(historySummary("days", Array(365).fill(up)), "No failures in the last year.");
+  assert.equal(historySummary("hours", [...Array(165).fill(up), null, null, null]), "No failures in the last 7 days. 3 hours without data.");
+  // Nothing recorded at all (a monitor that never reported): says so and never "No failures".
+  assert.equal(historySummary("hours", Array(168).fill(null)), "Nothing recorded yet.");
+  assert.equal(historySummary("days", Array(365).fill(null)), "Nothing recorded yet.");
+  // The view: hours in the reader's zone with the read time, days as UTC days and said so.
   const start = Date.UTC(2026, 11, 20, 0, 0);
-  const hv = historyView("hours", start, hours, T0, "Europe/Berlin");
+  const hours = [...Array(162).fill(up), bad, bad, slow, null, null, null];
+  const hv = historyView("hours", { hours_start: start, hours, days_start: 0, days: [] }, T0, "Europe/Berlin", T0);
   assert.equal(hv.bars.length, 168);
-  assert.match(hv.label, /^Last 7 days, one bar per hour\. From Sun 20 Dec 00:00 to Sat 26 Dec 23:00\. 2 hours down/);
-  assert.match(hv.hint, /One bar per hour, oldest left\. 2 hours down, 1 hour degraded and 3 hours without data\. Times are in Europe\/Berlin\./);
+  assert.match(hv.label, /^Last 7 days, one bar per hour\. From Sun 20 Dec 00:00 to Sat 26 Dec 23:00\. 2 hours with a failure/);
+  assert.match(hv.hint, /One bar per hour, oldest left\. 2 hours with a failure, 20.min down in all, 1 hour degraded and 3 hours without data\. Times are in Europe\/Berlin\. Read at 10:13\./);
   const dStart = Date.UTC(2025, 11, 26, 0, 0);
-  const dv = historyView("days", dStart, days, T0, "UTC");
+  const dv = historyView("days", { hours_start: 0, hours: [], days_start: dStart, days: tenDays }, T0, "UTC");
   assert.equal(dv.bars.length, 365);
-  assert.match(dv.label, /^Last year, one bar per UTC day\. From 26 Dec 2025 to 25 Dec 2026, UTC days\. 1 day down/);
-  assert.match(dv.hint, /One bar per UTC day, oldest left\. 1 day down and 2 days without data\. Days are UTC days\./);
-  assert.equal(historyView("hours", start, [], T0, "UTC").label, "No history yet.");
+  assert.match(dv.label, /^Last year, one bar per UTC day\. From 26 Dec 2025 to 25 Dec 2026, UTC days\. 10 days with a failure, 7.min down in all\./);
+  assert.match(dv.hint, /One bar per UTC day, oldest left\. 10 days with a failure, 7.min down in all\. Days are UTC days\./);
+  // Every bar empty: the view says nothing is recorded, and never No failures.
+  const emptyHours = historyView("hours", { hours_start: start, hours: Array(168).fill(null), days_start: 0, days: [] }, T0, "UTC");
+  assert.equal(emptyHours.summary, "Nothing recorded yet.");
+  assert.ok(emptyHours.hint.startsWith("Nothing recorded yet.") && !emptyHours.hint.includes("No failures"));
+  assert.ok(!emptyHours.label.includes("No failures"));
+  const emptyDays = historyView("days", { hours_start: 0, hours: [], days_start: dStart, days: Array(365).fill(null) }, T0, "UTC");
+  assert.ok(emptyDays.hint.includes("Days are UTC days.") && !emptyDays.hint.includes("No failures"));
+  assert.equal(historyView("hours", { hours: [], days: [] }, T0, "UTC").label, "No history yet.");
   // The badge address.
   assert.equal(badgeUrl("https://canary.example", "abc-123"), "https://canary.example/api/badge/abc-123.svg");
 });

@@ -539,6 +539,15 @@ export function planWindowSave(v: WindowForm, opened: WindowForm | null, existin
   return windowSavePlan(v, { initial: opened ?? undefined, existing, knownMonitorIds: monitors.map((m) => m.id) });
 }
 
+/**
+ * What an automatic read of the windows does when it fails: an ended session is
+ * reported through the quiet refresh (so a cancelled sign-in dialog stays
+ * closed), anything else as a load problem.
+ */
+export function autoReadFailure(error: unknown): "refresh" | "problem" {
+  return typeof error === "object" && error !== null && (error as { status?: unknown }).status === 401 ? "refresh" : "problem";
+}
+
 /** How long until the list should read the windows again: at the next start or end, or null when nothing is due. */
 export function nextRefreshDelay(windows: readonly ApiMaintenanceWindow[], now: number): number | null {
   const at = nextBoundary(windows, now);

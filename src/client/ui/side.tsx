@@ -23,7 +23,7 @@ import {
   tone,
   where,
 } from "../lib/monitor.ts";
-import { badgeUrl, historyBarHeight, historyView } from "../lib/history.ts";
+import { badgeUrl, historyBarHeight, historyView, showsBadge } from "../lib/history.ts";
 import { deviceTimeZone } from "../lib/maintenance.ts";
 import type { ApiHistory, ApiMonitor, ApiUptime, Visibility } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
@@ -31,7 +31,7 @@ import { PauseDialog } from "./dialogs.tsx";
 import { Bird, Chip, CloseIcon, Days, Notice, Split } from "./parts.tsx";
 
 type Loaded = { state: "loading" } | { state: "ok"; value: ApiUptime } | { state: "absent" } | { state: "failed"; text: string };
-type HistoryLoaded = { state: "loading" } | { state: "ok"; value: ApiHistory } | { state: "absent" } | { state: "failed" };
+type HistoryLoaded = { state: "loading" } | { state: "ok"; value: ApiHistory; at: number } | { state: "absent" } | { state: "failed" };
 
 const CHANNEL = { telegram: "Telegram", webhook: "Webhook" } as const;
 
@@ -132,7 +132,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   useEffect(() => {
     let live = true;
     api.history(m.id).then(
-      (value) => live && setHistory({ state: "ok", value }),
+      (value) => live && setHistory({ state: "ok", value, at: Date.now() }),
       (error: unknown) => {
         if (!live) return;
         // An older Canary has no such route: leave the bars out.
@@ -328,8 +328,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 
       {history.state === "ok" ? (
         <>
-          <HistoryBars caption="Last 7 days" view={historyView("hours", history.value.hours_start, history.value.hours, now, deviceTimeZone())} />
-          <HistoryBars caption="Last year" view={historyView("days", history.value.days_start, history.value.days, now, deviceTimeZone())} />
+          <HistoryBars caption="Last 7 days" view={historyView("hours", history.value, now, deviceTimeZone(), history.at)} />
+          <HistoryBars caption="Last year" view={historyView("days", history.value, now, deviceTimeZone(), history.at)} />
         </>
       ) : history.state === "failed" ? (
         <p class="cn-hint">The longer history could not be loaded. Close and open this monitor to try again.</p>
@@ -429,7 +429,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </section>
 
       {push ? <HowToPush token={m.push_token} /> : null}
-      {visibility === "status" || visibility === "details" ? <CopyBadge id={m.id} /> : null}
+      {showsBadge(visibility) ? <CopyBadge id={m.id} /> : null}
 
       {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} maintenance={m.pause_reason !== undefined} onExpired={actions.sessionExpired} /> : null}
     </>
@@ -447,7 +447,7 @@ function HistoryBars({ caption, view }: { caption: string; view: ReturnType<type
     <section class="cn-section">
       <h3 class="cn-caption">
         <span>{caption}</span>
-        <span>newest right</span>
+        <span>newest right · scrolls sideways</span>
       </h3>
       <div class="cn-bars cn-bars-history" ref={strip} role="img" aria-label={view.label} title={view.summary} tabIndex={0}>
         {view.bars.map((b, i) => (

@@ -2,7 +2,7 @@
 // and the form for a new or changed window.
 
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, ApiError, problemText } from "../lib/api.ts";
+import { api, ApiError, problemText, serverNow } from "../lib/api.ts";
 import {
   LENGTH_UNITS,
   WINDOW_FIELD_ORDER,
@@ -10,6 +10,7 @@ import {
   describePlan,
   describeStatus,
   deviceTimeZone,
+  autoReadFailure,
   emptyWindowForm,
   nextRefreshDelay,
   planWindowSave,
@@ -79,13 +80,13 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
           if (!live) return;
           // An automatic read that meets an ended session refreshes the page's session the quiet way:
           // a sign-in dialog the person cancelled stays closed until they act.
-          if (error instanceof ApiError && error.status === 401) void actions.refresh();
+          if (autoReadFailure(error) === "refresh") void actions.refresh();
           else setLoadProblem(problemText(error));
         },
       );
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const delay = nextRefreshDelay(windows, Date.now() + skew);
+    const delay = nextRefreshDelay(windows, serverNow(Date.now(), skew));
     if (delay !== null) timer = setTimeout(again, Math.min(2_147_000_000, delay));
     const onVisible = () => {
       if (!document.hidden) again();
@@ -101,7 +102,7 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
   if (kind) return <WindowFormPage data={data} actions={actions} kind={kind} id={id} windows={windows} loadProblem={loadProblem} />;
 
   // The server's clock, read at render time: a window that just ended reads "Ended" and one just starting "Running".
-  const now = Date.now() + skew;
+  const now = serverNow(Date.now(), skew);
   // After End now the button becomes an Edit link in the same row: put keyboard focus there.
   useEffect(() => {
     if (!focusEdit) return;

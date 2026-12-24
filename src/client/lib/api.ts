@@ -16,6 +16,25 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * How far the Date header may differ from this device's clock and still be trusted: up to 7 minutes covers
+ * a device clock that is a few minutes off, while a Date header 10 minutes old (from a caching middlebox)
+ * is ignored and the device clock is used.
+ */
+export const MAX_CLOCK_SKEW_MS = 420_000;
+
+/** How far this device's clock is from the server's: serverNow = clientNow + skew. Missing or wildly different dates count as 0. */
+export function serverSkew(serverDate: number | null, clientNow: number): number {
+  if (serverDate === null) return 0;
+  const skew = serverDate - clientNow;
+  return Math.abs(skew) <= MAX_CLOCK_SKEW_MS ? skew : 0;
+}
+
+/** The server's clock from this device's clock and the skew from serverSkew. */
+export function serverNow(clientNow: number, skew: number): number {
+  return clientNow + skew;
+}
+
 interface Meta<T> {
   data: T;
   /** The server's clock from the Date header, in epoch ms, or null when the header is missing or unreadable. */
@@ -23,7 +42,6 @@ interface Meta<T> {
 }
 
 async function callMeta<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Meta<T>> {
-  let response: Response;
   // One controller carries both the time limit and the caller's cancel, so the
   // page needs nothing newer than Safari 16.4 (AbortSignal.timeout is not used).
   const controller = new AbortController();
@@ -33,6 +51,16 @@ async function callMeta<T>(method: string, path: string, body?: unknown, signal?
     else signal.addEventListener("abort", cancel, { once: true });
   }
   const timer = setTimeout(cancel, 20_000);
+  // Rejects as soon as the limit or the caller's cancel aborts: it is raced against the fetch and
+  // against reading the body, so a response that stops halfway cannot hang the page past 20 s.
+  const aborted = new Promise<never>((_, reject) => {
+    if (controller.signal.aborted) reject(new Error("aborted"));
+    else controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  });
+  aborted.catch(() => undefined);
+  let response: Response;
+  let data: unknown;
+  let serverDate: number | null;
   try {
     // Written as an object literal cast so the same file type-checks under the DOM and the Node fetch types.
     const init = {
@@ -43,24 +71,23 @@ async function callMeta<T>(method: string, path: string, body?: unknown, signal?
       cache: "no-store",
       signal: controller.signal,
     } as RequestInit;
-    response = await fetch(`/api/v1${path}`, init);
+    response = await Promise.race([fetch(`/api/v1${path}`, init), aborted]);
+    const header = response.headers.get("Date");
+    const parsedDate = header === null ? Number.NaN : Date.parse(header);
+    serverDate = Number.isFinite(parsedDate) ? parsedDate : null;
+    if (response.status !== 204) {
+      // A body that stops halfway or cannot be read is a lost connection, never an empty answer.
+      data = await Promise.race([response.json(), aborted]);
+    }
   } catch {
     if (signal?.aborted) throw new ApiError(0, "aborted", "The request was cancelled.");
     throw new ApiError(0, "offline", "Canary could not be reached.");
   } finally {
+    // The timer and the cancel listener stay until the whole body has been read.
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
   }
-  const header = response.headers.get("Date");
-  const parsedDate = header === null ? Number.NaN : Date.parse(header);
-  const serverDate = Number.isFinite(parsedDate) ? parsedDate : null;
   if (response.status === 204) return { data: undefined as T, serverDate };
-  let data: unknown;
-  try {
-    data = await response.json();
-  } catch {
-    data = undefined;
-  }
   if (!response.ok) {
     const record = (typeof data === "object" && data !== null ? data : {}) as { error?: unknown; message?: unknown };
     const retry = Number(response.headers.get("Retry-After"));
@@ -103,7 +130,7 @@ export const api = {
   windowsWithClock: () =>
     callMeta<{ windows: ApiMaintenanceWindow[] }>("GET", "/maintenance-windows").then((r) => ({
       windows: r.data.windows,
-      skew: r.serverDate === null ? 0 : r.serverDate - Date.now(),
+      skew: serverSkew(r.serverDate, Date.now()),
     })),
   createWindow: (body: Record<string, unknown>) => call<ApiMaintenanceWindow>("POST", "/maintenance-windows", body),
   updateWindow: (id: string, body: Record<string, unknown>) => call<ApiMaintenanceWindow>("PATCH", `/maintenance-windows/${encodeURIComponent(id)}`, body),

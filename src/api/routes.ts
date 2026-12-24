@@ -790,14 +790,13 @@ async function publicBadge(c: Context<ApiEnv>): Promise<Response> {
   const match = BADGE_PATH.exec(new URL(c.req.url).pathname);
   if (!match) return badgeNotFound();
   try {
-    const answer = await publicStatusCache.get(c.env.DB!, {
-      sharePending: c.env.TARGET === "node",
-      waitUntil: workersWaitUntil(c),
-    });
+    const { answer, fresh } = await publicStatusCache.badge(c.env.DB!, { waitUntil: workersWaitUntil(c) });
     if (answer.kind === "off") return badgeNotFound();
     const monitor = answer.monitors.find((entry) => entry.id === match[1]);
     if (monitor === undefined) return badgeNotFound();
-    return new Response(badgeSvg(monitor), { status: 200, headers: badgeHeaders(publicStatusCache.cacheControl(answer)) });
+    // Fresh answers carry the public cache time; a last-stored answer while a rebuild runs is never cached.
+    const cache = fresh ? publicStatusCache.cacheControl(answer) : "no-store";
+    return new Response(badgeSvg(monitor), { status: 200, headers: badgeHeaders(cache) });
   } catch (error) {
     const retryAfter = error instanceof PublicUnavailable ? error.retryAfterSeconds : 5;
     return c.json(

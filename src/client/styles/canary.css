@@ -411,7 +411,7 @@ dialog.cn-side::backdrop { background: var(--veil); }
 .cn-seg-days { padding-top: 6px; }
 
 /* Longer history: the same check bars, scrollable within their own box at any width. */
-.cn-bars-history { overflow-x: auto; padding: 2px 2px 6px; }
+.cn-bars-history { overflow-x: auto; padding: 2px 2px 6px; scrollbar-width: thin; scrollbar-color: var(--soft) transparent; }
 .cn-bars-history i { flex: 0 0 4px; min-width: 4px; }
 .cn-bars-history:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 

@@ -240,12 +240,193 @@ test("badge SVG helpers: escaping, truncation and state words", () => {
   assert.equal(escapeXml("ok 😀"), "ok 😀");
   assert.equal(badgeName("short"), "short");
   const long = "x".repeat(40);
-  assert.equal(Array.from(badgeName(long)).length, 26);
-  assert.ok(badgeName(long).endsWith("…"));
+  assert.ok(badgeName(long).endsWith("…") && badgeName(long).length < 40);
+  // Wide characters and wide letters are measured by width, not by count, so the name stays inside the badge.
+  assert.equal(badgeName("x".repeat(25)), "x".repeat(25), "25 narrow letters fit");
+  assert.equal(badgeName("W".repeat(26)).endsWith("…"), true, "26 wide letters are cut");
+  assert.ok(Array.from(badgeName("W".repeat(26))).length < 20);
+  const chinese = "测".repeat(13);
+  assert.equal(badgeName(chinese), chinese, "13 wide characters fit");
+  const chinese15 = "测".repeat(15);
+  assert.ok(badgeName(chinese15).endsWith("…") && Array.from(badgeName(chinese15)).length <= 14);
+  const svgWide = badgeSvg({ name: "W".repeat(26), state: "up", paused: false, maintenance: null });
+  assert.ok(svgWide.includes("…</text>"), "the badge text ends with an ellipsis");
   const svg = badgeSvg({ name: "Example", state: null, paused: true, maintenance: null });
   assert.ok(svg.includes(">Paused</text>"));
   assert.ok(svg.includes('aria-label="Example: Paused"'));
   assert.ok(svg.includes(">No data</text>") === false);
   const noData = badgeSvg({ name: "Example", state: null, paused: false, maintenance: null });
   assert.ok(noData.includes(">No data</text>"));
+});
+
+
+both("badge headers keep shared caches from holding a badge: CDN-Cache-Control no-store on answers and 404s", async (backend) => {
+  const env = envFor(backend);
+  const m = await insertMonitor(backend.adapter, { id: "mon-cdn", name: "CDN one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const ok = await badge(env, m.id);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get("cdn-cache-control"), "no-store");
+  assert.equal(ok.headers.get("cloudflare-cdn-cache-control"), "no-store");
+  const missing = await badge(env, "no-such-monitor");
+  assert.equal(missing.status, 404);
+  assert.equal(missing.headers.get("cdn-cache-control"), "no-store");
+  assert.equal(missing.headers.get("cloudflare-cdn-cache-control"), "no-store");
+  const patch = await app.fetch(
+    new Request("https://canary.example/api/v1/settings", {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ visibility: "off" }),
+    }),
+    env,
+  );
+  assert.equal(patch.status, 200);
+  const off = await badge(env, m.id);
+  assert.equal(off.status, 404);
+  assert.equal(off.headers.get("cache-control"), "no-store");
+  assert.equal(off.headers.get("cdn-cache-control"), "no-store");
+  assert.equal(off.headers.get("cloudflare-cdn-cache-control"), "no-store");
+});
+
+function slowAdapter(adapter: DbAdapter, delayMs: number, failMonitors = false): DbAdapter {
+  const slow = async (run: () => Promise<DbResult<never>>): Promise<DbResult<never>> => {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    return run();
+  };
+  const wrap = (sql: string, statement: DbStatement): DbStatement => {
+    const wrapped: DbStatement = {
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: (() => slow(() => statement.all() as Promise<DbResult<never>>).then((r) => (r.results[0] ?? null) as never)) as DbStatement["first"],
+      all: () => slow(() => statement.all() as Promise<DbResult<never>>),
+      run: () => slow(() => statement.run() as Promise<DbResult<never>>),
+    };
+    if (failMonitors && /FROM monitors ORDER BY/.test(sql)) {
+      return {
+        bind: () => wrapped,
+        first: async () => {
+          throw new Error("database unavailable");
+        },
+        all: async () => {
+          throw new Error("database unavailable");
+        },
+        run: async () => {
+          throw new Error("database unavailable");
+        },
+      };
+    }
+    return wrapped;
+  };
+  return { prepare: (sql: string) => wrap(sql, adapter.prepare(sql)), batch: (statements) => adapter.batch(statements) };
+}
+
+both("5 and 20 badges at once with an old snapshot all load: one rebuilds, the rest wait and read the fresh snapshot", async (backend) => {
+  const env = envFor(backend);
+  const m = await insertMonitor(backend.adapter, { id: "mon-burst", name: "Burst one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const primed = await app.fetch(new Request("https://canary.example/api/status"), env);
+  assert.equal(primed.status, 200);
+  // The snapshot is now older than the 60 s staleness limit, and the monitor changed to down since.
+  await backend.adapter.prepare("UPDATE monitors SET state = 'down' WHERE id = ?").bind(m.id).run();
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', 0) WHERE key = 'public_snapshot'")
+    .bind(Date.now() - 120_000)
+    .run();
+  for (const count of [5, 20]) {
+    resetPublicStatusCache();
+    const slow = slowAdapter(backend.adapter, 4);
+    const slowEnv = envFor(backend, slow);
+    const responses = await Promise.all(Array.from({ length: count }, () => badge(slowEnv, m.id)));
+    const statuses = responses.map((r) => r.status);
+    assert.deepEqual(statuses, Array(count).fill(200), `${count} badges at once: ${statuses}`);
+    for (const response of responses) {
+      const body = await response.text();
+      assert.ok(body.includes(">Down</text>"), "every badge shows the rebuilt state");
+      assert.match(response.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
+    }
+    // Age the snapshot again for the next round.
+    await backend.adapter
+      .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', 0) WHERE key = 'public_snapshot'")
+      .bind(Date.now() - 120_000)
+      .run();
+  }
+});
+
+both("when a rebuild cannot finish, a badge answers from the last stored snapshot without caching, and only no snapshot at all is a 503", async (backend) => {
+  const env = envFor(backend);
+  const m = await insertMonitor(backend.adapter, { id: "mon-stale", name: "Stale one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const primed = await app.fetch(new Request("https://canary.example/api/status"), env);
+  assert.equal(primed.status, 200);
+  // Old snapshot, monitor now down, and the monitor read fails during the rebuild.
+  await backend.adapter.prepare("UPDATE monitors SET state = 'down' WHERE id = ?").bind(m.id).run();
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', 0) WHERE key = 'public_snapshot'")
+    .bind(Date.now() - 120_000)
+    .run();
+  resetPublicStatusCache();
+  const failing = slowAdapter(backend.adapter, 1, true);
+  const stale = await badge(envFor(backend, failing), m.id);
+  assert.equal(stale.status, 200, "last stored snapshot answers");
+  assert.equal(stale.headers.get("cache-control"), "no-store", "a stale badge is never cached");
+  assert.ok((await stale.text()).includes(">Up</text>"), "it is the last stored state");
+  // With no snapshot to answer from at all (nothing stored and the database cannot be read), it is a 503.
+  await backend.adapter.prepare("DELETE FROM settings").run();
+  resetPublicStatusCache();
+  const broken: DbAdapter = {
+    prepare(): DbStatement {
+      const statement: DbStatement = {
+        bind: () => statement,
+        first: async () => {
+          throw new Error("database unavailable");
+        },
+        all: async () => {
+          throw new Error("database unavailable");
+        },
+        run: async () => {
+          throw new Error("database unavailable");
+        },
+      };
+      return statement;
+    },
+    batch: (statements) => backend.adapter.batch(statements),
+  };
+  const none = await badge(envFor(backend, broken), m.id);
+  assert.equal(none.status, 503);
+  assert.equal(none.headers.get("cache-control"), "no-store");
+});
+
+both("switching public status off is written into the stored snapshot at once, so an old snapshot cannot keep a badge visible", async (backend) => {
+  const env = envFor(backend);
+  const m = await insertMonitor(backend.adapter, { id: "mon-switch", name: "Switch one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const primed = await app.fetch(new Request("https://canary.example/api/status"), env);
+  assert.equal(primed.status, 200);
+  // The admin change goes through the API, as it does in the app.
+  const patch = await app.fetch(
+    new Request("https://canary.example/api/v1/settings", {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ visibility: "off" }),
+    }),
+    env,
+  );
+  assert.equal(patch.status, 200);
+  // Even with a rebuild that cannot finish, the stored snapshot now says off.
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', 0) WHERE key = 'public_snapshot'")
+    .bind(Date.now() - 120_000)
+    .run();
+  resetPublicStatusCache();
+  const response = await badge(envFor(backend, slowAdapter(backend.adapter, 1, true)), m.id);
+  assert.equal(response.status, 404);
+  assert.equal(await response.text(), "Not Found");
+  assert.equal(response.headers.get("cache-control"), "no-store");
 });

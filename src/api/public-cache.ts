@@ -58,6 +58,9 @@ export const PUBLIC_RECENT_MS = 10 * 60_000;
 export const PUBLIC_MEMORY_MS = 5_000;
 /** After a failure an isolate refuses without reading for this long. */
 export const PUBLIC_FAILURE_HOLD_MS = 5_000;
+/** A badge that loses the rebuild claim waits this long and reads the stored row again, a limited number of times. */
+export const BADGE_RETRY_MS = 50;
+export const BADGE_RETRIES = 24;
 /** Time limit for reading the snapshot row and for a claim. */
 export const PUBLIC_DB_TIMEOUT_MS = 3_000;
 /** Time limit for a rebuild; it must end inside its claim to be written. */
@@ -355,6 +358,66 @@ export class PublicStatusCache {
       this.#failedUntil = this.#now() + PUBLIC_FAILURE_HOLD_MS;
       throw new PublicUnavailable("public status is unavailable", Math.ceil(PUBLIC_FAILURE_HOLD_MS / 1000));
     }
+  }
+
+  /**
+   * The answer for a status badge. A fresh snapshot is served as the public
+   * endpoint serves it. When the snapshot is old, one request rebuilds it and
+   * the other badge requests wait briefly and read the stored row again; if
+   * the rebuild is still not done (or failed), they answer from the last
+   * stored snapshot, never cached. Only when no snapshot has ever been stored
+   * does a badge answer 503. `fresh` says whether the answer is within the
+   * public staleness limit and may carry the public cache time.
+   */
+  async badge(db: DbAdapter, options: { waitUntil?: (promise: Promise<unknown>) => void } = {}): Promise<{ answer: PublicAnswer; fresh: boolean }> {
+    const now = this.#now();
+    if (now < this.#failedUntil) {
+      throw new PublicUnavailable("recent failure", Math.max(1, Math.ceil((this.#failedUntil - now) / 1000)));
+    }
+    const memory = this.#memory;
+    if (memory !== null && now - memory.readAt >= 0 && now - memory.readAt < PUBLIC_MEMORY_MS) {
+      const answer = this.#fresh(memory.stored, now);
+      if (answer !== null) return { answer, fresh: true };
+    }
+    const generation = this.#generation;
+    let last: StoredSnapshot | null = memory?.stored ?? null;
+    const work = (async (): Promise<{ answer: PublicAnswer; fresh: boolean } | null> => {
+      try {
+        for (let attempt = 0; attempt <= BADGE_RETRIES; attempt++) {
+          const read = await withTimeout(readSnapshot(db, now), this.#dbTimeoutMs);
+          if (generation === this.#generation) this.#memory = read;
+          if (read.stored !== null && read.stored.built_at > 0) last = read.stored;
+          const fresh = this.#fresh(read.stored, now);
+          if (fresh !== null) return { answer: fresh, fresh: true };
+          const claimedAt = await withTimeout(claim(db, read.stored, now), this.#dbTimeoutMs);
+          if (claimedAt !== null) {
+            const built = await withTimeout(rebuild(db, read.stored, claimedAt, now), this.#rebuildTimeoutMs);
+            if (generation === this.#generation) this.#memory = { stored: built, readAt: now };
+            return { answer: this.#answer(built), fresh: true };
+          }
+          // Someone else is rebuilding: wait a little and read the stored row again.
+          if (attempt < BADGE_RETRIES) await new Promise<void>((resolve) => setTimeout(resolve, BADGE_RETRY_MS));
+        }
+        return null;
+      } catch (error) {
+        if (error instanceof PublicUnavailable) throw error;
+        return null;
+      }
+    })();
+    // On Workers the read, claim and rebuild run under this request's waitUntil().
+    options.waitUntil?.(work.catch(() => undefined));
+    let result: { answer: PublicAnswer; fresh: boolean } | null;
+    try {
+      result = await work;
+    } catch (error) {
+      if (error instanceof PublicUnavailable) throw error;
+      result = null;
+    }
+    if (result !== null) return result;
+    // Still no fresh answer: the last stored snapshot if there is one, otherwise 503.
+    if (last !== null && last.built_at > 0) return { answer: this.#answer(last), fresh: false };
+    this.#failedUntil = this.#now() + PUBLIC_FAILURE_HOLD_MS;
+    throw new PublicUnavailable("public status is unavailable", Math.ceil(PUBLIC_FAILURE_HOLD_MS / 1000));
   }
 
   /** `Cache-Control` for an answer, within the staleness limit. */
