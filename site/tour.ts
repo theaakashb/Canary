@@ -134,6 +134,9 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
   let firstSync = true;
   let lastScrollKey = "";
   let lastGuideSig = "";
+  let pendingDown = false;
+  let pendingBack = false;
+  let lastRoutePath = "";
   let prefilled = new WeakSet<Element>();
   const openedGroups = new Set<string>();
 
@@ -150,6 +153,10 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     standin.reset();
     prefilled = new WeakSet();
     openedGroups.clear();
+    pendingDown = false;
+    pendingBack = false;
+    if (scrollTimer) clearTimeout(scrollTimer);
+    scrollTimer = undefined;
     lastScrollKey = "";
     firstSync = false;
     lastGuideSig = "";
@@ -261,7 +268,8 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
             kind: "primary",
             disabled: monitor.paused,
             run: () => {
-              if (monitor.paused) return;
+              if (monitor.paused || pendingDown) return;
+              pendingDown = true;
               goToMonitors();
               standin.takeDown(monitor.id);
             },
@@ -280,7 +288,8 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
             kind: "primary",
             disabled: monitor.paused,
             run: () => {
-              if (monitor.paused) return;
+              if (monitor.paused || pendingBack) return;
+              pendingBack = true;
               goToMonitors();
               standin.bringBack(monitor.id);
             },
@@ -376,6 +385,8 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     scheduleSync();
   }
 
+  let scrollTimer: ReturnType<typeof setTimeout> | undefined;
+
   function scrollFor(tour: TourState, route: Route, routePath: string, ring: HTMLElement | null): void {
     if (isTyping()) return;
     const phone = innerWidth <= 720;
@@ -403,42 +414,53 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
       kind = phone ? "hero" : "frame";
     }
     if (!key || key === lastScrollKey) return;
-    lastScrollKey = key;
-
-    const scroll = behavior();
-    const demoTop = () => demo.getBoundingClientRect().top + scrollY - 12;
-
-    if (kind === "frame") {
-      scrollTo({ top: Math.max(0, demoTop()), behavior: scroll });
-      return;
-    }
-    if (kind === "hero") {
-      const hero = app.querySelector<HTMLElement>(".cn-hero") ?? ring;
-      if (!hero) return;
-      const top = hero.getBoundingClientRect().top + scrollY - 12;
-      scrollTo({ top: Math.max(0, top), behavior: scroll });
-      return;
-    }
-    if (!ring) return;
-    if (phone) {
-      // Centre the ringed control in the space above the guide's sheet.
-      const guideTop = guide.getBoundingClientRect().top;
-      const areaBottom = guideTop > 0 ? Math.min(innerHeight, guideTop) : innerHeight;
+    if (scrollTimer) clearTimeout(scrollTimer);
+    // Wait for the dashboard's own scroll on a screen change, and for the form to draw.
+    scrollTimer = setTimeout(() => {
+      scrollTimer = undefined;
+      if (destroyed || key === lastScrollKey || isTyping()) return;
+      lastScrollKey = key;
+      const scroll = behavior();
+      if (kind === "frame") {
+        const top = demo.getBoundingClientRect().top + scrollY - 12;
+        scrollTo({ top: Math.max(0, top), behavior: scroll });
+        return;
+      }
+      if (kind === "hero") {
+        const hero = app.querySelector<HTMLElement>(".cn-hero") ?? ring;
+        if (!hero) return;
+        const top = hero.getBoundingClientRect().top + scrollY - 12;
+        scrollTo({ top: Math.max(0, top), behavior: scroll });
+        return;
+      }
+      if (!ring) return;
+      if (phone) {
+        // Centre the ringed control in the space above the guide's sheet.
+        const guideTop = guide.getBoundingClientRect().top;
+        const areaBottom = guideTop > 0 ? Math.min(innerHeight, guideTop) : innerHeight;
+        const rect = ring.getBoundingClientRect();
+        const center = rect.top + rect.height / 2;
+        const delta = center - areaBottom / 2;
+        if (Math.abs(delta) > 1) scrollBy({ top: delta, behavior: scroll });
+        return;
+      }
+      // Desktop: keep the ringed control clear of the sticky band. On step 3 the
+      // new row sits at the end of the list, so bring the frame's top back in too.
+      const guideRect = guide.getBoundingClientRect();
+      const visibleTop = Math.max(0, guideRect.bottom) + 12;
+      const visibleBottom = innerHeight - 16;
       const rect = ring.getBoundingClientRect();
-      const center = rect.top + rect.height / 2;
-      const delta = center - areaBottom / 2;
+      if (tour.step === "3") {
+        const frameTop = demo.getBoundingClientRect().top + scrollY - 12;
+        const target = Math.max(frameTop, scrollY + rect.bottom - visibleBottom);
+        if (Math.abs(target - scrollY) > 1) scrollTo({ top: target, behavior: scroll });
+        return;
+      }
+      let delta = 0;
+      if (rect.top < visibleTop) delta = rect.top - visibleTop;
+      else if (rect.bottom > visibleBottom) delta = rect.bottom - visibleBottom;
       if (Math.abs(delta) > 1) scrollBy({ top: delta, behavior: scroll });
-      return;
-    }
-    // Desktop: scroll the least that keeps the ringed control clear of the sticky band.
-    const guideRect = guide.getBoundingClientRect();
-    const visibleTop = Math.max(0, guideRect.bottom) + 12;
-    const visibleBottom = innerHeight - 16;
-    const rect = ring.getBoundingClientRect();
-    let delta = 0;
-    if (rect.top < visibleTop) delta = rect.top - visibleTop;
-    else if (rect.bottom > visibleBottom) delta = rect.bottom - visibleBottom;
-    if (Math.abs(delta) > 1) scrollBy({ top: delta, behavior: scroll });
+    }, 120);
   }
 
   function sync(): void {
@@ -446,6 +468,10 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     const loc = opts.location();
     const route = parseRoute(loc.pathname, loc.search);
     const routePath = loc.pathname + loc.search;
+    if (routePath !== lastRoutePath) {
+      openedGroups.clear();
+      lastRoutePath = routePath;
+    }
     let tour = standin.getTour();
     let changed = false;
     const update = (patch: Partial<TourState>) => {
@@ -465,7 +491,7 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
       }
       const created = standin.getLastCreated();
       if (created && standin.getMonitor(created)) {
-        update({ step: "3", monitorId: created });
+        update({ step: "3", monitorId: created, closeSide: true });
         standin.clearLastCreated();
       }
     }
@@ -478,13 +504,23 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     }
 
     if (changed) standin.setTour(tour);
+    if (tour.step !== "3") pendingDown = false;
+    if (tour.step !== "4") pendingBack = false;
 
     const monitor = tour.monitorId ? standin.getMonitor(tour.monitorId) : undefined;
-    if (tour.step === "3" && tour.monitorId && route.page === "monitors" && route.open === tour.monitorId) {
-      // The dashboard opens the new monitor's side page after saving; show its row instead.
-      opts.go("/", true);
-      scheduleSync();
-      return;
+    if (tour.step === "3" && tour.monitorId && tour.closeSide) {
+      if (route.page === "monitors" && route.open === tour.monitorId) {
+        // The dashboard opens the new monitor's side page after saving; show its row instead.
+        tour = { ...tour, closeSide: false };
+        standin.setTour(tour);
+        opts.go("/", true);
+        scheduleSync();
+        return;
+      }
+      if (route.page === "monitors" && !route.open) {
+        tour = { ...tour, closeSide: false };
+        standin.setTour(tour);
+      }
     }
 
     maybeOpenGroup(tour, monitor);

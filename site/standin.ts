@@ -40,6 +40,8 @@ export type TourStep = "1" | "2" | "2b" | "3" | "4" | "5" | "done";
 export interface TourState {
   step: TourStep;
   monitorId?: string;
+  /** Set just after the tour saves its monitor, so its side page is closed once. */
+  closeSide?: boolean;
 }
 
 interface StoredMonitor {
@@ -610,6 +612,10 @@ export function createStandin(options: StandinOptions = {}): Standin {
 
     const old = m.state;
     if (next !== old) {
+      if (old === null && next !== null) {
+        // The first result: count the time since the monitor was added in its new state.
+        m.last_credit_at = m.created_at;
+      }
       if (old !== null && next !== null) {
         const spell = next === "up" && old !== "up" ? { ms: Math.max(0, at - (m.down_since ?? at)), states: [old] } : null;
         m.alerts.push({ id: state.next_alert_id++, from_state: old, to_state: next, created_at: at, spell });
@@ -1190,8 +1196,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
 
 function browserStorage(): StorageLike | null {
   try {
-    if (typeof localStorage === "undefined") return null;
-    return localStorage;
+    const store = (globalThis as { localStorage?: StorageLike }).localStorage;
+    return store ?? null;
   } catch {
     return null;
   }

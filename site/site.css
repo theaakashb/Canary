@@ -71,3 +71,11 @@ tr[data-ring] { outline-offset: 6px; border-radius: 14px; }
   .st-states { display: flex; margin-top: 8px; }
   .st-foot { margin-top: 56px; }
 }
+
+/* Very narrow phones: keep the guide a low sheet with the same 15px words. */
+@media (max-width: 360px) {
+  .st-guide { margin-left: 4px; margin-right: 4px; padding: 8px 8px 8px; gap: 4px; }
+  .st-step { font-size: 15px; line-height: 1.3; }
+  .st-msgs { margin: 0; }
+  .st-msg { padding: 6px 10px; line-height: 1.35; }
+}

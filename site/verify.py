@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""Checks the built public page in headless Chromium and takes pictures of it.
+
+Run from the repository root after building the site:
+
+    SITE_URL=https://example.com npm run build:site
+    /home/agents/.venvs/playwright/bin/python site/verify.py
+
+It serves dist-site/ with site/serve.mjs (so the _headers Content-Security-Policy
+is applied) and fails on:
+  - any request that is not one of the page's own built files,
+  - a script or console error, a missing font, a page wider than its window,
+  - a visible control under 44px, or a phone guide taller than 30% of the window,
+  - a broken tour step, a broken reload in a step, or a broken off-path action,
+  - storage that is blocked or full breaking the page,
+  - a link-preview tag or relative address that is wrong.
+
+Pictures go to site-shots/ at the repository root.
+"""
+
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+DIST = ROOT / "dist-site"
+SHOTS = ROOT / "site-shots"
+BASE_DIR = ROOT / "site"
+
+CHECK = """() => {
+  const small = [...document.querySelectorAll('a.cn-btn, button, input:not([type=radio]):not([type=checkbox]), select, .cn-seg label, .cn-nav a, .st-foot a')]
+    .filter(e => e.offsetParent && e.getBoundingClientRect().height < 43.5).map(e => (e.textContent.trim() || e.tagName).slice(0, 30));
+  const guide = document.querySelector('.st-guide').getBoundingClientRect();
+  return {
+    wide: document.documentElement.scrollWidth - window.innerWidth,
+    fonts: ['900 40px Doto', '400 16px Geist', '400 15px "Geist Mono"'].filter(f => !document.fonts.check(f)),
+    small,
+    guide: guide.height / window.innerHeight,
+    guideH: guide.height,
+    guideTop: guide.top,
+    guideBottom: guide.bottom,
+    cookies: document.cookie,
+  };
+}"""
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def allowed_paths() -> set[str]:
+    paths = {"/", "/index.html"}
+    for file in DIST.rglob("*"):
+        if file.is_file() and file.name != "_headers":
+            paths.add("/" + file.relative_to(DIST).as_posix())
+    return paths
+
+
+class Checker:
+    def __init__(self) -> None:
+        self.problems: list[str] = []
+        self.allowed = allowed_paths()
+
+    def problem(self, text: str) -> None:
+        self.problems.append(text)
+        print("PROBLEM", text, flush=True)
+
+    def expect(self, condition: bool, text: str) -> None:
+        if not condition:
+            self.problem(text)
+
+    def watch(self, page, label: str):
+        """Attach listeners; returns (errors, requests) lists that fill as the page runs."""
+        errors: list[str] = []
+        requests: list[str] = []
+
+        def on_request(request):
+            url = request.url
+            requests.append(url)
+            if not url.startswith(self.base):
+                self.problem(f"{label}: outside request {url}")
+                return
+            path = "/" + url[len(self.base) :].split("?")[0].split("#")[0]
+            # A shared link or typed path without a file extension is answered by the
+            # single-page fallback with the page itself (index.html).
+            fallback = request.resource_type == "document" and "." not in path.rsplit("/", 1)[-1]
+            if path not in self.allowed and not fallback:
+                self.problem(f"{label}: request for a path that is not a page file: {path}")
+
+        page.on("pageerror", lambda e: errors.append(f"page error: {e}"))
+        page.on("console", lambda m: errors.append(f"console {m.type}: {m.text}") if m.type == "error" else None)
+        page.on("request", on_request)
+        return errors, requests
+
+    def check_layout(self, page, label: str, phone: bool) -> None:
+        got = page.evaluate(CHECK)
+        if got["wide"] > 0:
+            self.problem(f"{label}: page wider than its window by {got['wide']}px")
+        if got["fonts"]:
+            self.problem(f"{label}: fonts not loaded {got['fonts']}")
+        if got["small"]:
+            self.problem(f"{label}: controls under 44px {got['small']}")
+        if phone and got["guide"] > 0.3:
+            self.problem(f"{label}: guide covers {got['guide']:.0%} of the phone window")
+        if got["cookies"]:
+            self.problem(f"{label}: page set a cookie: {got['cookies']}")
+        return got
+
+    def shot(self, page, name: str) -> None:
+        page.wait_for_timeout(220)
+        page.screenshot(path=str(SHOTS / f"{name}.png"))
+
+    # ------------------------------------------------------------ tour
+
+    def guide_text(self, page) -> str:
+        return page.locator(".st-guide").inner_text().replace("\n", " / ")
+
+    def wait_guide(self, page, text: str, timeout: int = 8000) -> None:
+        page.locator(".st-guide", has_text=text).wait_for(timeout=timeout)
+
+    def reach(self, page, step: str) -> None:
+        """Drive the real tour to a step with the mouse."""
+        self.wait_guide(page, "Start the tour")
+        if step == "1":
+            return
+        page.get_by_role("button", name="Start the tour").click()
+        self.wait_guide(page, "Add monitor")
+        if step == "2":
+            return
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "We filled this in")
+        if step == "2b":
+            return
+        page.locator("[data-ring]").click()
+        if step == "3a":
+            self.wait_guide(page, "Waiting for the first check")
+            return
+        self.wait_guide(page, "is up")
+        if step == "3":
+            return
+        page.get_by_role("button", name="Take it down").click()
+        self.wait_guide(page, "failed two checks", timeout=10000)
+        if step == "4":
+            return
+        page.get_by_role("button", name="Bring it back").click()
+        self.wait_guide(page, "is back up", timeout=8000)
+        if step == "5":
+            return
+        page.get_by_role("button", name="Finish the tour").click()
+        self.wait_guide(page, "That’s the tour")
+
+    def full_tour(self, browser, width: int, height: int, theme: str, shots: bool) -> None:
+        label = f"tour {width} {theme}"
+        context = browser.new_context(viewport={"width": width, "height": height}, reduced_motion="reduce")
+        page = context.new_page()
+        errors, requests = self.watch(page, label)
+        page.goto(f"{self.base}?theme={theme}", wait_until="networkidle")
+        page.evaluate("localStorage.clear()")
+        page.reload(wait_until="networkidle")
+        page.wait_for_timeout(500)
+        phone = width <= 720
+
+        self.wait_guide(page, "1 of 5")
+        self.expect("Start the tour" in self.guide_text(page), f"{label}: step 1 words")
+        self.expect(page.locator("[data-ring]").count() == 0, f"{label}: step 1 has a ring")
+        self.check_layout(page, f"{label} step1", phone)
+        if shots:
+            self.shot(page, f"step1-{theme}-{width}")
+            page.screenshot(path=str(SHOTS / f"page-{theme}-{width}.png"), full_page=True)
+        self.expect(page.locator(".cn-hero .cn-headline").inner_text() == "Still singing", f"{label}: opening board is not healthy")
+        self.expect("15 of 18 are up" in page.locator(".cn-lead").first.inner_text(), f"{label}: opening counts")
+
+        # Step 1 -> 2
+        page.get_by_role("button", name="Start the tour").click()
+        self.wait_guide(page, "Press “Add monitor”")
+        page.wait_for_timeout(350)
+        self.expect("2 of 5" in self.guide_text(page), f"{label}: step 2 count")
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: step 2 ring")
+        self.check_layout(page, f"{label} step2", phone)
+        if shots:
+            self.shot(page, f"step2-{theme}-{width}")
+
+        # Step 2 -> 2b: prefilled form
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "We filled this in")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("#f-name").input_value() == "My site", f"{label}: name not prefilled")
+        self.expect(page.locator("#f-url").input_value() == "https://my-site.example.com/", f"{label}: address not prefilled")
+        self.expect(page.locator('input[name="f-channel"][value="telegram"]').is_checked(), f"{label}: Telegram not chosen")
+        self.expect(page.locator("#f-bot").input_value() != "", f"{label}: bot token not filled")
+        self.expect(page.locator("#f-chat").input_value() == "-1000000000000", f"{label}: chat ID not filled")
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: Save not ringed")
+        self.check_layout(page, f"{label} step2b", phone)
+        if shots:
+            self.shot(page, f"step2-form-{theme}-{width}")
+
+        # Step 2b -> 3a: the row has no data, the side page is not left open
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "Waiting for the first check")
+        page.wait_for_timeout(350)
+        self.expect(page.locator("dialog.cn-side").count() == 0, f"{label}: side page left open after Save")
+        self.expect("My site" in page.locator("[data-ring]").inner_text(), f"{label}: new row not ringed")
+        self.expect("No data" in page.locator("[data-ring]").inner_text(), f"{label}: new row is not No data")
+        self.check_layout(page, f"{label} step3a", phone)
+        if shots:
+            self.shot(page, f"step3-waiting-{theme}-{width}")
+
+        # Step 3: first check passes
+        self.wait_guide(page, "My site is up")
+        page.wait_for_timeout(350)
+        self.expect("Take it down" in self.guide_text(page), f"{label}: Take it down missing")
+        self.expect("My site" in page.locator("[data-ring]").inner_text(), f"{label}: step 3 row ring")
+        self.check_layout(page, f"{label} step3", phone)
+        if shots:
+            self.shot(page, f"step3-{theme}-{width}")
+
+        # Step 4: two failures
+        page.get_by_role("button", name="Take it down").click()
+        self.wait_guide(page, "failed two checks", timeout=10000)
+        page.wait_for_timeout(400)
+        self.expect(page.locator(".cn-headline").inner_text() == "1 is down", f"{label}: headline not down")
+        self.expect("My site has been down for" in page.locator(".cn-lead").first.inner_text(), f"{label}: down sentence missing")
+        self.expect(page.get_by_role("button", name="Pause it for 1 hour").count() == 1, f"{label}: pause button missing")
+        self.expect("My site" in page.locator(".st-msg").inner_text() and "up to down," in page.locator(".st-msg").inner_text(), f"{label}: down message")
+        self.check_layout(page, f"{label} step4", phone)
+        if shots:
+            self.shot(page, f"step4-down-{theme}-{width}")
+
+        # Step 5: recovery, ring on today
+        page.get_by_role("button", name="Bring it back").click()
+        self.wait_guide(page, "is back up", timeout=8000)
+        page.wait_for_timeout(400)
+        msg = page.locator(".st-msg").inner_text()
+        self.expect("My site" in msg and "recovered (down to up)" in msg and "after it went down" in msg, f"{label}: recovery message")
+        self.expect(page.locator(".cn-headline").inner_text() == "Still singing", f"{label}: headline not back to singing")
+        label_days = page.locator("tr:has-text('My site') .cn-days").get_attribute("aria-label") or ""
+        self.expect("down earlier today" in label_days, f"{label}: today has no ring: {label_days!r}")
+        self.check_layout(page, f"{label} step5", phone)
+        if shots:
+            self.shot(page, f"step5-recovered-{theme}-{width}")
+
+        # Done
+        page.get_by_role("button", name="Finish the tour").click()
+        self.wait_guide(page, "That’s the tour")
+        page.wait_for_timeout(300)
+        self.expect("Run your own" in self.guide_text(page) and "Start over" in self.guide_text(page), f"{label}: done buttons")
+        self.expect(page.locator("[data-ring]").count() == 0, f"{label}: ring left after the tour")
+        self.check_layout(page, f"{label} done", phone)
+        if shots:
+            self.shot(page, f"step6-free-{theme}-{width}")
+
+        # Run your own goes to the section
+        page.get_by_role("link", name="Run your own").click()
+        page.wait_for_timeout(250)
+        run_top = page.evaluate("document.getElementById('run').getBoundingClientRect().top")
+        self.expect(-5 <= run_top < height, f"{label}: Run your own did not bring its section into view ({run_top})")
+
+        # Start over clears the demo data and returns to step 1
+        page.get_by_role("button", name="Start over").click()
+        self.wait_guide(page, "1 of 5")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("tr:has-text('My site')").count() == 0, f"{label}: Start over kept the added monitor")
+        self.expect("15 of 18 are up" in page.locator(".cn-lead").first.inner_text(), f"{label}: Start over did not reset the board")
+
+        if errors:
+            self.problem(f"{label}: {errors}")
+        context.close()
+
+    # ------------------------------------------------------------ keyboard
+
+    def keyboard_tour(self, browser) -> None:
+        label = "keyboard 1440"
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+        page = context.new_page()
+        errors, _ = self.watch(page, label)
+        page.goto(self.base, wait_until="networkidle")
+        page.evaluate("localStorage.clear()")
+        page.reload(wait_until="networkidle")
+        page.wait_for_timeout(500)
+
+        def active():
+            return page.evaluate("() => ({tag: document.activeElement.tagName, text: (document.activeElement.innerText || document.activeElement.getAttribute('aria-label') || '').trim().slice(0, 40), inGuide: !!document.activeElement.closest('.st-guide'), inApp: !!document.activeElement.closest('[data-app]')})")
+
+        # Tab order: Go to the demo first, GitHub, then the guide's first button.
+        page.keyboard.press("Tab")
+        self.expect(active()["text"] == "Go to the demo", f"{label}: first Tab is {active()}")
+        page.keyboard.press("Tab")
+        self.expect(active()["text"] == "GitHub", f"{label}: second Tab is {active()}")
+        page.keyboard.press("Tab")
+        self.expect(active()["inGuide"] and active()["text"] == "Start the tour", f"{label}: third Tab is {active()}")
+
+        # Start the tour with Enter.
+        page.keyboard.press("Enter")
+        self.wait_guide(page, "Press “Add monitor”")
+        page.wait_for_timeout(250)
+        # Tab from the top until Add monitor is focused, then Enter.
+        found = False
+        for _ in range(40):
+            page.keyboard.press("Tab")
+            if active()["text"] == "Add monitor":
+                found = True
+                break
+        self.expect(found, f"{label}: Tab never reached Add monitor")
+        page.keyboard.press("Enter")
+        self.wait_guide(page, "We filled this in")
+        page.wait_for_timeout(400)
+        self.expect(page.locator("#f-name").input_value() == "My site", f"{label}: keyboard form not prefilled")
+        found = False
+        for _ in range(40):
+            page.keyboard.press("Tab")
+            if active()["text"] == "Save":
+                found = True
+                break
+        self.expect(found, f"{label}: Tab never reached Save")
+        page.keyboard.press("Enter")
+        self.wait_guide(page, "Waiting for the first check")
+        page.wait_for_timeout(500)
+        # After Save, focus is where the real dashboard puts it (not moved by the guide).
+        after_save = active()
+        self.expect(after_save["inApp"], f"{label}: focus after Save is not in the dashboard: {after_save}")
+
+        # Wait for the first check without touching focus: the guide must not move it.
+        before = active()
+        self.wait_guide(page, "My site is up")
+        page.wait_for_timeout(250)
+        self.expect(active() == before, f"{label}: guide moved focus on the first check: {before} -> {active()}")
+
+        # Tab to Take it down, then Enter; the guide's button keeps focus as it changes.
+        found = False
+        for _ in range(80):
+            page.keyboard.press("Tab")
+            if active()["text"] == "Take it down":
+                found = True
+                break
+        self.expect(found, f"{label}: Tab never reached Take it down")
+        page.keyboard.press("Enter")
+        self.wait_guide(page, "failed two checks", timeout=10000)
+        page.wait_for_timeout(250)
+        self.expect(active()["inGuide"] and active()["text"] == "Bring it back", f"{label}: focus did not stay on the guide's button at step 4: {active()}")
+        page.keyboard.press("Enter")
+        self.wait_guide(page, "is back up", timeout=8000)
+        page.wait_for_timeout(250)
+        self.expect(active()["inGuide"] and active()["text"] == "Finish the tour", f"{label}: focus did not stay on the guide's button at step 5: {active()}")
+        page.keyboard.press("Enter")
+        self.wait_guide(page, "That’s the tour")
+        if errors:
+            self.problem(f"{label}: {errors}")
+        context.close()
+
+        # Phone: two Tabs reach the guide (GitHub is hidden).
+        context = browser.new_context(viewport={"width": 390, "height": 844}, reduced_motion="reduce")
+        page = context.new_page()
+        self.watch(page, "keyboard 390")
+        page.goto(self.base, wait_until="networkidle")
+        page.wait_for_timeout(400)
+        page.keyboard.press("Tab")
+        self.expect(page.evaluate("document.activeElement.textContent.trim()") == "Go to the demo", "keyboard 390: first Tab")
+        page.keyboard.press("Tab")
+        self.expect(page.evaluate("!!document.activeElement.closest('.st-guide')"), "keyboard 390: second Tab is not in the guide")
+        context.close()
+
+    # ------------------------------------------------------------ off the path
+
+    def off_path(self, browser) -> None:
+        label = "off-path"
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+        page = context.new_page()
+        errors, _ = self.watch(page, label)
+        page.goto(self.base, wait_until="networkidle")
+        page.evaluate("localStorage.clear()")
+        page.reload(wait_until="networkidle")
+        page.wait_for_timeout(400)
+
+        # Adding a monitor before the tour does not take over the tour.
+        page.get_by_role("link", name="Add monitor").click()
+        page.wait_for_timeout(400)
+        self.expect(page.locator("#f-name").input_value() == "", f"{label}: form prefilled outside the tour")
+        page.locator("#f-name").fill("Own monitor")
+        page.locator("#f-url").fill("https://own.example.com/")
+        page.locator(".cn-form-actions .cn-btn-primary").click()
+        page.wait_for_timeout(500)
+        page.locator("dialog.cn-side [data-close]").click()
+        page.wait_for_timeout(300)
+        page.locator(".cn-head .cn-brand").click()
+        page.wait_for_timeout(300)
+        self.expect("1 of 5" in self.guide_text(page), f"{label}: own monitor changed the tour step")
+        page.get_by_role("button", name="Start the tour").click()
+        self.wait_guide(page, "Press “Add monitor”")
+
+        # Step 2: go elsewhere and come back; the ring returns.
+        page.locator(".cn-nav a", has_text="Settings").click()
+        page.wait_for_timeout(300)
+        self.expect("2 of 5" in self.guide_text(page), f"{label}: left step 2")
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: Add monitor ring missing on another screen")
+        page.locator(".cn-nav a", has_text="Monitors").click()
+        page.wait_for_timeout(300)
+
+        # Step 2b: leaving the form keeps the step; returning prefills again and rings Save.
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "We filled this in")
+        page.wait_for_timeout(300)
+        page.get_by_role("link", name="Cancel").click()
+        page.wait_for_timeout(300)
+        self.expect("We filled this in" in self.guide_text(page), f"{label}: Cancel changed the step")
+        self.expect(page.locator("[data-ring]").count() == 0, f"{label}: ring stayed after leaving the form")
+        page.locator(".cn-nav .cn-btn-primary").click()
+        self.wait_guide(page, "We filled this in")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("#f-name").input_value() == "My site", f"{label}: form not prefilled after returning")
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: Save ring missing after returning")
+
+        # Type a group and a new name; Save opens the group and the guide uses the name.
+        page.locator("#f-name").fill("Shop watch")
+        page.locator("#f-group").fill("Typed group")
+        page.locator("#f-url").fill("https://typed-address.example.com/")
+        page.locator("#f-bot").fill("123456789:typed-invented-token-000000")
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "Waiting for the first check of Shop watch")
+        page.wait_for_timeout(400)
+        ring = page.locator("[data-ring]")
+        self.expect(ring.count() == 1 and ring.is_visible(), f"{label}: new row in a group not opened/ringed")
+        self.expect("Shop watch" in ring.inner_text(), f"{label}: new row is not the saved one")
+
+        # Pause the monitor in step 3: the guide stays and the button waits; resume brings it back.
+        self.wait_guide(page, "Shop watch is up")
+        page.wait_for_timeout(300)
+        ring.locator("a.cn-monitor").click()
+        page.wait_for_timeout(400)
+        page.locator("dialog.cn-side button", has_text="Pause").click()
+        page.wait_for_timeout(250)
+        page.locator("dialog.cn-dialog button", has_text="Pause").click()
+        page.wait_for_timeout(400)
+        page.locator("dialog.cn-side [data-close]").click()
+        page.wait_for_timeout(400)
+        self.expect("3 of 5" in self.guide_text(page), f"{label}: pausing changed step 3")
+        self.expect(page.get_by_role("button", name="Take it down").is_disabled(), f"{label}: Take it down enabled while paused")
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: ring lost while paused")
+        # resume through the side page
+        page.locator("[data-ring] a.cn-monitor").click()
+        page.wait_for_timeout(400)
+        page.locator("dialog.cn-side button", has_text="Resume").click()
+        page.wait_for_timeout(400)
+        page.locator("dialog.cn-side [data-close]").click()
+        page.wait_for_timeout(400)
+        self.expect(page.get_by_role("button", name="Take it down").is_enabled(), f"{label}: Take it down still disabled after Resume")
+
+        # Navigate away in step 3 and come back: the ring returns.
+        page.locator(".cn-nav a", has_text="Alerts").click()
+        page.wait_for_timeout(300)
+        self.expect(page.locator("[data-ring]").count() == 0, f"{label}: ring on another screen in step 3")
+        page.locator(".cn-nav a", has_text="Monitors").click()
+        page.wait_for_timeout(400)
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: ring did not return in step 3")
+
+        # Step 4: pause from the top button, then resume; Bring it back waits while paused.
+        page.get_by_role("button", name="Take it down").click()
+        self.wait_guide(page, "failed two checks", timeout=10000)
+        page.wait_for_timeout(300)
+        page.get_by_role("button", name="Pause it for 1 hour").click()
+        page.wait_for_timeout(250)
+        page.locator("dialog.cn-dialog button", has_text="Pause").click()
+        page.wait_for_timeout(500)
+        self.expect("failed two checks" in self.guide_text(page), f"{label}: pausing changed step 4")
+        self.expect(page.get_by_role("button", name="Bring it back").is_disabled(), f"{label}: Bring it back enabled while paused")
+        page.locator("tr:has-text('Shop watch') a.cn-monitor").first.click()
+        page.wait_for_timeout(400)
+        page.locator("dialog.cn-side button", has_text="Resume").click()
+        page.wait_for_timeout(400)
+        page.locator("dialog.cn-side [data-close]").click()
+        page.wait_for_timeout(400)
+        self.expect(page.get_by_role("button", name="Bring it back").is_enabled(), f"{label}: Bring it back still disabled after Resume")
+
+        # Delete in step 4: the step cannot happen, so the last state shows.
+        page.locator("tr:has-text('Shop watch') a.cn-monitor").first.click()
+        page.wait_for_timeout(400)
+        page.locator("dialog.cn-side a", has_text="Edit").click()
+        page.wait_for_timeout(400)
+        page.get_by_role("button", name="Delete monitor").first.click()
+        page.wait_for_timeout(250)
+        page.locator("dialog.cn-dialog button", has_text="Delete monitor").click()
+        page.wait_for_timeout(500)
+        self.wait_guide(page, "That’s the tour")
+        self.expect("Run your own" in self.guide_text(page), f"{label}: last state after deleting the tour monitor")
+
+        # Skip from the middle goes to the last state.
+        page.get_by_role("button", name="Start over").click()
+        self.wait_guide(page, "1 of 5")
+        page.wait_for_timeout(400)
+        page.get_by_role("button", name="Start the tour").click()
+        self.wait_guide(page, "Press “Add monitor”")
+        page.get_by_role("button", name="Skip the tour").click()
+        self.wait_guide(page, "That’s the tour")
+
+        if errors:
+            self.problem(f"{label}: {errors}")
+        context.close()
+
+    # ------------------------------------------------------------ reloads
+
+    def reloads(self, browser) -> None:
+        label = "reload"
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+        page = context.new_page()
+        errors, _ = self.watch(page, label)
+        page.goto(self.base, wait_until="networkidle")
+        page.evaluate("localStorage.clear()")
+        page.reload(wait_until="networkidle")
+        page.wait_for_timeout(400)
+
+        def reload():
+            page.reload(wait_until="networkidle")
+            page.wait_for_timeout(500)
+
+        # Step 1
+        self.wait_guide(page, "1 of 5")
+        reload()
+        self.wait_guide(page, "1 of 5")
+
+        # Step 2
+        page.get_by_role("button", name="Start the tour").click()
+        self.wait_guide(page, "Press “Add monitor”")
+        reload()
+        self.wait_guide(page, "Press “Add monitor”")
+        page.wait_for_timeout(400)
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: step 2 ring after reload")
+
+        # Step 2b (hash route #/add)
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "We filled this in")
+        page.wait_for_timeout(400)
+        self.expect("#/add" in page.url, f"{label}: form address not in the hash: {page.url}")
+        reload()
+        self.wait_guide(page, "We filled this in")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("#f-name").input_value() == "My site", f"{label}: form not prefilled after reload")
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: Save ring after reload")
+
+        # Step 3 waiting: save then reload at once
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "Waiting for the first check")
+        reload()
+        self.wait_guide(page, "My site")
+        self.expect(page.locator("dialog.cn-side").count() == 0, f"{label}: side page reopened on reload")
+        self.wait_guide(page, "My site is up")
+        page.wait_for_timeout(400)
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: step 3 ring after reload")
+
+        # Step 3 up
+        reload()
+        self.wait_guide(page, "My site is up")
+        page.wait_for_timeout(400)
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: step 3 up ring after reload")
+
+        # Step 4 down
+        page.get_by_role("button", name="Take it down").click()
+        self.wait_guide(page, "failed two checks", timeout=10000)
+        reload()
+        self.wait_guide(page, "failed two checks")
+        page.wait_for_timeout(400)
+        self.expect(page.locator(".cn-headline").inner_text() == "1 is down", f"{label}: down state lost on reload")
+        self.expect("up to down," in page.locator(".st-msg").inner_text(), f"{label}: down message lost on reload")
+
+        # Step 5 recovered
+        page.get_by_role("button", name="Bring it back").click()
+        self.wait_guide(page, "is back up", timeout=8000)
+        page.wait_for_timeout(300)
+        reload()
+        self.wait_guide(page, "is back up")
+        page.wait_for_timeout(400)
+        self.expect("recovered (down to up)" in page.locator(".st-msg").inner_text(), f"{label}: recovery message lost on reload")
+        days = page.locator("tr:has-text('My site') .cn-days").get_attribute("aria-label") or ""
+        self.expect("down earlier today" in days, f"{label}: today ring lost on reload")
+
+        # Done
+        page.get_by_role("button", name="Finish the tour").click()
+        self.wait_guide(page, "That’s the tour")
+        reload()
+        self.wait_guide(page, "That’s the tour")
+
+        # A shared hash link to Settings, and a direct path served by the fallback.
+        page.goto(self.base + "#/settings", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("[data-app] h1").first.inner_text() == "Settings", f"{label}: #/settings did not open Settings")
+        page.goto(self.base + "settings", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("[data-app] h1").first.inner_text() == "Settings", f"{label}: /settings did not open Settings")
+        page.goto(self.base + "nowhere", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("[data-app] h1").first.inner_text() == "Still singing", f"{label}: unknown path did not open the monitors")
+        # Reload inside a monitor's side page and edit form.
+        page.goto(self.base + "#/monitors/shop", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("dialog.cn-side").count() == 1, f"{label}: #/monitors/shop did not open the side page")
+        page.goto(self.base + "#/monitors/shop/edit", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("#f-name").input_value() == "Shop front", f"{label}: #/monitors/shop/edit did not open the edit form")
+
+        if errors:
+            self.problem(f"{label}: {errors}")
+        context.close()
+
+    # ------------------------------------------------------------ storage
+
+    def storage(self, browser) -> None:
+        for mode in ("blocked", "full"):
+            label = f"storage {mode}"
+            context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+            page = context.new_page()
+            errors, _ = self.watch(page, label)
+            if mode == "blocked":
+                page.add_init_script(
+                    """
+                    Object.defineProperty(window, 'localStorage', {
+                      get() { throw new DOMException('Storage is blocked', 'SecurityError'); }
+                    });
+                    """
+                )
+            else:
+                page.add_init_script(
+                    """
+                    const original = Storage.prototype.setItem;
+                    Storage.prototype.setItem = function (key, value) {
+                      if (String(key).startsWith('canary.demo')) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+                      return original.call(this, key, value);
+                    };
+                    const remove = Storage.prototype.removeItem;
+                    Storage.prototype.removeItem = function (key) {
+                      if (String(key).startsWith('canary.demo')) throw new DOMException('Storage is blocked', 'SecurityError');
+                      return remove.call(this, key);
+                    };
+                    """
+                )
+            page.goto(self.base, wait_until="networkidle")
+            page.wait_for_timeout(500)
+            self.wait_guide(page, "1 of 5")
+            self.expect(page.locator(".cn-headline").inner_text() == "Still singing", f"{label}: board did not load")
+            # The tour and an added monitor still work in memory.
+            page.get_by_role("button", name="Start the tour").click()
+            self.wait_guide(page, "Press “Add monitor”")
+            page.locator("[data-ring]").click()
+            self.wait_guide(page, "We filled this in")
+            page.wait_for_timeout(500)
+            page.locator("[data-ring]").click()
+            self.wait_guide(page, "Waiting for the first check")
+            self.wait_guide(page, "My site is up")
+            page.wait_for_timeout(300)
+            # Start over still works with storage throwing.
+            page.get_by_role("button", name="Skip the tour").click()
+            self.wait_guide(page, "That’s the tour")
+            page.get_by_role("button", name="Start over").click()
+            self.wait_guide(page, "1 of 5")
+            page.wait_for_timeout(400)
+            self.expect(page.locator("tr:has-text('My site')").count() == 0, f"{label}: Start over did not reset")
+            if errors:
+                self.problem(f"{label}: {errors}")
+            context.close()
+
+    # ------------------------------------------------------------ no network
+
+    def no_network(self, browser) -> None:
+        label = "no network"
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+        page = context.new_page()
+        errors, requests = self.watch(page, label)
+        response = page.goto(self.base, wait_until="networkidle")
+        csp = response.headers.get("content-security-policy", "")
+        for part in ["default-src 'none'", "script-src 'self'", "connect-src 'none'", "font-src 'self'", "img-src 'self'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'none'"]:
+            self.expect(part in csp, f"{label}: CSP missing {part!r}")
+        page.evaluate("localStorage.clear()")
+        page.reload(wait_until="networkidle")
+        page.wait_for_timeout(400)
+
+        # Type an address and a Telegram token, save, and press Send test in both places.
+        page.get_by_role("button", name="Start the tour").click()
+        self.wait_guide(page, "Press “Add monitor”")
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "We filled this in")
+        page.wait_for_timeout(500)
+        page.locator("#f-url").fill("https://typed-address.example.com/")
+        page.locator("#f-bot").fill("987654321:typed-invented-token-000000")
+        page.locator("#f-chat").fill("-1000000001234")
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "My site is up")
+        page.wait_for_timeout(300)
+        # Send test alert on the side page.
+        page.locator("[data-ring] a.cn-monitor").click()
+        page.wait_for_timeout(400)
+        page.locator("dialog.cn-side button", has_text="Send test alert").click()
+        page.wait_for_timeout(300)
+        self.expect("Test sent" in page.locator("dialog.cn-side").inner_text(), f"{label}: side-page test alert failed")
+        page.locator("dialog.cn-side [data-close]").click()
+        page.wait_for_timeout(300)
+        # Send test alert on the Alerts page.
+        page.locator(".cn-nav a", has_text="Alerts").click()
+        page.wait_for_timeout(400)
+        page.locator("button", has_text="Send test").first.click()
+        page.wait_for_timeout(300)
+        self.expect("Test sent" in page.locator("main").inner_text(), f"{label}: Alerts-page test alert failed")
+        # The CSP itself blocks a network fetch if anything ever tried one.
+        probe = context.new_page()
+        probe_requests: list[str] = []
+        probe.on("request", lambda r: probe_requests.append(r.url))
+        probe.goto(self.base, wait_until="networkidle")
+        blocked = probe.evaluate(
+            """async () => {
+              try { await fetch('https://example.com/'); return false; }
+              catch { return true; }
+            }"""
+        )
+        self.expect(blocked, f"{label}: CSP did not block a network fetch")
+        self.expect(all(url.startswith(self.base) for url in probe_requests), f"{label}: the blocked fetch reached the network: {probe_requests}")
+        probe.close()
+        # The Telegram token typed is never shown again or stored in plain text.
+        storage = page.evaluate("localStorage.getItem('canary.demo.v1') || ''")
+        self.expect("typed-invented-token-000000" not in storage, f"{label}: typed bot token was stored")
+        self.expect("typed-invented-token-000000" not in page.content(), f"{label}: typed bot token is in the page")
+        if errors:
+            self.problem(f"{label}: {errors}")
+        context.close()
+
+    # ------------------------------------------------------------ widths and motion
+
+    def widths(self, browser) -> None:
+        for width, height in ((320, 844), (390, 844), (768, 900), (1000, 900), (1440, 900)):
+            for theme in ("dark", "light"):
+                label = f"width {width} {theme}"
+                context = browser.new_context(viewport={"width": width, "height": height}, reduced_motion="reduce")
+                page = context.new_page()
+                errors, _ = self.watch(page, label)
+                page.goto(f"{self.base}?theme={theme}", wait_until="networkidle")
+                page.evaluate("localStorage.clear()")
+                page.reload(wait_until="networkidle")
+                page.wait_for_timeout(500)
+                phone = width <= 720
+                self.wait_guide(page, "1 of 5")
+                self.check_layout(page, f"{label} step1", phone)
+                self.reach(page, "4")
+                page.wait_for_timeout(400)
+                got = self.check_layout(page, f"{label} step4", phone)
+                self.expect(got["guideTop"] >= 0 and got["guideBottom"] <= height + 1, f"{label}: guide not on screen at step 4")
+                # On a phone the guide stays while the demo is on screen and rests at the demo's end past it.
+                if phone:
+                    page.evaluate("scrollTo(0, document.documentElement.scrollHeight)")
+                    page.wait_for_timeout(300)
+                    at_end = page.evaluate(
+                        """() => {
+                          const g = document.querySelector('.st-guide').getBoundingClientRect();
+                          const d = document.querySelector('.st-demo').getBoundingClientRect();
+                          return { guideBottom: g.bottom, demoBottom: d.bottom, innerHeight };
+                        }"""
+                    )
+                    self.expect(at_end["guideBottom"] <= at_end["demoBottom"] + 1, f"{label}: guide rests past the demo: {at_end}")
+                if errors:
+                    self.problem(f"{label}: {errors}")
+                context.close()
+
+    def reduced_motion(self, browser) -> None:
+        label = "reduced motion"
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+        page = context.new_page()
+        errors, _ = self.watch(page, label)
+        page.goto(self.base, wait_until="networkidle")
+        page.evaluate("localStorage.clear()")
+        page.reload(wait_until="networkidle")
+        page.wait_for_timeout(500)
+        first = page.locator(".cn-hero-bird svg, .cn-hero-bird svg").first.inner_html()
+        page.wait_for_timeout(900)
+        second = page.locator(".cn-hero-bird svg").first.inner_html()
+        self.expect(first == second, f"{label}: the bird still moves with reduced motion")
+        page.get_by_role("button", name="Start the tour").click()
+        self.wait_guide(page, "Press “Add monitor”")
+        page.wait_for_timeout(180)
+        y1 = page.evaluate("scrollY")
+        page.wait_for_timeout(500)
+        y2 = page.evaluate("scrollY")
+        self.expect(abs(y1 - y2) <= 1, f"{label}: scrolling was not instant ({y1} -> {y2})")
+        if errors:
+            self.problem(f"{label}: {errors}")
+        context.close()
+
+    # ------------------------------------------------------------ static checks
+
+    def static_checks(self) -> None:
+        index = (DIST / "index.html").read_text()
+        css = (DIST / "site.css").read_text()
+        headers = (DIST / "_headers").read_text()
+        self.expect("https://YOUR-DOMAIN" not in index, "built index still has the YOUR-DOMAIN placeholder")
+        self.expect('property="og:image" content="https://example.com/card.png"' in index, "og:image is not the built SITE_URL card")
+        self.expect('property="og:url" content="https://example.com/"' in index, "og:url is not the built SITE_URL")
+        self.expect('name="twitter:card" content="summary_large_image"' in index, "twitter:card missing")
+        self.expect('name="twitter:image:alt"' in index, "twitter:image:alt missing")
+        self.expect("connect-src 'none'" in headers and "default-src 'none'" in headers, "_headers CSP is not strict")
+        for src in re.findall(r'<script[^>]+src="([^"]+)"', index) + re.findall(r'<link[^>]+href="([^"]+)"', index):
+            self.expect(not src.startswith("/") and "://" not in src, f"index has an absolute asset address: {src}")
+        for url in re.findall(r'url\(([^)]+)\)', css):
+            u = url.strip().strip("\"'")
+            self.expect(not u.startswith("/") and "://" not in u, f"site.css has an absolute address: {u}")
+        self.expect("url(./fonts/Doto.woff2)" in css, "site.css font is not relative")
+        for name in ("Doto.woff2", "Geist.woff2", "GeistMono.woff2", "Doto-OFL.txt", "Geist-OFL.txt", "GeistMono-OFL.txt"):
+            self.expect((DIST / "fonts" / name).exists(), f"missing built font file {name}")
+        for name in ("card.png", "third-party-notices.txt"):
+            self.expect((DIST / name).exists(), f"missing built file {name}")
+        # PNG dimensions of the link picture: 1200 x 630.
+        png = (DIST / "card.png").read_bytes()
+        w = int.from_bytes(png[16:20], "big")
+        h = int.from_bytes(png[20:24], "big")
+        self.expect((w, h) == (1200, 630), f"card.png is {w}x{h}, not 1200x630")
+        # Nothing in the page sources fetches, sets cookies or uses storage unsafely.
+        for file in ("main.tsx", "standin.ts", "tour.ts", "index.html"):
+            text = (BASE_DIR / file).read_text()
+            for banned in ("XMLHttpRequest", "WebSocket", "sendBeacon", "document.cookie", "navigator.send"):
+                self.expect(banned not in text, f"site/{file} uses {banned}")
+        # Size: the page opens fast on a phone.
+        js = [p for p in (DIST / "assets").glob("*.js")]
+        self.expect(len(js) == 1, f"expected one script, found {[p.name for p in js]}")
+        if js:
+            size = js[0].stat().st_size
+            self.expect(size < 300_000, f"page script is large: {size} bytes")
+            print(f"built page: script {size} bytes, stylesheet {(DIST / 'site.css').stat().st_size} bytes", flush=True)
+
+
+def main() -> int:
+    if not (DIST / "index.html").exists():
+        print("dist-site is missing: run SITE_URL=https://example.com npm run build:site first", file=sys.stderr)
+        return 2
+    if not os.environ.get("VERIFY_URL") and os.getloadavg()[0] > 14:
+        print(f"load is {os.getloadavg()[0]:.1f}, above 14: not starting a browser", file=sys.stderr)
+        return 2
+
+    SHOTS.mkdir(exist_ok=True)
+    port = free_port()
+    server = subprocess.Popen(["node", str(ROOT / "site" / "serve.mjs"), str(port)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    base = f"http://127.0.0.1:{port}"
+    for _ in range(50):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.1)
+    check = Checker()
+    check.base = base + "/"
+    try:
+        check.static_checks()
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, chromium_sandbox=True)
+            try:
+                check.full_tour(browser, 1440, 900, "dark", True)
+                check.full_tour(browser, 1440, 900, "light", True)
+                check.full_tour(browser, 390, 844, "dark", True)
+                check.full_tour(browser, 390, 844, "light", True)
+                check.keyboard_tour(browser)
+                check.off_path(browser)
+                check.reloads(browser)
+                check.storage(browser)
+                check.no_network(browser)
+                check.widths(browser)
+                check.reduced_motion(browser)
+            finally:
+                browser.close()
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            server.kill()
+    print(f"pictures in {SHOTS}")
+    if check.problems:
+        print(f"{len(check.problems)} problem(s)")
+        return 1
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
