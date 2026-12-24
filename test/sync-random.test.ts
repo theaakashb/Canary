@@ -98,6 +98,8 @@ interface Scenarios {
   replace: { id: string; at: number; confirmAt: number; cut: Window; fail: Failure };
   /** Point 3: main alerts off, backup copy off, then copy and alerts back on. */
   toggle: { id: string; offAt: number; copyOff: Window; onAt: number; fail: Failure };
+  /** Point 5 bound: after a recovery the backup told, short failures with the main back. */
+  shortFlaps: { id: string; outage: Window; flaps: Failure[] };
 }
 
 interface World {
@@ -239,13 +241,25 @@ function buildWorld(seed: number): World {
   const toggleFail: Failure = { from: toggleAt + 1, until: toggleAt + 25 };
   toggleSite.extraFailures = [...(toggleSite.extraFailures ?? []), toggleFail];
 
+  // Point 5 bound: a sender fails and recovers while the main is away (the
+  // backup tells both), then fails for 5 minutes three times with the main
+  // back. Each of those recovers inside H, and the main tells it.
+  const shortAt = toggleAt + 30;
+  const shortSender = senders[1];
+  truncateBefore(shortSender, shortAt - 5);
+  const shortOutage: Window = { from: shortAt + 2, to: shortAt + 14 };
+  mainOutages.push(shortOutage);
+  const shortFlaps: Failure[] = [30, 45, 60].map((offset) => ({ from: shortAt + offset, until: shortAt + offset + 5 }));
+  shortSender.extraFailures = [...(shortSender.extraFailures ?? []), { from: shortAt + 3, until: shortAt + 9 }, ...shortFlaps];
+
   const scenarios: Scenarios = {
     flap: { id: flapSender.id, first: flapFirst, second: flapSecond, outage: flapOutage },
     replace: { id: replaceSite.id, at: replaceAt, confirmAt: replaceAt + 2, cut: replaceCut, fail: replaceFail },
     toggle: { id: toggleSite.id, offAt: toggleAt, copyOff: toggleCopyOff, onAt: toggleAt + 20, fail: toggleFail },
+    shortFlaps: { id: shortSender.id, outage: shortOutage, flaps: shortFlaps },
   };
   const all = [...mainOutages, ...backupOutages, ...syncCuts];
-  const scenarioEnd = toggleAt + 25;
+  const scenarioEnd = shortAt + 75;
   const runEnd = Math.max(RUN_MINUTES, ...all.map((w) => w.to), scenarioEnd);
   return { seed, senders, sites, mainOutages, backupOutages, syncCuts, edits, scenarios, runEnd, totalMinutes: runEnd + SETTLE_MINUTES };
 }
@@ -740,6 +754,31 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
     const recoveryTime = H + failure.until! * MIN;
     const toldRecovery = alerts.some((a) => a.to === "up" && a.at >= recoveryTime - MIN && a.minute >= failure.until!);
     if (!toldRecovery) violations.push(`seed ${world.seed}: recovery of ${id} at ${failure.until} was never told`);
+  }
+  // Repeats: a failure the backup sends although the main Canary had been
+  // there for long before it and until the message. The main tells those
+  // itself. Windows where doubles are accepted are left out: a copy waiting
+  // for or just after confirmation, and the copy switched off on the backup.
+  const QUIET_MIN = 20;
+  const mainThere = (from: number, to: number): boolean => {
+    if (from < 0) return false;
+    for (let m = from; m <= to; m += 1) if (inWindow(world.mainOutages, m)) return false;
+    return true;
+  };
+  const sc = world.scenarios;
+  const accepted = (minute: number): boolean =>
+    (minute >= sc.replace.at && minute <= sc.replace.cut.to + QUIET_MIN) ||
+    (minute >= sc.toggle.copyOff.from && minute <= sc.toggle.copyOff.to + QUIET_MIN);
+  for (const d of translated) {
+    if (d.side !== "backup" || d.monitor === "home") continue;
+    for (const alert of d.alerts) {
+      if (alert.to === "up") continue;
+      const changed = Math.floor((alert.at - H) / MIN);
+      if (accepted(changed) || accepted(d.minute)) continue;
+      if (mainThere(changed - QUIET_MIN, d.minute)) {
+        violations.push(`seed ${world.seed}: backup repeated a failure of ${d.monitor} at minute ${d.minute} with the main there`);
+      }
+    }
   }
   return { delivered: translated, violations };
 }

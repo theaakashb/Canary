@@ -557,6 +557,13 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
             )
             .bind(queue.monitor.id, ...decision.dropIds),
         );
+        // The main one was there and told these: what this backup last told
+        // (a recovery) no longer stands for the monitor.
+        if (queue.state?.sent_state === "up") {
+          heldDrops.push(
+            adapter.prepare("UPDATE alert_status SET sent_state = NULL WHERE monitor_id = ? AND sent_state = 'up'").bind(queue.monitor.id),
+          );
+        }
       }
       if (decision.dropIds.length < queue.rows.length) {
         heldQueues.add(queue);

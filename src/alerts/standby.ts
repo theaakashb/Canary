@@ -32,10 +32,13 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
  * - A monitor whose last delivered state is not `up` is never held: a
  *   failure this backup reported is always followed by its recovery.
  * - A waiting failure is never deleted when this backup's last message about
- *   the monitor was a recovery (`sent_state` `up`) and the failure came less
- *   than H after the later of the monitor's `up_since` and `aliveSince`: the
- *   main one may not have seen that recovery, so it may say nothing. It is
- *   sent instead. One double is accepted; silence is not.
+ *   the monitor was a recovery (`sent_state` `up`), the monitor is still
+ *   failing, and the failure came less than H after the later of
+ *   `aliveSince` and the monitor's last change to `up` before that failure:
+ *   the main one may not have seen that recovery, so it may say nothing. It
+ *   is sent instead. One double is accepted; silence is not. When held
+ *   alerts are deleted because the main one was there, a `sent_state` of
+ *   `up` is cleared, so later failures follow the usual rule.
  * - The main-watching monitor's own alerts are never held.
  *
  * RULE 2, dark. Home is dark when the main one missed its deadline, no other
@@ -257,14 +260,18 @@ export function holdDecision(input: HoldInput): HoldDecision {
     // This backup's last message about the monitor said it recovered. The
     // main one has seen that recovery only once it was alive, with the
     // monitor up, for H. A failure before that (for example as the main one
-    // returns) may go untold by it, so it is sent, never deleted. Later
-    // failures follow the usual rule, so this does not repeat for ever.
+    // returns) that is still going on may go untold by it, so it is sent,
+    // never deleted. The `up` that counts is the last one before the failure:
+    // the `up` before it in this queue, or `up_since` if not later than it.
     const toldUp = sentState === "up";
-    const seenUpAt = Math.max(monitor.up_since ?? Number.NEGATIVE_INFINITY, aliveSince) + hold;
+    const upSince = monitor.up_since ?? null;
+    let queuedUp: number | null = null;
     const dropIds: number[] = [];
     for (const row of rows) {
+      const upBefore = queuedUp ?? (upSince !== null && upSince <= row.created_at ? upSince : Number.NEGATIVE_INFINITY);
+      if (row.to_state === "up") queuedUp = row.created_at;
       if (now < Math.max(row.created_at, aliveSince) + hold) continue; // still held
-      if (toldUp && row.to_state !== "up" && row.created_at < seenUpAt) return SEND;
+      if (toldUp && failing && row.to_state !== "up" && row.created_at < Math.max(upBefore, aliveSince) + hold) return SEND;
       if (row.created_at >= aliveSince) {
         // The main one was alive the whole time and had its chance to report it.
         dropIds.push(row.id);

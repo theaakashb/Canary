@@ -2864,6 +2864,75 @@ test("a failure after a recovery the backup told is sent, whichever side of the 
   assert.equal(decide(H + 10 * MIN + HOLD - 1, "up").send, true);
 });
 
+/**
+ * A backup with the copy on, one tick a minute: `home` hears the main
+ * Canary (60 s + 240 s, so H is 5 min 30 s for a push monitor), and `job` is
+ * a copied push monitor (60 s + 60 s). Pushes of minute m arrive 20 s (main)
+ * and 15 s (job) before its tick.
+ */
+async function toldRecoveryBackup(backend: TestBackend) {
+  const db = backend.adapter;
+  await insertMonitor(db, {
+    id: "home", name: "Home Canary - Example", type: "push", interval_seconds: 60, grace_seconds: 240,
+    push_token: "home-token-00000001", notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+  });
+  await setStandbyForStatement(db, "home").run();
+  await insertMonitor(db, {
+    id: "job", name: "Copied job - Example", type: "push", interval_seconds: 60, grace_seconds: 60,
+    push_token: "push-token-main-0020", copied_from: "main-job", sync_alerts: 1,
+    notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+  });
+  await syncInStatement(db, {
+    main_id: "main-1", allow_empty: false, last_attempt_at: H, last_success_at: H, last_success_fingerprint: "fp",
+    last_error: null, last_copy: { monitors: 1, windows: 0, skipped: [], unheard_push: [], keep: [] },
+    pending_confirm: null, confirmed_awaiting_copy: null,
+  }).run();
+  const minute = async (m: number, live: { main: boolean; job: "up" | "down" | null }) => {
+    const at = H + m * MIN;
+    const context = await readSchedulerContext(db);
+    if (live.main) await applyPush(db, "home", { status: "up", at: at - 20_000 }, context);
+    if (live.job !== null) await applyPush(db, "job", { status: live.job, at: at - 15_000 }, context);
+    await runScheduledTick(db, {
+      limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+      alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      syncToken: SYNC_TOKEN,
+      now: at,
+      log: () => undefined,
+    });
+  };
+  /** What the backup told about `job`, with the minute of each message. */
+  const told = () =>
+    fake.requests
+      .filter((request) => request.path === "/hook/home" && (request.json?.monitor as { id?: string } | undefined)?.id === "job")
+      .map((request) => (request.json!.alerts as { to: string; at: string }[]).map((alert) => [Math.round((Date.parse(alert.at) - H) / MIN), alert.to]));
+  // Main alive at 0 to 3 (missed at 8); job pushes up until 9 (missed at 11,
+  // told down: main not alive) and is back at 15, told up. Main back at 20.
+  for (let m = 0; m < 20; m++) await minute(m, { main: m <= 3, job: m <= 9 || m >= 15 ? "up" : null });
+  assert.deepEqual(told().flat().map(([, to]) => to), ["down", "up"], "the backup told the failure and its recovery");
+  return { db, minute, told };
+}
+
+both("after a told recovery, short failures with the main Canary back are never sent by the backup", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20 for good. From 40, job fails for 2 minutes every 15
+  // minutes: each failure recovers inside H, and the main one tells it.
+  const down = (m: number) => m >= 40 && (m - 40) % 15 < 2;
+  for (let m = 20; m <= 110; m++) await minute(m, { main: true, job: down(m) ? "down" : "up" });
+  assert.equal(told().length, 2, `nothing more from the backup: ${JSON.stringify(told())}`);
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string | null }>();
+  assert.equal(state?.sent_state, null, "deleting what the main one told clears the told recovery");
+});
+
+both("after a told recovery, a failure as the main Canary returns is still sent", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20; job dies at 21 and stays down.
+  for (let m = 20; m <= 35; m++) await minute(m, { main: true, job: m <= 20 ? "up" : "down" });
+  assert.deepEqual(told().slice(2).flat().map(([, to]) => to), ["down"]);
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string }>();
+  assert.equal(state?.sent_state, "down");
+});
+
 // ---------------------------------------------------------------- delivery on the backup
 
 both("the backup holds only copied monitors, and a silent home message counts skipped checks", async (backend) => {
