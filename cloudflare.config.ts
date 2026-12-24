@@ -1,6 +1,6 @@
 import { bindings, defineConfig, triggers } from "cf/config";
 import * as entrypoint from "./src/cloudflare.ts" with { type: "cf-worker" };
-import { parseHomeRoutes } from "./src/home-routes.ts";
+import { parseHomeRoutes } from "./src/home-routes-build.ts";
 
 /**
  * Bindings for the devices listed in the build variable HOME_ROUTES, and the
