@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import { badgeName, badgeSvg, escapeXml } from "../src/api/badge.ts";
-import { BADGE_READS, PublicStatusCache, resetPublicStatusCache } from "../src/api/public-cache.ts";
+import { BADGE_READS, PUBLIC_FAILURE_HOLD_MS, PublicStatusCache, resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { setVisibility } from "../src/api/settings.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
@@ -575,4 +575,60 @@ both("switching public status off is written into the stored snapshot at once, s
   assert.equal(response.status, 404);
   assert.equal(await response.text(), "Not Found");
   assert.equal(response.headers.get("cache-control"), "no-store");
+});
+
+
+both("a stored off that was never built is not trusted: the first build can be claimed after the 5 s hold, and never answers 404", async (backend) => {
+  await insertMonitor(backend.adapter, { id: "mon-first", name: "First one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  // The placeholder a first claim leaves when its build fails: visibility off, never built (built_at 0).
+  const t0 = Date.now();
+  const placeholder = { built_at: 0, claimed_at: t0, dirty: 0, visibility: "off", history_day: 0, history_built_at: 0, history: {}, recent_built_at: 0, recent: {}, monitors: [] };
+  await backend.adapter
+    .prepare("INSERT INTO settings (key, value) VALUES ('public_snapshot', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    .bind(JSON.stringify(placeholder))
+    .run();
+  let now = t0 + 1000;
+  const cache = new PublicStatusCache({ now: () => now });
+  const waiting = await cache.badge(backend.adapter);
+  assert.equal(waiting.kind, "unknown", "within the hold it is grey, never 404 from a placeholder that was never built");
+  // After the same 5-second pause the badge starts the first build itself.
+  now = t0 + PUBLIC_FAILURE_HOLD_MS + 1;
+  const fresh = await cache.badge(backend.adapter);
+  assert.equal(fresh.kind, "ok");
+  assert.equal(fresh.kind === "ok" && fresh.monitors[0].name, "First one");
+});
+
+both("after a failed first build the badge recovers by itself once the database works again", async (backend) => {
+  const m = await insertMonitor(backend.adapter, { id: "mon-recover", name: "Recover one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const t0 = Date.now();
+  let now = t0;
+  const cache = new PublicStatusCache({ now: () => now });
+  // The first build fails while writing the monitor rows; the claim placeholder stays behind.
+  const failing = slowAdapter(backend.adapter, 0, true);
+  const failed = await cache.badge(failing);
+  assert.equal(failed.kind, "unknown", "grey while the first build fails");
+  // The database works again: after the 5-second hold the next badge builds the snapshot and finds the monitor.
+  now = t0 + PUBLIC_FAILURE_HOLD_MS + 1;
+  const recovered = await cache.badge(backend.adapter);
+  assert.equal(recovered.kind, "ok", "the badge recovers without the public page being opened");
+  assert.equal(recovered.kind === "ok" && recovered.monitors.some((entry) => entry.id === m.id), true);
+});
+
+both("the first badges on a fresh database never answer 404: fresh or grey, never not found", async (backend) => {
+  const env = envFor(backend);
+  const m = await insertMonitor(backend.adapter, { id: "mon-firstburst", name: "First burst", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const responses = await Promise.all(Array.from({ length: 5 }, () => badge(env, m.id)));
+  assert.deepEqual(responses.map((r) => r.status), [200, 200, 200, 200, 200]);
+  const bodies = await Promise.all(responses.map((r) => r.text()));
+  for (const body of bodies) assert.ok(body.includes("First burst") || body.includes(">unknown</text>"), "fresh or grey, never 404");
+  assert.ok(bodies.some((body) => body.includes("First burst")), "at least one badge built the first snapshot");
 });

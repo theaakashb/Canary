@@ -175,7 +175,7 @@ const EMPTY_SNAPSHOT: StoredSnapshot = {
  * Try to become the one request that rebuilds. Returns the claim time on
  * success, null when another request holds or just took the claim.
  */
-async function claim(db: DbAdapter, stored: StoredSnapshot | null, now: number): Promise<number | null> {
+async function claim(db: DbAdapter, stored: StoredSnapshot | null, now: number, holdMsOverride?: number): Promise<number | null> {
   if (stored === null) {
     const result = await db
       .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING")
@@ -189,7 +189,8 @@ async function claim(db: DbAdapter, stored: StoredSnapshot | null, now: number):
   // ahead (the clock was set back) does not. The UPDATE below compares the
   // exact claim time read, so it agrees with whatever this decided.
   const claimAge = elapsedSince(now, stored.claimed_at);
-  if (!stored.dirty && claimAge !== null && claimAge < PUBLIC_CLAIM_MS) return null;
+  const holdMs = holdMsOverride ?? PUBLIC_CLAIM_MS;
+  if (!stored.dirty && claimAge !== null && claimAge < holdMs) return null;
   const result = await db
     .prepare(
       `UPDATE settings SET value = json_set(value, '$.claimed_at', ?, '$.dirty', 0)
@@ -399,14 +400,18 @@ export class PublicStatusCache {
           if (generation === this.#generation) this.#memory = read;
           const stored = read.stored;
           // Visibility off is written into the stored snapshot at once, so it is trusted even when the snapshot is old.
-          if (stored !== null && stored.visibility === "off") return { kind: "off", builtAt: stored.built_at };
+          // A placeholder that was never built (built_at 0) says nothing: the first build may still be needed.
+          if (stored !== null && stored.visibility === "off" && stored.built_at > 0) return { kind: "off", builtAt: stored.built_at };
           const fresh = this.#fresh(stored, now);
           if (fresh !== null) return fresh;
           if (stored !== null && stored.built_at > 0) {
             const age = elapsedSince(now, stored.built_at);
             if (age !== null && age < PUBLIC_MAX_STALENESS_MS) fallback = this.#answer(stored);
           }
-          const claimedAt = await withTimeout(claim(db, stored, now), this.#dbTimeoutMs);
+          // A snapshot that has never been built holds its claim only for the failure hold (5 s), so a badge can start
+          // the first build itself after a failed one; /api/status keeps its 15-second claim spacing.
+          const firstHold = stored !== null && stored.built_at <= 0 ? PUBLIC_FAILURE_HOLD_MS : undefined;
+          const claimedAt = await withTimeout(claim(db, stored, now, firstHold), this.#dbTimeoutMs);
           if (claimedAt !== null) {
             const built = await withTimeout(rebuild(db, stored, claimedAt, now), this.#rebuildTimeoutMs);
             if (generation === this.#generation) this.#memory = { stored: built, readAt: now };

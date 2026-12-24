@@ -329,8 +329,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 
       {history.state === "ok" ? (
         <>
-          <HistoryBars caption="Last 7 days" view={historyView("hours", history.value, now, deviceTimeZone(), history.at)} />
-          <HistoryBars caption="Last year" view={historyView("days", history.value, now, deviceTimeZone(), history.at)} />
+          <HistoryBars caption="Last 7 days" view={historyView("hours", { ...history.value, created_at: m.created_at }, now, deviceTimeZone(), history.at)} />
+          <HistoryBars caption="Last year" view={historyView("days", { ...history.value, created_at: m.created_at }, now, deviceTimeZone(), history.at)} />
         </>
       ) : history.state === "failed" ? (
         <p class="cn-hint">The longer history could not be loaded. Close and open this monitor to try again.</p>
@@ -460,7 +460,7 @@ function HistoryBars({ caption, view }: { caption: string; view: ReturnType<type
         onKeyDown={(e) => {
           const el = strip.current;
           if (!el) return;
-          const next = historyKeyScroll(e.key, { scrollLeft: el.scrollLeft, clientWidth: el.clientWidth, scrollWidth: el.scrollWidth });
+          const next = historyKeyScroll(e.key, { scrollLeft: el.scrollLeft, clientWidth: el.clientWidth, scrollWidth: el.scrollWidth }, e);
           if (next === null) return;
           e.preventDefault();
           el.scrollLeft = next;

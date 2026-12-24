@@ -53,29 +53,50 @@ function listWords(parts: string[]): string {
 /**
  * The counts in words. A bar with a failure is "a day with a failure", not a
  * day that was down all day, and the time down is added up when the data has
- * at least a second of it. Empty bars before the first data are days or hours
- * before the monitor was added. A history with nothing recorded says so, and
- * never "No failures".
+ * at least a second of it. Empty bars are "before it was added" only when the
+ * monitor's created_at lies inside the period shown and the bar is before it;
+ * any other empty bar is a gap. "No failures since it was added" is said only
+ * when created_at lies inside the period shown; with a gap at the start of a
+ * period the monitor predates, it says "No failures in the recorded time."
+ * A history with nothing recorded says so, and never "No failures".
  */
-export function historySummary(kind: HistoryKind, figures: readonly (ApiFigure | null)[]): string {
+export function historySummary(
+  kind: HistoryKind,
+  figures: readonly (ApiFigure | null)[],
+  options: { createdAt?: number; first?: number } = {},
+): string {
   const bars = historyBars(figures);
   if (bars.every((b) => b === "none")) return "Nothing recorded yet.";
+  const step = kind === "hours" ? HOUR_MS : DAY_MS;
+  const n = bars.length;
+  const first = options.first;
+  const createdAt = options.createdAt;
+  // The monitor was added inside the period shown only when its creation time falls in it.
+  const addedInside = createdAt !== undefined && first !== undefined && createdAt >= first && createdAt < first + n * step;
+  let beforeAdded = 0;
+  if (addedInside) {
+    for (let i = 0; i < n; i++) {
+      if (bars[i] === "none" && first! + i * step < createdAt!) beforeAdded++;
+    }
+  }
   const firstData = bars.findIndex((b) => b !== "none");
   const leading = firstData < 0 ? 0 : firstData;
   const count = (k: HistoryBarKind) => bars.filter((b) => b === k).length;
   const down = count("down");
   const degraded = count("degraded");
   const nodata = count("none");
+  const gaps = nodata - beforeAdded;
   const downMs = figures.reduce((sum, f) => sum + (f === null ? 0 : Math.max(0, f.down_ms)), 0);
   const unit = (n: number) => (kind === "hours" ? (n === 1 ? "hour" : "hours") : n === 1 ? "day" : "days");
   const span = kind === "hours" ? "the last 7 days" : "the last year";
   const parts: string[] = [];
   if (down) parts.push(`${down} ${unit(down)} with a failure${downMs >= 1000 ? `, ${duration(downMs)} down in all` : ""}`);
   if (degraded) parts.push(`${degraded} ${unit(degraded)} degraded`);
-  if (nodata) parts.push(`${nodata} ${unit(nodata)} without data${leading > 0 && nodata === leading ? " before it was added" : ""}`);
+  if (gaps) parts.push(`${gaps} ${unit(gaps)} without data`);
+  if (beforeAdded) parts.push(`${beforeAdded} ${unit(beforeAdded)} without data before it was added`);
   if (!down && !degraded) {
-    const since = leading > 0 ? "since it was added" : `in ${span}`;
-    return nodata ? `No failures ${since}. ${listWords(parts)}.` : `No failures ${since}.`;
+    const since = addedInside ? "since it was added" : leading > 0 ? "in the recorded time" : `in ${span}`;
+    return parts.length ? `No failures ${since}. ${listWords(parts)}.` : `No failures ${since}.`;
   }
   return `${listWords(parts)}.`;
 }
@@ -85,6 +106,8 @@ export interface HistoryData {
   hours: readonly (ApiFigure | null)[];
   days_start?: number;
   days: readonly (ApiFigure | null)[];
+  /** When the monitor was added (ApiMonitor.created_at), so empty bars before it can be told from gaps. */
+  created_at?: number;
 }
 
 /**
@@ -97,7 +120,9 @@ export function historyView(kind: HistoryKind, data: HistoryData, now: number, z
   const figures = kind === "hours" ? data.hours : data.days;
   const start = kind === "hours" ? data.hours_start : data.days_start;
   const bars = historyBars(figures);
-  const summary = historySummary(kind, figures);
+  const step = kind === "hours" ? HOUR_MS : DAY_MS;
+  const firstStart = start ?? (kind === "hours" ? Math.floor(now / HOUR_MS) * HOUR_MS : Math.floor(now / DAY_MS) * DAY_MS) - (bars.length - 1) * step;
+  const summary = historySummary(kind, figures, { createdAt: data.created_at, first: firstStart });
   const read = readAt === undefined ? "" : ` Read at ${clock(readAt)}.`;
   if (bars.length === 0) return { bars, summary: "Nothing recorded yet.", label: "No history yet.", hint: "Nothing recorded yet." };
   if (bars.every((b) => b === "none")) {
@@ -105,13 +130,13 @@ export function historyView(kind: HistoryKind, data: HistoryData, now: number, z
     return { bars, summary, label, hint: `Nothing recorded yet.${kind === "hours" ? ` Times are in ${zone}.` : " Days are UTC days."}${read}` };
   }
   if (kind === "hours") {
-    const first = start ?? Math.floor(now / HOUR_MS) * HOUR_MS - (bars.length - 1) * HOUR_MS;
+    const first = firstStart;
     const last = first + (bars.length - 1) * HOUR_MS;
     const label = `Last 7 days, one bar per hour. From ${localTime(first)} to ${localTime(last)}. ${summary}`;
     const hint = `One bar per hour, oldest left. ${summary} Times are in ${zone}.${read}`;
     return { bars, summary, label, hint };
   }
-  const first = start ?? Math.floor(now / DAY_MS) * DAY_MS - (bars.length - 1) * DAY_MS;
+  const first = firstStart;
   const last = first + (bars.length - 1) * DAY_MS;
   const label = `Last year, one bar per UTC day. From ${utcDate(first)} to ${utcDate(last)}, UTC days. ${summary}`;
   const hint = `One bar per UTC day, oldest left. ${summary} Days are UTC days.${read}`;
@@ -130,10 +155,19 @@ export interface StripView {
 }
 
 /**
- * Where a key moves a history strip: Left and Right by most of the visible width (about 7 presses
- * across the year at 390 px, not 46), Home to the oldest, End to the newest. Null for other keys.
+ * Where a plain key moves a history strip: Left and Right by most of the visible width (about 9 presses
+ * across the year at 390 px, not 46), Home to the oldest, End to the newest. Null for other keys or with a modifier.
  */
-export function historyKeyScroll(key: string, view: StripView): number | null {
+export interface KeyModifiers {
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+}
+
+export function historyKeyScroll(key: string, view: StripView, modifiers: KeyModifiers = {}): number | null {
+  // Only plain keys: Alt+Left/Right (back and forward), Cmd+Left, Ctrl+Home and Shift+End keep their browser meaning.
+  if (modifiers.altKey || modifiers.ctrlKey || modifiers.metaKey || modifiers.shiftKey) return null;
   const page = Math.max(40, Math.round(view.clientWidth * 0.8));
   const max = Math.max(0, view.scrollWidth - view.clientWidth);
   if (key === "ArrowLeft") return Math.max(0, view.scrollLeft - page);
