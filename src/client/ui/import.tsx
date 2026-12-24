@@ -308,11 +308,11 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
               </button>
             </div>
             <p class="cn-hint">
-              Before you copy kuma.db from a running Uptime Kuma, see how to{" "}
+              Is Uptime Kuma still running? Read how to{" "}
               <a href={GUIDE_URL} target="_blank" rel="noreferrer">
-                Copy kuma.db safely
-              </a>
-              . The file stays in this browser.
+                copy kuma.db safely
+              </a>{" "}
+              first. The file stays in this browser.
             </p>
           </>
         )}
@@ -913,7 +913,7 @@ function ImportResult({
                           />
                           <span>
                             Keep the alert channel
-                            <small>Uncheck to import this monitor without alerts, then add a channel later.</small>
+                            <small>Untick to import this monitor without alerts, then add a channel later.</small>
                           </span>
                         </label>
                         {correction.keep_alert !== false && body.notify_type === "telegram" ? (

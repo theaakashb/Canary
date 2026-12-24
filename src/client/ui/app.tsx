@@ -165,7 +165,7 @@ export function App() {
     put: (m) => controller.put(m),
     drop: (id) => controller.drop(id),
     // Shown on the screen that is open now, and forgotten when it changes.
-    say: (text) => setFlash({ text, path: currentLocation().pathname }),
+    say: (text) => setFlash(text ? { text, path: currentLocation().pathname } : undefined),
     signOut: async () => {
       // A failed sign-out stays signed in and on the page, with the reason.
       const failed = await controller.signOut();
@@ -293,7 +293,7 @@ function Waiting({ data, actions }: { data: Data; actions: Actions }) {
     <Top
       mood="nodata"
       label="Grey outline of a canary: Canary has a problem"
-      title="Not available"
+      title="Canary has a problem"
       lead={`Canary answered ${e.status}: ${e.message}. Try again in a minute. If it stays like this, look at the server's log.`}
       side={again}
     />

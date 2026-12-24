@@ -199,7 +199,7 @@ both("a lost race leaves no rollup, event or alert behind", async (adapter) => {
 
   const alerts = await getAlerts(adapter, monitor.id);
   assert.equal(alerts.length, 1);
-  assert.equal(alerts[0].message, "Watchdog - Example: up to down");
+  assert.equal(alerts[0].message, "Watchdog - Example: down (was up)");
   assert.equal(alerts[0].created_at, at);
 
   const row = await getMonitor(adapter, monitor.id);
@@ -637,7 +637,7 @@ both("an overdue push monitor goes to no data after an outage and gets interval 
   const alerts = await getAlerts(adapter, stopped.id);
   assert.deepEqual(
     alerts.map((alert) => [alert.from_state, alert.to_state, alert.message]),
-    [["up", "down", "Watchdog - Example: up to down"]],
+    [["up", "down", "Watchdog - Example: down (was up)"]],
   );
 });
 
@@ -683,7 +683,7 @@ both("a deadline that falls in a second outage gets a new deadline and later goe
   assert.deepEqual([row.state, row.own_message], ["down", "missed push"]);
   assert.deepEqual(
     (await getAlerts(adapter, monitor.id)).map((alert) => [alert.from_state, alert.to_state, alert.message]),
-    [["up", "down", "Watchdog - Example: up to down"]],
+    [["up", "down", "Watchdog - Example: down (was up)"]],
   );
   assert.equal(row.up_ms, 70 * SEC);
   assert.equal(row.down_ms, 0); // the missed push is at the end of this evaluation
@@ -721,8 +721,8 @@ both("a monitor pushed down stays down across an outage", async (adapter) => {
   assert.deepEqual(
     (await getAlerts(adapter, recovers.id)).map((alert) => [alert.from_state, alert.to_state, alert.message]),
     [
-      [null, "down", "Watchdog - Example: no data to down"],
-      ["down", "up", "Watchdog - Example: recovered (down to up)"],
+      [null, "down", "Watchdog - Example: down (no data before)"],
+      ["down", "up", "Watchdog - Example: recovered (was down)"],
     ],
   );
 
@@ -745,7 +745,7 @@ both("alerts after an outage compare with the last known state", async (adapter)
   await push(adapter, degrades.id, back + 30 * SEC, { status: "degraded", message: "slow" }, { lastRunAt: back });
   assert.deepEqual(
     (await getAlerts(adapter, degrades.id)).map((alert) => [alert.from_state, alert.to_state, alert.message]),
-    [["up", "degraded", "Watchdog - Example: up to degraded"]],
+    [["up", "degraded", "Watchdog - Example: degraded (was up)"]],
   );
 
   // Down because of a sub-check, outage, then the main push: no second alert.
@@ -992,7 +992,7 @@ both("a pull monitor that is dead from its first check alerts once it is down", 
   assert.equal(row.state, "down");
   assert.deepEqual(
     (await getAlerts(adapter, monitor.id)).map((alert) => [alert.from_state, alert.to_state, alert.message]),
-    [[null, "down", "Watchdog - Example: no data to down"]],
+    [[null, "down", "Watchdog - Example: down (no data before)"]],
   );
 });
 
@@ -1657,9 +1657,9 @@ both("alerts are stored on state changes and name both states", async (adapter) 
   assert.deepEqual(
     alerts.map((alert) => [alert.from_state, alert.to_state, alert.message]),
     [
-      ["up", "down", "Watchdog - Example: up to down"],
-      ["down", "degraded", "Watchdog - Example: partially recovered, still degraded (down to degraded)"],
-      ["degraded", "up", "Watchdog - Example: recovered (degraded to up)"],
+      ["up", "down", "Watchdog - Example: down (was up)"],
+      ["down", "degraded", "Watchdog - Example: partially recovered, still degraded (was down)"],
+      ["degraded", "up", "Watchdog - Example: recovered (was degraded)"],
     ],
   );
   for (const alert of alerts) {
@@ -1677,7 +1677,7 @@ both("a first known state of down alerts", async (adapter) => {
   await push(adapter, monitor.id, H, { status: "down", message: "broken" });
   assert.deepEqual(
     (await getAlerts(adapter, monitor.id)).map((alert) => [alert.from_state, alert.to_state, alert.message]),
-    [[null, "down", "Watchdog - Example: no data to down"]],
+    [[null, "down", "Watchdog - Example: down (no data before)"]],
   );
   const quiet = await insertMonitor(adapter, { id: "first-degraded", ...WEBHOOK });
   await push(adapter, quiet.id, H, { status: "degraded" });

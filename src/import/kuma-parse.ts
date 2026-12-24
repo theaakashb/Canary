@@ -413,7 +413,7 @@ async function loadSqlJs(options: KumaImportOptions): Promise<SqlJsStatic> {
     | ((config?: unknown) => Promise<SqlJsStatic>);
   const init = typeof imported === "function" ? imported : imported.default;
   if (typeof init !== "function") {
-    throw new KumaImportError("invalid_database", "Could not load sql.js.");
+    throw new KumaImportError("invalid_database", "The database reader could not be loaded. Reload the page and try again.");
   }
   return init(options.sqlJsConfig);
 }

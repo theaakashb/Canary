@@ -128,7 +128,7 @@ export function PauseDialog({ targets, onClose, onChanged, maintenance = false, 
         <h2 class="cn-h2" id={`${id}-t`}>
           {title}
         </h2>
-        <p class="cn-soft">Checks stop and no alerts are sent. The paused time does not count for uptime.</p>
+        <p class="cn-soft">Checks stop and no alerts are sent. The paused time does not count toward uptime.</p>
         {problem ? <Notice lead="Not paused." problem alert>{problem}</Notice> : null}
         <fieldset class="cn-field">
           <legend class="cn-field-name">For how long</legend>

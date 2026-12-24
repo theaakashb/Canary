@@ -98,7 +98,7 @@ export function UnitField({ id, label, hint, problem, value, units, onInput, max
   );
 }
 
-export function Seg<T extends string>({ id, label, value, options, onChange, hint, ariaLabel, describedBy, invalid }: {
+export function Seg<T extends string>({ id, label, value, options, onChange, hint, ariaLabel, describedBy, invalid, disabled }: {
   id: string;
   label: string;
   value: T;
@@ -110,6 +110,7 @@ export function Seg<T extends string>({ id, label, value, options, onChange, hin
   /** The id of an error line that belongs to this group. */
   describedBy?: string;
   invalid?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <div class="cn-field">
@@ -121,7 +122,7 @@ export function Seg<T extends string>({ id, label, value, options, onChange, hin
       <div class="cn-seg" role="radiogroup" aria-labelledby={label ? `${id}-name` : undefined} aria-label={label ? undefined : ariaLabel}>
         {options.map(([v, word]) => (
           <label key={v}>
-            <input type="radio" name={id} value={v} checked={value === v} aria-describedby={describedBy} aria-invalid={invalid ? true : undefined} onChange={() => onChange(v)} />
+            <input type="radio" name={id} value={v} checked={value === v} disabled={disabled} aria-describedby={describedBy} aria-invalid={invalid ? true : undefined} onChange={() => onChange(v)} />
             {word}
           </label>
         ))}

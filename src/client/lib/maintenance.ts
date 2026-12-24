@@ -496,7 +496,7 @@ export function buildWindowBody(v: WindowForm, ctx: WindowBuildContext = {}): { 
       const ends = checkEnds ? cur.ends_at : (ctx.existing?.ends_at ?? inputTime(v.ends));
       if (starts !== null && ends !== null) {
         if (ends <= starts) p.ends = "Ends must be after it starts.";
-        else if (ends - starts > 31_536_000_000) p.ends = "A once window can last at most 1 year.";
+        else if (ends - starts > 31_536_000_000) p.ends = "A one-time window can last at most 1 year.";
       }
     }
   } else {
@@ -647,7 +647,7 @@ export function windowProblem(code: string, message: string): WindowApiProblem {
       break;
     case "ends":
       if (/after starts_at/.test(lower)) text = "Ends must be after it starts.";
-      else if (/can last at most/.test(lower)) text = "A once window can last at most 1 year.";
+      else if (/can last at most/.test(lower)) text = "A one-time window can last at most 1 year.";
       else text = "Choose when it ends.";
       break;
     case "starts":

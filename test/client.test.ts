@@ -1034,7 +1034,7 @@ test("maintenance form: checks, request bodies and API refusals at their field",
   const onceBad = buildWindowBody({ ...form, repeat: "once", starts: "2027-01-12T12:00", ends: "2027-01-12T08:00" });
   assert.ok("problems" in onceBad && onceBad.problems.ends === "Ends must be after it starts.");
   const tooLong = buildWindowBody({ ...form, repeat: "once", starts: "2027-01-12T08:00", ends: "2028-06-12T08:00" });
-  assert.ok("problems" in tooLong && tooLong.problems.ends === "A once window can last at most 1 year.");
+  assert.ok("problems" in tooLong && tooLong.problems.ends === "A one-time window can last at most 1 year.");
   const tooLongRepeat = buildWindowBody({ ...form, length: { n: "200", unit: "hours" } });
   assert.ok("problems" in tooLongRepeat && tooLongRepeat.problems.length === "Lasts 7 days or less.");
   // API refusals: named fields go to their field, the window limit and not_active to the notice.
@@ -2348,7 +2348,7 @@ test("long monitor names wrap whole on Alerts and are cut with an ellipsis on th
   const overview = readFileSync(join(import.meta.dirname, "..", "src", "client", "ui", "overview.tsx"), "utf8");
   // Alerts: the name is the row header of the only plain table, and wraps anywhere inside its column.
   assert.ok(pages.includes('<table class="cn-table cn-table-plain">') && pages.includes('<th scope="row">{m.name}</th>'), "the Alerts name cell moved");
-  assert.ok(css.includes(".cn-table-plain tbody th { padding-right: 16px; overflow-wrap: anywhere; }"), "a long name runs out of its Alerts column");
+  assert.ok(css.includes(".cn-table-plain tbody th { overflow-wrap: anywhere; }"), "a long name runs out of its Alerts column");
   // Tiles: one line cut with an ellipsis; the link still holds the whole name, and the side page shows it.
   assert.ok(overview.includes('<span class="cn-name">\n                        {m.name}'), "the tile name moved");
   assert.ok(css.includes(".cn-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }"), "a long tile name is not cut cleanly");
