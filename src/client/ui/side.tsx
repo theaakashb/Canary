@@ -6,6 +6,7 @@ import type { JSX } from "preact";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText } from "../lib/api.ts";
 import { copyContainerFor, copyText } from "../lib/copy.ts";
+import { routeNotice } from "../lib/router.ts";
 import { clock, duration, every, ms, pct, sentence, thousands, when } from "../lib/format.ts";
 import {
   KIND_NAME,
@@ -201,7 +202,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     setBusy(true);
     try {
       await api.testAlert(m.id);
-      setSaid({ ok: true, text: `Test sent through ${CHANNEL[m.notify_type!]}.` });
+      const channel = CHANNEL[m.notify_type!];
+      setSaid({ ok: true, text: routeNotice("side", { channel }, `Test sent through ${channel}.`) });
     } catch (error) {
       setSaid({ ok: false, text: problemText(error) });
     } finally {

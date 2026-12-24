@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText } from "../lib/api.ts";
+import { routeNotice } from "../lib/router.ts";
 import { every as everyText, sentence, when } from "../lib/format.ts";
 import {
   EVERY_UNITS,
@@ -122,7 +123,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
     if (!existing) return;
     try {
       await api.testAlert(existing.id);
-      setTested({ ok: true, text: "Test sent." });
+      setTested({ ok: true, text: routeNotice("edit", {}, "Test sent.") });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else setTested({ ok: false, text: problemText(error) });

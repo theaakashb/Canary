@@ -27,7 +27,7 @@ html { scroll-padding-top: 12px; }
 .st-dots { display: flex; gap: 6px; }
 .st-dots i { width: 4px; height: 4px; margin: 2px; border-radius: 50%; background: var(--dot); }
 .st-dots i.st-done { width: 8px; height: 8px; margin: 0; background: var(--text); }
-.st-step { min-width: 0; font: 500 17px/1.4 var(--font-sans); }
+.st-step { min-width: 0; font: 500 17px/1.4 var(--font-sans); overflow-wrap: anywhere; }
 @media (min-width: 1000px) { .st-guide { flex-wrap: nowrap; } .st-guide > .cn-btn { flex: none; } }
 .st-skip { margin-left: auto; }
 

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { alertContent } from "../src/alerts/format.ts";
 import { api, ApiError, setRequest } from "../src/client/lib/api.ts";
-import { browserRouter, currentLocation, ownsLocation, pushLocation, routeTitle, setRouter, type Router } from "../src/client/lib/router.ts";
+import { browserRouter, currentLocation, ownsLocation, pushLocation, routeNotice, routeTitle, setRouter, type Router } from "../src/client/lib/router.ts";
 import { parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiUptime } from "../src/client/lib/types.ts";
 import { createStandin, type MaintenanceWindow, type StorageLike } from "../site/standin.ts";
@@ -428,6 +428,12 @@ test("the page's sources keep their strict CSP, relative addresses and notices",
   const css = readFileSync(join(ROOT, "site/site.css"), "utf8");
   assert.ok(css.includes('a[href="/status"]'), "the demo does not hide the status page link");
   assert.ok(css.includes(".st-app { min-width: 0; min-height:"), "the demo does not reserve its height");
+  assert.ok(css.includes(".st-step { min-width: 0;") && css.includes("overflow-wrap: anywhere;"), "the guide does not break long words");
+  const appCss = readFileSync(join(ROOT, "src/client/styles/canary.css"), "utf8");
+  assert.ok(appCss.includes(".cn-headline {") && appCss.includes("letter-spacing: -0.03em; overflow-wrap: anywhere;"), "headlines do not break long words");
+  assert.ok(appCss.includes(".cn-lead { max-width: 560px; font-size: 18px; color: var(--soft); overflow-wrap: anywhere; }"), "lead text does not break long words");
+  assert.ok(appCss.includes(".cn-notice p { flex: 1 1 300px; min-width: 0; overflow-wrap: anywhere; }"), "notices do not break long words");
+  assert.ok(appCss.includes(".cn-pname > span { min-width: 0; overflow-wrap: anywhere; }"), "phone list names do not break long words");
 });
 
 test("the site build refuses to run without SITE_URL and says why", () => {
@@ -488,6 +494,27 @@ test("saved state with the wrong version, a missing field or a broken shape star
       delete s.monitors[0].keyword;
       return JSON.stringify(s);
     }],
+    ["alert time out of range", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors[0].alerts = [{ id: 1, from_state: "up", to_state: "down", created_at: 1e300, spell: null }];
+      return JSON.stringify(s);
+    }],
+    ["very long name", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors[0].name = "A".repeat(100_000);
+      return JSON.stringify(s);
+    }],
+    ["too many monitors", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors = Array.from({ length: 201 }, (_, i) => ({ ...s.monitors[0], id: `m${i}` }));
+      return JSON.stringify(s);
+    }],
+    ["too many results", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors[0].results = Array.from({ length: 61 }, () => ({ ...s.monitors[0].results[0] }));
+      return JSON.stringify(s);
+    }],
+    ["oversized saved state", (raw) => raw + " ".repeat(1_000_001)],
     ["wrong days length", (raw) => {
       const s = JSON.parse(raw);
       s.monitors[0].days = [];
@@ -519,6 +546,8 @@ test("saved state with the wrong version, a missing field or a broken shape star
 test("tour steps follow the stand-in, including failures, recovery, pause, channel and deletion", async () => {
   const env = setup();
   const route = (path: string) => parseRoute(path, "");
+  // Opening the form at step 1 starts the tour at step 2, using the visitor's own monitor.
+  assert.deepEqual(advanceTour({ step: "1" }, route("/add"), undefined, null), { tour: { step: "2b" }, changed: true, deleted: false });
   // Step 2 opens the form; leaving it shows the way back to Add monitor.
   assert.deepEqual(advanceTour({ step: "2" }, route("/add"), undefined, null), { tour: { step: "2b" }, changed: true, deleted: false });
   assert.equal(guideView({ step: "2b" }, route("/"), undefined, []).text, "Press “Add monitor”.");
@@ -686,15 +715,25 @@ test("router: push and replace, the /status rule and the title hook", () => {
     assert.equal(ownsLocation(new URL("https://example.com/api/v1/monitors")), false);
     assert.equal(ownsLocation(new URL("https://example.com/alerts")), true);
     assert.equal(routeTitle("Monitors · Canary"), "Monitors · Canary");
+    assert.equal(routeNotice("side", { channel: "Telegram" }, "Test sent through Telegram."), "Test sent through Telegram.");
     const demo: Router = {
       current: () => ({ pathname: "/", search: "" }),
       push() {},
       owns: (url) => url.pathname !== "/api",
       title: () => "Canary: an uptime monitor you run yourself",
+      notice: (surface, detail) =>
+        surface === "side"
+          ? `The demo sends nothing. The real Canary would send a test through ${detail.channel} now.`
+          : surface === "alerts"
+            ? `The demo sends nothing. The real Canary would send a test for ${detail.name} now.`
+            : "The demo sends nothing. The real Canary would send a test alert now.",
     };
     setRouter(demo);
     assert.equal(ownsLocation(new URL("https://example.com/status")), true);
     assert.equal(routeTitle("Monitors · Canary"), "Canary: an uptime monitor you run yourself");
+    assert.equal(routeNotice("side", { channel: "Telegram" }, "Test sent through Telegram."), "The demo sends nothing. The real Canary would send a test through Telegram now.");
+    assert.equal(routeNotice("alerts", { name: "API" }, "Test sent for API."), "The demo sends nothing. The real Canary would send a test for API now.");
+    assert.equal(routeNotice("edit", {}, "Test sent."), "The demo sends nothing. The real Canary would send a test alert now.");
   } finally {
     setRouter(browserRouter);
     g.location = oldLocation;

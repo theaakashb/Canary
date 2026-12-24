@@ -283,22 +283,29 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
   }
 
   async function prefillForm(form: HTMLFormElement): Promise<void> {
-    const set = (selector: string, value: string) => {
+    // Fill only empty fields: anything the visitor has typed stays as it is.
+    const setIfEmpty = (selector: string, value: string) => {
       const input = form.querySelector<HTMLInputElement>(selector);
-      if (!input) return false;
-      if (input.value === value) return true;
+      if (!input || input.value !== "") return;
       input.value = value;
       input.dispatchEvent(new Event("input", { bubbles: true }));
-      return true;
     };
-    set("#f-name", PREFILL.name);
-    set("#f-url", PREFILL.url);
-    set("#f-slow", PREFILL.slow);
-    const radio = form.querySelector<HTMLInputElement>('input[name="f-channel"][value="telegram"]');
-    if (radio && !radio.checked) radio.click();
+    const typed = ["#f-name", "#f-url", "#f-group", "#f-slow"].some((selector) => {
+      const input = form.querySelector<HTMLInputElement>(selector);
+      return input !== null && input.value !== "";
+    });
+    const channel = form.querySelector<HTMLInputElement>('input[name="f-channel"]:checked')?.value;
+    if (!typed && channel === "none") {
+      form.querySelector<HTMLInputElement>('input[name="f-channel"][value="telegram"]')?.click();
+    }
+    setIfEmpty("#f-name", PREFILL.name);
+    setIfEmpty("#f-url", PREFILL.url);
+    setIfEmpty("#f-slow", PREFILL.slow);
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    set("#f-bot", PREFILL.bot);
-    set("#f-chat", PREFILL.chat);
+    if (form.querySelector<HTMLInputElement>('input[name="f-channel"][value="telegram"]')?.checked) {
+      setIfEmpty("#f-bot", PREFILL.bot);
+      setIfEmpty("#f-chat", PREFILL.chat);
+    }
     scheduleSync();
   }
 

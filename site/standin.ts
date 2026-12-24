@@ -24,6 +24,11 @@ const STATE_VERSION = 3;
 /** A response shape with every optional field present, as this stand-in always answers. */
 type Complete<T> = { [K in keyof T]-?: Exclude<T[K], undefined> };
 const DAY_MS = 86_400_000;
+/** Upper limits when saved state is read, so a hand-made value cannot hang the page. */
+const MAX_SAVED_CHARS = 1_000_000;
+const MAX_SAVED_MONITORS = 200;
+const MAX_SAVED_WINDOWS = 200;
+const MAX_DATE_MS = 8.64e15;
 
 export interface StoredAlert {
   id: number;
@@ -478,7 +483,7 @@ function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 function isNum(v: unknown): v is number {
-  return typeof v === "number" && Number.isFinite(v);
+  return typeof v === "number" && Number.isSafeInteger(v) && Math.abs(v) <= MAX_DATE_MS;
 }
 function isNumOrNull(v: unknown): v is number | null {
   return v === null || isNum(v);
@@ -523,30 +528,32 @@ function isSubCheck(v: unknown): v is ApiSubCheck {
 }
 function isStoredMonitor(v: unknown): v is StoredMonitor {
   if (!isObj(v)) return false;
-  if (!isStr(v.id) || !isStr(v.name)) return false;
+  if (!isStr(v.id) || !isStr(v.name) || v.name.length === 0 || Array.from(v.name).length > 200) return false;
   if (v.type !== "pull" && v.type !== "push") return false;
   if (!isStrOrNull(v.group) || !isStrOrNull(v.url) || !isStr(v.method)) return false;
+  if ((v.group !== null && Array.from(v.group).length > 64) || (v.url !== null && v.url.length > 2048)) return false;
   if (!isNumOrNull(v.expected_status) || !isNum(v.timeout_ms) || !isNumOrNull(v.latency_threshold_ms)) return false;
   if (!isBool(v.follow_redirects) || !isBool(v.ignore_tls) || !isStrOrNull(v.keyword) || !isStrOrNull(v.push_token)) return false;
+  if (v.keyword !== null && Array.from(v.keyword).length > KEYWORD_MAX_LENGTH) return false;
   if (!(v.notify_type === null || v.notify_type === "telegram" || v.notify_type === "webhook")) return false;
   if (!isBool(v.notify_webhook_url_set) || !isBool(v.notify_telegram_bot_token_set)) return false;
   if (!isStrOrNull(v.notify_telegram_chat_id) || !isStrOrNull(v.notify_telegram_thread_id) || !isBool(v.notify_telegram_silent)) return false;
   if (!isNum(v.interval_seconds) || !isNum(v.grace_seconds) || !isNum(v.push_limit_per_hour) || !isNum(v.created_at)) return false;
-  if (!Array.isArray(v.results) || !v.results.every(isResult)) return false;
+  if (!Array.isArray(v.results) || v.results.length > 60 || !v.results.every(isResult)) return false;
   if (!Array.isArray(v.days) || v.days.length !== 30 || !v.days.every((d) => d === null || isFigure(d))) return false;
   if (!isNum(v.days_start) || !isStateOrNull(v.own_state) || !isStrOrNull(v.own_message) || !isNumOrNull(v.own_at)) return false;
-  if (!Array.isArray(v.subchecks) || !v.subchecks.every(isSubCheck)) return false;
+  if (!Array.isArray(v.subchecks) || v.subchecks.length > 20 || !v.subchecks.every(isSubCheck)) return false;
   if (!isStateOrNull(v.state) || v.alert_failure !== null) return false;
   if (!isNum(v.base_ms) || !isBool(v.manual_paused) || !isNumOrNull(v.manual_paused_until)) return false;
   if (!isNumOrNull(v.paused_by_window_until) || !isBool(v.forced_down)) return false;
   if (!Array.isArray(v.scripted) || !v.scripted.every((s) => isObj(s) && isNum(s.at) && isState(s.status))) return false;
-  if (!isNumOrNull(v.next_check_at) || !Array.isArray(v.alerts) || !v.alerts.every(isAlert)) return false;
+  if (!isNumOrNull(v.next_check_at) || !Array.isArray(v.alerts) || v.alerts.length > 20 || !v.alerts.every(isAlert)) return false;
   if (!isNumOrNull(v.last_credit_at) || !isNumOrNull(v.down_since)) return false;
   return true;
 }
 function isWindow(v: unknown): v is MaintenanceWindow {
   if (!isObj(v)) return false;
-  if (!isStr(v.id) || !isStr(v.name)) return false;
+  if (!isStr(v.id) || !isStr(v.name) || v.name.length === 0 || Array.from(v.name).length > 200) return false;
   if (!(v.monitor_ids === null || (Array.isArray(v.monitor_ids) && v.monitor_ids.every(isStr)))) return false;
   if (v.mode !== "once" && v.mode !== "repeating") return false;
   if (!isNumOrNull(v.starts_at) || !isNumOrNull(v.ends_at)) return false;
@@ -566,8 +573,8 @@ function isTour(v: unknown): v is TourState {
 function isDemoState(v: unknown): v is DemoState {
   if (!isObj(v) || v.v !== STATE_VERSION) return false;
   if (!isNum(v.seeded_at) || !isNum(v.next_id) || !isNum(v.next_alert_id)) return false;
-  if (!Array.isArray(v.monitors) || !v.monitors.every(isStoredMonitor)) return false;
-  if (!Array.isArray(v.windows) || !v.windows.every(isWindow)) return false;
+  if (!Array.isArray(v.monitors) || v.monitors.length > MAX_SAVED_MONITORS || !v.monitors.every(isStoredMonitor)) return false;
+  if (!Array.isArray(v.windows) || v.windows.length > MAX_SAVED_WINDOWS || !v.windows.every(isWindow)) return false;
   if (v.visibility !== "off" && v.visibility !== "status" && v.visibility !== "details") return false;
   if (!isTour(v.tour) || !isStrOrNull(v.last_created_id)) return false;
   return true;
@@ -606,7 +613,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
     if (!storage) return null;
     try {
       const raw = storage.getItem(STORAGE_KEY);
-      if (!raw) return null;
+      if (!raw || raw.length > MAX_SAVED_CHARS) return null;
       const parsed: unknown = JSON.parse(raw);
       return isDemoState(parsed) ? parsed : null;
     } catch {

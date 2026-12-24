@@ -373,6 +373,52 @@ class Checker:
         self.expect(page.evaluate("!!document.activeElement.closest('.st-guide')"), "keyboard 390: second Tab is not in the guide")
         context.close()
 
+    # ------------------------------------------------------------ step 1, own monitor
+
+    def step1_add(self, browser) -> None:
+        for kind in ("pull", "push"):
+            label = f"step1 add {kind}"
+            context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+            page = context.new_page()
+            errors, _ = self.watch(page, label)
+            page.goto(self.base, wait_until="networkidle")
+            page.evaluate("localStorage.clear()")
+            page.reload(wait_until="networkidle")
+            page.wait_for_timeout(400)
+            name = "Mine own" if kind == "pull" else "Night job"
+            # From step 1, Add monitor joins the tour at the form.
+            page.get_by_role("link", name="Add monitor").click()
+            self.wait_guide(page, "We filled this in")
+            page.wait_for_timeout(500)
+            self.expect(page.locator("[data-ring]").count() == 1, f"{label}: Save not ringed after joining at step 1")
+            self.expect(page.get_by_role("button", name="Start the tour").count() == 0, f"{label}: Start the tour is still offered over the form")
+            if kind == "push":
+                page.locator(".cn-seg label", has_text="Push").click()
+                page.wait_for_timeout(300)
+            page.locator("#f-name").fill(name)
+            if kind == "pull":
+                page.locator("#f-url").fill("https://mine.example.com/")
+            page.wait_for_timeout(250)
+            self.expect(page.locator("#f-name").input_value() == name, f"{label}: typed name was replaced")
+            if kind == "pull":
+                self.expect(page.locator("#f-url").input_value() == "https://mine.example.com/", f"{label}: typed address was replaced")
+            page.locator("[data-ring]").click()
+            self.wait_guide(page, f"Waiting for the first check of {name}")
+            self.wait_guide(page, f"{name} is up")
+            page.wait_for_timeout(300)
+            page.get_by_role("button", name="Take it down").click()
+            if kind == "push":
+                self.wait_guide(page, f"{name} missed its deadline", timeout=10000)
+            else:
+                self.wait_guide(page, f"{name} failed two checks in a row", timeout=10000)
+            page.get_by_role("button", name="Bring it back").click()
+            self.wait_guide(page, f"{name} is back up", timeout=8000)
+            page.get_by_role("button", name="Finish the tour").click()
+            self.wait_guide(page, "That’s the tour")
+            if errors:
+                self.problem(f"{label}: {errors}")
+            context.close()
+
     # ------------------------------------------------------------ off the path
 
     def off_path(self, browser) -> None:
@@ -385,19 +431,6 @@ class Checker:
         page.reload(wait_until="networkidle")
         page.wait_for_timeout(400)
 
-        # Adding a monitor before the tour does not take over the tour.
-        page.get_by_role("link", name="Add monitor").click()
-        page.wait_for_timeout(400)
-        self.expect(page.locator("#f-name").input_value() == "", f"{label}: form prefilled outside the tour")
-        page.locator("#f-name").fill("Own monitor")
-        page.locator("#f-url").fill("https://own.example.com/")
-        page.locator(".cn-form-actions .cn-btn-primary").click()
-        page.wait_for_timeout(500)
-        page.locator("dialog.cn-side [data-close]").click()
-        page.wait_for_timeout(300)
-        page.locator(".cn-head .cn-brand").click()
-        page.wait_for_timeout(300)
-        self.expect("1 of 5" in self.guide_text(page), f"{label}: own monitor changed the tour step")
         page.get_by_role("button", name="Start the tour").click()
         self.wait_guide(page, "Press “Add monitor”")
 
@@ -698,7 +731,10 @@ class Checker:
         self.expect("typed keyword" in page.locator("dialog.cn-side").inner_text(), f"{label}: keyword not kept on the monitor")
         page.locator("dialog.cn-side button", has_text="Send test alert").click()
         page.wait_for_timeout(300)
-        self.expect("Test sent" in page.locator("dialog.cn-side").inner_text(), f"{label}: side-page test alert failed")
+        self.expect(
+            "The demo sends nothing. The real Canary would send a test through Telegram now." in page.locator("dialog.cn-side").inner_text(),
+            f"{label}: side-page test alert words",
+        )
         page.locator("dialog.cn-side [data-close]").click()
         page.wait_for_timeout(300)
         # Send test alert on the Alerts page.
@@ -706,7 +742,19 @@ class Checker:
         page.wait_for_timeout(400)
         page.locator("button", has_text="Send test").first.click()
         page.wait_for_timeout(300)
-        self.expect("Test sent" in page.locator("main").inner_text(), f"{label}: Alerts-page test alert failed")
+        self.expect(
+            "The demo sends nothing. The real Canary would send a test for API now." in page.locator("main").inner_text(),
+            f"{label}: Alerts-page test alert words",
+        )
+        # And on an edit form.
+        page.goto(self.base + "#/monitors/api/edit", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        page.locator("button", has_text="Send test alert").click()
+        page.wait_for_timeout(300)
+        self.expect(
+            "The demo sends nothing. The real Canary would send a test alert now." in page.locator("form.cn-form").inner_text(),
+            f"{label}: edit-page test alert words",
+        )
         # The demo hides the public status page link and the sign-out button.
         page.locator(".cn-nav a", has_text="Settings").click()
         page.wait_for_timeout(500)
@@ -797,6 +845,72 @@ class Checker:
         if errors:
             self.problem(f"{label}: {errors}")
         context.close()
+
+    # ------------------------------------------------------------ long names
+
+    def long_names(self, browser) -> None:
+        long_name = "A" * 200
+        for width, height in ((320, 844), (390, 844)):
+            label = f"long name {width}"
+            context = browser.new_context(viewport={"width": width, "height": height}, reduced_motion="reduce")
+            page = context.new_page()
+            errors, _ = self.watch(page, label)
+            page.goto(self.base, wait_until="networkidle")
+            page.evaluate("localStorage.clear()")
+            page.reload(wait_until="networkidle")
+            page.wait_for_timeout(400)
+            page.get_by_role("button", name="Start the tour").click()
+            self.wait_guide(page, "Press “Add monitor”")
+            page.locator("[data-ring]").click()
+            self.wait_guide(page, "We filled this in")
+            page.wait_for_timeout(500)
+            page.locator("#f-name").fill(long_name)
+            page.locator("#f-url").fill("https://long-name.example.com/")
+            page.locator("[data-ring]").click()
+            self.wait_guide(page, "Waiting for the first check of")
+            self.wait_guide(page, "is up", timeout=8000)
+            page.wait_for_timeout(400)
+            got = self.check_layout(page, f"{label} tour up", False)
+            self.expect(got["wide"] <= 0, f"{label}: tour text widened the page")
+            # The board with the long name.
+            page.get_by_role("button", name="Skip the tour").click()
+            self.wait_guide(page, "That’s the tour")
+            page.wait_for_timeout(400)
+            self.expect(page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 0, f"{label}: board widened the page")
+            # The side page with the long name.
+            page.locator("a[data-monitor]:visible", has_text="AAAA").first.click()
+            page.wait_for_timeout(500)
+            side = page.evaluate(
+                """() => {
+                  const d = document.querySelector('dialog.cn-side');
+                  return d ? { sw: d.scrollWidth, cw: d.clientWidth, page: document.documentElement.scrollWidth - innerWidth } : null;
+                }"""
+            )
+            self.expect(side is not None and side["sw"] <= side["cw"] and side["page"] <= 0, f"{label}: side page widened: {side}")
+            page.locator("dialog.cn-side [data-close]").click()
+            page.wait_for_timeout(300)
+            # Step 4: the down sentence and the guide both carry the long name.
+            page.get_by_role("button", name="Start over").click()
+            self.wait_guide(page, "1 of 5")
+            page.wait_for_timeout(400)
+            page.get_by_role("button", name="Start the tour").click()
+            self.wait_guide(page, "Press “Add monitor”")
+            page.locator("[data-ring]").click()
+            self.wait_guide(page, "We filled this in")
+            page.wait_for_timeout(500)
+            page.locator("#f-name").fill(long_name)
+            page.locator("[data-ring]").click()
+            self.wait_guide(page, "is up", timeout=8000)
+            page.wait_for_timeout(300)
+            page.get_by_role("button", name="Take it down").click()
+            self.wait_guide(page, "failed two checks", timeout=10000)
+            page.wait_for_timeout(500)
+            got = self.check_layout(page, f"{label} tour down", False)
+            self.expect(got["wide"] <= 0, f"{label}: step 4 widened the page")
+            self.expect(page.locator(".cn-lead").first.evaluate("(e) => e.getBoundingClientRect().right <= innerWidth"), f"{label}: down sentence overflowed")
+            if errors:
+                self.problem(f"{label}: {errors}")
+            context.close()
 
     # ------------------------------------------------------------ new pictures
 
@@ -905,12 +1019,14 @@ def main() -> int:
                 check.full_tour(browser, 390, 844, "dark", True)
                 check.full_tour(browser, 390, 844, "light", True)
                 check.keyboard_tour(browser)
+                check.step1_add(browser)
                 check.off_path(browser)
                 check.reloads(browser)
                 check.storage(browser)
                 check.no_network(browser)
                 check.widths(browser)
                 check.reduced_motion(browser)
+                check.long_names(browser)
                 check.new_pictures(browser)
             finally:
                 browser.close()

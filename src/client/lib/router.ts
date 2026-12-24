@@ -14,6 +14,8 @@ export interface Router {
   owns(url: URL): boolean;
   /** The tab title for a screen; absent keeps the page's own title. */
   title?(defaultTitle: string): string;
+  /** A test-alert notice; absent keeps the app's own words. */
+  notice?(surface: "side" | "alerts" | "edit", detail: { channel?: string; name?: string }, fallback: string): string;
 }
 
 interface BrowserGlobals {
@@ -62,4 +64,12 @@ export function ownsLocation(url: URL): boolean {
 
 export function routeTitle(defaultTitle: string): string {
   return router.title ? router.title(defaultTitle) : defaultTitle;
+}
+
+export function routeNotice(
+  surface: "side" | "alerts" | "edit",
+  detail: { channel?: string; name?: string },
+  fallback: string,
+): string {
+  return router.notice ? router.notice(surface, detail, fallback) : fallback;
 }

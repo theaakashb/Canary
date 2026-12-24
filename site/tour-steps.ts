@@ -66,6 +66,7 @@ export function advanceTour(tour: TourState, route: Route, monitor: ApiMonitor |
     next = { ...next, ...patch };
     changed = true;
   };
+  if (next.step === "1" && route.page === "add") update({ step: "2b" });
   if (next.step === "2" && route.page === "add") update({ step: "2b" });
   if (next.step === "2b" && createdId !== null) {
     update({ step: "3", monitorId: createdId, closeSide: true });

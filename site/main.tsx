@@ -72,6 +72,11 @@ setRouter({
   title() {
     return PAGE_TITLE;
   },
+  notice(surface, detail) {
+    if (surface === "side") return `The demo sends nothing. The real Canary would send a test through ${detail.channel} now.`;
+    if (surface === "alerts") return `The demo sends nothing. The real Canary would send a test for ${detail.name} now.`;
+    return "The demo sends nothing. The real Canary would send a test alert now.";
+  },
 });
 
 /** Move the dashboard to a screen from outside it (the tour does). */
