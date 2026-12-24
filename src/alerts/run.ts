@@ -138,7 +138,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       log(`degraded state could not be read: ${error instanceof Error ? error.message : String(error)}`);
     }
     const before = nextDegradedState(stored, { now, trouble, sent: false });
-    const syncProblem = syncStale(syncState, now);
+    const syncProblem = syncStale(syncState, now, options.syncUrl);
     const degraded = before.degraded || syncProblem;
     report.heartbeat = await sendHeartbeat(heartbeatUrl, {
       fetch: doFetch,

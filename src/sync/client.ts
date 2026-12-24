@@ -8,7 +8,7 @@
 import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { checkSyncToken } from "./token.ts";
-import { checkSyncUrl, originOf } from "./url.ts";
+import { checkSyncUrl, hasSyncUrl, originOf } from "./url.ts";
 import { buildSnapshot, payloadOf, type BuiltSnapshot, type ResolveHost, type SyncPayload } from "./snapshot.ts";
 import {
   emptySyncOut,
@@ -60,11 +60,14 @@ export function redactSecrets(text: string, secrets: readonly (string | null | u
   return out;
 }
 
-/** Whether this Canary has been without a successful copy for two days. */
-export function syncStale(state: SyncOutState | null, now: number): boolean {
-  if (state === null) return false;
-  const since = state.last_success_at ?? state.first_attempt_at;
-  return since !== null && now - since >= SYNC_STALE_MS;
+/**
+ * Whether this Canary should report `degraded` because of the copy: SYNC_URL
+ * is set (even if invalid), a copy has succeeded before, and none has
+ * succeeded for 2 days. Without SYNC_URL the copy is off on purpose.
+ */
+export function syncStale(state: SyncOutState | null, now: number, syncUrl: string | undefined): boolean {
+  if (!hasSyncUrl(syncUrl) || state === null || state.last_success_at === null) return false;
+  return now - state.last_success_at >= SYNC_STALE_MS;
 }
 
 /**
@@ -73,14 +76,21 @@ export function syncStale(state: SyncOutState | null, now: number): boolean {
  * no request happen here.
  */
 export async function prepareSync(adapter: DbAdapter, options: SyncOptions): Promise<PreparedSync> {
-  // Read the state first: a Canary that copied before and whose SYNC_URL or
-  // SYNC_TOKEN is now missing or wrong still reports itself degraded after 2
-  // days without a copy.
   const state = await readSyncOut(adapter);
   const mainId = state?.main_id ?? crypto.randomUUID();
   const token = checkSyncToken(options.token);
   const url = checkSyncUrl(options.syncUrl);
-  if (!token.ok || !url.ok) return { configured: false, due: false, state, mainId };
+  if (!hasSyncUrl(options.syncUrl) || !token.ok || !url.ok) {
+    // Copy off or misconfigured: mark that the first copy after it works again
+    // must send everything, not trust the last fingerprint. No write while
+    // there is no copy state (the feature was never used).
+    if (state !== null && !state.needs_copy) {
+      const marked = { ...state, needs_copy: true };
+      await syncOutStatement(adapter, marked).run();
+      return { configured: false, due: false, state: marked, mainId };
+    }
+    return { configured: false, due: false, state, mainId };
+  }
   // A failed attempt waits a minute before the next one: no need to build the
   // snapshot or resolve hostnames meanwhile.
   if (state !== null && state.last_error !== null && options.now - (state.last_attempt_at ?? 0) < SYNC_RETRY_MS) {
@@ -99,11 +109,15 @@ export async function prepareSync(adapter: DbAdapter, options: SyncOptions): Pro
     state?.last_success_at === null || state === null
       ? (state?.last_attempt_at ?? null) === null
       : options.now - state.last_success_at >= SYNC_DAILY_MS;
+  const failed = state !== null && state.last_error !== null;
   const keepRetry =
+    !failed &&
     state !== null &&
     (state.last_copy?.keep.length ?? 0) > 0 &&
     options.now - (state.last_attempt_at ?? 0) >= SYNC_KEEP_RETRY_MS;
-  const due = changed || daily || keepRetry;
+  // After any failure (including a failed hourly retry) the next try is a
+  // minute later, handled above; hourly only while the sole reason is unknown.
+  const due = state?.needs_copy === true || changed || daily || keepRetry || failed;
   return { configured: true, due, state, mainId, snapshot, targetUrl: `${url.origin}/api/v1/sync` };
 }
 
@@ -239,6 +253,7 @@ export async function runPreparedSync(
       last_success_fingerprint: prepared.snapshot.fingerprint,
       last_error: null,
       last_copy: copySummaryFrom(record, payload),
+      needs_copy: false,
     };
     await syncOutStatement(adapter, next).run();
     return next;

@@ -353,7 +353,7 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
     resetPublicStatusCache();
   }
   const [visibility, standbyFor] = await Promise.all([getVisibility(db), getStandbyFor(db)]);
-  if ("standby_for" in fields && standbyFor !== null) {
+  if ("standby_for" in fields && standbyFor !== null && copyReadOnly(c)) {
     const standby = await getMonitorRow(db, standbyFor);
     await propagateStandbyChannel(db, standby);
   }
@@ -531,7 +531,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
       }
     }
     const standbyFor = await getStandbyFor(db);
-    if (standbyFor === id) {
+    if (standbyFor === id && copyReadOnly(c)) {
       const standby = await getMonitorRow(db, id);
       await propagateStandbyChannel(db, standby);
     }

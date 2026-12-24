@@ -52,6 +52,8 @@ export interface SyncOutState {
   last_copy: SyncCopySummary | null;
   /** Monitors whose name could not be looked up at the last attempt, with when first seen. */
   unknown: UnknownLookup[];
+  /** Set while the copy is off or misconfigured, so the first copy after it works again sends all. */
+  needs_copy: boolean;
 }
 
 export interface PendingConfirm {
@@ -81,6 +83,7 @@ export function emptySyncOut(mainId: string): SyncOutState {
     last_error: null,
     last_copy: null,
     unknown: [],
+    needs_copy: false,
   };
 }
 
@@ -173,6 +176,7 @@ export function parseSyncOut(raw: string | null | undefined): SyncOutState | nul
       last_error: parseError(value.last_error),
       last_copy: parseCopySummary(value.last_copy),
       unknown: parseUnknown(value.unknown),
+      needs_copy: value.needs_copy === true,
     };
   } catch {
     return null;

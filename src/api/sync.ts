@@ -149,7 +149,7 @@ export async function buildSyncStatus(
     unheard_push: out?.last_copy?.unheard_push ?? [],
     monitors: out?.last_copy?.monitors ?? null,
     windows: out?.last_copy?.windows ?? null,
-    stale: syncStale(out, now),
+    stale: syncStale(out, now, env.SYNC_URL),
     channel_problem: null,
   };
 }

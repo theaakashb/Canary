@@ -1568,6 +1568,18 @@ both("a copy with an unknown lookup is retried once an hour, and on a change", a
   await main.prepare("UPDATE monitors SET name = 'Site A renamed - Example' WHERE id = 'site-a'").run();
   const changed = await prepareSync(main, { ...options, now: H + 3_601_000 });
   assert.equal(changed.due, true);
+  // A failed hourly retry is followed by a minute retry, not another hour.
+  const retryAt = H + 3_700_000;
+  const hourRetry = await prepareSync(main, { ...options, now: retryAt });
+  const failingFetch: FetchLike = async () => new Response(JSON.stringify({
+    ok: false, error: "busy", message: "A copy is already being applied. Try again shortly.",
+  }), { status: 409, headers: { "content-type": "application/json" } });
+  const failed = await runPreparedSync(main, hourRetry, { ...options, fetch: failingFetch, now: retryAt });
+  assert.equal(failed?.last_error?.code, "busy");
+  const retrySoon = await prepareSync(main, { ...options, now: retryAt + 10_000 });
+  assert.equal(retrySoon.due, false);
+  const retryMinute = await prepareSync(main, { ...options, now: retryAt + 60_000 });
+  assert.equal(retryMinute.due, true, "a failed hourly retry is retried after a minute");
 });
 
 
@@ -1657,29 +1669,31 @@ both("the backup says its token is missing, and the main stores that sentence", 
   assert.equal(mainStatus.error?.message, "The backup has no SYNC_TOKEN");
 });
 
-both("a copy that worked before reports degraded after 2 days without a working SYNC_URL or SYNC_TOKEN", async (backend) => {
+both("degraded because of the copy follows one rule for SYNC_URL", async (backend) => {
   const { main } = sides(backend);
   const cases = [
-    { name: "no SYNC_URL", token: SYNC_TOKEN, url: undefined },
-    { name: "no SYNC_TOKEN", token: undefined, url: "https://backup.example" },
-    { name: "bad SYNC_URL", token: SYNC_TOKEN, url: "http://backup.example" },
-    { name: "short SYNC_TOKEN", token: "short", url: "https://backup.example" },
+    { name: "no SYNC_URL (copy off on purpose)", token: SYNC_TOKEN, url: undefined, lastSuccess: H, expect: false },
+    { name: "neither setting", token: undefined, url: undefined, lastSuccess: H, expect: false },
+    { name: "no SYNC_TOKEN", token: undefined, url: "https://backup.example", lastSuccess: H, expect: true },
+    { name: "bad SYNC_URL set", token: SYNC_TOKEN, url: "http://backup.example", lastSuccess: H, expect: true },
+    { name: "short SYNC_TOKEN", token: "short", url: "https://backup.example", lastSuccess: H, expect: true },
+    { name: "backup refusing", token: SYNC_TOKEN, url: "https://backup.example", lastSuccess: H, expect: true, error: true },
+    { name: "never succeeded", token: undefined, url: "https://backup.example", lastSuccess: null, expect: false },
   ] as const;
   for (const testCase of cases) {
     await main.batch([
       main.prepare("DELETE FROM settings WHERE key = 'sync_out'"),
       main.prepare("DELETE FROM settings WHERE key = 'heartbeat_degraded'"),
-      main.prepare(
-        "INSERT INTO settings (key, value) VALUES ('sync_out', ?)",
-      ).bind(JSON.stringify({
+      main.prepare("INSERT INTO settings (key, value) VALUES ('sync_out', ?)").bind(JSON.stringify({
         main_id: "main-1",
         first_attempt_at: H,
         last_attempt_at: H,
-        last_success_at: H,
-        last_success_fingerprint: "fp",
-        last_error: null,
+        last_success_at: testCase.lastSuccess,
+        last_success_fingerprint: testCase.lastSuccess === null ? null : "fp",
+        last_error: "error" in testCase && testCase.error ? { code: "backup_unreachable", message: "The backup could not be reached." } : null,
         last_copy: null,
         unknown: [],
+        needs_copy: false,
       })),
     ]);
     const run = (at: number) =>
@@ -1695,7 +1709,10 @@ both("a copy that worked before reports degraded after 2 days without a working 
         log: () => undefined,
       });
     assert.equal((await run(H + 2 * 86_400_000 - 60_000)).degraded, false, testCase.name);
-    assert.equal((await run(H + 2 * 86_400_000)).degraded, true, testCase.name);
+    assert.equal((await run(H + 2 * 86_400_000)).degraded, testCase.expect, testCase.name);
+    if (!testCase.expect) {
+      assert.equal((await run(H + 400 * 86_400_000)).degraded, false, `${testCase.name} stays up`);
+    }
   }
 });
 
@@ -1782,6 +1799,52 @@ both("with the copy switched off, copied rows are editable and alert at once", a
     (m.monitor as { id: string }).id === "copy-3" &&
     (m.alerts as { to: string }[]).some((a) => a.to === "down"),
   ), "copied monitor alerts at once when the copy is off");
+
+  // With the copy off, changing Home Canary's channel leaves the copies alone.
+  const nodeOff = envFor(backend, { SYNC_TOKEN: undefined, TARGET: "node" });
+  assert.equal((await call(nodeOff, "PATCH", "/api/v1/monitors/copy-3", ADMIN_TOKEN, {
+    notify_webhook_url: fake.url("/hook/copy-custom"),
+  })).status, 200);
+  assert.equal((await call(nodeOff, "PATCH", "/api/v1/monitors/home", ADMIN_TOKEN, {
+    notify_webhook_url: fake.url("/hook/home-new"),
+  })).status, 200);
+  assert.equal((await getMonitor(backup, "copy-3")).notify_webhook_url, fake.url("/hook/copy-custom"));
+
+  // A backup made the main alerts at once too, with SYNC_URL set and a valid token.
+  await insertMonitor(backup, {
+    id: "copy-4",
+    name: "Copied 4 - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 60,
+    push_token: "push-token-main-0004",
+    copied_from: "main-4",
+    sync_alerts: 1,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/backup-home"),
+  });
+  const context4 = await readSchedulerContext(backup);
+  await applyPush(backup, "copy-4", { status: "up", at: H - 15_000 }, context4);
+  await applyPush(backup, "copy-4", { status: "down", at: H - 5_000 }, context4);
+  const routedFetch: FetchLike = async (input, init) => {
+    const url = new URL(input);
+    if (url.hostname === "backup.example") return new Response("{}", { status: 500 });
+    return fetch(input, init);
+  };
+  await runScheduledTick(backup, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    fetch: routedFetch,
+    now: H,
+    log: () => undefined,
+  });
+  assert.ok(fake.hooks("/hook/backup-home").some((m) =>
+    (m.monitor as { id: string }).id === "copy-4" &&
+    (m.alerts as { to: string }[]).some((a) => a.to === "down"),
+  ), "a backup made the main alerts at once");
 });
 
 both("a kept copy counts in the backup's keyword budget", async (backend) => {
@@ -1905,6 +1968,68 @@ both("the main refuses a backup answer for a different copy", async (backend) =>
   });
   assert.equal(state?.last_error?.code, "bad_response");
   assert.equal(state?.last_success_at, null);
+});
+
+both("switching the copy on again restores copies deleted on the backup at the first copy", async (backend) => {
+  const { main, backup } = sides(backend);
+  await insertMonitor(main, {
+    id: "m1",
+    name: "Job - Example",
+    type: "push",
+    push_token: "push-token-main-0001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/main-job"),
+  });
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/backup-home"),
+  });
+  await setStandbyForStatement(backup, "home").run();
+  const backupEnv = envFor(backend, { DB: backup });
+  const fetchLike: FetchLike = async (input, init) => {
+    const url = new URL(input);
+    if (url.hostname === "backup.example") return app.fetch(new Request(url, init), backupEnv);
+    throw new Error("unexpected request");
+  };
+  const base = {
+    token: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    heartbeatUrl: "https://backup.example/api/push/tok",
+    fetch: fetchLike,
+    timeoutMs: 500,
+    allowPrivateTargets: true,
+  };
+  let prepared = await prepareSync(main, { ...base, now: H });
+  assert.equal(prepared.due, true);
+  await runPreparedSync(main, prepared, { ...base, now: H });
+  assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from = 'm1'").first<{ n: number }>().then((r) => r?.n), 1);
+  const firstState = await readSyncOut(main);
+  assert.equal(firstState?.needs_copy, false);
+
+  // Copy switched off on the main; a copied monitor is deleted on the backup.
+  prepared = await prepareSync(main, { ...base, syncUrl: undefined, now: H + MIN });
+  assert.equal(prepared.configured, false);
+  assert.equal((await readSyncOut(main))?.needs_copy, true);
+  await backup.prepare("DELETE FROM monitors WHERE copied_from = 'm1'").run();
+  assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from = 'm1'").first<{ n: number }>().then((r) => r?.n), 0);
+
+  // Copy on again: the first copy has the same fingerprint as before, and restores it.
+  prepared = await prepareSync(main, { ...base, now: H + 2 * MIN });
+  assert.equal(prepared.due, true);
+  assert.equal(prepared.snapshot?.fingerprint, firstState?.last_success_fingerprint);
+  await runPreparedSync(main, prepared, { ...base, now: H + 2 * MIN });
+  assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from = 'm1'").first<{ n: number }>().then((r) => r?.n), 1);
+  assert.equal((await readSyncOut(main))?.needs_copy, false);
+
+  // The backup compares the rows it holds even when the fingerprint is unchanged.
+  await backup.prepare("DELETE FROM monitors WHERE copied_from = 'm1'").run();
+  const payload = payloadOf(await buildSnapshot(main, "main-1"));
+  assert.equal((await applySync(backup, payload, { target: "cloudflare", now: H + 3 * MIN })).status, 200);
+  assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from = 'm1'").first<{ n: number }>().then((r) => r?.n), 1);
 });
 
 // ---------------------------------------------------------------- main side, heartbeat, messages
