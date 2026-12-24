@@ -31,6 +31,7 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist-site"
 SHOTS = ROOT / "site-shots"
+SHOTS_ENABLED = "--no-shots" not in sys.argv
 BASE_DIR = ROOT / "site"
 
 CHECK = """() => {
@@ -115,6 +116,8 @@ class Checker:
         return got
 
     def shot(self, page, name: str) -> None:
+        if not SHOTS_ENABLED:
+            return
         page.wait_for_timeout(220)
         page.screenshot(path=str(SHOTS / f"{name}.png"))
 
@@ -174,7 +177,8 @@ class Checker:
         self.check_layout(page, f"{label} step1", phone)
         if shots:
             self.shot(page, f"step1-{theme}-{width}")
-            page.screenshot(path=str(SHOTS / f"page-{theme}-{width}.png"), full_page=True)
+            if SHOTS_ENABLED:
+                page.screenshot(path=str(SHOTS / f"page-{theme}-{width}.png"), full_page=True)
         self.expect(page.locator(".cn-hero .cn-headline").inner_text() == "Still singing", f"{label}: opening board is not healthy")
         self.expect("15 of 18 are up" in page.locator(".cn-lead").first.inner_text(), f"{label}: opening counts")
 
@@ -683,12 +687,15 @@ class Checker:
         page.locator("#f-url").fill("https://typed-address.example.com/")
         page.locator("#f-bot").fill("987654321:typed-invented-token-000000")
         page.locator("#f-chat").fill("-1000000001234")
+        page.locator(".cn-more > summary").click()
+        page.locator("#f-keyword").fill("typed keyword")
         page.locator("[data-ring]").click()
         self.wait_guide(page, "My site is up")
         page.wait_for_timeout(300)
-        # Send test alert on the side page.
+        # The keyword is kept and shown on the side page; nothing was fetched.
         page.locator("[data-ring] a.cn-monitor").click()
         page.wait_for_timeout(400)
+        self.expect("typed keyword" in page.locator("dialog.cn-side").inner_text(), f"{label}: keyword not kept on the monitor")
         page.locator("dialog.cn-side button", has_text="Send test alert").click()
         page.wait_for_timeout(300)
         self.expect("Test sent" in page.locator("dialog.cn-side").inner_text(), f"{label}: side-page test alert failed")
@@ -812,14 +819,16 @@ class Checker:
                 self.wait_guide(page, "is paused")
                 page.wait_for_timeout(450)
                 self.check_layout(page, f"{label} step4 paused", width <= 720)
-                page.screenshot(path=str(SHOTS / f"step4-paused-{theme}-{width}.png"))
+                if SHOTS_ENABLED:
+                    page.screenshot(path=str(SHOTS / f"step4-paused-{theme}-{width}.png"))
                 page.get_by_role("button", name="Skip the tour").click()
                 self.wait_guide(page, "That’s the tour")
                 page.get_by_role("link", name="Run your own").click()
                 page.wait_for_timeout(450)
                 page.locator("#run").scroll_into_view_if_needed()
                 page.wait_for_timeout(300)
-                page.screenshot(path=str(SHOTS / f"run-your-own-{theme}-{width}.png"))
+                if SHOTS_ENABLED:
+                    page.screenshot(path=str(SHOTS / f"run-your-own-{theme}-{width}.png"))
                 if errors:
                     self.problem(f"{label}: {errors}")
                 context.close()

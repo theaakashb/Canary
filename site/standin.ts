@@ -4,10 +4,25 @@
 // maintenance windows are invented.
 
 import { sharesFromTime } from "../src/client/lib/format.ts";
-import type { ApiFigure, ApiInstallation, ApiMonitor, ApiResult, ApiShares, ApiState, ApiSubCheck, ApiUptime, Visibility } from "../src/client/lib/types.ts";
+import type {
+  ApiFigure,
+  ApiInstallation,
+  ApiMaintenanceWindow,
+  ApiMonitor,
+  ApiResult,
+  ApiShares,
+  ApiState,
+  ApiSubCheck,
+  ApiUptime,
+  Visibility,
+} from "../src/client/lib/types.ts";
+import { KEYWORD_MAX_LENGTH } from "../src/scheduler/keyword.ts";
 
 const STORAGE_KEY = "canary.demo.v1";
-const STATE_VERSION = 2;
+const STATE_VERSION = 3;
+
+/** A response shape with every optional field present, as this stand-in always answers. */
+type Complete<T> = { [K in keyof T]-?: Exclude<T[K], undefined> };
 const DAY_MS = 86_400_000;
 
 export interface StoredAlert {
@@ -18,23 +33,10 @@ export interface StoredAlert {
   spell?: { ms: number; states: ApiState[] } | null;
 }
 
-export interface MaintenanceWindow {
-  id: string;
-  name: string;
-  monitor_ids: string[] | null;
-  mode: "once" | "repeating";
-  starts_at: number | null;
-  ends_at: number | null;
-  weekdays: number[] | null;
-  local_start: string | null;
-  duration_seconds: number | null;
-  timezone: string | null;
-  current: { starts_at: number; ends_at: number } | null;
-  created_at: number;
-  updated_at: number;
+export type MaintenanceWindow = ApiMaintenanceWindow & {
   /** Internal: when a running occurrence was ended early. */
   _ended_at?: number;
-}
+};
 
 export type TourStep = "1" | "2" | "2b" | "3" | "4" | "5" | "done";
 
@@ -57,6 +59,7 @@ interface StoredMonitor {
   latency_threshold_ms: number | null;
   follow_redirects: boolean;
   ignore_tls: boolean;
+  keyword: string | null;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url_set: boolean;
@@ -127,13 +130,14 @@ interface SeedMonitor {
   shares: [number, number, number] | null;
   past: number[];
   base_ms?: number;
+  keyword?: string;
   state?: "up" | "paused" | "maintenance" | "nodata";
   subchecks?: string[];
 }
 
 // Invented monitors, public example.com addresses and nothing faster than a minute.
 const SEED: SeedMonitor[] = [
-  { id: "shop", group: "Websites", name: "Shop front", type: "pull", url: "https://shop.example.com/", every: 60, alert: "telegram", shares: [99.98, 0.02, 0], past: [], base_ms: 212 },
+  { id: "shop", group: "Websites", name: "Shop front", type: "pull", url: "https://shop.example.com/", every: 60, alert: "telegram", shares: [99.98, 0.02, 0], past: [], base_ms: 212, keyword: "Add to cart" },
   { id: "docs", group: "Websites", name: "Docs", type: "pull", url: "https://docs.example.com/", every: 300, alert: "webhook", shares: [100, 0, 0], past: [], base_ms: 148 },
   { id: "blog", group: "Websites", name: "Blog", type: "pull", url: "https://blog.example.com/", every: 300, alert: "telegram", shares: [99.71, 0.08, 0.21], past: [6, 19], base_ms: 301 },
   { id: "help", group: "Websites", name: "Help centre", type: "pull", url: "https://help.example.com/", every: 300, alert: "none", shares: [99.99, 0.01, 0], past: [], base_ms: 187 },
@@ -257,6 +261,7 @@ function seedMonitor(seed: SeedMonitor, index: number, now: number): StoredMonit
     latency_threshold_ms: seed.type === "pull" ? 800 : null,
     follow_redirects: false,
     ignore_tls: false,
+    keyword: seed.keyword ?? null,
     push_token: seed.type === "push" ? `demo-${seed.id}-push` : null,
     notify_type: seed.alert === "none" ? null : seed.alert,
     notify_webhook_url_set: seed.alert === "webhook",
@@ -436,8 +441,8 @@ function activeWindow(monitorId: string, windows: readonly MaintenanceWindow[], 
   return null;
 }
 
-function publicWindow(w: MaintenanceWindow, now: number): MaintenanceWindow {
-  const copy: MaintenanceWindow = {
+function publicWindow(w: MaintenanceWindow, now: number): Complete<ApiMaintenanceWindow> {
+  const copy: Complete<ApiMaintenanceWindow> = {
     id: w.id,
     name: w.name,
     monitor_ids: w.monitor_ids,
@@ -522,7 +527,7 @@ function isStoredMonitor(v: unknown): v is StoredMonitor {
   if (v.type !== "pull" && v.type !== "push") return false;
   if (!isStrOrNull(v.group) || !isStrOrNull(v.url) || !isStr(v.method)) return false;
   if (!isNumOrNull(v.expected_status) || !isNum(v.timeout_ms) || !isNumOrNull(v.latency_threshold_ms)) return false;
-  if (!isBool(v.follow_redirects) || !isBool(v.ignore_tls) || !isStrOrNull(v.push_token)) return false;
+  if (!isBool(v.follow_redirects) || !isBool(v.ignore_tls) || !isStrOrNull(v.keyword) || !isStrOrNull(v.push_token)) return false;
   if (!(v.notify_type === null || v.notify_type === "telegram" || v.notify_type === "webhook")) return false;
   if (!isBool(v.notify_webhook_url_set) || !isBool(v.notify_telegram_bot_token_set)) return false;
   if (!isStrOrNull(v.notify_telegram_chat_id) || !isStrOrNull(v.notify_telegram_thread_id) || !isBool(v.notify_telegram_silent)) return false;
@@ -801,7 +806,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
 
   // ---------------------------------------------------------- API shapes
 
-  function toApi(m: StoredMonitor, now: number): ApiMonitor {
+  function toApi(m: StoredMonitor, now: number): Complete<ApiMonitor> {
     const active = activeWindow(m.id, state.windows, now);
     const paused = m.manual_paused || active !== null;
     const days = m.days.map((d) => (d ? { up_ms: d.up_ms, degraded_ms: d.degraded_ms, down_ms: d.down_ms } : null));
@@ -818,6 +823,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       latency_threshold_ms: m.latency_threshold_ms,
       follow_redirects: m.follow_redirects,
       ignore_tls: m.ignore_tls,
+      keyword: m.keyword,
       push_token: m.push_token,
       notify_type: m.notify_type,
       notify_webhook_url_set: m.notify_webhook_url_set,
@@ -857,10 +863,11 @@ export function createStandin(options: StandinOptions = {}): Standin {
     return existing?.group ?? name;
   }
 
-  function budgetProblem(monitors: readonly StoredMonitor[]): Failure | null {
-    const now = nowFn();
+  function budgetRates(monitors: readonly StoredMonitor[], now: number): { pull: number; total: number; keyword: number } {
+    const round6 = (value: number): number => Math.round(value * 1e6) / 1e6;
     let pull = 0;
     let total = 0;
+    let keyword = 0;
     for (const m of monitors) {
       const win = activeWindow(m.id, state.windows, now);
       const paused = m.manual_paused || win !== null;
@@ -870,54 +877,61 @@ export function createStandin(options: StandinOptions = {}): Standin {
       const weight = m.type === "pull" && m.follow_redirects ? 4 : 1;
       const rate = (60 * weight) / m.interval_seconds;
       total += rate;
-      if (m.type === "pull") pull += rate;
+      if (m.type === "pull") {
+        pull += rate;
+        if (m.keyword !== null && m.keyword.length > 0) keyword += 60 / m.interval_seconds;
+      }
     }
-    const rateText = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(2));
-    if (pull > 40) {
+    return { pull: round6(pull), total: round6(total), keyword: round6(keyword) };
+  }
+
+  function budgetProblem(monitors: readonly StoredMonitor[], previous?: readonly StoredMonitor[] | null): Failure | null {
+    const now = nowFn();
+    const rates = budgetRates(monitors, now);
+    const before = previous === undefined || previous === null ? null : budgetRates(previous, now);
+    const rateText = (n: number) => (Number.isInteger(n) ? String(n) : String(Number(n.toFixed(6))));
+    const raises = (used: number, limit: number, was: number | null) => used > limit && (was === null || used > was);
+    if (raises(rates.pull, 40, before?.pull ?? null)) {
       return apiFailure(
         400,
         "over_budget",
-        `Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run ${rateText(pull)} per minute.`,
+        `Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run ${rateText(rates.pull)} per minute.`,
       );
     }
-    if (total > 50) {
+    if (raises(rates.total, 50, before?.total ?? null)) {
       return apiFailure(
         400,
         "over_budget",
-        `Configuration is over the Cloudflare budget: at most 50 results per minute (pull and push) are allowed, but this configuration would need ${rateText(total)} per minute.`,
+        `Configuration is over the Cloudflare budget: at most 50 results per minute (pull and push) are allowed, but this configuration would need ${rateText(rates.total)} per minute.`,
+      );
+    }
+    if (raises(rates.keyword, 4, before?.keyword ?? null)) {
+      return apiFailure(
+        400,
+        "over_budget",
+        `Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run ${rateText(rates.keyword)} per minute.`,
       );
     }
     return null;
   }
 
-  function installation(): ApiInstallation {
-    const now = nowFn();
-    let web = 0;
-    let total = 0;
-    for (const m of state.monitors) {
-      const win = activeWindow(m.id, state.windows, now);
-      const paused = m.manual_paused || win !== null;
-      const pausedUntil = win ? win.ends_at : m.manual_paused ? m.manual_paused_until : null;
-      if (paused && pausedUntil === null) continue;
-      const weight = m.type === "pull" && m.follow_redirects ? 4 : 1;
-      const rate = (60 * weight) / m.interval_seconds;
-      total += rate;
-      if (m.type === "pull") web += rate;
-    }
-    const round = (n: number) => Math.round(n * 10) / 10;
+  function installation(): Complete<ApiInstallation> {
+    const used = budgetRates(state.monitors, nowFn());
     return {
       platform: "cloudflare",
       min_interval_seconds: 60,
       max_timeout_ms: 8000,
       max_push_limit_per_hour: 120,
-      web_checks_per_minute: { used: round(web), allowed: 40 },
-      results_per_minute: { used: round(total), allowed: 50 },
+      web_checks_per_minute: { used: used.pull, allowed: 40 },
+      results_per_minute: { used: used.total, allowed: 50 },
+      keyword_checks_per_minute: { used: used.keyword, allowed: 4 },
+      keyword_body_limit_bytes: 64 * 1024,
       unverified_certificates: false,
       heartbeat_configured: false,
     };
   }
 
-  function uptimeFor(m: StoredMonitor): ApiUptime {
+  function uptimeFor(m: StoredMonitor): Complete<ApiUptime> {
     const days = m.days;
     const sharesOfLast = (count: number): ApiShares | null => sharesOf(days.slice(30 - count));
     const last = days[29];
@@ -954,6 +968,16 @@ export function createStandin(options: StandinOptions = {}): Standin {
     }
   }
 
+  function parseKeyword(value: unknown): { ok: true; value: string | null } | { ok: false; message: string } {
+    if (value === null) return { ok: true, value: null };
+    if (typeof value !== "string") return { ok: false, message: "keyword must be a string or null" };
+    if (!value.isWellFormed()) return { ok: false, message: "keyword must be valid Unicode text" };
+    if (/\p{Cc}/u.test(value)) return { ok: false, message: "keyword must not contain control characters" };
+    if (value.length === 0) return { ok: true, value: null };
+    if (Array.from(value).length > KEYWORD_MAX_LENGTH) return { ok: false, message: `keyword must be at most ${KEYWORD_MAX_LENGTH} characters` };
+    return { ok: true, value };
+  }
+
   function createMonitor(body: Record<string, unknown>, now: number): StoredMonitor | Failure {
     const type = body.type === "push" ? "push" : body.type === "pull" ? "pull" : null;
     if (!type) return apiFailure(400, "invalid_request", "type must be pull or push");
@@ -971,6 +995,12 @@ export function createStandin(options: StandinOptions = {}): Standin {
     if (type === "push" && typeof body.push_token === "string" && body.push_token !== "" && state.monitors.some((m) => m.push_token === body.push_token)) {
       return apiFailure(409, "push_token_in_use", "Another monitor already uses this push token. Type a different one, or leave it empty.");
     }
+    const method = typeof body.method === "string" ? body.method : "GET";
+    const parsedKeyword = "keyword" in body ? parseKeyword(body.keyword) : { ok: true as const, value: null };
+    if (!parsedKeyword.ok) return apiFailure(400, "invalid_request", parsedKeyword.message);
+    const keyword = parsedKeyword.value;
+    if (type === "push" && keyword !== null) return apiFailure(400, "invalid_request", "keyword is only allowed for pull monitors");
+    if (keyword !== null && method === "HEAD") return apiFailure(400, "invalid_request", "keyword cannot be checked with method HEAD; use GET or clear the keyword");
     const id = `m${state.next_id++}`;
     const rawGroup = typeof body.group === "string" && body.group.trim() ? body.group.trim().slice(0, 64) : null;
     const group = canonicalGroup(rawGroup);
@@ -981,12 +1011,13 @@ export function createStandin(options: StandinOptions = {}): Standin {
       type,
       group,
       url,
-      method: typeof body.method === "string" ? body.method : "GET",
+      method,
       expected_status: typeof body.expected_status === "number" ? body.expected_status : null,
       timeout_ms: typeof body.timeout_ms === "number" ? body.timeout_ms : 8000,
       latency_threshold_ms: typeof body.latency_threshold_ms === "number" ? body.latency_threshold_ms : null,
       follow_redirects: body.follow_redirects === true,
       ignore_tls: false,
+      keyword,
       push_token: type === "push" ? (typeof body.push_token === "string" && body.push_token ? body.push_token : `demo-new-${id}-token`) : null,
       notify_type: notify,
       notify_webhook_url_set: notify === "webhook" && typeof body.notify_webhook_url === "string" && body.notify_webhook_url !== "",
@@ -1019,14 +1050,14 @@ export function createStandin(options: StandinOptions = {}): Standin {
       last_credit_at: null,
       down_since: null,
     };
-    const over = budgetProblem([...state.monitors, monitor]);
+    const over = budgetProblem([...state.monitors, monitor], null);
     if (over) return over;
     state.monitors.push(monitor);
     state.last_created_id = id;
     return monitor;
   }
 
-  function updateMonitor(m: StoredMonitor, body: Record<string, unknown>, now: number): Failure | null {
+  function updateMonitor(m: StoredMonitor, body: Record<string, unknown>, now: number, previous: readonly StoredMonitor[]): Failure | null {
     const text = (key: string, max: number): string | null | undefined => {
       if (!(key in body)) return undefined;
       const value = body[key];
@@ -1046,7 +1077,18 @@ export function createStandin(options: StandinOptions = {}): Standin {
     if (typeof body.grace_seconds === "number" && Number.isFinite(body.grace_seconds)) m.grace_seconds = body.grace_seconds;
     if ("latency_threshold_ms" in body) m.latency_threshold_ms = typeof body.latency_threshold_ms === "number" ? body.latency_threshold_ms : null;
     if ("expected_status" in body) m.expected_status = typeof body.expected_status === "number" ? body.expected_status : null;
-    if (typeof body.method === "string") m.method = body.method;
+    const touchesKeyword = "keyword" in body;
+    const touchesMethod = typeof body.method === "string";
+    if (touchesKeyword) {
+      const parsedKeyword = parseKeyword(body.keyword);
+      if (!parsedKeyword.ok) return apiFailure(400, "invalid_request", parsedKeyword.message);
+      m.keyword = parsedKeyword.value;
+    }
+    if (touchesMethod) m.method = body.method as string;
+    if (m.type === "push" && m.keyword !== null) return apiFailure(400, "invalid_request", "keyword is only allowed for pull monitors");
+    if (m.keyword !== null && m.method === "HEAD" && (touchesKeyword || touchesMethod)) {
+      return apiFailure(400, "invalid_request", "keyword cannot be checked with method HEAD; use GET or clear the keyword");
+    }
     if (typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)) m.timeout_ms = body.timeout_ms;
     if (typeof body.follow_redirects === "boolean") m.follow_redirects = body.follow_redirects;
     if (typeof body.ignore_tls === "boolean") m.ignore_tls = body.ignore_tls;
@@ -1070,7 +1112,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       m.notify_webhook_url_set = true;
     }
     void now;
-    const over = budgetProblem(state.monitors);
+    const over = budgetProblem(state.monitors, previous);
     if (over) return over;
     return null;
   }
@@ -1224,13 +1266,14 @@ export function createStandin(options: StandinOptions = {}): Standin {
         const body = parseBody(init);
         if (!body) return fail(400, "invalid_request", "The request body is not valid JSON.");
         const snapshot = JSON.parse(JSON.stringify(m)) as StoredMonitor;
+        const previous = state.monitors.map((x) => (x.id === m.id ? snapshot : x));
         if (typeof body.paused === "boolean") {
           credit(m, now, activeWindow(m.id, state.windows, now));
           m.manual_paused = body.paused;
           m.manual_paused_until = null;
           if (!body.paused) m.next_check_at = now + 800;
         }
-        const problem = updateMonitor(m, body, now);
+        const problem = updateMonitor(m, body, now, previous);
         if (problem) {
           Object.assign(m, snapshot);
           return fail(problem.status, problem.error, problem.message);
@@ -1260,7 +1303,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       }
       if (parts.length === 2 && parts[1] === "resume" && method === "POST") {
         const resumed = state.monitors.map((x) => (x.id === m.id ? { ...x, manual_paused: false, manual_paused_until: null } : x));
-        const over = budgetProblem(resumed);
+        const over = budgetProblem(resumed, state.monitors);
         if (over) return fail(over.status, over.error, over.message);
         credit(m, now, activeWindow(m.id, state.windows, now));
         m.manual_paused = false;

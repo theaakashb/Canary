@@ -101,6 +101,7 @@ test("the stand-in seeds the invented board: 18 monitors in four groups with 30 
   assert.equal(byId.get("img")?.pause_reason, "maintenance");
   assert.ok(byId.get("img")?.maintenance?.ends_at);
   assert.equal(byId.get("help")?.notify_type, null);
+  assert.equal(byId.get("shop")?.keyword, "Add to cart");
   // The newest result is 40 seconds old, so the board reads "Checked 40 seconds ago".
   const newest = Math.max(...monitors.flatMap((m) => m.results.map((r) => r.at)));
   assert.equal(START - newest, 40_000);
@@ -472,9 +473,19 @@ test("saved state with the wrong version, a missing field or a broken shape star
       s.tour.step = "6";
       return JSON.stringify(s);
     }],
-    ["old format", (raw) => {
+    ["old format v1", (raw) => {
       const s = JSON.parse(raw);
       s.v = 1;
+      return JSON.stringify(s);
+    }],
+    ["old format v2", (raw) => {
+      const s = JSON.parse(raw);
+      s.v = 2;
+      return JSON.stringify(s);
+    }],
+    ["missing keyword field", (raw) => {
+      const s = JSON.parse(raw);
+      delete s.monitors[0].keyword;
       return JSON.stringify(s);
     }],
     ["wrong days length", (raw) => {
@@ -500,7 +511,7 @@ test("saved state with the wrong version, a missing field or a broken shape star
     assert.equal(fresh.listMonitors().length, 18, name);
     assert.deepEqual(fresh.getTour(), { step: "1" }, name);
     const saved = JSON.parse(storage.getItem("canary.demo.v1") ?? "{}") as { v?: number; monitors?: unknown[] };
-    assert.equal(saved.v, 2, name);
+    assert.equal(saved.v, 3, name);
     assert.equal(saved.monitors?.length, 18, name);
   }
 });
@@ -720,4 +731,55 @@ test("groups join ignoring case, push tokens cannot repeat, and the Cloudflare b
   assert.match(String(refused.data.message), /at most 40 pull checks per minute are allowed, but this configuration would run [\d.]+ per minute/);
   const inst = (await env.call("GET", "/installation")).data as unknown as ApiInstallation;
   assert.ok((inst.web_checks_per_minute?.used ?? 0) <= 40);
+});
+
+
+test("keywords are kept, changed and cleared; HEAD and push monitors are refused; the keyword budget is enforced", async () => {
+  const env = setup();
+  const created = await env.call("POST", "/monitors", { name: "Keyword site", type: "pull", url: "https://keyword.example.com/", interval_seconds: 3600, keyword: "Buy now" });
+  assert.equal(created.status, 201);
+  const m = created.data as unknown as ApiMonitor;
+  assert.equal(m.keyword, "Buy now");
+  // Exact text, not trimmed; changed; cleared with null or empty string.
+  assert.equal(((await env.call("PATCH", `/monitors/${m.id}`, { keyword: "  Buy now  " })).data as unknown as ApiMonitor).keyword, "  Buy now  ");
+  assert.equal(((await env.call("PATCH", `/monitors/${m.id}`, { keyword: "Checkout" })).data as unknown as ApiMonitor).keyword, "Checkout");
+  assert.equal(((await env.call("PATCH", `/monitors/${m.id}`, { keyword: null })).data as unknown as ApiMonitor).keyword, null);
+  await env.call("PATCH", `/monitors/${m.id}`, { keyword: "Again" });
+  assert.equal(((await env.call("PATCH", `/monitors/${m.id}`, { keyword: "" })).data as unknown as ApiMonitor).keyword, null);
+
+  // HEAD cannot check a keyword, on create or on change; clearing it while switching to HEAD is allowed.
+  const headCreate = await env.call("POST", "/monitors", { name: "Head site", type: "pull", url: "https://head.example.com/", interval_seconds: 3600, method: "HEAD", keyword: "x" });
+  assert.equal(headCreate.status, 400);
+  assert.match(String(headCreate.data.message), /keyword cannot be checked with method HEAD/);
+  const headEdit = (await env.call("POST", "/monitors", { name: "Head edit", type: "pull", url: "https://head-edit.example.com/", interval_seconds: 3600, keyword: "x" })).data as unknown as ApiMonitor;
+  assert.equal((await env.call("PATCH", `/monitors/${headEdit.id}`, { method: "HEAD" })).status, 400);
+  assert.equal((await env.call("PATCH", `/monitors/${headEdit.id}`, { method: "HEAD", keyword: null })).status, 200);
+
+  // Push monitors cannot have one; length and control characters are checked.
+  const pushKeyword = await env.call("POST", "/monitors", { name: "Push keyword", type: "push", interval_seconds: 3600, keyword: "x" });
+  assert.equal(pushKeyword.status, 400);
+  assert.match(String(pushKeyword.data.message), /keyword is only allowed for pull monitors/);
+  assert.equal((await env.call("POST", "/monitors", { name: "Long", type: "pull", url: "https://long.example.com/", interval_seconds: 3600, keyword: "a".repeat(200) })).status, 201);
+  assert.equal((await env.call("POST", "/monitors", { name: "Too long", type: "pull", url: "https://long2.example.com/", interval_seconds: 3600, keyword: "a".repeat(201) })).status, 400);
+  assert.equal((await env.call("POST", "/monitors", { name: "Control", type: "pull", url: "https://control.example.com/", interval_seconds: 3600, keyword: "a\u0007b" })).status, 400);
+
+  // Keyword budget on Cloudflare: 4 a minute. Seed has one; three more fit, a fourth is refused.
+  const kw = setup();
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const added = await kw.call("POST", "/monitors", { name: `Keyword ${i}`, type: "pull", url: `https://keyword-${i}.example.com/`, interval_seconds: 60, keyword: "ok" });
+    assert.equal(added.status, 201);
+    ids.push((added.data as unknown as ApiMonitor).id);
+  }
+  const over = await kw.call("POST", "/monitors", { name: "Keyword five", type: "pull", url: "https://keyword-five.example.com/", interval_seconds: 60, keyword: "ok" });
+  assert.equal(over.status, 400);
+  assert.equal(over.data.error, "over_budget");
+  assert.match(String(over.data.message), /at most 4 keyword checks per minute are allowed, but this configuration would run 5 per minute/);
+  // An open-ended pause frees its place; a timed pause still counts.
+  await kw.call("POST", `/monitors/${ids[0]}/pause`);
+  assert.equal((await kw.call("POST", "/monitors", { name: "Keyword five", type: "pull", url: "https://keyword-five.example.com/", interval_seconds: 60, keyword: "ok" })).status, 201);
+  await kw.call("POST", `/monitors/${ids[1]}/pause`, { duration_seconds: 3600 });
+  const timed = await kw.call("POST", "/monitors", { name: "Keyword six", type: "pull", url: "https://keyword-six.example.com/", interval_seconds: 60, keyword: "ok" });
+  assert.equal(timed.status, 400);
+  assert.equal(timed.data.error, "over_budget");
 });
