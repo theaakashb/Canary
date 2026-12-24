@@ -1,7 +1,7 @@
 // Alerts and Settings.
 
 import { useEffect, useState } from "preact/hooks";
-import { api, ApiError, problemText } from "../lib/api.ts";
+import { api, ApiError, problemText, saveFailure } from "../lib/api.ts";
 import { every, meter, sentence, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
@@ -160,7 +160,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [saved, setSaved] = useState<Visibility>();
   const [vis, setVis] = useState<Visibility>();
   const [loadProblem, setLoadProblem] = useState<string>();
-  const [problem, setProblem] = useState<string>();
+  const [problem, setProblem] = useState<{ lead: string; text: string }>();
   const [signOutProblem, setSignOutProblem] = useState<string>();
   const [theme, setTheme] = useState(prefs.theme());
   const [view, setView] = useState(prefs.view());
@@ -203,7 +203,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
         setSaved(s.visibility);
       } catch (error) {
         if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
-        else setProblem(problemText(error));
+        else setProblem(saveFailure(error));
         setBusy(false);
         return;
       }
@@ -222,7 +222,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
           </h1>
         </div>
       </div>
-      {problem ? <Notice lead="Not saved." problem alert>{problem}</Notice> : null}
+      {problem ? <Notice lead={problem.lead} problem alert>{problem.text}</Notice> : null}
       {signOutProblem ? <Notice lead="Not signed out." problem alert>{signOutProblem}</Notice> : null}
 
       <fieldset class="cn-fieldset">

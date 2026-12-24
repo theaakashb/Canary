@@ -58,6 +58,9 @@ export const PUBLIC_RECENT_MS = 10 * 60_000;
 export const PUBLIC_MEMORY_MS = 5_000;
 /** After a failure an isolate refuses without reading for this long. */
 export const PUBLIC_FAILURE_HOLD_MS = 5_000;
+/** A badge that loses the rebuild claim reads the stored row at most this many times, pausing longer each time. */
+export const BADGE_READS = 5;
+export const BADGE_PAUSE_MS = 50;
 /** Time limit for reading the snapshot row and for a claim. */
 export const PUBLIC_DB_TIMEOUT_MS = 3_000;
 /** Time limit for a rebuild; it must end inside its claim to be written. */
@@ -101,9 +104,19 @@ export interface StoredSnapshot {
   monitors: PublicMonitor[];
 }
 
+/** A badge answer: the public answer, or the grey unknown badge when the state cannot be known. */
+export type BadgeAnswer = PublicAnswer | { kind: "unknown" };
+
 export type PublicAnswer =
   | { kind: "off"; builtAt: number }
-  | { kind: "ok"; payload: PublicStatusResponse; builtAt: number };
+  | {
+      kind: "ok";
+      payload: PublicStatusResponse;
+      builtAt: number;
+      /** Internal only: the stored snapshot's monitors and level, for the status badge. Never serialized to /api/status. */
+      visibility: Exclude<Visibility, "off">;
+      monitors: PublicMonitor[];
+    };
 
 /** A public status request that is refused for now; answer 503 with Retry-After. */
 export class PublicUnavailable extends Error {
@@ -162,7 +175,7 @@ const EMPTY_SNAPSHOT: StoredSnapshot = {
  * Try to become the one request that rebuilds. Returns the claim time on
  * success, null when another request holds or just took the claim.
  */
-async function claim(db: DbAdapter, stored: StoredSnapshot | null, now: number): Promise<number | null> {
+async function claim(db: DbAdapter, stored: StoredSnapshot | null, now: number, holdMsOverride?: number): Promise<number | null> {
   if (stored === null) {
     const result = await db
       .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING")
@@ -176,7 +189,8 @@ async function claim(db: DbAdapter, stored: StoredSnapshot | null, now: number):
   // ahead (the clock was set back) does not. The UPDATE below compares the
   // exact claim time read, so it agrees with whatever this decided.
   const claimAge = elapsedSince(now, stored.claimed_at);
-  if (!stored.dirty && claimAge !== null && claimAge < PUBLIC_CLAIM_MS) return null;
+  const holdMs = holdMsOverride ?? PUBLIC_CLAIM_MS;
+  if (!stored.dirty && claimAge !== null && claimAge < holdMs) return null;
   const result = await db
     .prepare(
       `UPDATE settings SET value = json_set(value, '$.claimed_at', ?, '$.dirty', 0)
@@ -317,6 +331,8 @@ export class PublicStatusCache {
       kind: "ok",
       payload: publicStatusPayload(stored.visibility, stored.monitors),
       builtAt: stored.built_at,
+      visibility: stored.visibility,
+      monitors: stored.monitors,
     };
   }
 
@@ -345,6 +361,80 @@ export class PublicStatusCache {
       if (error instanceof PublicUnavailable) throw error;
       this.#failedUntil = this.#now() + PUBLIC_FAILURE_HOLD_MS;
       throw new PublicUnavailable("public status is unavailable", Math.ceil(PUBLIC_FAILURE_HOLD_MS / 1000));
+    }
+  }
+
+  /**
+   * The answer for a status badge, or `{ kind: "unknown" }` for the grey badge
+   * with no monitor name.
+   *
+   * A fresh snapshot is served as the public endpoint serves it. When the
+   * snapshot is old, one request rebuilds it and the other badge requests
+   * read the stored row again at most BADGE_READS times, pausing longer each
+   * time; if a stored answer is still within the public staleness limit when
+   * they stop, it is served as /api/status would serve it, otherwise the badge
+   * is unknown. A stored snapshot older than PUBLIC_MAX_STALENESS_MS is never
+   * shown. A failed read or rebuild holds off both badges and /api/status for
+   * PUBLIC_FAILURE_HOLD_MS and answers the unknown badge. Visibility off is
+   * written into the stored snapshot at once, so it answers the off 404 even
+   * when the snapshot is old; when no stored snapshot tells whether status is
+   * on, the badge is unknown.
+   */
+  async badge(db: DbAdapter, options: { waitUntil?: (promise: Promise<unknown>) => void } = {}): Promise<BadgeAnswer> {
+    const start = this.#now();
+    if (start < this.#failedUntil) return { kind: "unknown" };
+    const memory = this.#memory;
+    if (memory !== null && start - memory.readAt >= 0 && start - memory.readAt < PUBLIC_MEMORY_MS) {
+      const answer = this.#fresh(memory.stored, start);
+      if (answer !== null) return answer;
+    }
+    const generation = this.#generation;
+    let fallback: PublicAnswer | null = null;
+    const work = (async (): Promise<BadgeAnswer> => {
+      for (let attempt = 0; attempt < BADGE_READS; attempt++) {
+        if (attempt > 0) await new Promise<void>((resolve) => setTimeout(resolve, BADGE_PAUSE_MS * attempt));
+        // The clock is read again on every try: a claim another request made meanwhile is recent, not a clock set back.
+        const now = this.#now();
+        try {
+          const read = await withTimeout(readSnapshot(db, now), this.#dbTimeoutMs);
+          if (generation === this.#generation) this.#memory = read;
+          const stored = read.stored;
+          // Visibility off is written into the stored snapshot at once, so it is trusted even when the snapshot is old.
+          // A placeholder that was never built (built_at 0) says nothing: the first build may still be needed.
+          if (stored !== null && stored.visibility === "off" && stored.built_at > 0) return { kind: "off", builtAt: stored.built_at };
+          const fresh = this.#fresh(stored, now);
+          if (fresh !== null) return fresh;
+          if (stored !== null && stored.built_at > 0) {
+            const age = elapsedSince(now, stored.built_at);
+            if (age !== null && age < PUBLIC_MAX_STALENESS_MS) fallback = this.#answer(stored);
+          }
+          // A snapshot that has never been built holds its claim only for the failure hold (5 s), so a badge can start
+          // the first build itself after a failed one; /api/status keeps its 15-second claim spacing.
+          const firstHold = stored !== null && stored.built_at <= 0 ? PUBLIC_FAILURE_HOLD_MS : undefined;
+          const claimedAt = await withTimeout(claim(db, stored, now, firstHold), this.#dbTimeoutMs);
+          if (claimedAt !== null) {
+            const built = await withTimeout(rebuild(db, stored, claimedAt, now), this.#rebuildTimeoutMs);
+            if (generation === this.#generation) this.#memory = { stored: built, readAt: now };
+            return this.#answer(built);
+          }
+        } catch (error) {
+          if (error instanceof PublicUnavailable) throw error;
+          // A failed read or rebuild holds off badges and /api/status for a few seconds, then the grey badge.
+          this.#failedUntil = this.#now() + PUBLIC_FAILURE_HOLD_MS;
+          return { kind: "unknown" };
+        }
+      }
+      // Someone else was rebuilding all along: an answer still within the public limit is as fresh as /api/status would serve.
+      return fallback ?? { kind: "unknown" };
+    })();
+    // On Workers the read, claim and rebuild run under this request's waitUntil().
+    options.waitUntil?.(work.catch(() => undefined));
+    try {
+      return await work;
+    } catch (error) {
+      if (error instanceof PublicUnavailable) throw error;
+      this.#failedUntil = this.#now() + PUBLIC_FAILURE_HOLD_MS;
+      return { kind: "unknown" };
     }
   }
 

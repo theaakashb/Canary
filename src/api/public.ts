@@ -22,8 +22,12 @@ export interface PublicCheck {
 }
 
 export interface PublicMonitor {
+  /** Internal only: the public status answer never includes the id or `paused`. The badge uses them. */
+  id: string;
   name: string;
   state: MonitorState | null;
+  /** Internal only: paused by hand, for the badge's word. */
+  paused: boolean;
   uptime: PublicUptime;
   message: string | null;
   checks: PublicCheck[];
@@ -35,6 +39,7 @@ interface PublicRow {
   id: string;
   name: string;
   state: MonitorState | null;
+  paused: number;
   own_message: string | null;
   subchecks: string;
   up_ms: number;
@@ -130,7 +135,7 @@ export async function loadPublicMonitors(
 ): Promise<PublicMonitor[]> {
   const result = await db
     .prepare(
-      `SELECT id, name, state, own_message, subchecks, up_ms, degraded_ms, down_ms
+      `SELECT id, name, state, paused, own_message, subchecks, up_ms, degraded_ms, down_ms
        FROM monitors ORDER BY created_at ASC, id ASC`,
     )
     .all<PublicRow>();
@@ -157,8 +162,10 @@ export async function loadPublicMonitors(
       message: check.message,
     }));
     return {
+      id: row.id,
       name: row.name,
       state: row.state,
+      paused: Number(row.paused) !== 0,
       uptime: shares(up, degraded, down),
       message: row.state === null ? null : row.own_message,
       checks,
