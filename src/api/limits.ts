@@ -1,7 +1,13 @@
 // Target limits enforced by the API when a monitor is created, changed,
 // resumed, or when a pull configuration is checked against the budget.
 
-import { CLOUDFLARE_LIMITS, NODE_LIMITS } from "../scheduler/limits.ts";
+import {
+  CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES,
+  CLOUDFLARE_KEYWORD_PER_MINUTE,
+  CLOUDFLARE_LIMITS,
+  NODE_KEYWORD_BODY_LIMIT_BYTES,
+  NODE_LIMITS,
+} from "../scheduler/limits.ts";
 import { ALERT_SEND_ROWS_PER_TICK } from "../alerts/limits.ts";
 import { ROW_COST, SUBCHECK_LIMIT, SUBCHECK_ROWS_PER_HOUR } from "../state/engine.ts";
 import type { ApiTarget } from "./types.ts";
@@ -19,6 +25,8 @@ export const MAX_GRACE_SECONDS = 31_536_000;
 export const CLOUDFLARE_PULL_PER_MINUTE = 40;
 /** Results per minute allowed in total (pull and push) on Cloudflare. */
 export const CLOUDFLARE_TOTAL_PER_MINUTE = 50;
+/** Keyword checks per minute allowed on Cloudflare, across all monitors. */
+export const CLOUDFLARE_KEYWORD_PER_MINUTE_LIMIT = CLOUDFLARE_KEYWORD_PER_MINUTE;
 
 /** Rows a day kept free on Cloudflare for every monitor but one runaway. */
 export const CLOUDFLARE_ROW_RESERVE_PER_DAY = 700;
@@ -62,6 +70,8 @@ export interface TargetLimits {
   maxPushLimitPerHour: number;
   maxPullPerMinute: number | null;
   maxTotalPerMinute: number | null;
+  maxKeywordPerMinute: number | null;
+  keywordBodyLimitBytes: number;
   maxTimeoutMs: number;
 }
 
@@ -73,6 +83,8 @@ export function limitsFor(target: ApiTarget): TargetLimits {
       maxPushLimitPerHour: NODE_MAX_PUSH_LIMIT_PER_HOUR,
       maxPullPerMinute: null,
       maxTotalPerMinute: null,
+      maxKeywordPerMinute: null,
+      keywordBodyLimitBytes: NODE_KEYWORD_BODY_LIMIT_BYTES,
       maxTimeoutMs: NODE_MAX_TIMEOUT_MS,
     };
   }
@@ -82,6 +94,8 @@ export function limitsFor(target: ApiTarget): TargetLimits {
     maxPushLimitPerHour: CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR,
     maxPullPerMinute: CLOUDFLARE_PULL_PER_MINUTE,
     maxTotalPerMinute: CLOUDFLARE_TOTAL_PER_MINUTE,
+    maxKeywordPerMinute: CLOUDFLARE_KEYWORD_PER_MINUTE_LIMIT,
+    keywordBodyLimitBytes: CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES,
     maxTimeoutMs: MAX_TIMEOUT_MS,
   };
 }
@@ -95,6 +109,7 @@ export {
   checkCheckBudget,
   checksPerMinute,
   formatBudgetRate,
+  hasKeywordBudget,
   type BudgetLimits,
   type BudgetMonitor,
   type BudgetResult,

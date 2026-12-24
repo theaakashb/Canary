@@ -129,6 +129,10 @@ export function AlertsPage({ data, actions }: { data: Data; actions: Actions }) 
   );
 }
 
+function bytesLabel(bytes: number): string {
+  return bytes % (1024 * 1024) === 0 ? `${bytes / (1024 * 1024)} MB` : `${bytes / 1024} KB`;
+}
+
 function Meter({ name, m }: { name: string; m: ApiMeter }) {
   if (m.allowed === null) return null;
   const x = meter(m.used, m.allowed);
@@ -265,14 +269,17 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
         <section class="cn-fieldset" aria-labelledby="inst">
           <h2 class="cn-h2" id="inst">This installation</h2>
           <div class="cn-stack">
-            <p class="cn-soft">{cloudflare ? "Runs on Cloudflare Free. These limits come from Cloudflare." : "Runs on Docker or Node. The limits are those of this machine."}</p>
+            <p class="cn-soft">{cloudflare ? "Runs on Cloudflare Free. These limits come from Cloudflare, except the keyword check limit, which Canary sets." : "Runs on Docker or Node. The limits are those of this machine."}</p>
             {inst.web_checks_per_minute ? <Meter name="Web checks a minute" m={inst.web_checks_per_minute} /> : null}
             {inst.results_per_minute ? <Meter name="Results a minute, web and push" m={inst.results_per_minute} /> : null}
+            {inst.keyword_checks_per_minute ? <Meter name="Keyword checks a minute" m={inst.keyword_checks_per_minute} /> : null}
             <dl class="cn-facts">
               <dt>Shortest interval</dt>
               <dd>{inst.min_interval_seconds === 60 ? "1 minute" : every(inst.min_interval_seconds)}</dd>
               <dt>Longest wait for an answer</dt>
               <dd>{`${inst.max_timeout_ms / 1000} seconds`}</dd>
+              <dt>Reads at most</dt>
+              <dd>{inst.keyword_body_limit_bytes !== undefined ? bytesLabel(inst.keyword_body_limit_bytes) : cloudflare ? "64 KB" : "1 MB"}</dd>
               <dt>Private addresses</dt>
               <dd>{cloudflare ? "Not reachable" : "Reachable"}</dd>
               <dt>Unverified certificates</dt>

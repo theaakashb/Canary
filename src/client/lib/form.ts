@@ -66,6 +66,7 @@ export interface FormValues {
   timeout: Amount;
   follow: boolean;
   ignoreTls: boolean;
+  keyword: string;
   pushEvery: Amount;
   grace: Amount;
   token: string;
@@ -93,6 +94,7 @@ export function emptyForm(kind: "pull" | "push" = "pull"): FormValues {
     timeout: { n: "8", unit: "seconds" },
     follow: false,
     ignoreTls: false,
+    keyword: "",
     pushEvery: { n: "1", unit: "hours" },
     grace: { n: "1", unit: "minutes" },
     token: "",
@@ -126,6 +128,7 @@ export function formFrom(m: ApiMonitor): FormValues {
     timeout: toMsAmount(m.timeout_ms),
     follow: m.follow_redirects,
     ignoreTls: m.ignore_tls,
+    keyword: m.keyword ?? "",
     pushEvery: m.type === "push" ? toAmount(m.interval_seconds, PUSH_UNITS) : base.pushEvery,
     grace: toAmount(m.grace_seconds, GRACE_UNITS),
     channel: m.notify_type ?? "none",
@@ -202,6 +205,7 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     timeout: amount(v.timeout) !== amount(initial.timeout),
     follow: v.follow !== initial.follow,
     ignoreTls: v.ignoreTls !== initial.ignoreTls,
+    keyword: v.keyword !== initial.keyword,
     pushEvery: amount(v.pushEvery) !== amount(initial.pushEvery),
     grace: amount(v.grace) !== amount(initial.grace),
     token: v.token.trim() !== initial.token.trim(),
@@ -298,6 +302,16 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
         p.ignoreTls = "Only on Docker. Cloudflare always verifies certificates.";
       } else body.ignore_tls = v.ignoreTls;
     }
+    if (send("keyword")) {
+      if (v.keyword === "") body.keyword = null;
+      else if (!v.keyword.isWellFormed()) p.keyword = "This text is not valid Unicode. Type the keyword again.";
+      else if (/\p{Cc}/u.test(v.keyword)) p.keyword = "Remove control characters from the keyword.";
+      else if (Array.from(v.keyword).length > 200) p.keyword = "Use 200 characters or fewer.";
+      else body.keyword = v.keyword;
+    }
+    if ((send("keyword") || send("method")) && v.method === "HEAD" && v.keyword !== "" && !p.keyword) {
+      p.keyword = "A HEAD request has no body. Use GET or clear the keyword.";
+    }
   } else {
     if (send("pushEvery")) {
       const s = interval(v.pushEvery, "Expect a push every", min, p, "pushEvery");
@@ -366,6 +380,10 @@ export function saveProblem(code: string, message: string): string {
   if (code === "over_budget" && total) {
     return `This would take checks and pushes to ${total[2]} a minute. Cloudflare Free allows ${total[1]}. Check or expect pushes less often, or pause another monitor.`;
   }
+  const keyword = message.match(/at most (\d+) keyword checks per minute are allowed, but this configuration would run ([\d.]+) per minute/);
+  if (code === "over_budget" && keyword) {
+    return `This would take keyword checks to ${keyword[2]} a minute. Canary allows ${keyword[1]}. Check less often, or remove the keyword from another web monitor.`;
+  }
   if (code === "push_token_in_use") return "Another monitor already uses this push token. Type a different one, or leave it empty.";
   return message ? `Canary answered: ${message}` : "Canary did not save it. Try again.";
 }
@@ -385,6 +403,7 @@ const API_FIELD: Record<string, Field | "interval"> = {
   method: "method",
   expected_status: "expected",
   timeout_ms: "timeout",
+  keyword: "keyword",
   grace_seconds: "grace",
   push_token: "token",
   notify_telegram_bot_token: "bot",
@@ -400,7 +419,10 @@ const API_FIELD: Record<string, Field | "interval"> = {
  */
 export function apiProblem(code: string, message: string, kind: "pull" | "push", inst?: ApiInstallation): ApiProblem {
   if (code === "push_token_in_use") return { field: "token", text: "Another monitor already uses this push token. Type a different one, or leave it empty." };
-  if (code === "over_budget") return { text: saveProblem(code, message) };
+  if (code === "over_budget") {
+    if (/keyword checks per minute/.test(message)) return { field: "keyword", text: saveProblem(code, message) };
+    return { text: saveProblem(code, message) };
+  }
   const named = message.match(/^([a-z_]+)\b/);
   let field: Field | undefined;
   if (named) {
@@ -451,6 +473,14 @@ export function apiProblem(code: string, message: string, kind: "pull" | "push",
       break;
     case "timeout":
       text = `Give up after 1 to ${(inst?.max_timeout_ms ?? 30_000) / 1000} seconds${inst ? " here" : ""}.`;
+      break;
+    case "keyword":
+      if (/head/.test(lower)) text = "A HEAD request has no body. Use GET or clear the keyword.";
+      else if (/at most/.test(lower)) text = "Use 200 characters or fewer.";
+      else if (/control/.test(lower)) text = "Remove control characters from the keyword.";
+      else if (/valid unicode/.test(lower)) text = "This text is not valid Unicode. Type the keyword again.";
+      else if (/only allowed for pull/.test(lower)) text = "Keywords are only for web monitors.";
+      else text = "Check the keyword.";
       break;
     case "token":
       text = "Use 10 to 32 letters, digits, _ or -, or leave it empty.";
@@ -512,4 +542,4 @@ export function pauseSeconds(choice: PauseChoice, now: number, custom: Amount): 
 }
 
 /** The first field with a problem, in the order the form shows them. */
-export const FIELD_ORDER: Field[] = ["name", "group", "url", "every", "slow", "expected", "timeout", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook"];
+export const FIELD_ORDER: Field[] = ["name", "group", "url", "every", "slow", "expected", "timeout", "keyword", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook"];

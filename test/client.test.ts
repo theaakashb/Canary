@@ -375,6 +375,7 @@ test("a new monitor sends a full body", () => {
     timeout_ms: 8000,
     follow_redirects: false,
     ignore_tls: false,
+    keyword: null,
     notify_type: null,
   });
   // Without group support the field is not sent: an older server refuses unknown fields.
@@ -476,6 +477,109 @@ test("a stored value this installation does not allow blocks saving only when th
   // On a fresh form, a value Cloudflare never allows is refused before sending.
   const fresh = buildBody({ ...emptyForm("pull"), name: "X", url: "https://example.com/", ignoreTls: true }, { installation: CLOUDFLARE, groups: true });
   assert.ok("problems" in fresh && fresh.problems.ignoreTls === "Only on Docker. Cloudflare always verifies certificates.");
+});
+
+test("keyword: sent exactly, cleared as null, validated at the field, and only sent when touched", () => {
+  const fresh = buildBody(
+    { ...emptyForm("pull"), name: "Web", url: "https://example.com/", keyword: "  Needle case  " },
+    { installation: CLOUDFLARE, groups: true },
+  );
+  assert.ok("body" in fresh);
+  assert.equal(fresh.body.keyword, "  Needle case  ", "spaces are part of the keyword");
+  const empty = buildBody(
+    { ...emptyForm("pull"), name: "Web", url: "https://example.com/", keyword: "" },
+    { installation: CLOUDFLARE, groups: true },
+  );
+  assert.ok("body" in empty);
+  assert.equal(empty.body.keyword, null);
+  const max = buildBody(
+    { ...emptyForm("pull"), name: "Web", url: "https://example.com/", keyword: "😀".repeat(200) },
+    { installation: CLOUDFLARE, groups: true },
+  );
+  assert.ok("body" in max);
+  const tooLong = buildBody(
+    { ...emptyForm("pull"), name: "Web", url: "https://example.com/", keyword: "😀".repeat(201) },
+    { installation: CLOUDFLARE, groups: true },
+  );
+  assert.ok("problems" in tooLong && tooLong.problems.keyword === "Use 200 characters or fewer.");
+  const control = buildBody(
+    { ...emptyForm("pull"), name: "Web", url: "https://example.com/", keyword: "a\nb" },
+    { installation: CLOUDFLARE, groups: true },
+  );
+  assert.ok("problems" in control && control.problems.keyword === "Remove control characters from the keyword.");
+  // A stored keyword shows in the form; an edit sends it only when changed, and clearing sends null.
+  const existing = monitor({ keyword: "ok" });
+  assert.equal(formFrom(existing).keyword, "ok");
+  assert.equal(formFrom(monitor()).keyword, "");
+  const same = edit(existing, (v) => ({ ...v, name: "Renamed" }));
+  assert.ok("body" in same);
+  assert.equal("keyword" in same.body, false);
+  const changed = edit(existing, (v) => ({ ...v, keyword: "NEEDLE" }));
+  assert.ok("body" in changed);
+  assert.deepEqual(changed.body, { keyword: "NEEDLE" });
+  const cleared = edit(existing, (v) => ({ ...v, keyword: "" }));
+  assert.ok("body" in cleared);
+  assert.deepEqual(cleared.body, { keyword: null });
+  // Server refusals pinned to the field.
+  assert.deepEqual(apiProblem("invalid_request", "keyword must be at most 200 characters", "pull", CLOUDFLARE), {
+    field: "keyword",
+    text: "Use 200 characters or fewer.",
+  });
+  assert.equal(apiProblem("invalid_request", "keyword must not contain control characters", "pull", CLOUDFLARE).field, "keyword");
+
+  // HEAD has no body: a keyword is refused at the field, in both orders of changing them.
+  const headWithKeyword = buildBody(
+    { ...emptyForm("pull"), name: "Web", url: "https://example.com/", method: "HEAD", keyword: "ok" },
+    { installation: CLOUDFLARE, groups: true },
+  );
+  assert.ok("problems" in headWithKeyword && headWithKeyword.problems.keyword === "A HEAD request has no body. Use GET or clear the keyword.");
+  const toHead = edit(existing, (v) => ({ ...v, method: "HEAD" }));
+  assert.ok("problems" in toHead && toHead.problems.keyword === "A HEAD request has no body. Use GET or clear the keyword.");
+  const headExisting = monitor({ method: "HEAD", keyword: null });
+  const addKeyword = edit(headExisting, (v) => ({ ...v, keyword: "ok" }));
+  assert.ok("problems" in addKeyword && addKeyword.problems.keyword === "A HEAD request has no body. Use GET or clear the keyword.");
+  // Clearing the keyword while choosing HEAD is fine, and a rename of a row that already holds both is not blocked.
+  const clearedWithHead = edit(existing, (v) => ({ ...v, method: "HEAD", keyword: "" }));
+  assert.ok("body" in clearedWithHead);
+  assert.deepEqual(clearedWithHead.body, { method: "HEAD", keyword: null });
+  const legacy = monitor({ method: "HEAD", keyword: "ok" });
+  const renamed = edit(legacy, (v) => ({ ...v, name: "Renamed" }));
+  assert.ok("body" in renamed);
+  assert.deepEqual(renamed.body, { name: "Renamed" });
+  assert.deepEqual(apiProblem("invalid_request", "keyword cannot be checked with method HEAD; use GET or clear the keyword", "pull", CLOUDFLARE), {
+    field: "keyword",
+    text: "A HEAD request has no body. Use GET or clear the keyword.",
+  });
+  // The keyword budget refusal is pinned to the keyword field, in the page's words.
+  assert.deepEqual(
+    apiProblem(
+      "over_budget",
+      "Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run 5 per minute.",
+      "pull",
+      CLOUDFLARE,
+    ),
+    {
+      field: "keyword",
+      text: "This would take keyword checks to 5 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
+    },
+  );
+  assert.equal(
+    saveProblem(
+      "over_budget",
+      "Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run 4.2 per minute.",
+    ),
+    "This would take keyword checks to 4.2 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
+  );
+  // A rate barely over the limit keeps its extra digits instead of printing "4.00" against "at most 4".
+  assert.equal(
+    saveProblem(
+      "over_budget",
+      "Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run 4.000694 per minute.",
+    ),
+    "This would take keyword checks to 4.000694 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
+  );
+  // A full but allowed budget is not shown as over.
+  assert.deepEqual(meter(4, 4), { text: "4 of 4", share: 1, over: false });
 });
 
 test("telegram settings: topic ID and silent are sent when changed, and saved secrets stay saved", () => {
