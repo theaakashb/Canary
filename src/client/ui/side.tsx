@@ -329,8 +329,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 
       {history.state === "ok" ? (
         <>
-          <HistoryBars caption="Last 7 days" view={historyView("hours", { ...history.value, created_at: m.created_at }, now, deviceTimeZone(), history.at)} />
-          <HistoryBars caption="Last year" view={historyView("days", { ...history.value, created_at: m.created_at }, now, deviceTimeZone(), history.at)} />
+          <HistoryBars caption="Last 7 days" view={historyView("hours", { ...history.value, created_at: m.created_at, state: kind, latest: last?.status }, now, deviceTimeZone(), history.at)} />
+          <HistoryBars caption="Last year" view={historyView("days", { ...history.value, created_at: m.created_at, state: kind, latest: last?.status }, now, deviceTimeZone(), history.at)} />
         </>
       ) : history.state === "failed" ? (
         <p class="cn-hint">The longer history could not be loaded. Close and open this monitor to try again.</p>

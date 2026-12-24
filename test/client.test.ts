@@ -1569,8 +1569,8 @@ test("the maintenance page and the side page wire the tested helpers in place", 
   assert.ok(maintenance.includes('autoReadFailure(error) === "refresh"'), "automatic 401 uses the quiet refresh");
   const side = readFileSync(join(root, "side.tsx"), "utf8");
   assert.ok(side.includes("showsBadge(visibility)"), "Copy badge follows public visibility");
-  assert.ok(side.includes('historyView("hours", { ...history.value, created_at: m.created_at }'), "hourly strip gets the history data");
-  assert.ok(side.includes('historyView("days", { ...history.value, created_at: m.created_at }'), "daily strip gets the history data");
+  assert.ok(side.includes('historyView("hours", { ...history.value, created_at: m.created_at, state: kind, latest: last?.status }'), "hourly strip gets the history data and the current state");
+  assert.ok(side.includes('historyView("days", { ...history.value, created_at: m.created_at, state: kind, latest: last?.status }'), "daily strip gets the history data and the current state");
 });
 
 test("window edits use the stored exact end when only Starts changes; save plans and refresh delays", () => {
@@ -1914,6 +1914,72 @@ test("history words: since it was added only when created_at lies inside the per
   assert.equal(historySummary("hours", Array(168).fill(up), { createdAt: oldCreated, first: hoursStart }), "No failures in the last 7 days.");
   // Without created_at, a leading gap is a gap.
   assert.equal(historySummary("hours", pausedHours), "No failures in the recorded time. 48 hours without data.");
+});
+
+test("history words never deny a failure going on now or a failed latest result, on either strip", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const hours = Array(168).fill(up);
+  const days = Array(365).fill(up);
+  assert.equal(historySummary("hours", hours, { state: "down" }), "Down now.");
+  assert.equal(historySummary("days", days, { state: "down" }), "Down now.");
+  assert.equal(historySummary("hours", [...Array(165).fill(up), null, null, null], { state: "down" }), "Down now. 3 hours without data.");
+  assert.equal(historySummary("days", days, { latest: "down" }), "Latest result failed.");
+  // Paused with a failed latest result still never says No failures.
+  assert.equal(historySummary("hours", hours, { state: "paused", latest: "down" }), "Latest result failed.");
+  // Up and healthy still says No failures.
+  assert.equal(historySummary("hours", hours, { state: "up", latest: "up" }), "No failures in the last 7 days.");
+  // historyView passes both to the summary on both strips.
+  const start = Date.UTC(2026, 11, 20, 0, 0);
+  const hourView = historyView("hours", { hours_start: start, hours, days_start: 0, days: [], state: "down", latest: "down" }, T0, "UTC");
+  assert.equal(hourView.summary, "Down now.");
+  assert.ok(!hourView.hint.includes("No failures") && !hourView.label.includes("No failures"));
+  const dStart = Date.UTC(2025, 11, 26, 0, 0);
+  const dayView = historyView("days", { hours_start: 0, hours: [], days_start: dStart, days, state: "paused", latest: "down" }, T0, "UTC");
+  assert.equal(dayView.summary, "Latest result failed.");
+  assert.ok(!dayView.hint.includes("No failures") && !dayView.label.includes("No failures"));
+});
+
+test("a strip empty in its own period says so truthfully for a monitor older than it", () => {
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  const day10 = Date.UTC(2026, 11, 10);
+  const weekStart = day10 - 6 * DAY;
+  const created = day10 - 12 * DAY;
+  const hours = Array(168).fill(null);
+  const week = historyView("hours", { hours_start: weekStart, hours, days_start: 0, days: [], created_at: created }, day10, "UTC");
+  assert.equal(week.summary, "Nothing recorded in the last 7 days.");
+  assert.ok(week.hint.startsWith("Nothing recorded in the last 7 days."));
+  assert.ok(week.label.includes("Nothing recorded in the last 7 days."));
+  assert.ok(!week.hint.includes("Nothing recorded yet") && !week.label.includes("Nothing recorded yet"));
+  const yearStart = day10 - 364 * DAY;
+  const year = historyView("days", { hours_start: 0, hours: [], days_start: yearStart, days: Array(365).fill(null), created_at: day10 - 365 * DAY }, day10, "UTC");
+  assert.equal(year.summary, "Nothing recorded in the last year.");
+  assert.ok(!year.hint.includes("Nothing recorded yet"));
+  // A monitor added inside the period still says Nothing recorded yet.
+  assert.equal(historySummary("hours", hours, { createdAt: day10 - 2 * HOUR, first: weekStart }), "Nothing recorded yet.");
+});
+
+test("history words: historyView passes created_at on, and its period edges are respected", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  const hourNow = Date.UTC(2026, 11, 10, 12);
+  const hoursStart = hourNow - 167 * HOUR;
+  // A monitor added two hours ago: the 166 empty hours before it are before it was added.
+  const hours = [...Array(166).fill(null), up, up];
+  const created = hourNow - 2 * HOUR + 1000;
+  const view = historyView("hours", { hours_start: hoursStart, hours, days_start: 0, days: [], created_at: created }, hourNow, "UTC");
+  assert.equal(view.summary, "No failures since it was added. 166 hours without data before it was added.");
+  assert.ok(view.hint.includes("before it was added") && view.label.includes("since it was added"));
+  // Added exactly at the start of the period is inside it.
+  assert.equal(historySummary("hours", Array(168).fill(up), { createdAt: hoursStart, first: hoursStart }), "No failures since it was added.");
+  // Added exactly at the end of the period is outside it.
+  const dayStart = Date.UTC(2025, 11, 26);
+  const days = [...Array(100).fill(null), ...Array(265).fill(up)];
+  assert.equal(
+    historySummary("days", days, { createdAt: dayStart + 365 * DAY, first: dayStart }),
+    "No failures in the recorded time. 100 days without data.",
+  );
 });
 
 test("history strips react only to plain Left, Right, Home and End, never with Alt, Ctrl, Meta or Shift", () => {

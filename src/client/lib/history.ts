@@ -4,7 +4,8 @@
 // degraded, outlined when down, and a short stub when there is no data.
 
 import { clock, duration, NBSP } from "./format.ts";
-import type { ApiFigure, Visibility } from "./types.ts";
+import type { Kind } from "./monitor.ts";
+import type { ApiFigure, ApiState, Visibility } from "./types.ts";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -58,21 +59,27 @@ function listWords(parts: string[]): string {
  * any other empty bar is a gap. "No failures since it was added" is said only
  * when created_at lies inside the period shown; with a gap at the start of a
  * period the monitor predates, it says "No failures in the recorded time."
- * A history with nothing recorded says so, and never "No failures".
+ * A monitor down now or with a failed latest result never gets "No failures":
+ * its failure may not be recorded in the bars yet. A history with nothing in
+ * the period says "Nothing recorded yet." only while the monitor was added
+ * inside it; an older monitor gets "Nothing recorded in the last 7 days." (or
+ * "the last year"), and never "No failures".
  */
 export function historySummary(
   kind: HistoryKind,
   figures: readonly (ApiFigure | null)[],
-  options: { createdAt?: number; first?: number } = {},
+  options: { createdAt?: number; first?: number; state?: Kind; latest?: ApiState } = {},
 ): string {
   const bars = historyBars(figures);
-  if (bars.every((b) => b === "none")) return "Nothing recorded yet.";
   const step = kind === "hours" ? HOUR_MS : DAY_MS;
   const n = bars.length;
   const first = options.first;
   const createdAt = options.createdAt;
+  const span = kind === "hours" ? "the last 7 days" : "the last year";
   // The monitor was added inside the period shown only when its creation time falls in it.
   const addedInside = createdAt !== undefined && first !== undefined && createdAt >= first && createdAt < first + n * step;
+  const olderThanPeriod = createdAt !== undefined && first !== undefined && createdAt < first;
+  if (bars.every((b) => b === "none")) return olderThanPeriod ? `Nothing recorded in ${span}.` : "Nothing recorded yet.";
   let beforeAdded = 0;
   if (addedInside) {
     for (let i = 0; i < n; i++) {
@@ -88,13 +95,16 @@ export function historySummary(
   const gaps = nodata - beforeAdded;
   const downMs = figures.reduce((sum, f) => sum + (f === null ? 0 : Math.max(0, f.down_ms)), 0);
   const unit = (n: number) => (kind === "hours" ? (n === 1 ? "hour" : "hours") : n === 1 ? "day" : "days");
-  const span = kind === "hours" ? "the last 7 days" : "the last year";
   const parts: string[] = [];
   if (down) parts.push(`${down} ${unit(down)} with a failure${downMs >= 1000 ? `, ${duration(downMs)} down in all` : ""}`);
   if (degraded) parts.push(`${degraded} ${unit(degraded)} degraded`);
   if (gaps) parts.push(`${gaps} ${unit(gaps)} without data`);
   if (beforeAdded) parts.push(`${beforeAdded} ${unit(beforeAdded)} without data before it was added`);
   if (!down && !degraded) {
+    if (options.state === "down" || options.latest === "down") {
+      const lead = options.state === "down" ? "Down now." : "Latest result failed.";
+      return parts.length ? `${lead} ${listWords(parts)}.` : lead;
+    }
     const since = addedInside ? "since it was added" : leading > 0 ? "in the recorded time" : `in ${span}`;
     return parts.length ? `No failures ${since}. ${listWords(parts)}.` : `No failures ${since}.`;
   }
@@ -108,6 +118,10 @@ export interface HistoryData {
   days: readonly (ApiFigure | null)[];
   /** When the monitor was added (ApiMonitor.created_at), so empty bars before it can be told from gaps. */
   created_at?: number;
+  /** The monitor's current state, so the words never deny a failure going on now. */
+  state?: Kind;
+  /** Its latest recorded result, for the same reason when a job reports its own failure. */
+  latest?: ApiState;
 }
 
 /**
@@ -122,12 +136,17 @@ export function historyView(kind: HistoryKind, data: HistoryData, now: number, z
   const bars = historyBars(figures);
   const step = kind === "hours" ? HOUR_MS : DAY_MS;
   const firstStart = start ?? (kind === "hours" ? Math.floor(now / HOUR_MS) * HOUR_MS : Math.floor(now / DAY_MS) * DAY_MS) - (bars.length - 1) * step;
-  const summary = historySummary(kind, figures, { createdAt: data.created_at, first: firstStart });
+  const summary = historySummary(kind, figures, {
+    createdAt: data.created_at,
+    first: firstStart,
+    state: data.state,
+    latest: data.latest,
+  });
   const read = readAt === undefined ? "" : ` Read at ${clock(readAt)}.`;
   if (bars.length === 0) return { bars, summary: "Nothing recorded yet.", label: "No history yet.", hint: "Nothing recorded yet." };
   if (bars.every((b) => b === "none")) {
-    const label = kind === "hours" ? `Last 7 days, one bar per hour. Nothing recorded yet.` : `Last year, one bar per UTC day. Nothing recorded yet.`;
-    return { bars, summary, label, hint: `Nothing recorded yet.${kind === "hours" ? ` Times are in ${zone}.` : " Days are UTC days."}${read}` };
+    const label = kind === "hours" ? `Last 7 days, one bar per hour. ${summary}` : `Last year, one bar per UTC day. ${summary}`;
+    return { bars, summary, label, hint: `${summary}${kind === "hours" ? ` Times are in ${zone}.` : " Days are UTC days."}${read}` };
   }
   if (kind === "hours") {
     const first = firstStart;
