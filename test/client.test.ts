@@ -1892,12 +1892,18 @@ test("the public page waits the rest of the answer's setting, at least a minute"
  * true time (the server's clock and the timers' clock); the device's wall clock
  * can be set back or forward, and a sleep pauses timers.
  */
-function pageHarness(answers: ({ refresh: number; age: number } | "fail")[]) {
+type HarnessAnswer = { refresh: number; age: number; latency?: number } | "fail" | "none";
+
+function pageHarness(
+  answers: HarnessAnswer[],
+  options: { startHidden?: boolean; throwOn?: (view: PublicPageView) => boolean; repeat?: HarnessAnswer } = {},
+) {
   const SERVER = 1_800_000_000_000;
   let t = 0;
   let wallOffset = 0;
   let monoOffset = 0;
-  let hidden = false;
+  let hidden = options.startHidden ?? false;
+  const network: { at: number; resolve: () => void }[] = [];
   const listeners: (() => void)[] = [];
   const timers = new Map<number, { at: number; run: () => void }>();
   let nextId = 1;
@@ -1924,16 +1930,22 @@ function pageHarness(answers: ({ refresh: number; age: number } | "fail")[]) {
       maxInFlight = Math.max(maxInFlight, inFlight);
       try {
         if (hold) await hold;
-        const next = answers.shift() ?? { refresh: 60, age: 0 };
+        const next = answers.shift() ?? options.repeat ?? { refresh: 60, age: 0 };
+        const latency = typeof next === "object" ? (next.latency ?? 0) : 0;
+        if (latency > 0) await new Promise<void>((resolve) => network.push({ at: t + latency, resolve }));
         const date = new Date(SERVER + t).toUTCString();
         if (next === "fail") return new Response("{}", { status: 503, headers: { date } });
+        if (next === "none") return new Response("Not Found", { status: 404, headers: { date } });
         const body = { refresh_seconds: next.refresh, updated_at: SERVER + t - next.age, monitors: [] };
         return new Response(JSON.stringify(body), { status: 200, headers: { date } });
       } finally {
         inFlight -= 1;
       }
     },
-    show: (view) => views.push({ at: t, view }),
+    show: (view) => {
+      views.push({ at: t, view });
+      if (options.throwOn?.(view)) throw new Error("drawing failed");
+    },
     setTimer: (run, ms) => {
       const id = nextId++;
       timers.set(id, { at: t + ms, run });
@@ -1985,14 +1997,22 @@ function pageHarness(answers: ({ refresh: number; age: number } | "fail")[]) {
       const until = t + ms;
       for (;;) {
         const due = [...timers.entries()].filter(([, timer]) => timer.at <= until).sort((x, y) => x[1].at - y[1].at)[0];
-        if (!due) break;
-        timers.delete(due[0]);
-        t = due[1].at;
-        due[1].run();
+        const reply = network.filter((n) => n.at <= until).sort((x, y) => x.at - y.at)[0];
+        if (!due && !reply) break;
+        if (reply && (!due || reply.at <= due[1].at)) {
+          network.splice(network.indexOf(reply), 1);
+          t = reply.at;
+          reply.resolve();
+        } else {
+          timers.delete(due![0]);
+          t = due![1].at;
+          due![1].run();
+        }
         await flush();
         assert.ok(timers.size <= 1, "never two timers");
       }
       t = until;
+      await flush();
     },
     get t() {
       return t;
@@ -2148,6 +2168,92 @@ test("wellFormed rejects lone high and low surrogates and accepts valid pairs", 
   assert.equal(wellFormed("a\uDC00b"), false, "lone low surrogate inside");
   assert.equal(wellFormed("\uDE00\uD83D"), false, "low before high");
   assert.equal(wellFormed("\uD800\uD800\uDC00"), false, "lone high before a valid pair");
+});
+
+const marked = (h: { views: { at: number; view: PublicPageView }[] }) =>
+  h.views.filter((v) => v.view.kind === "answer" && v.view.outOfDate);
+
+for (const refresh of [60, 300, 900]) {
+  for (const age of [0, 20_000, 55_000]) {
+    test(`a normal hour at ${refresh} s with answers ${age / 1000} s old shows no mark and asks as the spec says`, async () => {
+      // A 1.5 s network: the due request is under the 5 s tolerance.
+      const h = pageHarness([], { repeat: { refresh, age, latency: 1_500 } });
+      await h.advance(3_600_000);
+      assert.deepEqual(marked(h), [], "never out of date");
+      const wait = Math.max(60_000, refresh * 1000 - age);
+      // Each cycle is the wait plus the 1.5 s the answer takes.
+      const expected = Math.floor(3_600_000 / (wait + 1_500)) + 1;
+      assert.equal(h.asked.length, expected);
+      // Within SPEC's range: every R alone, up to twice as often when others keep the answer fresh, and every minute at 60.
+      const perHour = 3_600 / refresh;
+      assert.ok(h.asked.length >= Math.floor(perHour * (refresh * 1000) / (refresh * 1000 + 1_500)));
+      assert.ok(h.asked.length <= 2 * perHour + 1);
+    });
+  }
+}
+
+test("the mark still comes when the due request takes longer than 5 s, and the answer's age counts", async () => {
+  // At 60 an answer 20 s old: the page asks after 60 s, when the answer is 80 s old; a request that takes 10 s
+  // marks it once it is past 85 s, that is 5 s into the request, not 25 s in.
+  const h = pageHarness([{ refresh: 60, age: 20_000 }, { refresh: 60, age: 0, latency: 10_000 }]);
+  await h.flush();
+  await h.advance(60_000);
+  assert.equal(h.asked.length, 2);
+  assert.deepEqual(marked(h), []);
+  await h.advance(4_999);
+  assert.deepEqual(marked(h), [], "not before the tolerance");
+  await h.advance(2);
+  assert.equal(marked(h).length, 1, "marked 5 s into a slow request");
+  assert.ok(marked(h)[0].at <= 65_001);
+  await h.advance(10_000);
+  assert.equal(lastView(h).kind === "answer" && (lastView(h) as { outOfDate: boolean }).outOfDate, false, "the new answer is not marked");
+});
+
+test("a failing server still shows the failure, and a failed load or no status is never drawn over by the old answer", async () => {
+  for (const second of ["fail", "none"] as const) {
+    const h = pageHarness([{ refresh: 60, age: 0 }, second, { refresh: 60, age: 0 }]);
+    await h.flush();
+    await h.advance(60_000);
+    const failedAt = h.views.length - 1;
+    assert.equal(h.views[failedAt].view.kind, second === "fail" ? "failed" : "no-status");
+    // Hidden, the clock jumps 2 hours, shown again: the look must not redraw the old answer as out of date.
+    await h.setHidden(true);
+    h.setClock(2 * 3_600_000);
+    await h.setHidden(false);
+    assert.equal(h.asked.length, 3);
+    const after = h.views.slice(failedAt + 1);
+    assert.equal(after.length, 1, `${second}: only the new answer is drawn`);
+    assert.equal(after[0].view.kind, "answer");
+  }
+});
+
+test("a page opened in a background tab loads once, then asks nothing while hidden", async () => {
+  const h = pageHarness([{ refresh: 60, age: 0 }, { refresh: 60, age: 0 }], { startHidden: true });
+  await h.flush();
+  assert.deepEqual(h.asked, [0], "one load so it is not empty when shown");
+  assert.equal(lastView(h).kind, "answer");
+  assert.equal(h.timers.size, 0);
+  await h.advance(3_600_000);
+  assert.equal(h.asked.length, 1);
+  // A visibility event that leaves the tab hidden, with the answer long due: still nothing.
+  h.setClock(2 * 3_600_000);
+  await h.setHidden(true);
+  assert.equal(h.asked.length, 1, "a look while hidden never asks");
+  await h.setHidden(false);
+  assert.equal(h.asked.length, 2, "asks when shown with its answer due");
+});
+
+test("an error while drawing never makes the page ask before the next normal wait", async () => {
+  // Drawing the answer and drawing the failure both throw.
+  const h = pageHarness([{ refresh: 900, age: 0 }], { throwOn: (view) => view.kind !== "no-status" });
+  await h.flush();
+  assert.equal(h.asked.length, 1);
+  await h.advance(59_999);
+  assert.equal(h.asked.length, 1, "no request before a minute");
+  await h.advance(1);
+  assert.equal(h.asked.length, 2, "then the minute's retry");
+  await h.advance(10 * 60_000);
+  assert.equal(h.asked.length, 12, "one a minute, never a tight loop");
 });
 
 test("the side page and public page wire the tested helpers in place", () => {

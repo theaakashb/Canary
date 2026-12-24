@@ -85,8 +85,10 @@ export interface PublicPageDeps {
  * whenever it is shown, whether that wait has passed on either the wall clock
  * or the monotonic clock: a clock set back or forward, or a sleep that pauses
  * timers, cannot hold the page on an old answer. A look costs no request and
- * also marks the shown answer out of date when it has grown too old. A hidden
- * page asks nothing. One request at a time.
+ * also marks the shown answer out of date when it is older than the setting
+ * or the wait chosen for it, whichever ends later, plus 5 s. The first load
+ * runs even in a background tab; after that a hidden page asks nothing. One
+ * timer and one request at a time.
  */
 export function startPublicPage(deps: PublicPageDeps): void {
   let timer: unknown;
@@ -110,6 +112,28 @@ export function startPublicPage(deps: PublicPageDeps): void {
     timer = deps.setTimer(look, Math.min(PUBLIC_MIN_WAIT_MS, Math.max(0, left)));
   };
 
+  // Past this the shown answer reads as out of date: the setting, or the wait chosen for it if that ends
+  // later, plus the tolerance. A normal refresh therefore never marks it; a sleep, a clock set forward,
+  // or a due request that takes longer than the tolerance does.
+  const markAfterMs = (answer: ReadAnswer): number =>
+    Math.max(answer.refreshSeconds * 1000, answer.ageMs + answer.waitMs) + PUBLIC_ANSWER_TOLERANCE_MS;
+  const draw = (view: PublicPageView): void => {
+    try {
+      deps.show(view);
+    } catch {
+      // A drawing error must not change when the page asks; the next normal wait still applies.
+    }
+  };
+  /** Mark the shown answer out of date if it has grown too old; returns how long until it would. */
+  const checkMark = (): number => {
+    if (!shown || shown.outOfDate) return Infinity;
+    const left = markAfterMs(shown.answer) - (shown.answer.ageMs + elapsed());
+    if (left >= 0) return left;
+    shown = { ...shown, outOfDate: true };
+    draw({ kind: "answer", answer: shown.answer, outOfDate: true });
+    return Infinity;
+  };
+
   async function load(): Promise<void> {
     // A newer load replaces an older one: a slow answer that arrives later is ignored.
     const mine = ++loadSeq;
@@ -129,17 +153,25 @@ export function startPublicPage(deps: PublicPageDeps): void {
         deps.show({ kind: "answer", answer, outOfDate: answer.outOfDate });
       }
     } catch {
-      if (mine !== loadSeq) return;
+      // A failed request, or an error while drawing its answer: show the failure, wait a minute.
+      waitMs = PUBLIC_MIN_WAIT_MS;
       shown = undefined;
-      deps.show({ kind: "failed", last });
+      if (mine === loadSeq) draw({ kind: "failed", last });
+    } finally {
+      since = { wall: deps.now(), mono: deps.mono(), waitMs };
     }
-    since = { wall: deps.now(), mono: deps.mono(), waitMs };
   }
 
   function ask(): void {
     clear();
-    if (loading || deps.doc.hidden) return;
+    if (loading) return;
     loading = true;
+    // The one timer, while the request runs: mark the shown answer if the request takes too long.
+    const markIn = checkMark();
+    if (Number.isFinite(markIn)) timer = deps.setTimer(() => {
+      timer = undefined;
+      if (loading) checkMark();
+    }, markIn + 1);
     void load().finally(() => {
       loading = false;
       arm();
@@ -151,10 +183,7 @@ export function startPublicPage(deps: PublicPageDeps): void {
     if (deps.doc.hidden || loading) return;
     if (since === undefined) return ask();
     const gone = elapsed();
-    if (shown && !shown.outOfDate && shown.answer.ageMs + gone > shown.answer.refreshSeconds * 1000 + PUBLIC_ANSWER_TOLERANCE_MS) {
-      shown = { ...shown, outOfDate: true };
-      deps.show({ kind: "answer", answer: shown.answer, outOfDate: true });
-    }
+    checkMark();
     if (gone >= since.waitMs) ask();
     else arm();
   }
@@ -163,6 +192,7 @@ export function startPublicPage(deps: PublicPageDeps): void {
     clear();
     look();
   });
+  // The first load runs even in a background tab, so the page is not empty when shown; after that a hidden page asks nothing.
   ask();
 }
 
