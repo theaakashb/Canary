@@ -7,6 +7,8 @@
 // the one stylesheet status/app.css, and the fonts in status/fonts/. A build
 // that gives the public page any other file fails.
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Plugin, UserConfig } from "vite";
 
 /** Files the public page may load, as built (and as listed in the gate). */
@@ -32,10 +34,30 @@ function publicPageCheck(): Plugin {
   };
 }
 
+/**
+ * The browser bundles carry the MIT notice of the one runtime dependency they
+ * include, Preact, as a comment at the top of every chunk that uses it. The
+ * minifier would otherwise drop the licence text.
+ */
+function dependencyNotices(): Plugin {
+  return {
+    name: "canary-dependency-notices",
+    apply: "build",
+    generateBundle(_options, bundle) {
+      const licence = String(readFileSync(join(import.meta.dirname, "node_modules", "preact", "LICENSE"), "utf8")).trim().split("*/").join("* /");
+      const notice = `/*!\n * Preact 11.3.0, MIT License\n *\n${licence.split("\n").map((line: string) => ` * ${line}`.trimEnd()).join("\n")}\n */\n`;
+      for (const file of Object.values(bundle)) {
+        if (file.type !== "chunk") continue;
+        if (Object.keys(file.modules).some((id) => /[\\/]node_modules[\\/]preact[\\/]/.test(id))) file.code = notice + file.code;
+      }
+    },
+  };
+}
+
 export function clientBuild(): UserConfig {
   return {
     oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
-    plugins: [publicPageCheck()],
+    plugins: [publicPageCheck(), dependencyNotices()],
     // The page only: the Worker is built by its own environment.
     environments: {
       client: {

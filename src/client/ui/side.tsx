@@ -23,12 +23,15 @@ import {
   tone,
   where,
 } from "../lib/monitor.ts";
-import type { ApiMonitor, ApiUptime } from "../lib/types.ts";
+import { badgeUrl, historyBarHeight, historyView } from "../lib/history.ts";
+import { deviceTimeZone } from "../lib/maintenance.ts";
+import type { ApiHistory, ApiMonitor, ApiUptime, Visibility } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { PauseDialog } from "./dialogs.tsx";
 import { Bird, Chip, CloseIcon, Days, Notice, Split } from "./parts.tsx";
 
 type Loaded = { state: "loading" } | { state: "ok"; value: ApiUptime } | { state: "absent" } | { state: "failed"; text: string };
+type HistoryLoaded = { state: "loading" } | { state: "ok"; value: ApiHistory } | { state: "absent" } | { state: "failed" };
 
 const CHANNEL = { telegram: "Telegram", webhook: "Webhook" } as const;
 
@@ -98,6 +101,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   const kind = kindOf(m);
   const push = m.type === "push";
   const [extra, setExtra] = useState<Loaded>({ state: "loading" });
+  const [history, setHistory] = useState<HistoryLoaded>({ state: "loading" });
+  const [visibility, setVisibility] = useState<Visibility>();
   const [pausing, setPausing] = useState(false);
   const [said, setSaid] = useState<{ ok: boolean; text: string }>();
   const [busy, setBusy] = useState(false);
@@ -122,6 +127,35 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       live = false;
     };
   }, [m.id, data.updatedAt]);
+
+  // The longer history is read once when the side page opens: about 530 rows, so not on every refresh.
+  useEffect(() => {
+    let live = true;
+    api.history(m.id).then(
+      (value) => live && setHistory({ state: "ok", value }),
+      (error: unknown) => {
+        if (!live) return;
+        // An older Canary has no such route: leave the bars out.
+        if (error instanceof ApiError && error.status === 404 && error.code !== "not_found") setHistory({ state: "absent" });
+        else setHistory({ state: "failed" });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [m.id]);
+
+  // Whether the public status page is on: the badge button is offered only then.
+  useEffect(() => {
+    let live = true;
+    api.settings().then(
+      (s) => live && setVisibility(s.visibility),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [m.id]);
 
   const changes = extra.state === "ok" ? extra.value.changes : undefined;
   const last = m.results.at(-1);
@@ -292,6 +326,15 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
         </div>
       </section>
 
+      {history.state === "ok" ? (
+        <>
+          <HistoryBars caption="Last 7 days" view={historyView("hours", history.value.hours_start, history.value.hours, now, deviceTimeZone())} />
+          <HistoryBars caption="Last year" view={historyView("days", history.value.days_start, history.value.days, now, deviceTimeZone())} />
+        </>
+      ) : history.state === "failed" ? (
+        <p class="cn-hint">The longer history could not be loaded. Close and open this monitor to try again.</p>
+      ) : null}
+
       {m.days ? (
         <section class="cn-section">
           <h3 class="cn-caption">Last 30 days</h3>
@@ -386,9 +429,105 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </section>
 
       {push ? <HowToPush token={m.push_token} /> : null}
+      {visibility === "status" || visibility === "details" ? <CopyBadge id={m.id} /> : null}
 
       {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} maintenance={m.pause_reason !== undefined} onExpired={actions.sessionExpired} /> : null}
     </>
+  );
+}
+
+/** One longer-history strip: the same check bars, oldest left, opened scrolled to the newest. */
+function HistoryBars({ caption, view }: { caption: string; view: ReturnType<typeof historyView> }) {
+  const strip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = strip.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [view.bars.length]);
+  return (
+    <section class="cn-section">
+      <h3 class="cn-caption">
+        <span>{caption}</span>
+        <span>newest right</span>
+      </h3>
+      <div class="cn-bars cn-bars-history" ref={strip} role="img" aria-label={view.label} title={view.summary} tabIndex={0}>
+        {view.bars.map((b, i) => (
+          <i key={i} class={b === "up" ? undefined : `cn-bar-${b}`} style={b === "up" || b === "degraded" ? { height: historyBarHeight(b) } : undefined} />
+        ))}
+      </div>
+      <p class="cn-hint">{view.hint}</p>
+    </section>
+  );
+}
+
+/**
+ * Copy the monitor's status badge address. Offered only while the public
+ * status page is on, because the badge is public then and anyone with the link
+ * sees the monitor's name and state.
+ */
+function CopyBadge({ id }: { id: string }) {
+  const [said, setSaid] = useState<string>();
+  const [revealed, setRevealed] = useState(false);
+  const uid = useId();
+  const section = useRef<HTMLElement>(null);
+  const copyButton = useRef<HTMLButtonElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const url = badgeUrl(location.origin, id);
+  useEffect(() => {
+    if (!revealed) return;
+    field.current?.focus();
+    field.current?.select();
+  }, [revealed]);
+  async function copy() {
+    const result = await copyText(url, copyContainerFor(section.current));
+    if (result === "manual") {
+      setSaid(undefined);
+      setRevealed(true);
+    } else {
+      setRevealed(false);
+      setSaid("Copied the badge link.");
+    }
+  }
+  function hide() {
+    setRevealed(false);
+    setSaid(undefined);
+    requestAnimationFrame(() => copyButton.current?.focus());
+  }
+  return (
+    <section class="cn-section" ref={section}>
+      <h3 class="cn-caption">Status badge</h3>
+      <div class="cn-row-actions">
+        <button type="button" class="cn-btn cn-btn-outline" ref={copyButton} onClick={() => void copy()}>
+          Copy badge
+        </button>
+        <span class="cn-hint" role="status">
+          {said ?? ""}
+        </span>
+      </div>
+      <p class="cn-hint">Anyone with the link can see this monitor's name and state.</p>
+      {revealed ? (
+        <>
+          <div class="cn-field">
+            <label for={`${uid}-badge`}>Badge link</label>
+            <textarea
+              class="cn-input cn-mono cn-reveal"
+              id={`${uid}-badge`}
+              ref={field}
+              readOnly
+              rows={2}
+              value={url}
+              onFocus={(e) => e.currentTarget.select()}
+              onClick={(e) => e.currentTarget.select()}
+            />
+            <p class="cn-hint">This browser did not let the page copy. The link is selected: copy it by hand, then press Hide.</p>
+          </div>
+          <div class="cn-row-actions">
+            <button type="button" class="cn-btn cn-btn-outline" onClick={hide}>
+              Hide
+            </button>
+          </div>
+        </>
+      ) : null}
+    </section>
   );
 }
 

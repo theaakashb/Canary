@@ -1,7 +1,7 @@
 // Calls to Canary's admin API. The session cookie does the signing in; the
 // admin token is sent once, to sign in, and never kept.
 
-import type { ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
+import type { ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
 
 export class ApiError extends Error {
   /** 0 when Canary could not be reached at all. */
@@ -16,9 +16,23 @@ export class ApiError extends Error {
   }
 }
 
-async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+interface Meta<T> {
+  data: T;
+  /** The server's clock from the Date header, in epoch ms, or null when the header is missing or unreadable. */
+  serverDate: number | null;
+}
+
+async function callMeta<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Meta<T>> {
   let response: Response;
-  const limit = AbortSignal.timeout(20_000);
+  // One controller carries both the time limit and the caller's cancel, so the
+  // page needs nothing newer than Safari 16.4 (AbortSignal.timeout is not used).
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", cancel, { once: true });
+  }
+  const timer = setTimeout(cancel, 20_000);
   try {
     // Written as an object literal cast so the same file type-checks under the DOM and the Node fetch types.
     const init = {
@@ -27,14 +41,20 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "same-origin",
       cache: "no-store",
-      signal: signal ? AbortSignal.any([limit, signal]) : limit,
+      signal: controller.signal,
     } as RequestInit;
     response = await fetch(`/api/v1${path}`, init);
   } catch {
     if (signal?.aborted) throw new ApiError(0, "aborted", "The request was cancelled.");
     throw new ApiError(0, "offline", "Canary could not be reached.");
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
   }
-  if (response.status === 204) return undefined as T;
+  const header = response.headers.get("Date");
+  const parsedDate = header === null ? Number.NaN : Date.parse(header);
+  const serverDate = Number.isFinite(parsedDate) ? parsedDate : null;
+  if (response.status === 204) return { data: undefined as T, serverDate };
   let data: unknown;
   try {
     data = await response.json();
@@ -51,7 +71,11 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
       Number.isFinite(retry) && retry > 0 ? retry : undefined,
     );
   }
-  return data as T;
+  return { data: data as T, serverDate };
+}
+
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return (await callMeta<T>(method, path, body, signal)).data;
 }
 
 export const api = {
@@ -66,10 +90,21 @@ export const api = {
   resume: (id: string) => call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/resume`),
   testAlert: (id: string) => call<{ ok: true }>("POST", `/monitors/${encodeURIComponent(id)}/test-alert`),
   uptime: (id: string) => call<ApiUptime>("GET", `/monitors/${encodeURIComponent(id)}/uptime`),
+  history: (id: string) => call<ApiHistory>("GET", `/monitors/${encodeURIComponent(id)}/history`),
   settings: () => call<{ visibility: Visibility }>("GET", "/settings"),
   saveSettings: (visibility: Visibility) => call<{ visibility: Visibility }>("PATCH", "/settings", { visibility }),
   installation: () => call<ApiInstallation>("GET", "/installation"),
   windows: () => call<{ windows: ApiMaintenanceWindow[] }>("GET", "/maintenance-windows").then((r) => r.windows),
+  /**
+   * The windows and how far this device's clock is from the server's, from the
+   * Date header: serverNow = Date.now() + skew. A device clock that runs ahead
+   * or behind then cannot make a window read Ended before it starts.
+   */
+  windowsWithClock: () =>
+    callMeta<{ windows: ApiMaintenanceWindow[] }>("GET", "/maintenance-windows").then((r) => ({
+      windows: r.data.windows,
+      skew: r.serverDate === null ? 0 : r.serverDate - Date.now(),
+    })),
   createWindow: (body: Record<string, unknown>) => call<ApiMaintenanceWindow>("POST", "/maintenance-windows", body),
   updateWindow: (id: string, body: Record<string, unknown>) => call<ApiMaintenanceWindow>("PATCH", `/maintenance-windows/${encodeURIComponent(id)}`, body),
   removeWindow: (id: string) => call<void>("DELETE", `/maintenance-windows/${encodeURIComponent(id)}`),

@@ -410,6 +410,11 @@ dialog.cn-side::backdrop { background: var(--veil); }
 .cn-window-who .cn-h2, .cn-window-who .cn-data { overflow-wrap: anywhere; }
 .cn-seg-days { padding-top: 6px; }
 
+/* Longer history: the same check bars, scrollable within their own box at any width. */
+.cn-bars-history { overflow-x: auto; padding: 2px 2px 6px; }
+.cn-bars-history i { flex: 0 0 4px; min-width: 4px; }
+.cn-bars-history:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
 /* Revealed command with the push token: shown only when copying was not allowed. */
 .cn-reveal { height: auto; min-height: var(--control); padding: 10px 16px; resize: none; line-height: 1.6; overflow-wrap: anywhere; }
 /* Phone list: the group count is text colour, coloured only for a group with a slow or down monitor. */

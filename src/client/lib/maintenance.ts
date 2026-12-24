@@ -235,14 +235,23 @@ export function monitorsPhrase(w: ApiMaintenanceWindow, monitors: readonly ApiMo
   return names.length ? names.join(", ") : "No monitors left";
 }
 
-/** A window lasting a day or more states its length: 48 h, 36 h, 7 d. */
+/** A window lasting a day or more states its length exactly: 48 h, 36 h, 7 d, 1 d 1 s. */
 export function lengthPhrase(seconds: number): string {
   if (seconds % 3600 === 0) {
     const hours = seconds / 3600;
     if (hours >= 168 && hours % 24 === 0) return `${hours / 24}${NBSP}d`;
     return `${hours}${NBSP}h`;
   }
-  return duration(seconds * 1000);
+  const days = Math.floor(seconds / 86_400);
+  const hours = Math.floor((seconds % 86_400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  const parts: string[] = [];
+  if (days) parts.push(`${days}${NBSP}d`);
+  if (hours) parts.push(`${hours}${NBSP}h`);
+  if (minutes) parts.push(`${minutes}${NBSP}min`);
+  if (rest) parts.push(`${rest}${NBSP}s`);
+  return parts.join(" ");
 }
 
 /** The wall clock of an instant in a time zone: "23:00". */
@@ -273,6 +282,13 @@ export interface WindowStatus {
 /** The status word beside a window: "Running · ends in 22 min", "Next · tonight 03:00", or "Ended". */
 export function describeStatus(w: ApiMaintenanceWindow, now: number): WindowStatus {
   if (w.current && w.current.ends_at > now) return { kind: "running", text: `Running · ends in ${duration(w.current.ends_at - now)}` };
+  // A once window ended early has ends_at set to now; so a once window whose time covers now
+  // is running, even if the answer was read a moment before its start (a fast device clock).
+  // A small margin: a once window ended early has ends_at set to the server's now, which a slightly
+  // different client clock could still read as a moment ahead.
+  if (!w.current && w.mode === "once" && w.starts_at !== null && w.ends_at !== null && w.starts_at <= now && now + 2000 < w.ends_at) {
+    return { kind: "running", text: `Running · ends in ${duration(w.ends_at - now)}` };
+  }
   const occ = nextOccurrence(w, now);
   if (occ) return { kind: "next", text: `Next · ${startPhrase(occ.start, now)}` };
   return { kind: "ended", text: "Ended" };
@@ -516,6 +532,17 @@ export function windowSavePlan(v: WindowForm, ctx: WindowBuildContext = {}): Win
   if ("problems" in built) return built;
   if (ctx.initial !== undefined && Object.keys(built.body).length === 0) return { request: "none" };
   return { request: ctx.initial !== undefined ? "update" : "create", body: built.body, refreshMonitors: true };
+}
+
+/** The save plan for a form, from its current values, the values it opened with, the stored window and the monitors that exist. */
+export function planWindowSave(v: WindowForm, opened: WindowForm | null, existing: ApiMaintenanceWindow | undefined, monitors: readonly ApiMonitor[]): WindowSavePlan {
+  return windowSavePlan(v, { initial: opened ?? undefined, existing, knownMonitorIds: monitors.map((m) => m.id) });
+}
+
+/** How long until the list should read the windows again: at the next start or end, or null when nothing is due. */
+export function nextRefreshDelay(windows: readonly ApiMaintenanceWindow[], now: number): number | null {
+  const at = nextBoundary(windows, now);
+  return at === null ? null : Math.max(0, at - now) + 50;
 }
 
 /** Send the planned request, then read the monitors again. Throws when the request fails. */

@@ -103,7 +103,14 @@ export interface StoredSnapshot {
 
 export type PublicAnswer =
   | { kind: "off"; builtAt: number }
-  | { kind: "ok"; payload: PublicStatusResponse; builtAt: number };
+  | {
+      kind: "ok";
+      payload: PublicStatusResponse;
+      builtAt: number;
+      /** Internal only: the stored snapshot's monitors and level, for the status badge. Never serialized to /api/status. */
+      visibility: Exclude<Visibility, "off">;
+      monitors: PublicMonitor[];
+    };
 
 /** A public status request that is refused for now; answer 503 with Retry-After. */
 export class PublicUnavailable extends Error {
@@ -317,6 +324,8 @@ export class PublicStatusCache {
       kind: "ok",
       payload: publicStatusPayload(stored.visibility, stored.monitors),
       builtAt: stored.built_at,
+      visibility: stored.visibility,
+      monitors: stored.monitors,
     };
   }
 

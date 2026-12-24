@@ -27,10 +27,15 @@ import {
   saveWindowRequest,
   changeWindowForm,
   nextBoundary,
+  nextRefreshDelay,
+  planWindowSave,
   lengthPhrase,
 } from "../src/client/lib/maintenance.ts";
 import { AppController } from "../src/client/lib/app-state.ts";
-import { ApiError } from "../src/client/lib/api.ts";
+import { badgeUrl, historyBarHeight, historyBars, historySummary, historyView } from "../src/client/lib/history.ts";
+import { ApiError, api } from "../src/client/lib/api.ts";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import {
   INITIAL_MODEL,
   INITIAL_SESSION,
@@ -1332,4 +1337,195 @@ test("the page controller drops stale lists, clears data on sign-out, queues ref
   await old;
   assert.equal(c5.model.state.auth, "in");
   assert.equal(c5.data.monitors?.[0].id, "m2");
+});
+
+
+test("the client needs nothing newer than Safari 16.4: no AbortSignal.any or timeout, no newer helpers", () => {
+  const root = join(import.meta.dirname, "..", "src", "client");
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else if (/\.(ts|tsx)$/.test(name)) files.push(path);
+    }
+  };
+  walk(root);
+  const banned = ["AbortSignal.any", "AbortSignal.timeout", "Object.groupBy", "Map.groupBy", "Promise.withResolvers", "URL.canParse", "isWellFormed", "toSorted", "toReversed", "toSpliced"];
+  for (const file of files) {
+    const text = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    for (const name of banned) assert.ok(!text.includes(name), `${file} uses ${name}`);
+  }
+  // The API call carries its own timeout and cancel through one AbortController.
+  assert.ok(files.some((f) => f.endsWith("lib/api.ts")));
+});
+
+test("the API call times out and cancels through one AbortController, without AbortSignal.any", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalAny = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  const originalTimeout = Object.getOwnPropertyDescriptor(AbortSignal, "timeout");
+  let seen: AbortSignal | undefined;
+  Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+  Object.defineProperty(AbortSignal, "timeout", { value: undefined, configurable: true });
+  (globalThis as unknown as { fetch: unknown }).fetch = (_url: string, init: RequestInit) => {
+    seen = init.signal ?? undefined;
+    return new Promise((_resolve, reject) => {
+      seen?.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  };
+  try {
+    const cancel = new AbortController();
+    const pending = api.monitors(cancel.signal);
+    assert.ok(seen && !seen.aborted, "a signal reaches fetch");
+    cancel.abort();
+    await assert.rejects(pending, (error: unknown) => error instanceof ApiError && error.code === "aborted");
+    assert.equal(seen?.aborted, true, "cancelling aborts the request's own signal");
+  } finally {
+    (globalThis as unknown as { fetch: unknown }).fetch = originalFetch;
+    if (originalAny) Object.defineProperty(AbortSignal, "any", originalAny);
+    if (originalTimeout) Object.defineProperty(AbortSignal, "timeout", originalTimeout);
+  }
+});
+
+test("window edits use the stored exact end when only Starts changes; save plans and refresh delays", () => {
+  // Stored 12:00:10 to 12:01:50, shown as 12:00 to 12:01. Setting Starts to 12:01 is valid against 12:01:50.
+  const stored = windowOf({ mode: "once", starts_at: Date.UTC(2027, 0, 12, 12, 0, 10), ends_at: Date.UTC(2027, 0, 12, 12, 1, 50), weekdays: null, local_start: null, duration_seconds: null, timezone: null });
+  const form = windowFormFrom(stored, "UTC");
+  const ok = buildWindowBody({ ...form, starts: "2027-01-12T12:01" }, { initial: form, existing: stored });
+  assert.deepEqual(ok, { body: { starts_at: Date.UTC(2027, 0, 12, 12, 1) } });
+  const bad = buildWindowBody({ ...form, starts: "2027-01-12T12:02" }, { initial: form, existing: stored });
+  assert.ok("problems" in bad && bad.problems.ends === "Ends must be after it starts.");
+  // The save plan gets the opened values: renaming sends the name only; without them it would be a create.
+  const rename = planWindowSave({ ...form, name: "Renamed" }, form, stored, []);
+  assert.deepEqual(rename, { request: "update", body: { name: "Renamed" }, refreshMonitors: true });
+  const fresh = planWindowSave(form, null, undefined, []);
+  assert.ok("request" in fresh && fresh.request === "create");
+  // The list reads again when the next start or end passes.
+  const now = T0;
+  const startsIn5s = windowOf({ mode: "once", starts_at: now + 5000, ends_at: now + 60_000 });
+  assert.equal(nextRefreshDelay([startsIn5s], now), 5050);
+  const running = windowOf({ current: { starts_at: now - 1000, ends_at: now + 2000 } });
+  assert.equal(nextRefreshDelay([running], now), 2050);
+  assert.equal(nextRefreshDelay([windowOf({ mode: "once", starts_at: now - 60_000, ends_at: now - 1000 })], now), null);
+  // A length just over a day is exact, not rounded.
+  assert.equal(lengthPhrase(86_461), `1${NBSP}d 1${NBSP}min 1${NBSP}s`);
+  assert.equal(lengthPhrase(86_401), `1${NBSP}d 1${NBSP}s`);
+  assert.equal(lengthPhrase(86_460), `1${NBSP}d 1${NBSP}min`);
+  assert.equal(lengthPhrase(90_061), `1${NBSP}d 1${NBSP}h 1${NBSP}min 1${NBSP}s`);
+  assert.equal(lengthPhrase(5400), `1${NBSP}h 30${NBSP}min`);
+  assert.equal(lengthPhrase(86_400), `24${NBSP}h`);
+  // A fast device clock does not make a once window read Ended before it has ended.
+  const soon = windowOf({ mode: "once", starts_at: T0 + 5000, ends_at: T0 + 3_600_000 });
+  assert.equal(describeStatus(soon, T0).text, "Next · today 10:13");
+  assert.equal(describeStatus(soon, T0 + 8000).kind, "running");
+  assert.equal(describeStatus(soon, T0 + 3_600_001).text, "Ended");
+});
+
+test("controller: a cancelled request is not an error, a good read clears the error, and an old request cannot release the new one", async () => {
+  const deferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const m1 = monitor({ id: "m1", name: "One" });
+  // A failed read is reported; the next good read clears the error.
+  let fail = true;
+  const c = new AppController({
+    monitors: async () => {
+      if (fail) throw new ApiError(0, "offline", "Canary could not be reached.");
+      return [m1];
+    },
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  await c.refresh();
+  assert.equal(c.data.error?.code, "offline");
+  fail = false;
+  await c.refresh();
+  assert.equal(c.data.error, undefined);
+  assert.equal(c.data.monitors?.[0].id, "m1");
+  // A cancelled request (sign-out abort) leaves no error behind.
+  const hung = deferred<ApiMonitor[]>();
+  let signal: AbortSignal | undefined;
+  const c2 = new AppController({
+    monitors: (s) => {
+      signal = s;
+      return hung.promise;
+    },
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  const old = c2.refresh();
+  await c2.signOut();
+  hung.reject(new ApiError(0, "aborted", "The request was cancelled."));
+  await old;
+  assert.equal(c2.data.error, undefined);
+  assert.deepEqual(c2.data, {});
+  assert.equal(signal?.aborted, true);
+  // An old request finishing while the new one is still running must not release the new one's busy flag.
+  const first = deferred<ApiMonitor[]>();
+  const second = deferred<ApiMonitor[]>();
+  let n = 0;
+  const c3 = new AppController({
+    monitors: async () => {
+      n++;
+      return n === 1 ? first.promise : n === 2 ? second.promise : [m1];
+    },
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  const p1 = c3.refresh();
+  await c3.signOut();
+  c3.applySession(dialogSignedIn());
+  const p2 = c3.refresh();
+  assert.equal(n, 2);
+  first.reject(new ApiError(0, "aborted", "The request was cancelled."));
+  await p1;
+  await c3.refresh(); // queued: the second refresh is still running
+  assert.equal(n, 2, "no third request while the second is still running");
+  second.resolve([m1]);
+  await p2;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(n, 3, "the queued refresh ran after the second finished");
+  assert.equal(c3.data.monitors?.[0].id, "m1");
+  assert.equal(c3.model.state.auth, "in");
+});
+
+
+test("history bars: one bar per hour or day, no data distinct, and the counts said in words", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const slow = { up_ms: 3_000_000, degraded_ms: 600_000, down_ms: 0 };
+  const bad = { up_ms: 3_000_000, degraded_ms: 0, down_ms: 600_000 };
+  assert.deepEqual(historyBars([null, up, slow, bad, { up_ms: 0, degraded_ms: 1, down_ms: 1 }]), ["none", "up", "degraded", "down", "down"]);
+  assert.equal(historyBarHeight("up"), "50%");
+  assert.equal(historyBarHeight("degraded"), "50%");
+  assert.equal(historyBarHeight("down"), undefined);
+  assert.equal(historyBarHeight("none"), undefined);
+  // Hours: 2 down, 1 degraded, 3 without data, the rest up.
+  const hours = [...Array(162).fill(up), bad, bad, slow, null, null, null];
+  assert.equal(historySummary("hours", historyBars(hours)), "2 hours down, 1 hour degraded and 3 hours without data.");
+  // Days: singulars and the no-failure case.
+  const days = [...Array(362).fill(up), bad, null, null];
+  assert.equal(historySummary("days", historyBars(days)), "1 day down and 2 days without data.");
+  assert.equal(historySummary("hours", historyBars(Array(168).fill(up))), "No failures in the last 7 days.");
+  assert.equal(historySummary("days", historyBars(Array(365).fill(up))), "No failures in the last year.");
+  assert.equal(historySummary("hours", historyBars([...Array(165).fill(up), null, null, null])), "No failures in the last 7 days. 3 hours without data.");
+  // The view: hours in the reader's zone, days as UTC days and said so.
+  const start = Date.UTC(2026, 11, 20, 0, 0);
+  const hv = historyView("hours", start, hours, T0, "Europe/Berlin");
+  assert.equal(hv.bars.length, 168);
+  assert.match(hv.label, /^Last 7 days, one bar per hour\. From Sun 20 Dec 00:00 to Sat 26 Dec 23:00\. 2 hours down/);
+  assert.match(hv.hint, /One bar per hour, oldest left\. 2 hours down, 1 hour degraded and 3 hours without data\. Times are in Europe\/Berlin\./);
+  const dStart = Date.UTC(2025, 11, 26, 0, 0);
+  const dv = historyView("days", dStart, days, T0, "UTC");
+  assert.equal(dv.bars.length, 365);
+  assert.match(dv.label, /^Last year, one bar per UTC day\. From 26 Dec 2025 to 25 Dec 2026, UTC days\. 1 day down/);
+  assert.match(dv.hint, /One bar per UTC day, oldest left\. 1 day down and 2 days without data\. Days are UTC days\./);
+  assert.equal(historyView("hours", start, [], T0, "UTC").label, "No history yet.");
+  // The badge address.
+  assert.equal(badgeUrl("https://canary.example", "abc-123"), "https://canary.example/api/badge/abc-123.svg");
 });

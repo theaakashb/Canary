@@ -11,12 +11,12 @@ import {
   describeStatus,
   deviceTimeZone,
   emptyWindowForm,
-  nextBoundary,
+  nextRefreshDelay,
+  planWindowSave,
   saveWindowRequest,
   timeZoneChoices,
   windowFormFrom,
   windowProblem,
-  windowSavePlan,
   type WindowField,
   type WindowForm,
   type WindowProblems,
@@ -35,16 +35,20 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
   const [problem, setProblem] = useState<string>();
   const [busy, setBusy] = useState<string>();
   const [focusEdit, setFocusEdit] = useState<string>();
+  // How far this device's clock is from the server's (from the Date header):
+  // rows are judged by the server's clock, so a fast or slow device shows the right state.
+  const [skew, setSkew] = useState(0);
   const tick = data.signInTick;
   const updatedAt = data.updatedAt;
 
   // Read the windows now, with each refresh of the monitors, and again after signing in.
   useEffect(() => {
     let live = true;
-    api.windows().then(
-      (list) => {
+    api.windowsWithClock().then(
+      (answer) => {
         if (!live) return;
-        setWindows(list);
+        setWindows(answer.windows);
+        setSkew(answer.skew);
         setLoadProblem(undefined);
       },
       (error: unknown) => {
@@ -64,22 +68,25 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
     if (!windows) return;
     let live = true;
     const again = () => {
-      api.windows().then(
-        (list) => {
+      api.windowsWithClock().then(
+        (answer) => {
           if (!live) return;
-          setWindows(list);
+          setWindows(answer.windows);
+          setSkew(answer.skew);
           setLoadProblem(undefined);
         },
         (error: unknown) => {
           if (!live) return;
-          if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+          // An automatic read that meets an ended session refreshes the page's session the quiet way:
+          // a sign-in dialog the person cancelled stays closed until they act.
+          if (error instanceof ApiError && error.status === 401) void actions.refresh();
           else setLoadProblem(problemText(error));
         },
       );
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const at = nextBoundary(windows, Date.now());
-    if (at !== null) timer = setTimeout(again, Math.min(2_147_000_000, Math.max(0, at - Date.now()) + 50));
+    const delay = nextRefreshDelay(windows, Date.now() + skew);
+    if (delay !== null) timer = setTimeout(again, Math.min(2_147_000_000, delay));
     const onVisible = () => {
       if (!document.hidden) again();
     };
@@ -89,12 +96,12 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [windows, data.now]);
+  }, [windows, data.now, skew]);
 
   if (kind) return <WindowFormPage data={data} actions={actions} kind={kind} id={id} windows={windows} loadProblem={loadProblem} />;
 
-  // The clock is read at render time, not from the 15-second tick, so a window that just ended reads "Ended".
-  const now = Math.max(data.now, Date.now());
+  // The server's clock, read at render time: a window that just ended reads "Ended" and one just starting "Running".
+  const now = Date.now() + skew;
   // After End now the button becomes an Edit link in the same row: put keyboard focus there.
   useEffect(() => {
     if (!focusEdit) return;
@@ -266,11 +273,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
 
   async function save(e: Event) {
     e.preventDefault();
-    const plan = windowSavePlan(v!, {
-      initial: isEdit ? initial ?? undefined : undefined,
-      existing: existing ?? undefined,
-      knownMonitorIds: monitors.map((m) => m.id),
-    });
+    const plan = planWindowSave(v!, isEdit ? initial : null, existing ?? undefined, monitors);
     if ("problems" in plan) {
       setProblems(plan.problems);
       setFormProblem(undefined);

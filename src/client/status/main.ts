@@ -118,7 +118,14 @@ function show(nodes: HTMLElement[]): void {
 
 async function load(): Promise<void> {
   try {
-    const response = await fetch("/api/status", { cache: "no-store", signal: AbortSignal.timeout(20_000) });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    let response: Response;
+    try {
+      response = await fetch("/api/status", { cache: "no-store", signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
     if (response.status === 404) {
       last = undefined;
       show([hero("nodata", "No status", "This Canary does not publish a status page.", "", "Grey outline of a canary: no status")]);

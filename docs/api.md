@@ -65,6 +65,7 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details"}`. |
 | `PATCH` | `/api/v1/settings` | Set `visibility`. |
 | `GET` | `/api/status` | Public, read-only status endpoint. |
+| `GET` | `/api/badge/:id.svg` | Public, read-only status badge for one monitor (see [Status badge](#status-badge)). |
 
 Errors are JSON: `{"error": "<code>", "message": "<explanation>"}`.
 
@@ -260,4 +261,8 @@ curl https://canary.example.com/api/status
 
 The answer comes from one stored snapshot that is rebuilt at most every 30 seconds for the whole deployment, whatever the query string, and `Cache-Control: public, max-age=N` gives the browser what is left of 60 seconds, so an answer is at most 65 seconds old: 60 seconds, plus up to 5 seconds allowed for overlapping requests. Changing visibility through the API, including turning it `off` or from `details` to `status`, applies to the next request on the server instance that handled the change; other instances follow within 5 seconds, and browsers within what is left of their 60 seconds, so the total stays within the same 65 seconds. Other monitor changes through the API behave the same. Uptime figures can lag by up to 10 minutes. While the snapshot is being rebuilt and no copy under 60 seconds old exists, or after a database failure, the endpoint answers 503 with `no-store` and `Retry-After`; nothing is cached then. The network gate's exemption for outsiders follows the same 60-second limit, and a visibility read that fails or takes more than 2 seconds refuses outsiders.
 
-When visibility is `status` or `details`, the network gate lets anyone read the public status page `/status`, its own files (`/status/app.js`, `/status/shared.js`, `/status/app.css` and its three fonts under `/status/fonts/`) and the endpoint `/api/status`, as exact `GET` paths only. Everything else, including the admin UI, sign-in and every other `/api/v1` route, stays behind the gate. While visibility is `off`, the gate applies as usual and outsiders cannot tell the page exists. See [Access](access.md).
+### Status badge
+
+`GET /api/badge/<id>.svg` returns a small SVG with the monitor's name and state word, for other pages to embed. It follows the public visibility setting like `/api/status`: with visibility `off` it answers the same 404 as an unknown id. It is built from the same stored snapshot and has the same cache time; its headers forbid scripts and framing, and the name is escaped. Paused, maintenance and no data have their own words on the badge. The admin page offers "Copy badge" on a monitor's page only while the public status page is on.
+
+When visibility is `status` or `details`, the network gate lets anyone read the public status page `/status`, its own files (`/status/app.js`, `/status/shared.js`, `/status/app.css` and its three fonts under `/status/fonts/`), the endpoint `/api/status` and a badge at `/api/badge/<id>.svg`, as exact `GET` paths only. Everything else, including the admin UI, sign-in and every other `/api/v1` route, stays behind the gate. While visibility is `off`, the gate applies as usual and outsiders cannot tell the page exists. See [Access](access.md).

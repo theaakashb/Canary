@@ -73,6 +73,7 @@ import {
   type MonitorDays,
 } from "./history.ts";
 import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts";
+import { badgeHeaders, badgeNotFound, badgeSvg } from "./badge.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
 
 function errorResponse(
@@ -755,9 +756,42 @@ async function publicStatus(c: Context<ApiEnv>): Promise<Response> {
   }
 }
 
+const BADGE_PATH = /^\/api\/badge\/([A-Za-z0-9_-]{1,64})\.svg$/;
+
+/**
+ * GET /api/badge/<id>.svg: the monitor's status badge, from the same stored
+ * public snapshot and cache as /api/status. Public visibility off answers the
+ * same 404 as an unknown id.
+ */
+async function publicBadge(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  // The exact shape on the raw path: no percent-encoding, trailing slash or other spelling.
+  const match = BADGE_PATH.exec(new URL(c.req.url).pathname);
+  if (!match) return badgeNotFound();
+  try {
+    const answer = await publicStatusCache.get(c.env.DB!, {
+      sharePending: c.env.TARGET === "node",
+      waitUntil: workersWaitUntil(c),
+    });
+    if (answer.kind === "off") return badgeNotFound();
+    const monitor = answer.monitors.find((entry) => entry.id === match[1]);
+    if (monitor === undefined) return badgeNotFound();
+    return new Response(badgeSvg(monitor), { status: 200, headers: badgeHeaders(publicStatusCache.cacheControl(answer)) });
+  } catch (error) {
+    const retryAfter = error instanceof PublicUnavailable ? error.retryAfterSeconds : 5;
+    return c.json(
+      { error: "unavailable", message: "Public status is temporarily unavailable" },
+      503,
+      { "Cache-Control": "no-store", "Retry-After": String(retryAfter) },
+    );
+  }
+}
+
 /** Mount the API routes on the shared app. */
 export function registerApiRoutes(app: Hono<ApiEnv>): void {
   app.get("/api/status", publicStatus);
+  app.get("/api/badge/:file", publicBadge);
 
   const v1 = new Hono<ApiEnv>();
   // Sign-in validates the token itself, so it is registered before the
