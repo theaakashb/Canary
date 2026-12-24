@@ -1,7 +1,7 @@
 # Canary documentation
 
-Guides for people who run Canary themselves. Monitors are created and changed
-in the dashboard or through the API, or imported from
+Guides for people who run Canary themselves. You create and change monitors in
+the dashboard or through the API, or import them from
 [Uptime Kuma](import.md). Start with [First steps](first-steps.md).
 
 ## Choosing Docker or Cloudflare
@@ -20,18 +20,18 @@ in the dashboard or through the API, or imported from
 
 ## Guides
 
-- [Docker](docker.md) — build the image, run it with Compose, data folder and backup, update, HTTPS with a reverse proxy, next to Uptime Kuma.
-- [Cloudflare](cloudflare.md) — from an empty account to a working site, and the secrets to set first.
-- [First steps with the API](first-steps.md) — create a web monitor, a push monitor, a self-signed monitor, and an alert destination with a test alert.
-- [Configuration](configuration.md) — every setting that exists today.
-- [Access](access.md) — restrict who can reach Canary by network, proxies, tunnels and Cloudflare Access.
-- [API and public status](api.md) — admin token, session cookie, monitor endpoints, limits, pausing and public visibility.
-- [Push checks](push.md) — push heartbeats, sub-checks, TTL and limits.
-- [HTTP checks](http-checks.md) — how pull monitors are checked and scheduled.
-- [Two Canaries](two-canaries.md) — two Canaries that watch each other, and a quiet backup that alerts only while the main one cannot.
-- [Deploying to Cloudflare from GitHub](deploy.md) — deploy `main` and branch Previews from GitHub with Workers Builds.
-- [Importing from Uptime Kuma](import.md) — export `kuma.db` safely, preview monitors, secrets and push tokens, Watchdog pairs, retry and limits.
-- [Specification](SPEC.md) — the v1 design reference, not a user guide.
+- [Docker](docker.md): build the image, run it with Compose, data folder and backup, update, HTTPS with a reverse proxy, next to Uptime Kuma.
+- [Cloudflare](cloudflare.md): from an empty account to a working site, and the secrets to set first.
+- [First steps with the API](first-steps.md): create a web monitor, a push monitor, a self-signed monitor, and an alert destination with a test alert.
+- [Configuration](configuration.md): every setting.
+- [Access](access.md): restrict who can reach Canary by network, proxies, tunnels and Cloudflare Access.
+- [API and public status](api.md): admin token, session cookie, monitor endpoints, limits, pausing and public visibility.
+- [Push checks](push.md): push heartbeats, sub-checks, TTL and limits.
+- [HTTP checks](http-checks.md): how pull monitors are checked and scheduled.
+- [Two Canaries](two-canaries.md): two Canaries that watch each other, and a quiet backup that alerts only while the main one cannot.
+- [Deploying to Cloudflare from GitHub](deploy.md): deploy `main` and branch Previews from GitHub with Workers Builds.
+- [Importing from Uptime Kuma](import.md): export `kuma.db` safely, preview monitors, secrets and push tokens, Watchdog pairs, retry and limits.
+- [Specification](SPEC.md): the v1 design reference, not a user guide.
 
 ## Planned guides
 
@@ -40,4 +40,3 @@ Each guide is written with the feature it covers.
 | Guide | Covers | Status |
 |---|---|---|
 | Alerts | Telegram and JSON webhook notifications | Planned; settings and test alerts are in [API and public status](api.md#test-alerts) |
-| Uptime Kuma import | Importing monitors from `kuma.db` | Written in [Importing from Uptime Kuma](import.md) |
