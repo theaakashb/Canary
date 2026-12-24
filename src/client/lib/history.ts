@@ -121,14 +121,94 @@ export interface HistoryState {
 }
 
 /**
- * The state and latest result to word a history answer with while a newer read
- * may be pending: a failing state now or when the history was read keeps its
- * lead, so old history never meets a newer state to say "No failures".
+ * The state and latest result to word a history answer with. While a newer
+ * read is pending, the state and result saved with the shown answer count too:
+ * a failure then or now keeps its lead, so old history never meets a newer
+ * state to say "No failures". Otherwise only the live ones count, so a single
+ * failed check loses "Latest result failed." at the next good one.
  */
-export function historyWordsState(read: HistoryState, live: HistoryState): HistoryState {
+export function historyWordsState(read: HistoryState, live: HistoryState, pending: boolean): HistoryState {
+  if (!pending) return { state: live.state, latest: live.latest };
   return {
     state: live.state === "down" || read.state === "down" ? "down" : live.state,
     latest: live.latest === "down" || read.latest === "down" ? "down" : live.latest,
+  };
+}
+
+/**
+ * When the history is read: the monitor's state and the newest entry of its
+ * "Changes" list. `change` is undefined while the list for the latest refresh
+ * has not arrived; "" when the list is empty.
+ */
+export interface HistoryKey {
+  kind: Kind;
+  change: string | undefined;
+}
+
+/** The newest change's identity, for HistoryKey; "" when there is none. */
+export function newestChangeKey(changes: readonly { at: number; to: string }[]): string {
+  const newest = changes[0];
+  return newest === undefined ? "" : `${newest.at}:${newest.to}`;
+}
+
+/**
+ * Whether a new key needs a history read, and the key now known. The first
+ * key reads (the panel opened). A new state reads. A list that has not arrived
+ * yet changes nothing. A list that arrives after a read made before it was
+ * known (on opening, or with a new state from the same refresh) is taken
+ * without a second read. A different newest change reads.
+ */
+export function nextHistoryRead(known: HistoryKey | undefined, next: HistoryKey): { read: boolean; known: HistoryKey } {
+  if (known === undefined || next.kind !== known.kind) return { read: true, known: next };
+  if (next.change === undefined || next.change === known.change) return { read: false, known };
+  if (known.change === undefined) return { read: false, known: next };
+  return { read: true, known: next };
+}
+
+export interface HistoryReader {
+  /** The number of the newest read started; 0 before the first. */
+  readonly seq: number;
+  /** Look at a new key; starts a read and returns true when it needs one. */
+  see(next: HistoryKey): boolean;
+  /** Ignore every answer from now on (the panel closed or shows another monitor). */
+  close(): void;
+}
+
+/**
+ * Reads one monitor's history when its key says so, and hands over only the
+ * newest read's answer or error: a late answer for an earlier key, or one that
+ * arrives after close(), is dropped.
+ */
+export function createHistoryReader<T>(
+  load: () => Promise<T>,
+  deliver: (result: { seq: number; ok: true; value: T } | { seq: number; ok: false; error: unknown }) => void,
+): HistoryReader {
+  let known: HistoryKey | undefined;
+  let seq = 0;
+  let closed = false;
+  return {
+    get seq() {
+      return seq;
+    },
+    see(next) {
+      if (closed) return false;
+      const step = nextHistoryRead(known, next);
+      known = step.known;
+      if (!step.read) return false;
+      const mine = ++seq;
+      load().then(
+        (value) => {
+          if (!closed && mine === seq) deliver({ seq: mine, ok: true, value });
+        },
+        (error: unknown) => {
+          if (!closed && mine === seq) deliver({ seq: mine, ok: false, error });
+        },
+      );
+      return true;
+    },
+    close() {
+      closed = true;
+    },
   };
 }
 

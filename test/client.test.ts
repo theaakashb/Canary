@@ -33,7 +33,20 @@ import {
   lengthPhrase,
 } from "../src/client/lib/maintenance.ts";
 import { AppController } from "../src/client/lib/app-state.ts";
-import { badgeUrl, historyBarHeight, historyBars, historyKeyScroll, historySummary, historyView, historyWordsState, showsBadge } from "../src/client/lib/history.ts";
+import {
+  badgeUrl,
+  createHistoryReader,
+  historyBarHeight,
+  historyBars,
+  historyKeyScroll,
+  historySummary,
+  historyView,
+  historyWordsState,
+  newestChangeKey,
+  nextHistoryRead,
+  showsBadge,
+  type HistoryKey,
+} from "../src/client/lib/history.ts";
 import { ApiError, api, saveFailure, serverNow, serverSkew } from "../src/client/lib/api.ts";
 import { loadPublicStatus } from "../src/client/lib/public-status.ts";
 import { wellFormed } from "../src/client/lib/form.ts";
@@ -1569,9 +1582,11 @@ test("the maintenance page and the side page wire the tested helpers in place", 
   assert.ok(maintenance.includes('autoReadFailure(error) === "refresh"'), "automatic 401 uses the quiet refresh");
   const side = readFileSync(join(root, "side.tsx"), "utf8");
   assert.ok(side.includes("showsBadge(visibility)"), "Copy badge follows public visibility");
-  assert.ok(side.includes("}, [m.id, kind]);"), "the history is read again when the monitor's state changes");
-  assert.ok(side.includes("kind: readKind, latest: readLatest"), "the history answer keeps the state it was read for");
-  assert.ok(side.includes("historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status })"), "the strips word the old answer with both states while a new read runs");
+  assert.ok(side.includes("createHistoryReader(\n      () => api.history(m.id),"), "the history is read through the tested reader");
+  assert.ok(side.includes("return () => r.close();\n  }, [m.id]);"), "answers for another monitor are dropped");
+  assert.ok(side.includes('extra.state === "ok" && extra.for === data.updatedAt ? newestChangeKey(extra.value.changes) : undefined'), "only this refresh's Changes list counts for the key");
+  assert.ok(side.includes("r.see({ kind, change: newestChange })") && side.includes("}, [m.id, kind, newestChange]);"), "the key is the state and the newest change");
+  assert.ok(side.includes("historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status }, history.seq !== readSeq)"), "saved state counts only while a newer read is pending");
   assert.ok(side.includes('historyView("hours", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }'), "hourly strip gets the history data and the current state");
   assert.ok(side.includes('historyView("days", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }'), "daily strip gets the history data and the current state");
   assert.ok(side.includes('history.state === "failed" ?') && side.includes("The longer history could not be loaded."), "a failed history read shows an error, not strips that could say No failures");
@@ -1947,22 +1962,104 @@ test("history words while a state change is being read keep a failure lead and n
   const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
   const hours = Array(168).fill(up);
   const days = Array(365).fill(up);
-  // Recovery: the history was read while down, the live state is up; the old answer still leads with Down now.
-  const afterRecovery = historyWordsState({ state: "down", latest: "up" }, { state: "up", latest: "up" });
+  // Recovery with the new read pending: the old answer still leads with Down now.
+  const afterRecovery = historyWordsState({ state: "down", latest: "up" }, { state: "up", latest: "up" }, true);
   assert.equal(historySummary("hours", hours, afterRecovery), "Down now.");
   assert.equal(historySummary("days", days, afterRecovery), "Down now.");
-  // Going down: the history was read while up, the live state is down; never No failures while the new read runs.
-  const whileDown = historyWordsState({ state: "up", latest: "up" }, { state: "down", latest: "up" });
+  // Going down with the new read pending: never No failures meanwhile.
+  const whileDown = historyWordsState({ state: "up", latest: "up" }, { state: "down", latest: "up" }, true);
   assert.equal(historySummary("hours", hours, whileDown), "Down now.");
   assert.equal(historySummary("days", days, whileDown), "Down now.");
-  // A failed latest result now or when the history was read keeps its lead too.
-  const latestNow = historyWordsState({ state: "paused", latest: "up" }, { state: "paused", latest: "down" });
-  assert.equal(historySummary("days", days, latestNow), "Latest result failed.");
-  const latestRead = historyWordsState({ state: "up", latest: "down" }, { state: "up", latest: "up" });
+  const latestRead = historyWordsState({ state: "up", latest: "down" }, { state: "up", latest: "up" }, true);
   assert.equal(historySummary("hours", hours, latestRead), "Latest result failed.");
   // Healthy at both times still says No failures.
-  const healthy = historyWordsState({ state: "up", latest: "up" }, { state: "up", latest: "up" });
+  const healthy = historyWordsState({ state: "up", latest: "up" }, { state: "up", latest: "up" }, true);
   assert.equal(historySummary("hours", hours, healthy), "No failures in the last 7 days.");
+});
+
+test("a single failed check that never changed the state: Latest result failed, gone at the next good check without a read", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const hours = Array(168).fill(up);
+  const days = Array(365).fill(up);
+  // The panel opens right after one failed check of an up web monitor: one read, saved with that result.
+  const saved = { state: "up" as const, latest: "down" as const };
+  const opened = historyWordsState(saved, { state: "up", latest: "down" }, false);
+  assert.equal(historySummary("hours", hours, opened), "Latest result failed.");
+  assert.equal(historySummary("days", days, opened), "Latest result failed.");
+  // The next check succeeds: the state and the newest change are the same, so no read.
+  const key: HistoryKey = { kind: "up", change: "1000:up" };
+  assert.equal(nextHistoryRead(key, { kind: "up", change: "1000:up" }).read, false);
+  // No read is pending, so the live good result counts and both strips lose the lead.
+  const after = historyWordsState(saved, { state: "up", latest: "up" }, false);
+  assert.equal(historySummary("hours", hours, after), "No failures in the last 7 days.");
+  assert.equal(historySummary("days", days, after), "No failures in the last year.");
+});
+
+test("history reads: once on opening, none without a change, one per change, and a hidden outage reads again", () => {
+  const reads = (keys: HistoryKey[]): number => {
+    let known: HistoryKey | undefined;
+    let n = 0;
+    for (const key of keys) {
+      const step = nextHistoryRead(known, key);
+      known = step.known;
+      if (step.read) n++;
+    }
+    return n;
+  };
+  const opened: HistoryKey = { kind: "up", change: undefined };
+  const list: HistoryKey = { kind: "up", change: "1000:up" };
+  // Opening reads once; the first list after it sets the key without a second read.
+  assert.equal(reads([opened]), 1);
+  assert.equal(reads([opened, list]), 1);
+  // Eight refreshes in the same state: each new list is pending, then the same newest change. No extra read.
+  const same: HistoryKey[] = [opened, list];
+  for (let i = 0; i < 8; i++) same.push({ kind: "up", change: undefined }, list);
+  assert.equal(reads(same), 1);
+  // One change of state: the new state arrives with the refresh, then its list. One read, not two.
+  assert.equal(reads([opened, list, { kind: "down", change: undefined }, { kind: "down", change: "2000:down" }]), 2);
+  // Both parts in the same step also read once.
+  assert.equal(reads([opened, list, { kind: "down", change: "2000:down" }]), 2);
+  // Down and up again between two refreshes (a background tab): same state, a newer change. It reads.
+  assert.equal(reads([opened, list, { kind: "up", change: undefined }, { kind: "up", change: "3000:up" }]), 2);
+  // Two changes seen in separate refreshes read twice.
+  assert.equal(reads([opened, list, { kind: "down", change: "2000:down" }, { kind: "up", change: "3000:up" }]), 3);
+  // The newest change's identity: its time and new state, "" for no changes.
+  assert.equal(newestChangeKey([{ at: 3000, to: "up" }, { at: 2000, to: "down" }]), "3000:up");
+  assert.equal(newestChangeKey([]), "");
+});
+
+test("history reader: a late answer or error for an earlier key or after close is ignored", async () => {
+  const pending: { resolve(value: string): void; reject(error: unknown): void }[] = [];
+  const delivered: string[] = [];
+  const reader = createHistoryReader(
+    () => new Promise<string>((resolve, reject) => pending.push({ resolve, reject })),
+    (result) => delivered.push(result.ok ? `${result.seq}:${result.value}` : `${result.seq}:error`),
+  );
+  assert.equal(reader.see({ kind: "down", change: undefined }), true);
+  assert.equal(reader.see({ kind: "up", change: undefined }), true);
+  assert.equal(reader.seq, 2);
+  // The read for the earlier key answers after the newer one started: dropped, answer and error alike.
+  pending[0].resolve("old");
+  pending[0].reject(new Error("late"));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(delivered, []);
+  pending[1].resolve("new");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(delivered, ["2:new"]);
+  // A late error for an earlier key is dropped too.
+  assert.equal(reader.see({ kind: "down", change: undefined }), true);
+  assert.equal(reader.see({ kind: "up", change: undefined }), true);
+  pending[2].reject(new Error("late"));
+  pending[3].reject(new Error("now"));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(delivered, ["2:new", "4:error"]);
+  // Another monitor: the panel closes this reader, and its answer in flight is dropped.
+  assert.equal(reader.see({ kind: "down", change: undefined }), true);
+  reader.close();
+  pending[4].resolve("other monitor");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(delivered, ["2:new", "4:error"]);
+  assert.equal(reader.see({ kind: "up", change: undefined }), false, "a closed reader starts no read");
 });
 
 test("history sentence leads with the current failure on both strips, before the counts or empty words", () => {
