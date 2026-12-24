@@ -1,7 +1,8 @@
 // Alerts and Settings.
 
-import { useEffect, useState } from "preact/hooks";
-import { api, ApiError, problemText, saveFailure } from "../lib/api.ts";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { api, ApiError, problemText } from "../lib/api.ts";
+import { saveFailure, saveSettingsForm, type SavedSettings } from "../lib/settings-save.ts";
 import { backupChoices, backupWarnings } from "../lib/backup-mode.ts";
 import { every, meter, sentence, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
@@ -89,7 +90,7 @@ export function AlertsPage({ data, actions }: { data: Data; actions: Actions }) 
                     <td>{f ? <Chip down>{`${channel} · failed`}</Chip> : <Chip>{channel}</Chip>}</td>
                     <td>
                       {f ? (
-                        <span class="cn-is-down">{`Failed ${when(f.at, data.now)}. ${sentence(f.error)} ${f.alerts} alert${f.alerts === 1 ? "" : "s"} dropped.`}</span>
+                        <span class="cn-is-down">{`Failed ${when(f.at, data.now)}. ${sentence(f.error)} ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} not sent.`}</span>
                       ) : m.notify_type === null ? (
                         <span class="cn-is-quiet">Nobody is told when this changes state.</span>
                       ) : (
@@ -178,12 +179,27 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [theme, setTheme] = useState(prefs.theme());
   const [view, setView] = useState(prefs.view());
   const [busy, setBusy] = useState(false);
+  // A save failed, so what is "saved" here may not be what Canary has.
+  const unsure = useRef(false);
+  const problemBox = useRef<HTMLDivElement>(null);
+  useEffect(() => problemBox.current?.focus(), [problem]);
   const [sync, setSync] = useState<ApiSyncStatus>();
   const [syncProblem, setSyncProblem] = useState<string>();
   const [confirming, setConfirming] = useState(false);
   const [confirmProblem, setConfirmProblem] = useState<string>();
   const inst = data.installation;
   const loaded = vis !== undefined;
+
+  function showSaved(s: SavedSettings) {
+    setSaved(s.visibility);
+    setSavedRefresh(refreshSecondsOf(s.public_refresh_seconds));
+    setSavedBackup(s.standby_for);
+  }
+  function show(s: SavedSettings) {
+    setVis(s.visibility);
+    setRefresh(refreshSecondsOf(s.public_refresh_seconds));
+    setBackup(s.standby_for);
+  }
 
   // Load the visibility; a 401 asks the person to sign in and the load runs again once they have.
   useEffect(() => {
@@ -192,13 +208,9 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     api.settings().then(
       (s) => {
         if (!live) return;
-        const loadedRefresh = refreshSecondsOf(s.public_refresh_seconds);
-        setSaved(s.visibility);
-        setVis(s.visibility);
-        setSavedRefresh(loadedRefresh);
-        setRefresh(loadedRefresh);
-        setSavedBackup(s.standby_for);
-        setBackup(s.standby_for);
+        unsure.current = false;
+        showSaved(s);
+        show(s);
       },
       (error: unknown) => {
         if (!live) return;
@@ -252,27 +264,29 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     // Never say "Saved." for a public-page setting that was never loaded or sent.
     if (!loaded || refresh === undefined) return;
     setProblem(undefined);
+    actions.say("");
     prefs.setTheme(theme);
     prefs.setView(view);
-    const backupChanged = backup !== savedBackup;
-    if ((vis && vis !== saved) || refresh !== savedRefresh || backupChanged) {
-      setBusy(true);
-      try {
-        const s = await api.saveSettings(vis ?? saved!, refresh, backupChanged ? backup : undefined);
-        const next = refreshSecondsOf(s.public_refresh_seconds);
-        setSaved(s.visibility);
-        setSavedRefresh(next);
-        setRefresh(next);
-        setSavedBackup(s.standby_for);
-        setBackup(s.standby_for);
-        // The settings copy's warning about this monitor is read with the next refresh.
-        if (backupChanged) void actions.refresh();
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
-        else setProblem(saveFailure(error));
-        setBusy(false);
-        return;
+    const form = { visibility: vis, public_refresh_seconds: refresh, standby_for: backup };
+    const before = { visibility: saved!, public_refresh_seconds: savedRefresh!, standby_for: savedBackup };
+    setBusy(true);
+    try {
+      const next = await saveSettingsForm(form, before, unsure.current, showSaved);
+      unsure.current = false;
+      showSaved(next);
+      show(next);
+      // The settings copy's warning about this monitor is read with the next refresh.
+      if (next.standby_for !== savedBackup) void actions.refresh();
+    } catch (error) {
+      unsure.current = true;
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else {
+        setProblem(saveFailure(error));
+        // A deleted monitor leaves the list.
+        void actions.refresh();
       }
+      return;
+    } finally {
       setBusy(false);
     }
     actions.say("Saved.");
@@ -289,7 +303,11 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
           </h1>
         </div>
       </div>
-      {problem ? <Notice lead={problem.lead} problem alert>{problem.text}</Notice> : null}
+      {problem ? (
+        <div ref={problemBox} tabIndex={-1}>
+          <Notice lead={problem.lead} problem alert>{problem.text}</Notice>
+        </div>
+      ) : null}
       {signOutProblem ? <Notice lead="Not signed out." problem alert>{signOutProblem}</Notice> : null}
 
       <fieldset class="cn-fieldset">
@@ -316,7 +334,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                 value={String(refresh)}
                 options={REFRESH.map(([seconds, word]) => [String(seconds), word] as const)}
                 onChange={(v) => setRefresh(refreshSecondsOf(Number(v)))}
-                hint="How often the status page and its badges update. Slower uses fewer requests and database reads. If you switch the page off, a page someone already has open stays until its next refresh."
+                hint="How often the status page and its badges update. Updating less often uses fewer requests and database reads. After you switch the page off, a page that is already open stays visible until its next refresh."
               />
             ) : null}
           </div>
@@ -333,19 +351,19 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
       {backup !== undefined ? (
         <fieldset class="cn-fieldset">
           <legend>Backup mode</legend>
-          <p class="cn-soft" id="backup-what">On a backup Canary, this holds alerts back while the main Canary keeps reporting to the chosen push monitor.</p>
+          <p class="cn-soft" id="backup-what">Only for a backup Canary. While the main Canary reports that it is up, this Canary does not send its other alerts, because the main one does. If the main one goes silent or reports a problem, this Canary sends them. When settings are copied from the main Canary, this applies only to copied monitors.</p>
           {choices.length > 1 ? (
             <div class="cn-field">
               <label for="backup">Monitor that watches the main Canary</label>
-              <select class="cn-select" id="backup" aria-describedby="backup-what" value={backup ?? ""} onChange={(e) => setBackup(e.currentTarget.value || null)}>
+              <select class="cn-select" id="backup" aria-describedby="backup-what" disabled={busy} value={backup ?? ""} onChange={(e) => setBackup(e.currentTarget.value || null)}>
                 {choices.map(([value, word]) => (
                   <option key={value} value={value}>
                     {word}
                   </option>
                 ))}
               </select>
-              <div role="status">
-                {backupWarnings(data.monitors!, backup, sync?.role).map((text) => (
+              <div class="cn-field" role="status">
+                {backupWarnings(data.monitors!, backup, sync?.role, sync?.role === "backup" && !sync.configured && sync.last_copy_at !== null).map((text) => (
                   <p class="cn-hint cn-is-down" key={text}>
                     {text}
                   </p>
@@ -391,7 +409,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             <p class="cn-hint">On the main Canary, set SYNC_URL and SYNC_TOKEN. On the backup, set SYNC_TOKEN only.</p>
             {sync.stale ? (
               <Notice lead="No successful copy for 2 days." problem>
-                The monitor on the backup that watches this Canary shows degraded, and that alerts you.
+                The backup's monitor for this Canary turns degraded and alerts you.
               </Notice>
             ) : null}
           </div>
@@ -400,7 +418,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             <p class="cn-soft">
               {sync.role === "main"
                 ? "This Canary sends its settings to the backup at SYNC_URL. It does not accept copies."
-                : "This Canary gets its settings from the main Canary. It has no SYNC_URL, so it never sends copies. Under Backup mode, choose the monitor that watches the main Canary, and give that monitor alerts. Copied monitors are read-only here: change them on the main Canary."}
+                : "This Canary gets its settings from the main Canary. Under Backup mode, choose the monitor that watches the main Canary, and give it an alert channel. Copied monitors are read-only here: change them on the main Canary."}
             </p>
             <dl class="cn-facts">
               <dt>Last copy</dt>
@@ -480,11 +498,11 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             ) : null}
             {confirmProblem ? <Notice lead="Not confirmed." problem alert>{confirmProblem}</Notice> : null}
             {sync.channel_problem ? (
-              <Notice lead="Copied monitors have no alert channel." problem>{sync.channel_problem}</Notice>
+              <Notice lead="Backup mode needs a monitor with an alert channel." problem>{sync.channel_problem}</Notice>
             ) : null}
             {sync.stale ? (
               <Notice lead="No successful copy for 2 days." problem>
-                The monitor on the backup that watches this Canary shows degraded, and that alerts you. Check the reason above.
+                The backup's monitor for this Canary turns degraded and alerts you. Check the reason above.
               </Notice>
             ) : null}
             {sync.unheard_push.length > 0 ? (

@@ -165,7 +165,7 @@ export function App() {
     put: (m) => controller.put(m),
     drop: (id) => controller.drop(id),
     // Shown on the screen that is open now, and forgotten when it changes.
-    say: (text) => setFlash({ text, path: currentLocation().pathname }),
+    say: (text) => setFlash(text ? { text, path: currentLocation().pathname } : undefined),
     signOut: async () => {
       // A failed sign-out stays signed in and on the page, with the reason.
       const failed = await controller.signOut();

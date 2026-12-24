@@ -580,13 +580,13 @@ The main Canary copies its monitors and maintenance windows to its backup, in on
 **What is copied:** monitor name, type, interval (at least 60 s), grace, URL, method, expected status, timeout (at most 8 s), latency threshold, redirects, keyword, group, push token, push limit (at most 120), manual pause and its end time, maintenance pause (with the windows), and whether it alerts.
 
 - Skipped and listed: pull checks at private or local addresses, names resolving to one (resolved on the main Canary), the backup's own origin, and `ignore_tls` checks.
-- A pull check whose origin is `SYNC_URL`'s or `HEARTBEAT_URL`'s is skipped as the backup itself, with reason `backup`. It is listed as "This is the backup itself" and is not counted among the home checks. The guide explains a backup reachable under a second hostname.
+- A pull check whose origin is `SYNC_URL`'s or `HEARTBEAT_URL`'s is skipped as the backup itself, with reason `backup`. It is listed as "this is the backup itself" and is not counted among the home checks. The guide explains a backup reachable under a second hostname.
 - The count of home checks is stored on the backup and added to the message sent when the main Canary goes silent (`N checks at home aren't being watched`).
 - Windows are copied with their fields and early end. Their monitor ids are mapped to the backup's copied monitors. A window covering all monitors covers every copied monitor and never a hand-made one, and a window left covering none is not copied.
 
 **Unknown names.** A name that cannot be looked up (the resolver fails or returns no addresses) is neither home nor public: its monitor is named in `keep`, with no address or settings.
 
-- The backup leaves its existing copy exactly as it is, still watched and alerting, and lists it as "Couldn't look up its address yet" only if it has no copy.
+- The backup leaves its existing copy exactly as it is, still watched and alerting, and lists it as "couldn't look up its address yet" only if it has no copy.
 - A monitor deleted on the main is in neither `monitors` nor `keep`, and is deleted.
 - Each `keep` entry carries `since`, when its name first could not be looked up; both dashboards name the copies kept that way and since when.
 - The next copy (a change, or the daily one) tries again, and one retry an hour runs while `keep` is non-empty and the sole reason is an unknown name. After a failed hourly retry the next attempt is a minute later, like any other failure.
@@ -603,7 +603,7 @@ The main Canary copies its monitors and maintenance windows to its backup, in on
 
 **The backup's channel.**
 
-- A copy with any monitor that should alert needs `standby_for` to name an existing monitor with an alert channel. Otherwise it is refused with 400 `no_alert_channel` and the message "Choose the monitor that watches your main Canary, and give it alerts, first.", and earlier copies keep their channel.
+- A copy with any monitor that should alert needs `standby_for` to name an existing monitor with an alert channel. Otherwise it is refused with 400 `no_alert_channel` and the message "On the backup, open Settings. Under Backup mode, choose the monitor that watches the main Canary, and give it an alert channel.", and earlier copies keep their channel.
 - If `standby_for` is unset or its monitor is deleted later, copied monitors keep the last channel they had and alert at once; the backup's status reports `channel_problem` and Settings shows it.
 - On every tick of a backup whose copy is on, after the checks and right before alerts are sent, the backup gives every copied monitor that alerts (and only those) the channel of the `standby_for` monitor when any channel field differs, including only the silent flag. It writes only differing rows and leaves the backup's own monitors alone; if that monitor has no channel, nothing changes. An error in this rule is logged and does not stop the tick. There is no query when the copy is off or the Canary is the main.
 - Delivery reads the channel from the `standby_for` monitor's row in the same batch, so a change made while a tick was checking reaches that tick's alerts.

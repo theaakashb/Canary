@@ -455,7 +455,7 @@ export async function applySync(
         lockId,
         400,
         "no_alert_channel",
-        "Choose the monitor that watches your main Canary, and give it alerts, first.",
+        "On the backup, open Settings. Under Backup mode, choose the monitor that watches the main Canary, and give it an alert channel.",
       );
     }
 

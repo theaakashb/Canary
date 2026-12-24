@@ -240,6 +240,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-field-row { display: flex; flex-wrap: wrap; gap: 18px; }
 .cn-field-row > * { flex: 1 1 200px; }
 .cn-hint { font-size: 15px; color: var(--soft); }
+.cn-hint.cn-is-down { color: var(--down); }
 .cn-error { font-size: 15px; color: var(--down); }
 .cn-error::before { content: "Problem: "; font-weight: 500; }
 .cn-input, .cn-select { width: 100%; min-height: var(--control); padding: 0 16px; border: 1px solid var(--edge); border-radius: var(--radius-field); background: transparent; color: var(--text); font: 400 16px var(--font-sans); }

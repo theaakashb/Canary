@@ -250,7 +250,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     const f = m.alert_failure;
     notices.push(
       <Notice key="af" lead="Alert failed." problem action={<a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>Fix alerts</a>}>
-        {`${sentence(f.error)} Canary stopped trying ${when(f.at, now)}. ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} dropped.`}
+        {`${sentence(f.error)} Canary stopped trying ${when(f.at, now)}. ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} not sent.`}
       </Notice>,
     );
   }

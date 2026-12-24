@@ -289,7 +289,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
         <legend>Alerts</legend>
         {existing?.alert_failure ? (
           <Notice lead="Alert failed." problem>
-            {`${sentence(existing.alert_failure.error)} Canary last stopped trying ${when(existing.alert_failure.at, data.now)}. ${existing.alert_failure.alerts} alert${existing.alert_failure.alerts === 1 ? " was" : "s were"} dropped.`}
+            {`${sentence(existing.alert_failure.error)} Canary stopped trying ${when(existing.alert_failure.at, data.now)}. ${existing.alert_failure.alerts} alert${existing.alert_failure.alerts === 1 ? " was" : "s were"} not sent.`}
           </Notice>
         ) : null}
         <Seg

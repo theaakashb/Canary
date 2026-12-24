@@ -236,7 +236,7 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
 
    - home addresses, and names that resolve to a home address;
    - checks that accept unverified certificates;
-   - checks to the backup itself, listed as "This is the backup itself" and
+   - checks to the backup itself, listed as "this is the backup itself" and
      not counted among the checks at home.
 
    When the main Canary goes silent, the backup's message says how many checks
@@ -244,7 +244,7 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
 
    A name that cannot be looked up yet is not guessed. If the backup already
    has its copy, that monitor stays as it is, still watched and alerting; if
-   it has none, it is listed as "Couldn't look up its address yet". The next
+   it has none, it is listed as "couldn't look up its address yet". The next
    copy (a change, or the daily one) tries again, and one retry an hour runs
    while names are unknown. Settings names the copies kept this way and since
    when.
