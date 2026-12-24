@@ -810,12 +810,14 @@ export async function applySync(
       return refusal(409, "conflict", message);
     }
     // The main has now decided about every monitor without the routes that are
-    // gone, so forget those. Not while a copy is kept because its name could
-    // not be looked up: that one is still from before.
+    // gone, except the copies kept because their name could not be looked up:
+    // those are still from before.
     const routes = options.homeRoutes ?? [];
     const seen = parseHomeRoutesSeen(await readSettingRaw(adapter, HOME_ROUTES_SEEN_KEY));
-    if (keepExisting.length === 0 && seen.some((origin) => !routes.includes(origin))) {
-      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify(routes));
+    const gone = [...new Set([...seen.origins, ...seen.held])].filter((origin) => !routes.includes(origin));
+    if (gone.length > 0 || seen.only.length > 0) {
+      const next = gone.length > 0 && keepLocalIds.length > 0 ? { origins: routes, held: gone, only: keepLocalIds } : routes;
+      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify(next));
     }
     await releaseSyncLock(adapter, lockId);
 

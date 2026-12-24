@@ -39,6 +39,9 @@ export const HOME_UNREACHABLE = "Home can't be reached right now";
 export const ROUTE_UNCLEAR = "The route to this device gives no clear answer";
 export const ROUTE_GONE = "This Canary has no route to this device";
 
+/** Every message of a check at home that nothing watches right now. */
+export const HOME_NO_RESULT: ReadonlySet<string> = new Set([HOME_UNREACHABLE, ROUTE_UNCLEAR, ROUTE_GONE]);
+
 const TUNNEL_CHECK_TIMEOUT_MS = 2_000;
 
 /** The errors a VPC binding throws when a live device refused the connection. */

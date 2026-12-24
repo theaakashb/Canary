@@ -102,6 +102,7 @@ async function deployProduction(env: NodeJS.ProcessEnv, hide: string[]): Promise
   const run = async (args: string[]): Promise<boolean> => {
     const comparison: string[] = [];
     let comparing = false;
+    let leftOut = false;
     try {
       await cf(["deploy", "--prebuilt", ...args], {
         env,
@@ -109,7 +110,14 @@ async function deployProduction(env: NodeJS.ProcessEnv, hide: string[]): Promise
           const line = stripVTControlCharacters(raw);
           if (line.includes("Uploading the Worker will override")) comparing = false;
           if (comparing) comparison.push(line);
-          else if (!hide.some((text) => line.includes(text))) log(raw);
+          else if (!hide.some((text) => line.includes(text))) {
+            leftOut = false;
+            log(raw);
+          } else if (!leftOut) {
+            // Once for a run of them, so that an error there is not silent.
+            leftOut = true;
+            log("(Left out of this log: text about a home route.)");
+          }
           if (line.includes("differs from the remote configuration")) comparing = true;
         },
       });
@@ -178,6 +186,9 @@ export async function deploy(target: Target): Promise<void> {
   const env = process.env;
   const isPreview = target === "preview";
   if (isPreview) {
+    // Previews get no home routes, so a broken list must not stop one. Without
+    // this, reading the production database below would parse it.
+    delete env.HOME_ROUTES;
     // With this flag `cf build` writes Preview Build Output; `cf previews
     // deploy` sets the same flag when it builds by itself.
     await cf(["build"], { env: { ...env, CLOUDFLARE_PREVIEW_BUILD: "true" } });

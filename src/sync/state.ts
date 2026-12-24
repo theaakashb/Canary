@@ -12,7 +12,9 @@ export const SYNC_LOCK_KEY = "sync_lock";
 /**
  * On a backup: every origin that had a home route since the last copy was
  * applied, as a JSON list. Written by the tick when a route is new, and cut
- * back to the present routes by a copy.
+ * back to the present routes by a copy. A copy that had to keep monitors as
+ * they were writes `{origins, held, only}` instead: the routes now, those gone
+ * before it, and the ids of the kept monitors the gone ones still concern.
  */
 export const HOME_ROUTES_SEEN_KEY = "home_routes_seen";
 
@@ -162,15 +164,41 @@ function parseNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/** How many home origins the main Canary keeps from the backup's answer. */
+const MAX_HOME_ORIGINS = 100;
+/** `https://`, a 253-character host name and a port. */
+const MAX_ORIGIN_LENGTH = 267;
+
+const isOrigin = (entry: unknown): entry is string =>
+  typeof entry === "string" &&
+  entry.length <= MAX_ORIGIN_LENGTH &&
+  /^https?:/.test(entry) &&
+  URL.canParse(entry) &&
+  new URL(entry).origin === entry;
+
+/** The list another Canary sent, or one stored from it. */
 export function parseHomeOrigins(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+  return Array.isArray(value) ? value.filter(isOrigin).slice(0, MAX_HOME_ORIGINS) : [];
 }
 
-export function parseHomeRoutesSeen(raw: string | null | undefined): string[] {
+export interface HomeRoutesSeen {
+  /** Concern every copied monitor. */
+  origins: string[];
+  /** Concern the copied monitors in `only` as well. */
+  held: string[];
+  only: string[];
+}
+
+export function parseHomeRoutesSeen(raw: string | null | undefined): HomeRoutesSeen {
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
   try {
-    return parseHomeOrigins(JSON.parse(raw ?? "[]"));
+    const value: unknown = JSON.parse(raw ?? "[]");
+    return isObject(value)
+      ? { origins: strings(value.origins), held: strings(value.held), only: strings(value.only) }
+      : { origins: strings(value), held: [], only: [] };
   } catch {
-    return [];
+    return { origins: [], held: [], only: [] };
   }
 }
 

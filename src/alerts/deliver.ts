@@ -1,5 +1,5 @@
 import type { DbAdapter, DbStatement } from "../db/types.ts";
-import type { FetchLike } from "../scheduler/http-check.ts";
+import { HOME_NO_RESULT, type FetchLike } from "../scheduler/http-check.ts";
 import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 import { destinationOf, sendToDestination, type Destination, type SendOutcome } from "./channels.ts";
 import { alertContent, type AlertItem } from "./format.ts";
@@ -425,8 +425,12 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       monitor.notify_telegram_silent = mainMonitor.notify_telegram_silent;
     }
   }
+  // Home checks that were not copied, and copies whose home route tells nothing now.
+  const noRoute = [...monitors.values()].filter(
+    (monitor) => monitor.copied_from !== null && !monitor.paused && monitor.own_state === null && HOME_NO_RESULT.has(monitor.own_message ?? ""),
+  ).length;
   const unwatched = {
-    home: syncState.last_copy?.skipped.filter((entry) => entry.reason === "home").length ?? 0,
+    home: (syncState.last_copy?.skipped.filter((entry) => entry.reason === "home").length ?? 0) + noRoute,
     selfSigned: syncState.last_copy?.skipped.filter((entry) => entry.reason === "self-signed").length ?? 0,
   };
   const mainDestination = mainMonitor === undefined ? null : destinationOf(mainMonitor);

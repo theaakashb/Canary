@@ -168,6 +168,9 @@ export async function startFakeApi(): Promise<FakeApi> {
       }
     }
     if (api.dashboardBindings && method === "GET") {
+      if (/\/workers\/scripts\/[^/]+\/secrets$/.test(path)) {
+        return send(200, ok(api.dashboardBindings.filter((binding) => binding.type === "secret_text")));
+      }
       if (/\/workers\/scripts\/[^/]+\/bindings$/.test(path)) return send(200, ok(api.dashboardBindings));
       if (/\/workers\/scripts\/[^/]+\/schedules$/.test(path)) return send(200, ok({ schedules: [{ cron: "* * * * *" }] }));
       if (/\/workers\/services\/[^/]+$/.test(path)) {

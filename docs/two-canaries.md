@@ -289,6 +289,11 @@ backup then sees nothing at home.
    - For an `https` device with a certificate it signed itself, set the
      service's certificate verification to **Disabled**. The monitor's own
      setting for unverified certificates does not matter on this route.
+   - A device that sends `http` visitors on to `https` needs a route for its
+     `https` address too, or the check fails at the redirect. If both use the
+     same port, Cloudflare does not accept `http` and `https` together (error
+     5101). Give the service HTTPS only, and use the `https` address in the
+     monitor.
 
 4. **Create one more service for the tunnel check**, on the same tunnel: host
    `127.0.0.1`, with an HTTP port where nothing listens on the tunnel's
@@ -305,7 +310,8 @@ backup then sees nothing at home.
 
 6. **Set `HOME_ROUTES`.** In the backup's Worker, open **Settings** >
    **Builds** and add a build variable `HOME_ROUTES`, as a secret so that the
-   dashboard hides it. It is a JSON list with one entry for each device and
+   dashboard hides it. Do not also add a Worker secret with that name: the
+   deploy then stops. It is a JSON list with one entry for each device and
    one for the tunnel check:
 
    ```json
@@ -344,7 +350,8 @@ What it cannot do:
 
 - With the tunnel down, or home cut off, the backup knows nothing about your
   devices. They show no data, and that time does not count as up or down. The
-  message about `Home Canary` still comes, as in step 2.
+  message about `Home Canary` still comes, as in step 2, and counts them among
+  the checks at home that are not being watched.
 - A monitor uses a route only when its scheme, host and port are exactly those
   of an `origin`. The backup refuses every other home address, also when a
   device redirects to it.

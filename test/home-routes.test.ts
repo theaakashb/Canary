@@ -8,6 +8,7 @@ import type { ApiBindings } from "../src/api/types.ts";
 import { setStandbyForStatement, setVisibility } from "../src/api/settings.ts";
 import { CLOUDFLARE_ALERT_LIMITS } from "../src/alerts/limits.ts";
 import { runScheduledTick } from "../src/alerts/run.ts";
+import { readSchedulerContext } from "../src/scheduler/last-run.ts";
 import { parseHomeRoutes } from "../src/home-routes-build.ts";
 import { homeRoutes } from "../src/home-routes.ts";
 import type { DbAdapter } from "../src/db/types.ts";
@@ -615,6 +616,67 @@ both("a removed route: a copy kept because its name cannot be looked up still ma
   const hits: string[] = [];
   await runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + 5 * MIN, fetch: async (url) => (hits.push(url), new Response("ok")) });
   assert.ok(!hits.some((url) => url.startsWith(NAMED)));
+});
+
+both("a removed route: one name that cannot be looked up keeps only its own copy without a request", async (backup, main) => {
+  await namedSetup(main, backup);
+  await insertDevice(main, { id: "wiki", name: "Wiki - Example", url: "https://wiki.example.test/" });
+  const home = new Home({ [ORIGIN]: 200, [NAMED]: 200, "https://wiki.example.test": 200 });
+  const atHome = async (host: string) => [host.endsWith(".test") ? "10.0.0.6" : "203.0.113.7"];
+  await copy(main, backup, home.env(), H + 2 * MIN, atHome);
+  await copy(main, backup, home.env(), H + 3 * MIN, atHome);
+  await tick(backup, home, 4, async () => new Response("ok"));
+
+  // Both routes go. The main one now finds the wiki on the internet, and cannot look the NAS up.
+  const later = async (host: string) => (host === "nas.example.test" ? [] : ["203.0.113.7"]);
+  await main.prepare("UPDATE monitors SET name = 'Site 2 - Example' WHERE id = 'site'").run();
+  assert.equal((await copy(main, backup, {}, H + 5 * MIN, later)).status, 400);
+  assert.equal((await copy(main, backup, {}, H + 6 * MIN, later)).status, 200);
+  const hits: string[] = [];
+  const web: FetchLike = async (url) => (hits.push(url), new Response("ok"));
+  await runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + 7 * MIN, fetch: web });
+  assert.equal((await byMain(backup, "wiki")).state, "up");
+  assert.equal((await byMain(backup, "nas")).own_message, ROUTE_GONE);
+  assert.ok(!hits.some((url) => url.startsWith(NAMED)));
+
+  // A route added back and removed again is remembered beside the kept copy's.
+  await tick(backup, new Home({ "https://wiki.example.test": 200 }), 8, web);
+  hits.length = 0;
+  await runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + 9 * MIN, fetch: web });
+  assert.ok(!hits.some((url) => url.startsWith(NAMED) || url.startsWith("https://wiki.example.test")));
+});
+
+both("the copy: the main one keeps at most 100 routes from the backup, and only origins", async (main) => {
+  await insertDevice(main);
+  const many = Array.from({ length: 150 }, (_, i) => `http://10.0.1.${i}`);
+  const bad = ["not a url", "ftp://10.0.0.1", "http://10.0.0.1/path", `http://${"a".repeat(300)}.test`, 7];
+  const fetch: FetchLike = async (_url, init) =>
+    Response.json({ ok: true, version: 1, fingerprint: (JSON.parse(String(init.body)) as { fingerprint: string }).fingerprint, at: H, monitors: 0, windows: 0, skipped: [], unheard_push: [], keep: [], changed: false, home_routes: [...bad, ...many] });
+  const options = { ...SYNC, now: H, fetch };
+  await runPreparedSync(main, await prepareSync(main, options), options);
+  assert.deepEqual((await readSyncOut(main))?.home_routes, many.slice(0, 100));
+});
+
+both("the silent message counts home checks whose route tells nothing", async (adapter) => {
+  await insertMonitor(adapter, { id: "main", name: "Home Canary - Example", push_token: "push-token-main-0001", notify_type: "webhook", notify_webhook_url: "https://hooks.example.com/a" });
+  await setStandbyForStatement(adapter, "main").run();
+  for (const id of ["a", "b"]) await insertDevice(adapter, { id, name: `Device ${id} - Example`, copied_from: id });
+  const home = new Home();
+  home.tunnel = false;
+  const messages: string[] = [];
+  // The main one is heard once, then silent.
+  for (const minute of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
+    if (minute === 1) assert.ok((await applyPush(adapter, "main", { status: "up", at: H + 30_000 }, await readSchedulerContext(adapter))).ok);
+    await runScheduledTick(adapter, {
+      limits: CLOUDFLARE_LIMITS,
+      alertLimits: CLOUDFLARE_ALERT_LIMITS,
+      subrequestLimit: 50,
+      now: H + minute * MIN,
+      homeRoutes: homeRoutes(home.env()),
+      fetch: async (_url, init) => (messages.push(String(init.body)), new Response("ok")),
+    });
+  }
+  assert.match(messages.join("\n"), /2 checks at home aren't being watched\./);
 });
 
 both("the copy: a backup put back to a version without routes gets none after one refused copy", async (backup, main) => {

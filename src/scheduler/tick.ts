@@ -384,10 +384,17 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     // Remember a new route before its first check, so that a copied monitor
     // is never sent over the public internet once the route is gone.
     const routes = options.homeRoutes?.routes;
-    const seen = new Set(parseHomeRoutesSeen((routesSeenRow?.results[0] as { value: string } | undefined)?.value));
-    const added = [...(routes?.keys() ?? [])].filter((origin) => !seen.has(origin));
-    if (added.length > 0) await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify([...seen, ...added]));
-    const goneRoutes = new Set([...seen].filter((origin) => !routes?.has(origin)));
+    const stored = parseHomeRoutesSeen((routesSeenRow?.results[0] as { value: string } | undefined)?.value);
+    const added = [...(routes?.keys() ?? [])].filter((origin) => !stored.origins.includes(origin));
+    const origins = [...stored.origins, ...added];
+    if (added.length > 0) {
+      const next = stored.only.length > 0 ? { ...stored, origins } : origins;
+      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify(next));
+    }
+    const gone = (list: string[]) => new Set(list.filter((origin) => !routes?.has(origin)));
+    const goneRoutes = gone(origins);
+    const only = new Set(stored.only);
+    const goneForKept = gone([...origins, ...stored.held]);
 
     const results = new Map<string, { result: CheckResult; key: string }>();
     /** Failures that count only if the tunnel works. */
@@ -404,7 +411,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
         fetch: doFetch,
         insecureFetch: options.insecureFetch,
         homeRoutes: options.homeRoutes,
-        goneRoutes,
+        goneRoutes: only.has(row.id) ? goneForKept : goneRoutes,
         signal: options.signal,
         now: clock,
       });

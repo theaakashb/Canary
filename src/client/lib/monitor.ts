@@ -274,10 +274,12 @@ export function hero(monitors: readonly ApiMonitor[], now: number): Hero {
     return { mood: "degraded", title: `${isAre(slow.length)} slow`, lead, down: [] };
   }
   const up = of("up").length;
+  // Not "yet" for one that had a result and then lost it, as behind a dead tunnel.
+  const lost = of("nodata").some((m) => m.own_at !== null && m.own_state === null);
   const rest = [
     of("paused").length ? `${of("paused").length} paused` : "",
     of("maintenance").length ? `${of("maintenance").length} in maintenance` : "",
-    of("nodata").length ? `${of("nodata").length} ${of("nodata").length === 1 ? "has" : "have"} no data yet` : "",
+    of("nodata").length ? `${of("nodata").length} ${of("nodata").length === 1 ? "has" : "have"} no data ${lost ? "right now" : "yet"}` : "",
   ].filter(Boolean);
   const total = monitors.length;
   const first = up === total ? (total === 1 ? "The one monitor is up." : `All ${total} are up.`) : `${up} of ${total} ${total === 1 ? "is" : "are"} up.`;
