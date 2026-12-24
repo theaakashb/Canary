@@ -739,7 +739,7 @@ both("a copy that should alert is refused without a standby channel, and copies 
   const refused = await applySync(backup, renamed, { target: "cloudflare", now: H + MIN });
   assert.equal(refused.status, 400);
   assert.equal(refused.body.error, "no_alert_channel");
-  assert.equal(refused.body.message, "Choose the monitor that watches your main Canary, and give it alerts, first.");
+  assert.equal(refused.body.message, "On the backup, open Settings. Under Backup mode, choose the monitor that watches the main Canary, and give it an alert channel.");
   const kept = await getMonitor(backup, copied.id);
   assert.equal(kept.name, "Job - Example");
   assert.equal(kept.notify_webhook_url, fake.url("/hook/backup-home"));
@@ -761,7 +761,7 @@ both("a copy that should alert is refused without a standby channel, and copies 
   // The backup dashboard says why, and a main copy attempt stores the same reason.
   const backupStatus = (await (await call(envFor(backend), "GET", "/api/v1/sync")).json()) as { channel_problem: string | null; role: string };
   assert.equal(backupStatus.role, "backup");
-  assert.equal(backupStatus.channel_problem, "Choose the monitor that watches your main Canary, and give it alerts, first.");
+  assert.equal(backupStatus.channel_problem, "On the backup, open Settings. Under Backup mode, choose the monitor that watches the main Canary, and give it an alert channel.");
   // A backup with standby_for unset still does not send its own settings as a main.
   const backupOutbound = await prepareSync(backup, {
     token: SYNC_TOKEN,
@@ -810,7 +810,7 @@ both("a copy that should alert is refused without a standby channel, and copies 
     allowPrivateTargets: true,
   });
   const mainStatus = (await (await call(mainEnv, "GET", "/api/v1/sync")).json()) as { error: { message: string } | null };
-  assert.equal(mainStatus.error?.message, "Choose the monitor that watches your main Canary, and give it alerts, first.");
+  assert.equal(mainStatus.error?.message, "On the backup, open Settings. Under Backup mode, choose the monitor that watches the main Canary, and give it an alert channel.");
 
   // A standby monitor with no channel is refused too; deleting it keeps the channel.
   await backup.prepare("UPDATE monitors SET notify_type = NULL, notify_webhook_url = NULL WHERE id = 'home'").run();
@@ -4017,7 +4017,7 @@ both("channel_problem is reported only while the copy is on", async (backend) =>
   const off = (await (await call(envFor(backend, { SYNC_TOKEN: undefined }), "GET", "/api/v1/sync")).json()) as { channel_problem: string | null };
   assert.equal(off.channel_problem, null);
   const on = (await (await call(envFor(backend), "GET", "/api/v1/sync")).json()) as { channel_problem: string | null };
-  assert.equal(on.channel_problem, "Choose the monitor that watches your main Canary, and give it alerts, first.");
+  assert.equal(on.channel_problem, "On the backup, open Settings. Under Backup mode, choose the monitor that watches the main Canary, and give it an alert channel.");
 });
 
 both("delivery uses the Home Canary channel from its own read batch", async (backend) => {

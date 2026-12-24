@@ -135,14 +135,14 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
           <h1 class="cn-title" id="main-title" tabIndex={-1}>
             Maintenance
           </h1>
-          <p class="cn-lead">Plan quiet time ahead. During a window the chosen monitors show Maintenance, send no alerts, and the time does not count for uptime.</p>
+          <p class="cn-lead">Plan quiet time ahead. During a window the chosen monitors show Maintenance, send no alerts, and the time does not count toward uptime.</p>
         </div>
         <a class="cn-btn cn-btn-primary" href="/maintenance/new">
           New window
         </a>
       </div>
       {problem ? (
-        <Notice lead="Not done." problem alert>
+        <Notice lead="That did not work." problem alert>
           {problem}
         </Notice>
       ) : null}
@@ -454,7 +454,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
                 ))}
               </select>
               {p.timezone ? <p class="cn-error" id="w-timezone-e">{p.timezone}</p> : null}
-              <p class="cn-hint" id="w-timezone-h">The window starts at this clock time on each chosen day, also across daylight-saving changes.</p>
+              <p class="cn-hint" id="w-timezone-h">The window starts at this clock time on each chosen day, even when the clocks change for daylight saving.</p>
             </div>
           ) : null}
         </fieldset>
@@ -518,7 +518,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
       {deleting ? (
         <DeleteDialog
           title="Delete this window?"
-          body="Its planned time is removed. Monitors it covers stop being in maintenance. This cannot be undone."
+          body="Its planned times are removed, and the monitors it covers leave maintenance. This cannot be undone."
           confirm="Delete window"
           busy={busy}
           problem={deleteProblem}

@@ -95,7 +95,7 @@ export function alertContent(
   const shown = alerts.slice(-TELEGRAM_LINES);
   // A backup's messages say so, first thing.
   const lines = [standby ? `Backup Canary: ${name}` : name];
-  if (skipped > 0) lines.push(`(${skipped} earlier ${skipped === 1 ? "change was" : "changes were"} dropped unsent)`);
+  if (skipped > 0) lines.push(`(${skipped} earlier ${skipped === 1 ? "change was" : "changes were"} not sent)`);
   if (alerts.length > shown.length) lines.push(`(${alerts.length - shown.length} earlier changes not shown)`);
   for (const alert of shown) lines.push(`${alertText(alert)}, ${utc(alert.created_at)}`);
   if (standby?.note) lines.push(standby.note);

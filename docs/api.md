@@ -372,7 +372,7 @@ The exact rules are in *Public status snapshot* in [SPEC.md](SPEC.md).
 
 ## Backup mode
 
-`standby_for` makes this Canary a quiet backup for another one. Set it to the id of a push monitor that the other Canary's self-heartbeat reaches; `null` turns it off, and unset is the default:
+`standby_for` makes this Canary a quiet backup for another one. Set it to the id of a push monitor that the other Canary's self-heartbeat reaches; `null` turns it off, and unset is the default. In Settings this is **Backup mode**.
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/settings \

@@ -205,7 +205,7 @@ test("the tour's failures and recovery make the real alert text and a ring on to
   assert.equal(downAlert.from_state, "up");
   assert.equal(downAlert.to_state, "down");
   assert.equal(downAlert.created_at, t0 + 1800);
-  assert.equal(alertContent({ id: m.id, name: m.name }, [downAlert]).text, `My site\nup to down, ${utc(t0 + 1800)}`);
+  assert.equal(alertContent({ id: m.id, name: m.name }, [downAlert]).text, `My site\ndown (was up), ${utc(t0 + 1800)}`);
 
   // Bring it back: one passing check recovers it, with the time since it went down.
   env.advance(2000);
@@ -219,7 +219,7 @@ test("the tour's failures and recovery make the real alert text and a ring on to
   assert.ok(recovery.spell && recovery.spell.ms > 0);
   assert.deepEqual(recovery.spell.states, ["down"]);
   const text = alertContent({ id: m.id, name: m.name }, [recovery]).text;
-  assert.match(text, /^My site\nrecovered \(down to up\), \d+ s after it went down, \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/);
+  assert.match(text, /^My site\nrecovered \(was down\), \d+ s after it went down, \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/);
   assert.ok(m.days![29]!.down_ms > 0, "today keeps the downtime");
   assert.ok((m.uptime_30d?.down ?? 0) > 0);
   // The side page's uptime answer lists the two changes, newest first.
@@ -672,7 +672,7 @@ test("tour steps follow the stand-in, including failures, recovery, pause, chann
   assert.deepEqual(at4.tour, { step: "4", monitorId: created.id, closeSide: true });
   const downView = guideView(at4.tour, route("/"), monitor, env.standin.getAlerts(created.id));
   assert.match(downView.text, /^My site failed two checks in a row\. Canary would send you this on Telegram:$/);
-  assert.match(downView.message ?? "", /^My site\nup to down, \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/);
+  assert.match(downView.message ?? "", /^My site\ndown \(was up\), \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/);
   assert.equal(downView.messageLabel, "Telegram message");
 
   // Recovery: step 4 to 5, with the recovery message.
@@ -684,7 +684,7 @@ test("tour steps follow the stand-in, including failures, recovery, pause, chann
   assert.equal(at5.tour.step, "5");
   const backView = guideView(at5.tour, route("/"), monitor, env.standin.getAlerts(created.id));
   assert.match(backView.text, /^My site is back up\. You’d get this message, and a ring marks today in its history:$/);
-  assert.match(backView.message ?? "", /recovered \(down to up\), \d+ s after it went down/);
+  assert.match(backView.message ?? "", /recovered \(was down\), \d+ s after it went down/);
 
   // Deleting the monitor ends the tour and says so.
   assert.equal((await env.call("DELETE", `/monitors/${created.id}`)).status, 204);

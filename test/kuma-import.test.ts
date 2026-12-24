@@ -1296,6 +1296,20 @@ test("URL fragments are dropped and percent-encoded length is checked", async ()
   }
 });
 
+test("the results and keyword budget warnings shorten the rate as the web one does", async () => {
+  // Each limit and one more every 7 minutes: 0.142857 over, shown as .15.
+  const warnings = async (count: number, row: Record<string, unknown>) => {
+    const bytes = buildDatabase(false, (db) => {
+      for (let i = 0; i <= count; i++) {
+        insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Over ${i}`, url: `https://over-${i}.example.test/`, interval: i < count ? 60 : 420, maxredirects: 0, ...row }));
+      }
+    });
+    return (await parseKumaDatabase(bytes, options())).warnings.join("\n");
+  };
+  assert.match(await warnings(50, { type: "push" }), /would need 50\.15 results a minute/);
+  assert.match(await warnings(4, { type: "keyword", keyword: "ok" }), /would run 4\.15 keyword checks a minute/);
+});
+
 test("budget warning matches the API: paused, joined halves and exact rates", async () => {
   const exact = buildDatabase(false, (db) => {
     for (let i = 0; i < 120; i++) {

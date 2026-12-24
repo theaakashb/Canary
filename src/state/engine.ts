@@ -375,10 +375,10 @@ export function shouldAlert(from: MonitorState | null, to: MonitorState): boolea
  * "recovered", and `down` to `degraded` is "partially recovered, still degraded".
  */
 export function alertLabel(from: MonitorState | null, to: MonitorState): string {
-  if (from === null) return `no data to ${to}`;
-  if (to === "up") return `recovered (${from} to up)`;
-  if (from === "down" && to === "degraded") return "partially recovered, still degraded (down to degraded)";
-  return `${from} to ${to}`;
+  if (from === null) return `${to} (no data before)`;
+  if (to === "up") return `recovered (was ${from})`;
+  if (from === "down" && to === "degraded") return "partially recovered, still degraded (was down)";
+  return `${to} (was ${from})`;
 }
 
 export function alertMessage(name: string, from: MonitorState | null, to: MonitorState): string {

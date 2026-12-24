@@ -153,7 +153,7 @@ async function withTimeout<T>(
     if (options.signal?.aborted) return { error: "stopped before sending" };
     return { value: await request(controller.signal) };
   } catch (error) {
-    if (timedOut) return { error: `timeout after ${options.timeoutMs} ms` };
+    if (timedOut) return { error: `no answer within ${options.timeoutMs / 1000} second${options.timeoutMs === 1000 ? "" : "s"}` };
     if (options.signal?.aborted) return { error: "stopped while sending" };
     return { error: networkError(error) };
   } finally {

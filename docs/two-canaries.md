@@ -79,7 +79,8 @@ What it misses:
 
 ## Step 2: the backup stays quiet while the main one runs
 
-On the backup, set `standby_for` to the id of its `Home Canary` monitor:
+On the backup, open **Settings** and choose `Home Canary` under **Backup
+mode**. Or set `standby_for` to that monitor's id through the API:
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/settings \
@@ -109,7 +110,7 @@ never copied.
 - If `Home Canary` is deleted later, copied monitors keep the channel they had
   and alert at once.
 
-`{"standby_for":null}` turns backup mode off. Copied monitors then keep the
+**Off** in Settings, or `{"standby_for":null}`, turns backup mode off. Copied monitors then keep the
 alert channel they already have and alert at once. If you set `standby_for`
 again, give that monitor alerts first.
 
@@ -238,7 +239,7 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
    - home addresses, and names that resolve to a home address, unless the
      backup [has a route to them](#let-the-backup-see-your-home);
    - checks that accept unverified certificates, with the same exception;
-   - checks to the backup itself, listed as "This is the backup itself" and
+   - checks to the backup itself, listed as "this is the backup itself" and
      not counted among the checks at home.
 
    When the main Canary goes silent, the backup's message says how many checks
@@ -246,7 +247,7 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
 
    A name that cannot be looked up yet is not guessed. If the backup already
    has its copy, that monitor stays as it is, still watched and alerting; if
-   it has none, it is listed as "Couldn't look up its address yet". The next
+   it has none, it is listed as "couldn't look up its address yet". The next
    copy (a change, or the daily one) tries again, and one retry an hour runs
    while names are unknown. Settings names the copies kept this way and since
    when.

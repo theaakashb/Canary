@@ -49,8 +49,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   const maxTimeout = inst ? inst.max_timeout_ms / 1000 : undefined;
   const cloudflare = inst?.platform === "cloudflare";
   const keywordHint =
-    "The monitor is down if this text is missing from the page's source; capital letters matter. " +
-    "Canary reads the first 64 KB (1 MB on Docker), and only UTF-8 pages match letters beyond plain English." +
+    "The monitor is down if the page's source does not contain this text. Capital letters matter. " +
+    "Canary reads the first 64 KB (1 MB on Docker). Letters beyond plain English only match on UTF-8 pages." +
     (cloudflare ? " On Cloudflare, Canary allows 4 keyword checks a minute across all monitors." : "");
   const back = existing ? `/monitors/${encodeURIComponent(existing.id)}` : "/";
 
@@ -180,7 +180,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
       {existing?.maintenance ? (
         <Notice lead="In maintenance.">
           Window: <a href={`/maintenance/${encodeURIComponent(existing.maintenance.id)}/edit`}>{existing.maintenance.name}</a>, until{" "}
-          {when(existing.maintenance.ends_at, data.now)}. No checks, no alerts, and the time does not count for uptime.
+          {when(existing.maintenance.ends_at, data.now)}. No checks, no alerts, and the time does not count toward uptime.
         </Notice>
       ) : null}
 
@@ -225,7 +225,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
             />
             <div class="cn-field-row">
               <UnitField id="f-every" label="Check every" value={v.every} units={EVERY_UNITS} onInput={(x) => set("every", x)} problem={p.every} hint={minText ? `${minText} or more here.` : undefined} />
-              <UnitField id="f-slow" label="Slow after" value={v.slow} units={SLOW_UNITS} onInput={(x) => set("slow", x)} problem={p.slow} hint="A slower answer counts as degraded. Leave it empty to never count one." />
+              <UnitField id="f-slow" label="Slow after" value={v.slow} units={SLOW_UNITS} onInput={(x) => set("slow", x)} problem={p.slow} hint="A slower answer counts as degraded. Leave it empty to turn this off." />
             </div>
             <details class="cn-more" open={!!(p.expected || p.timeout || p.keyword || existing?.keyword)}>
               <summary class="cn-btn cn-btn-text">More options</summary>
@@ -250,7 +250,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                   problem={p.keyword}
                   hint={keywordHint}
                 />
-                <Switch label="Follow redirects" note={cloudflare ? "Up to 3 hops. Counts as 4 checks toward the limit." : "Up to 3 hops."} checked={v.follow} onChange={(x) => set("follow", x)} />
+                <Switch label="Follow redirects" note={cloudflare ? "Up to 3 redirects. Counts as 4 checks toward the limit." : "Up to 3 redirects."} checked={v.follow} onChange={(x) => set("follow", x)} />
                 <Switch
                   label="Accept unverified certificates"
                   note={inst?.unverified_certificates === false ? "Only on Docker. Cloudflare always verifies certificates." : "For self-signed certificates on your own network. Anyone who can intercept the connection can then answer for the host."}
@@ -289,7 +289,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
         <legend>Alerts</legend>
         {existing?.alert_failure ? (
           <Notice lead="Alert failed." problem>
-            {`${sentence(existing.alert_failure.error)} Last given up at ${when(existing.alert_failure.at, data.now)}. ${existing.alert_failure.alerts} alert${existing.alert_failure.alerts === 1 ? " was" : "s were"} dropped.`}
+            {`${sentence(existing.alert_failure.error)} Canary stopped trying ${when(existing.alert_failure.at, data.now)}. ${existing.alert_failure.alerts} alert${existing.alert_failure.alerts === 1 ? " was" : "s were"} not sent.`}
           </Notice>
         ) : null}
         <Seg
@@ -320,7 +320,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
             value={v.hook}
             onInput={(x) => set("hook", x)}
             problem={p.hook}
-            hint="Canary sends a JSON message here on every change of state. It never shows a saved address again."
+            hint="Canary sends a JSON message here each time the state changes. It never shows a saved address again."
           />
         ) : null}
         {v.channel !== "none" ? (

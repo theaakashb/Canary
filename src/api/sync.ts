@@ -118,7 +118,7 @@ export async function buildSyncStatus(
         standbyFor === null ? Promise.resolve(null) : db.prepare("SELECT notify_type FROM monitors WHERE id = ?").bind(standbyFor).first<{ notify_type: string | null }>(),
       ]);
       if ((alerting?.n ?? 0) > 0 && (standbyChannel === null || standbyChannel.notify_type === null)) {
-        channelProblem = "Choose the monitor that watches your main Canary, and give it alerts, first.";
+        channelProblem = "On the backup, open Settings. Under Backup mode, choose the monitor that watches the main Canary, and give it an alert channel.";
       }
     }
     return {
