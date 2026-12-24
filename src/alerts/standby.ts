@@ -15,7 +15,7 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
  * without this backup knowing: the larger of 5 minutes and the main-watching
  * monitor's own interval + grace, plus 30 s for the stored push lag (a
  * repeated push is not written, so the backup's last stored push can be up to
- * 30 s later than the last real one). With H = D for a push monitor and the
+ * 30 s earlier than the last real one). With H = D for a push monitor and the
  * monitor's interval + D for a pull check (the main one may notice up to one
  * interval later):
  *
@@ -75,7 +75,10 @@ export type StandbyMonitor = Pick<
   | "grace_seconds"
   | "notify_type"
   | "up_since"
->;
+> & {
+  /** Present on monitor rows; optional for callers that build the view by hand. */
+  copied_from?: string | null;
+};
 
 /** The main one missed its own push deadline: it is silent, not pushed `down`. */
 export function missed(monitor: StandbyMonitor): boolean {
@@ -164,8 +167,38 @@ export function darkAnnounced(
   return state.attempts < maxAttempts;
 }
 
+/**
+ * What backup mode holds on this Canary, decided in one place. First match wins:
+ * - `none`: `standby_for` is unset or `SYNC_URL` is set; or a copy waits for
+ *   confirmation (`sync_in.pending_confirm`); or the copy was received before
+ *   and is off now. Nothing is held: alerts go out at once.
+ * - `main`: the copy is not on here and no copy was ever received
+ *   (`sync_in.last_success_at` is empty). Backup mode holds, drops and sends
+ *   monitors made by hand exactly as it did before the copy existed.
+ * - `copy`: the copy is on here. Only copied monitors are held.
+ */
+export type BackupHold = "none" | "main" | "copy";
+
+export interface BackupHoldInput {
+  standbyFor: string | null;
+  syncUrlSet: boolean;
+  pendingConfirm: boolean;
+  copyOn: boolean;
+  receivedCopy: boolean;
+}
+
+export function backupHold(input: BackupHoldInput): BackupHold {
+  if (input.standbyFor === null || input.syncUrlSet) return "none";
+  if (input.pendingConfirm) return "none";
+  if (!input.copyOn && !input.receivedCopy) return "main";
+  if (input.copyOn) return "copy";
+  return "none";
+}
+
 export interface HoldInput {
   view: StandbyView;
+  /** What backup mode holds here, from `backupHold`. */
+  hold: BackupHold;
   monitor: StandbyMonitor;
   /** The waiting alerts carried by one message, oldest first. */
   rows: readonly { id: number; created_at: number }[];
@@ -196,9 +229,16 @@ const SEND: HoldDecision = { send: true, dropIds: [], dark: false };
  * The caller handles an open batch itself, never calling this for one.
  */
 export function holdDecision(input: HoldInput): HoldDecision {
-  const { view, monitor, rows, open, sentState, now } = input;
+  const { view, hold, monitor, rows, open, sentState, now } = input;
+  if (hold === "none") return SEND;
   if (open) return SEND;
   if (monitor.id === view.mainId) return SEND;
+  const copied = monitor.copied_from !== null && monitor.copied_from !== undefined;
+  // Before any copy was received, backup mode holds monitors made by hand as
+  // it always did; a copied row sends at once. With the copy on, only copied
+  // monitors are held, and a monitor made here by hand always alerts at once.
+  if (hold === "main" && copied) return SEND;
+  if (hold === "copy" && !copied) return SEND;
   // This Canary reported a failure: report the rest, up to the recovery.
   if (sentState !== null && sentState !== "up") return SEND;
   if (view.alive) {
@@ -240,16 +280,34 @@ export interface MainNote {
  * change means for this backup, from what it sees now. `darkWaiting` is the
  * number of push monitors whose missed pushes wait in the dark.
  */
-export function mainNote(view: StandbyView, main: StandbyMonitor | undefined, latest: MonitorState, darkWaiting: number): MainNote {
+function notWatchedText(unwatched: { home: number; selfSigned: number }): string {
+  const parts: string[] = [];
+  if (unwatched.home > 0) {
+    parts.push(`${unwatched.home} ${unwatched.home === 1 ? "check" : "checks"} at home ${unwatched.home === 1 ? "isn't" : "aren't"} being watched.`);
+  }
+  if (unwatched.selfSigned > 0) {
+    parts.push(`${unwatched.selfSigned} ${unwatched.selfSigned === 1 ? "check" : "checks"} with unverified certificates ${unwatched.selfSigned === 1 ? "isn't" : "aren't"} being watched.`);
+  }
+  return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+}
+
+export function mainNote(
+  view: StandbyView,
+  main: StandbyMonitor | undefined,
+  latest: MonitorState,
+  darkWaiting: number,
+  unwatched: { home: number; selfSigned: number } = { home: 0, selfSigned: 0 },
+): MainNote {
   if (latest === "up") {
     return { kind: "back", text: "The main Canary reports again. This backup holds its alerts again." };
   }
   if (latest === "degraded") {
-    return { kind: "degraded", text: "The main Canary reports degraded: it may not be able to deliver its alerts. This backup is alerting." };
+    return { kind: "degraded", text: "The main Canary reports degraded: it may not be able to deliver its alerts or copy its settings. This backup is alerting." };
   }
   if (main === undefined || !missed(main)) {
     return { kind: "down", text: "The main Canary reports down. This backup is alerting." };
   }
+  const notWatched = notWatchedText(unwatched);
   if (view.dark) {
     const waiting =
       darkWaiting > 0
@@ -257,14 +315,14 @@ export function mainNote(view: StandbyView, main: StandbyMonitor | undefined, la
         : "";
     return {
       kind: "dark",
-      text: `Silent, and nothing else at home reports: probably internet or power. This backup alerts for its web checks.${waiting}`,
+      text: `Silent, and nothing else at home reports: probably internet or power. This backup alerts for its web checks.${waiting}${notWatched}`,
     };
   }
   if (view.reporting) {
     return {
       kind: "alerting",
-      text: "Silent. Other senders still report, so the main Canary or its machine is down. This backup is alerting.",
+      text: `Silent. Other senders still report, so the main Canary or its machine is down. This backup is alerting.${notWatched}`,
     };
   }
-  return { kind: "silent", text: "Silent. This backup is alerting." };
+  return { kind: "silent", text: `Silent. This backup is alerting.${notWatched}` };
 }

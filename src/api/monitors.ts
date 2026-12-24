@@ -18,6 +18,7 @@ import {
   type TargetLimits,
 } from "./limits.ts";
 import { destinationOf } from "../alerts/channels.ts";
+import { clearSentStateStatement } from "../alerts/status.ts";
 import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
 import { checkTarget } from "../scheduler/target.ts";
 import {
@@ -567,6 +568,10 @@ export interface AdminMonitor {
   keyword: string | null;
   /** The admin list's group, or null. Never public. */
   group: string | null;
+  /** True when this row was copied from the main Canary. */
+  copied: boolean;
+  /** True when this row is read-only here (copied and the copy is on). */
+  read_only: boolean;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url_set: boolean;
@@ -615,6 +620,8 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     ignore_tls: row.ignore_tls !== 0,
     keyword: row.keyword ?? null,
     group: row.group_name ?? null,
+    copied: row.copied_from !== null,
+    read_only: row.copied_from !== null,
     push_token: row.push_token,
     notify_type: row.notify_type,
     notify_webhook_url_set: row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
@@ -816,8 +823,9 @@ export async function updateMonitorRow(
     config.follow_redirects !== row.follow_redirects ||
     config.ignore_tls !== row.ignore_tls ||
     config.keyword !== (row.keyword ?? null);
+  const alertsOff = row.notify_type !== null && config.notify_type === null;
   if (!timingChanged) {
-    const result = await updateMonitorStatement(
+    const update = updateMonitorStatement(
       db,
       row.id,
       row.rev,
@@ -825,8 +833,9 @@ export async function updateMonitorRow(
       config,
       now,
       checkChanged,
-    ).run();
-    return (result.meta.changes ?? 0) > 0;
+    );
+    const results = alertsOff ? await db.batch([update, clearSentStateStatement(db, row.id)]) : [await update.run()];
+    return (results[0]?.meta.changes ?? 0) > 0;
   }
   const plan = planOperation(
     { ...row },
@@ -843,6 +852,7 @@ export async function updateMonitorRow(
   const results = await db.batch([
     ...writeStatements(db, plan.write),
     updateMonitorStatement(db, row.id, newRev, newRev, config, now, checkChanged),
+    ...(alertsOff ? [clearSentStateStatement(db, row.id)] : []),
   ]);
   return (results[0]?.meta.changes ?? 0) > 0;
 }

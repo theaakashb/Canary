@@ -135,6 +135,26 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
     }
   }
 
+  if (existing?.copied && (existing.read_only ?? true)) {
+    return (
+      <>
+        <div class="cn-pagehead">
+          <div>
+            <h1 class="cn-title" id="main-title" tabIndex={-1}>
+              Edit monitor
+            </h1>
+          </div>
+        </div>
+        <Notice lead="Copied from the main Canary.">Change it there.</Notice>
+        <p>
+          <a class="cn-btn cn-btn-outline" href={back}>
+            Back to monitor
+          </a>
+        </p>
+      </>
+    );
+  }
+
   const p = problems;
   const telegramSaved = existing?.notify_type === "telegram" && existing.notify_telegram_bot_token_set;
   const hookSaved = existing?.notify_type === "webhook" && existing.notify_webhook_url_set;

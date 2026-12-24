@@ -165,6 +165,12 @@ API from another device. Use the API from the host itself, or set up
 - **Admin token** (`ADMIN_TOKEN`): at least 32 characters with no whitespace.
   Send it in the `Authorization: Bearer` header only, never in a URL. See
   [API and public status](api.md).
+- **Sync token and address** (`SYNC_TOKEN`, `SYNC_URL`): optional.
+  `SYNC_TOKEN` is at least 32 characters with no whitespace, the same on both
+  Canaries; `SYNC_URL` is the backup's address on the main Canary only. In
+  Compose they must be named under `environment:` in `compose.yaml`; with
+  `docker run`, pass `-e SYNC_TOKEN=...` and, on the main, `-e SYNC_URL=...`.
+  See [Two Canaries](two-canaries.md).
 - **Push tokens**: each push monitor's token is a secret. Anyone with it can
   mark the monitor up, degraded or down, from anywhere: push URLs are outside
   the access list. Prefer sending it in a Bearer header; see

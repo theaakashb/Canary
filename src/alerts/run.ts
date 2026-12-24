@@ -3,7 +3,9 @@ import type { FetchLike } from "../scheduler/http-check.ts";
 import { runTick, type TickOptions, type TickReport } from "../scheduler/tick.ts";
 import { deliverAlerts, type DeliveryReport } from "./deliver.ts";
 import {
+  DEGRADED_MESSAGE,
   NO_DEGRADED_STATE,
+  SYNC_STALE_MESSAGE,
   nextDegradedState,
   readDegradedState,
   sendHeartbeat,
@@ -12,6 +14,12 @@ import {
   type HeartbeatOutcome,
 } from "./heartbeat.ts";
 import type { AlertLimits } from "./limits.ts";
+import { prepareSync, runPreparedSync, syncStale, type PreparedSync } from "../sync/client.ts";
+import type { ResolveHost } from "../sync/snapshot.ts";
+import type { SyncOutState } from "../sync/state.ts";
+import { copyIsOn } from "../sync/active.ts";
+import { hasSyncUrl } from "../sync/url.ts";
+import { syncCopiedChannels } from "../sync/channel.ts";
 
 export interface ScheduledTickOptions extends TickOptions {
   alertLimits: AlertLimits;
@@ -19,6 +27,12 @@ export interface ScheduledTickOptions extends TickOptions {
   subrequestLimit: number;
   /** The optional self-heartbeat URL; empty or missing means none. */
   heartbeatUrl?: string | undefined;
+  /** The separate token for copying settings to the backup; unset means off. */
+  syncToken?: string | undefined;
+  /** The backup's address on the main Canary; unset means this Canary never sends. */
+  syncUrl?: string | undefined;
+  /** Resolves hostnames for deciding whether a pull check is at home (Node). */
+  resolveHost?: ResolveHost;
   telegramApi?: string;
   log?: (message: string) => void;
 }
@@ -46,15 +60,43 @@ export interface ScheduledTickReport {
  * that gets through, and is kept in the database so a restart keeps it.
  */
 export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTickOptions): Promise<ScheduledTickReport> {
-  const tick = await runTick(adapter, options);
+  const copyActive = copyIsOn(options.syncToken, options.syncUrl);
+  const tick = await runTick(adapter, { ...options, copyOn: copyActive });
   const report: ScheduledTickReport = { tick, alerts: null, heartbeat: null, subrequests: tick.subrequests };
   if (!tick.ran || options.signal?.aborted) return report;
 
   const log = options.log ?? ((message: string) => console.warn(message));
   const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
+  // After the checks and right before sending: a backup with the copy on
+  // moves copied monitors to the standby_for channel. Copy off or main: no
+  // query at all.
+  if (copyActive && !options.signal?.aborted) {
+    try {
+      await syncCopiedChannels(adapter, true);
+    } catch (error) {
+      log(`copied alert channels could not be updated: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   const heartbeatUrl = options.heartbeatUrl?.trim() ?? "";
-  const left = options.subrequestLimit - tick.subrequests - (heartbeatUrl === "" ? 0 : 1);
   const now = options.now ?? Date.now();
+  let prepared: PreparedSync | null = null;
+  try {
+    prepared = await prepareSync(adapter, {
+      token: options.syncToken,
+      syncUrl: options.syncUrl,
+      heartbeatUrl,
+      fetch: doFetch,
+      now,
+      timeoutMs: options.alertLimits.timeoutMs,
+      allowPrivateTargets: options.alertLimits.allowPrivateTargets,
+      resolveHost: options.resolveHost,
+      log,
+    }, tick.syncOut);
+  } catch (error) {
+    log(`settings copy could not be prepared: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const syncDue = prepared !== null && prepared.configured && prepared.due;
+  const left = options.subrequestLimit - tick.subrequests - (heartbeatUrl === "" ? 0 : 1) - (syncDue ? 1 : 0);
   let trouble: boolean;
   try {
     report.alerts = await deliverAlerts(adapter, {
@@ -67,6 +109,8 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       telegramApi: options.telegramApi,
       log,
       recordDegraded: heartbeatUrl !== "",
+      copyOn: copyActive,
+      syncUrlSet: hasSyncUrl(options.syncUrl),
     });
     report.subrequests += report.alerts.subrequests;
     trouble = report.alerts.trouble;
@@ -74,6 +118,25 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
     // The alerts stay stored, so a later tick sends them.
     trouble = true;
     log(`alert delivery failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  let syncState: SyncOutState | null = prepared?.state ?? null;
+  if (prepared !== null && syncDue && !options.signal?.aborted) {
+    try {
+      syncState = await runPreparedSync(adapter, prepared, {
+        token: options.syncToken,
+        syncUrl: options.syncUrl,
+        heartbeatUrl,
+        fetch: doFetch,
+        now,
+        timeoutMs: options.alertLimits.timeoutMs,
+        allowPrivateTargets: options.alertLimits.allowPrivateTargets,
+        resolveHost: options.resolveHost,
+        log,
+      });
+      if (prepared.targetUrl !== undefined) report.subrequests += 1;
+    } catch (error) {
+      log(`settings copy failed to run: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   if (heartbeatUrl !== "" && !options.signal?.aborted) {
     // The degraded state: one settings row, read each tick, written only when it changes.
@@ -84,14 +147,17 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       log(`degraded state could not be read: ${error instanceof Error ? error.message : String(error)}`);
     }
     const before = nextDegradedState(stored, { now, trouble, sent: false });
+    const syncProblem = syncStale(syncState, now, options.syncUrl);
+    const degraded = before.degraded || syncProblem;
     report.heartbeat = await sendHeartbeat(heartbeatUrl, {
       fetch: doFetch,
       timeoutMs: options.alertLimits.timeoutMs,
       allowPrivateTargets: options.alertLimits.allowPrivateTargets,
       signal: options.signal,
-      degraded: before.degraded,
+      degraded,
+      degradedMessage: before.degraded ? DEGRADED_MESSAGE : SYNC_STALE_MESSAGE,
     });
-    report.degraded = before.degraded;
+    report.degraded = degraded;
     if (report.heartbeat.requested) report.subrequests += 1;
     if (!report.heartbeat.ok) log(report.heartbeat.error);
     const next = nextDegradedState(stored, { now, trouble, sent: report.heartbeat.ok });

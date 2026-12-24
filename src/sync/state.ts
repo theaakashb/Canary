@@ -1,0 +1,280 @@
+// Stored state of the settings copy, in the `settings` key-value table.
+// The main Canary keeps `sync_out` (what it last sent and whether it worked);
+// the backup keeps `sync_in` (the main it accepts, the last copy, and any
+// confirmation it waits for). Only written when a copy is attempted or
+// answered, never per check.
+
+import type { DbAdapter, DbStatement } from "../db/types.ts";
+
+export const SYNC_OUT_KEY = "sync_out";
+export const SYNC_IN_KEY = "sync_in";
+export const SYNC_LOCK_KEY = "sync_lock";
+
+export interface SyncError {
+  code: string;
+  message: string;
+}
+
+export interface SkippedMonitor {
+  name: string;
+  reason: "home" | "self-signed" | "backup" | "unknown";
+}
+
+export interface KeptCopy {
+  name: string;
+  since: number;
+  kept: boolean;
+}
+
+export interface SyncCopySummary {
+  monitors: number;
+  windows: number;
+  skipped: SkippedMonitor[];
+  /** Names of copied push monitors the backup has never received a push for. */
+  unheard_push: string[];
+  /** Monitors whose address lookup failed: kept in place, or not created. */
+  keep: KeptCopy[];
+}
+
+export interface UnknownLookup {
+  id: string;
+  name: string;
+  since: number;
+}
+
+export interface SyncOutState {
+  main_id: string;
+  first_attempt_at: number | null;
+  last_attempt_at: number | null;
+  last_success_at: number | null;
+  last_success_fingerprint: string | null;
+  last_error: SyncError | null;
+  last_copy: SyncCopySummary | null;
+  /** Monitors whose name could not be looked up at the last attempt, with when first seen. */
+  unknown: UnknownLookup[];
+  /** Set while the copy is off or misconfigured, so the first copy after it works again sends all. */
+  needs_copy: boolean;
+}
+
+export interface PendingConfirm {
+  main_id: string;
+  empty: boolean;
+  at: number;
+}
+
+export interface SyncInState {
+  main_id: string | null;
+  allow_empty: boolean;
+  last_attempt_at: number | null;
+  last_success_at: number | null;
+  last_success_fingerprint: string | null;
+  last_error: SyncError | null;
+  last_copy: SyncCopySummary | null;
+  pending_confirm: PendingConfirm | null;
+}
+
+export function emptySyncOut(mainId: string): SyncOutState {
+  return {
+    main_id: mainId,
+    first_attempt_at: null,
+    last_attempt_at: null,
+    last_success_at: null,
+    last_success_fingerprint: null,
+    last_error: null,
+    last_copy: null,
+    unknown: [],
+    needs_copy: false,
+  };
+}
+
+export function emptySyncIn(): SyncInState {
+  return {
+    main_id: null,
+    allow_empty: false,
+    last_attempt_at: null,
+    last_success_at: null,
+    last_success_fingerprint: null,
+    last_error: null,
+    last_copy: null,
+    pending_confirm: null,
+  };
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseError(value: unknown): SyncError | null {
+  if (!isObject(value)) return null;
+  if (typeof value.code !== "string" || typeof value.message !== "string") return null;
+  return { code: value.code.slice(0, 80), message: value.message.slice(0, 500) };
+}
+
+function parseSkipped(value: unknown): SkippedMonitor[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (!isObject(entry)) return [];
+    if (typeof entry.name !== "string") return [];
+    if (entry.reason !== "home" && entry.reason !== "self-signed" && entry.reason !== "backup" && entry.reason !== "unknown") return [];
+    return [{ name: entry.name.slice(0, 200), reason: entry.reason }];
+  });
+}
+
+function parseCopySummary(value: unknown): SyncCopySummary | null {
+  if (!isObject(value)) return null;
+  if (typeof value.monitors !== "number" || typeof value.windows !== "number") return null;
+  const unheard = Array.isArray(value.unheard_push)
+    ? value.unheard_push.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
+    : [];
+  const keep: KeptCopy[] = [];
+  if (Array.isArray(value.keep)) {
+    for (const entry of value.keep) {
+      if (!isObject(entry) || typeof entry.name !== "string") continue;
+      const since = parseNumber(entry.since);
+      if (since === null) continue;
+      keep.push({ name: entry.name.slice(0, 200), since, kept: entry.kept === true });
+    }
+  }
+  return {
+    monitors: value.monitors,
+    windows: value.windows,
+    skipped: parseSkipped(value.skipped),
+    unheard_push: unheard,
+    keep,
+  };
+}
+
+function parseNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function parseUnknown(value: unknown): UnknownLookup[] {
+  if (!Array.isArray(value)) return [];
+  const out: UnknownLookup[] = [];
+  for (const entry of value) {
+    if (!isObject(entry)) continue;
+    if (typeof entry.id !== "string" || typeof entry.name !== "string") continue;
+    const since = parseNumber(entry.since);
+    if (since === null) continue;
+    out.push({ id: entry.id, name: entry.name.slice(0, 200), since });
+  }
+  return out;
+}
+
+export function parseSyncOut(raw: string | null | undefined): SyncOutState | null {
+  if (raw === null || raw === undefined) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!isObject(value) || typeof value.main_id !== "string") return null;
+    return {
+      main_id: value.main_id,
+      first_attempt_at: parseNumber(value.first_attempt_at),
+      last_attempt_at: parseNumber(value.last_attempt_at),
+      last_success_at: parseNumber(value.last_success_at),
+      last_success_fingerprint:
+        typeof value.last_success_fingerprint === "string" ? value.last_success_fingerprint : null,
+      last_error: parseError(value.last_error),
+      last_copy: parseCopySummary(value.last_copy),
+      unknown: parseUnknown(value.unknown),
+      needs_copy: value.needs_copy === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseSyncIn(raw: string | null | undefined): SyncInState {
+  if (raw === null || raw === undefined) return emptySyncIn();
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!isObject(value)) return emptySyncIn();
+    const pending = isObject(value.pending_confirm) && typeof value.pending_confirm.main_id === "string"
+      ? {
+          main_id: value.pending_confirm.main_id,
+          empty: value.pending_confirm.empty === true,
+          at: parseNumber(value.pending_confirm.at) ?? 0,
+        }
+      : null;
+    return {
+      main_id: typeof value.main_id === "string" ? value.main_id : null,
+      allow_empty: value.allow_empty === true,
+      last_attempt_at: parseNumber(value.last_attempt_at),
+      last_success_at: parseNumber(value.last_success_at),
+      last_success_fingerprint:
+        typeof value.last_success_fingerprint === "string" ? value.last_success_fingerprint : null,
+      last_error: parseError(value.last_error),
+      last_copy: parseCopySummary(value.last_copy),
+      pending_confirm: pending,
+    };
+  } catch {
+    return emptySyncIn();
+  }
+}
+
+export async function readSettingRaw(adapter: DbAdapter, key: string): Promise<string | null> {
+  const row = await adapter.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first<{ value: string }>();
+  return row?.value ?? null;
+}
+
+export function setSettingStatement(adapter: DbAdapter, key: string, value: string): DbStatement {
+  return adapter
+    .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+    .bind(key, value);
+}
+
+export async function writeSetting(adapter: DbAdapter, key: string, value: string): Promise<void> {
+  await setSettingStatement(adapter, key, value).run();
+}
+
+export async function readSyncOut(adapter: DbAdapter): Promise<SyncOutState | null> {
+  return parseSyncOut(await readSettingRaw(adapter, SYNC_OUT_KEY));
+}
+
+export async function readSyncIn(adapter: DbAdapter): Promise<SyncInState> {
+  return parseSyncIn(await readSettingRaw(adapter, SYNC_IN_KEY));
+}
+
+export function syncOutStatement(adapter: DbAdapter, state: SyncOutState): DbStatement {
+  return setSettingStatement(adapter, SYNC_OUT_KEY, JSON.stringify(state));
+}
+
+export function syncInStatement(adapter: DbAdapter, state: SyncInState): DbStatement {
+  return setSettingStatement(adapter, SYNC_IN_KEY, JSON.stringify(state));
+}
+
+/** How long a copy holds the backup's copy lock: longer than one request may take. */
+export const SYNC_LOCK_MS = 30_000;
+
+/**
+ * Take the backup's copy lock in one guarded write. Returns the lock id when
+ * won, or null while another copy is still applying (or its process died and
+ * the lease has not run out). The lock is one settings row, released in the
+ * same batch that finishes a copy.
+ */
+export async function acquireSyncLock(adapter: DbAdapter, now: number): Promise<string | null> {
+  const id = crypto.randomUUID();
+  const value = JSON.stringify({ id, until: now + SYNC_LOCK_MS });
+  const result = await adapter
+    .prepare(
+      `INSERT INTO settings (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value
+       WHERE json_extract(CASE WHEN json_valid(settings.value) THEN settings.value ELSE '{}' END, '$.until') <= ?`,
+    )
+    .bind(SYNC_LOCK_KEY, value, now)
+    .run();
+  return (result.meta.changes ?? 0) === 1 ? id : null;
+}
+
+/** The statement that releases a lock this request still holds; never another's. */
+export function releaseSyncLockStatement(adapter: DbAdapter, lockId: string): DbStatement {
+  return adapter
+    .prepare(
+      `UPDATE settings SET value = ?
+       WHERE key = ? AND json_extract(CASE WHEN json_valid(settings.value) THEN settings.value ELSE '{}' END, '$.id') = ?`,
+    )
+    .bind(JSON.stringify({ id: "", until: 0 }), SYNC_LOCK_KEY, lockId);
+}
+
+export async function releaseSyncLock(adapter: DbAdapter, lockId: string): Promise<void> {
+  await releaseSyncLockStatement(adapter, lockId).run().catch(() => undefined);
+}

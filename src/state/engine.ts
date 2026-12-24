@@ -128,6 +128,10 @@ export interface MonitorRecord {
   ignore_tls: number;
   /** The admin list's group, or null for none (migration 0009). Never public. */
   group_name: string | null;
+  /** The main Canary's monitor id this row is a copy of; null for a monitor made here (migration 0011). */
+  copied_from: string | null;
+  /** 1 when a copied monitor alerts through this Canary's own channel. */
+  sync_alerts: number;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url: string | null;
@@ -246,6 +250,12 @@ export interface EngineContext {
    * stored a higher one (allowed by an earlier version) is held to this.
    */
   pushLimitCap?: number;
+  /**
+   * Whether the settings copy is on here. A copied monitor set to alert then
+   * raises its alert even when it has no stored channel, because delivery
+   * chooses the backup's own channel.
+   */
+  copyOn?: boolean;
 }
 
 export type MonitorOperation =
@@ -620,6 +630,7 @@ function recordStateChange(
   message: string,
   eventAt: number,
   alertAt: number,
+  context: EngineContext,
 ): void {
   if (to === null) return;
   // No data after an outage is not a state: compare with the last known one.
@@ -633,7 +644,9 @@ function recordStateChange(
     message,
     created_at: eventAt,
   });
-  if (draft.row.notify_type !== null && shouldAlert(from, to)) {
+  const alerts = draft.row.notify_type !== null ||
+    (context.copyOn === true && draft.row.copied_from !== null && draft.row.sync_alerts === 1);
+  if (alerts && shouldAlert(from, to)) {
     draft.alerts.push({
       monitor_id: draft.row.id,
       from_state: from,
@@ -711,7 +724,7 @@ function creditSpan(
  * An expiry is charged to the sub-check's hour of `now`: the monitor row plus
  * the event and alert it causes.
  */
-function applyTransition(draft: MonitorWrite, transition: Transition, now: number): void {
+function applyTransition(draft: MonitorWrite, transition: Transition, now: number, context: EngineContext): void {
   const previous = draft.row.state;
   const events = draft.events.length;
   const alerts = draft.alerts.length;
@@ -730,7 +743,7 @@ function applyTransition(draft: MonitorWrite, transition: Transition, now: numbe
   }
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
-  recordStateChange(draft, previous, next, message, transition.at, now);
+  recordStateChange(draft, previous, next, message, transition.at, now, context);
   if (expired) {
     const rows =
       ROW_COST.monitor +
@@ -812,7 +825,7 @@ function advance(draft: MonitorWrite, now: number, context: EngineContext): void
   for (const transition of transitions) {
     creditSpan(draft, cursor, transition.at, outage);
     cursor = transition.at;
-    applyTransition(draft, transition, now);
+    applyTransition(draft, transition, now, context);
   }
   creditSpan(draft, cursor, now, outage);
   for (const transition of overdue) applyOverdueAfterOutage(draft, transition, now);
@@ -988,7 +1001,7 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
 
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
-  recordStateChange(draft, previous, next, message || input.status, now, now);
+  recordStateChange(draft, previous, next, message || input.status, now, now, context);
 
   if (check !== null) {
     // Charge the whole write, less what expiries in it already charged, and
@@ -1081,7 +1094,7 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
 
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
-  recordStateChange(draft, previous, next, message || input.status, now, now);
+  recordStateChange(draft, previous, next, message || input.status, now, now, context);
   return { kind: "write", write: draft };
 }
 
@@ -1230,7 +1243,7 @@ function planSetPaused(
     // A change remembered while paused (in a window, also one the owner
     // paused by hand in) is recorded now, once; an ordinary pause and resume
     // has nothing to record.
-    recordStateChange(draft, null, next, effectiveMessage(draft.row, draft.subchecks), at, at);
+    recordStateChange(draft, null, next, effectiveMessage(draft.row, draft.subchecks), at, at, context);
     draft.row.state = next;
   }
   return { kind: "write", write: draft };

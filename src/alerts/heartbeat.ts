@@ -5,6 +5,8 @@ import { DEGRADED_WINDOW_MS } from "./limits.ts";
 
 /** The `msg` of a degraded heartbeat. */
 export const DEGRADED_MESSAGE = "alerts cannot be delivered";
+/** The `msg` when the only reason is that the settings copy has failed for two days. */
+export const SYNC_STALE_MESSAGE = "settings copy failing";
 
 /** `settings` key of the degraded state kept across restarts. */
 export const DEGRADED_STATE_KEY = "heartbeat_degraded";
@@ -109,13 +111,21 @@ export type HeartbeatOutcome = { ok: true; requested: true } | { ok: false; requ
  */
 export async function sendHeartbeat(
   url: string,
-  options: { fetch: FetchLike; timeoutMs: number; allowPrivateTargets: boolean; signal?: AbortSignal; degraded?: boolean },
+  options: {
+    fetch: FetchLike;
+    timeoutMs: number;
+    allowPrivateTargets: boolean;
+    signal?: AbortSignal;
+    degraded?: boolean;
+    /** The reason sent with a degraded heartbeat; defaults to DEGRADED_MESSAGE. */
+    degradedMessage?: string;
+  },
 ): Promise<HeartbeatOutcome> {
   const target = checkTarget(url, options.allowPrivateTargets);
   if (!target.ok) return { ok: false, requested: false, error: `heartbeat URL refused: ${target.reason}` };
   if (options.degraded) {
     target.url.searchParams.set("status", "degraded");
-    target.url.searchParams.set("msg", DEGRADED_MESSAGE);
+    target.url.searchParams.set("msg", options.degradedMessage ?? DEGRADED_MESSAGE);
   }
   const controller = new AbortController();
   let timedOut = false;

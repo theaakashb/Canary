@@ -75,6 +75,8 @@ import {
 import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts";
 import { badgeHeaders, badgeNotFound, badgeSvg, badgeUnknownSvg } from "./badge.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
+import { confirmSyncHandler, getSyncStatusHandler, syncCopyHandler } from "./sync.ts";
+import { copiedAlertsEnabled, copyIsOn } from "../sync/active.ts";
 
 function errorResponse(
   c: Context<ApiEnv>,
@@ -83,6 +85,17 @@ function errorResponse(
   message: string,
 ): Response {
   return c.json({ error: code, message }, status as 400, { "Cache-Control": "no-store" });
+}
+
+/** Copied monitors and windows are read-only only on a backup with the copy on. */
+const READ_ONLY_MESSAGE = "Copied from the main Canary. Change it there.";
+
+function copyReadOnly(c: Context<ApiEnv>): boolean {
+  return copyIsOn(c.env.SYNC_TOKEN, c.env.SYNC_URL);
+}
+
+function readOnly(c: Context<ApiEnv>): Response {
+  return errorResponse(c, 403, "read_only", READ_ONLY_MESSAGE);
 }
 
 function databaseUnavailable(c: Context<ApiEnv>): Response | null {
@@ -100,6 +113,7 @@ async function present(
   db: NonNullable<ApiBindings["DB"]>,
   rows: readonly MonitorRecord[],
   days: ReadonlyMap<string, MonitorDays>,
+  readOnlyCopies: boolean,
 ): Promise<
   (ReturnType<typeof adminMonitor> &
     MonitorDays & {
@@ -119,8 +133,20 @@ async function present(
   );
   return rows.map((row) => {
     const window = active.get(row.id);
+    const monitor = adminMonitor(row);
+    // While the copy is on, a copied monitor with sync_alerts 0 has no channel,
+    // as delivery treats it; with the copy off its stored channel is used.
+    if (!copiedAlertsEnabled(row, readOnlyCopies)) {
+      monitor.notify_type = null;
+      monitor.notify_webhook_url_set = false;
+      monitor.notify_telegram_bot_token_set = false;
+      monitor.notify_telegram_chat_id = null;
+      monitor.notify_telegram_thread_id = null;
+      monitor.notify_telegram_silent = false;
+    }
     return {
-      ...adminMonitor(row),
+      ...monitor,
+      read_only: row.copied_from !== null && readOnlyCopies,
       ...(days.get(row.id) ?? { days_start: 0, days: [], uptime_30d: null }),
       alert_failure: failures.get(row.id) ?? null,
       maintenance: window === undefined ? null : { id: window.windowId, name: window.name, ends_at: window.endsAt },
@@ -129,16 +155,16 @@ async function present(
 }
 
 /** Every monitor as the admin API shows it. */
-async function presentAll(db: NonNullable<ApiBindings["DB"]>) {
+async function presentAll(db: NonNullable<ApiBindings["DB"]>, readOnlyCopies: boolean) {
   const { rows, days } = await listMonitorsWithDays(db, Date.now());
-  return present(db, rows, days);
+  return present(db, rows, days, readOnlyCopies);
 }
 
 /** One monitor as the admin API shows it, read again; null when it is gone. */
-async function presentOne(db: NonNullable<ApiBindings["DB"]>, id: string) {
+async function presentOne(db: NonNullable<ApiBindings["DB"]>, id: string, readOnlyCopies: boolean) {
   const found = await getMonitorWithDays(db, id, Date.now());
   if (found === null) return null;
-  return (await present(db, [found.row], new Map([[id, found.days]])))[0];
+  return (await present(db, [found.row], new Map([[id, found.days]]), readOnlyCopies))[0];
 }
 
 async function readJsonBody(c: Context<ApiEnv>): Promise<{ ok: true; value: unknown } | { ok: false }> {
@@ -345,13 +371,13 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
 async function listMonitors(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
-  return c.json({ monitors: await presentAll(c.env.DB!) }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await presentAll(c.env.DB!, copyReadOnly(c)) }, 200, { "Cache-Control": "no-store" });
 }
 
 async function getMonitor(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
-  const monitor = await presentOne(c.env.DB!, c.req.param("id") ?? "");
+  const monitor = await presentOne(c.env.DB!, c.req.param("id") ?? "", copyReadOnly(c));
   if (monitor === null) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.json(monitor, 200, { "Cache-Control": "no-store" });
 }
@@ -441,7 +467,7 @@ async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
     }
     throw error;
   }
-  const created = await presentOne(db, id);
+  const created = await presentOne(db, id, copyReadOnly(c));
   if (created === null) return errorResponse(c, 500, "internal_error", "monitor was not created");
   return c.json(created, 201, { "Cache-Control": "no-store" });
 }
@@ -464,6 +490,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const row = await getMonitorRow(db, id);
     if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
+    if (row.copied_from !== null && copyReadOnly(c)) return readOnly(c);
     const parsed = parseUpdateBody(body.value, row, limits);
     if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
     const { config, changed, paused } = parsed.value;
@@ -509,7 +536,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
         return errorResponse(c, change.status, change.code, change.message);
       }
     }
-    const final = await presentOne(db, id);
+    const final = await presentOne(db, id, copyReadOnly(c));
     if (final === null) return errorResponse(c, 404, "not_found", "monitor not found");
     return c.json(final, 200, { "Cache-Control": "no-store" });
   }
@@ -519,7 +546,11 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
 async function removeMonitor(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
-  const deleted = await deleteMonitorRow(c.env.DB!, c.req.param("id") ?? "");
+  const id = c.req.param("id") ?? "";
+  const row = await getMonitorRow(c.env.DB!, id);
+  if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  if (row.copied_from !== null && copyReadOnly(c)) return readOnly(c);
+  const deleted = await deleteMonitorRow(c.env.DB!, id);
   if (!deleted) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.body(null, 204, { "Cache-Control": "no-store" });
 }
@@ -595,6 +626,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
   const id = c.req.param("id") ?? "";
   const row = await getMonitorRow(db, id);
   if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  if (row.copied_from !== null && copyReadOnly(c)) return readOnly(c);
   let until: number | null = null;
   const now = Date.now();
   if (paused) {
@@ -605,7 +637,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
   const change = await changePause(db, limits, row, paused, until, now, await engineContext(db));
   if (!change.ok) return errorResponse(c, change.status, change.code, change.message);
-  const updated = await presentOne(db, id);
+  const updated = await presentOne(db, id, copyReadOnly(c));
   if (updated === null) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.json(updated, 200, { "Cache-Control": "no-store" });
 }
@@ -619,20 +651,23 @@ async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   const now = Date.now();
   const until = parsed.durationSeconds === null ? null : now + parsed.durationSeconds * 1000;
   const rows = await listMonitorRows(db);
+  const readOnlyCopies = copyReadOnly(c);
   const outcomes = await commitOperations(
     db,
-    rows.map((row) => ({
-      monitorId: row.id,
-      // A timed pause-all leaves open-ended pauses as they are: they stay off
-      // until resumed, and are not put back into the budget.
-      operation: { kind: "set_paused" as const, paused: true, until, at: now, keepOpenEnded: true },
-    })),
+    rows
+      .filter((row) => !readOnlyCopies || row.copied_from === null)
+      .map((row) => ({
+        monitorId: row.id,
+        // A timed pause-all leaves open-ended pauses as they are: they stay off
+        // until resumed, and are not put back into the budget.
+        operation: { kind: "set_paused" as const, paused: true, until, at: now, keepOpenEnded: true },
+      })),
     await engineContext(db),
   );
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
   }
-  return c.json({ monitors: await presentAll(db) }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await presentAll(db, copyReadOnly(c)) }, 200, { "Cache-Control": "no-store" });
 }
 
 async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
@@ -655,7 +690,8 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   );
   if (!budget.ok) return errorResponse(c, 400, "over_budget", budget.message);
   const now = Date.now();
-  const pausedRows = rows.filter((row) => row.paused !== 0);
+  const readOnlyCopies = copyReadOnly(c);
+  const pausedRows = rows.filter((row) => row.paused !== 0 && (!readOnlyCopies || row.copied_from === null));
   const windows = await readMaintenanceWindows(db);
   const active = activeMaintenanceByMonitor(
     windows,
@@ -678,7 +714,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
   }
-  return c.json({ monitors: await presentAll(db) }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await presentAll(db, copyReadOnly(c)) }, 200, { "Cache-Control": "no-store" });
 }
 
 // -------------------------------------------------------- maintenance windows
@@ -689,7 +725,7 @@ async function listMaintenanceWindows(c: Context<ApiEnv>): Promise<Response> {
   const now = Date.now();
   const windows = await readMaintenanceWindows(c.env.DB!);
   return c.json(
-    { windows: windows.map((window) => maintenanceWindowView(window, now)) },
+    { windows: windows.map((window) => maintenanceWindowView(window, now, copyReadOnly(c))) },
     200,
     { "Cache-Control": "no-store" },
   );
@@ -700,7 +736,7 @@ async function getMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> 
   if (unavailable) return unavailable;
   const window = await getMaintenanceWindow(c.env.DB!, c.req.param("id") ?? "");
   if (window === null) return errorResponse(c, 404, "not_found", "maintenance window not found");
-  return c.json(maintenanceWindowView(window, Date.now()), 200, { "Cache-Control": "no-store" });
+  return c.json(maintenanceWindowView(window, Date.now(), copyReadOnly(c)), 200, { "Cache-Control": "no-store" });
 }
 
 async function createMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
@@ -720,7 +756,7 @@ async function createMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
     return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} active or upcoming maintenance windows, and ${MAX_STORED_MAINTENANCE_WINDOWS} stored in all (ended once windows are deleted a day after they end)`);
   }
   await reconcileMaintenance(db, now, await engineContext(db));
-  return c.json(maintenanceWindowView(inserted.window, now), 201, { "Cache-Control": "no-store" });
+  return c.json(maintenanceWindowView(inserted.window, now, copyReadOnly(c)), 201, { "Cache-Control": "no-store" });
 }
 
 async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> {
@@ -730,6 +766,7 @@ async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Respons
   const id = c.req.param("id") ?? "";
   const existing = await getMaintenanceWindow(db, id);
   if (existing === null) return errorResponse(c, 404, "not_found", "maintenance window not found");
+  if (existing.copiedFrom !== null && copyReadOnly(c)) return readOnly(c);
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
   const parsed = parseUpdateWindowBody(existing, body.value);
@@ -746,14 +783,18 @@ async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Respons
     return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} maintenance windows that have not ended`);
   }
   await reconcileMaintenance(db, now, await engineContext(db));
-  return c.json(maintenanceWindowView(updated.window, now), 200, { "Cache-Control": "no-store" });
+  return c.json(maintenanceWindowView(updated.window, now, copyReadOnly(c)), 200, { "Cache-Control": "no-store" });
 }
 
 async function removeMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
   const db = c.env.DB!;
-  const deleted = await deleteMaintenanceWindow(db, c.req.param("id") ?? "");
+  const id = c.req.param("id") ?? "";
+  const existing = await getMaintenanceWindow(db, id);
+  if (existing === null) return errorResponse(c, 404, "not_found", "maintenance window not found");
+  if (existing.copiedFrom !== null && copyReadOnly(c)) return readOnly(c);
+  const deleted = await deleteMaintenanceWindow(db, id);
   if (!deleted) return errorResponse(c, 404, "not_found", "maintenance window not found");
   await reconcileMaintenance(db, Date.now(), await engineContext(db));
   return c.body(null, 204, { "Cache-Control": "no-store" });
@@ -764,13 +805,17 @@ async function endMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> 
   if (unavailable) return unavailable;
   const db = c.env.DB!;
   const now = Date.now();
-  const ended = await endMaintenanceWindowEarly(db, c.req.param("id") ?? "", now);
+  const id = c.req.param("id") ?? "";
+  const existing = await getMaintenanceWindow(db, id);
+  if (existing === null) return errorResponse(c, 404, "not_found", "maintenance window not found");
+  if (existing.copiedFrom !== null && copyReadOnly(c)) return readOnly(c);
+  const ended = await endMaintenanceWindowEarly(db, id, now);
   if (!ended.ok) {
     if (ended.reason === "not_found") return errorResponse(c, 404, "not_found", "maintenance window not found");
     return errorResponse(c, 409, "not_active", "maintenance window is not active now");
   }
   await reconcileMaintenance(db, now, await engineContext(db));
-  return c.json(maintenanceWindowView(ended.window, now), 200, { "Cache-Control": "no-store" });
+  return c.json(maintenanceWindowView(ended.window, now, copyReadOnly(c)), 200, { "Cache-Control": "no-store" });
 }
 
 // ------------------------------------------------------------------- public
@@ -845,7 +890,8 @@ async function publicBadge(c: Context<ApiEnv>): Promise<Response> {
 }
 
 /** Mount the API routes on the shared app. */
-export function registerApiRoutes(app: Hono<ApiEnv>): void {
+export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => number } = {}): void {
+  const now = options.now ?? Date.now;
   app.get("/api/status", publicStatus);
   app.get("/api/badge/:file", publicBadge);
 
@@ -853,6 +899,8 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
   // Sign-in validates the token itself, so it is registered before the
   // middleware that guards every other /api/v1 route.
   v1.post("/session", signIn);
+  // The copy endpoint is authorised by SYNC_TOKEN alone, before the admin middleware.
+  v1.post("/sync", (c) => syncCopyHandler(c, now()));
   v1.use("*", requireAdmin);
   // A change made through the admin API shows on the public endpoint at the
   // next request: this isolate forgets its copy, and a monitor change marks
@@ -897,6 +945,8 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
   v1.get("/installation", getInstallation);
   v1.get("/settings", getSettings);
   v1.patch("/settings", patchSettings);
+  v1.get("/sync", (c) => getSyncStatusHandler(c, now()));
+  v1.post("/sync/confirm", (c) => confirmSyncHandler(c, now()));
 
   app.route("/api/v1", v1);
 }

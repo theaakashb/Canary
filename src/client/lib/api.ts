@@ -2,7 +2,7 @@
 // admin token is sent once, to sign in, and never kept.
 
 import { ApiError, problemText } from "./problem.ts";
-import type { ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
+import type { ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
 
 export { ApiError, problemText } from "./problem.ts";
 
@@ -126,6 +126,9 @@ export const api = {
   history: (id: string) => call<ApiHistory>("GET", `/monitors/${encodeURIComponent(id)}/history`),
   settings: () => call<{ visibility: Visibility }>("GET", "/settings"),
   saveSettings: (visibility: Visibility) => call<{ visibility: Visibility }>("PATCH", "/settings", { visibility }),
+  sync: () => call<ApiSyncStatus>("GET", "/sync"),
+  confirmSync: (mainId: string, allowEmpty: boolean) =>
+    call<ApiSyncStatus>("POST", "/sync/confirm", { main_id: mainId, allow_empty: allowEmpty }),
   installation: () => call<ApiInstallation>("GET", "/installation"),
   windows: () => call<{ windows: ApiMaintenanceWindow[] }>("GET", "/maintenance-windows").then((r) => r.windows),
   /**

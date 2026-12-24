@@ -590,6 +590,8 @@ function publicWindow(w: MaintenanceWindow, now: number): Complete<ApiMaintenanc
     current: windowCurrent(w, now),
     created_at: w.created_at,
     updated_at: w.updated_at,
+    copied: false,
+    read_only: false,
   };
   return copy;
 }
@@ -1005,6 +1007,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
       uptime_30d: sharesOf(m.days.slice(-DAYS_SHOWN)),
       pause_reason: active ? "maintenance" : m.manual_paused ? "manual" : null,
       maintenance: active ? { id: active.id, name: active.name, ends_at: active.ends_at } : null,
+      copied: false,
+      read_only: false,
     };
   }
 
@@ -1385,6 +1389,28 @@ export function createStandin(options: StandinOptions = {}): Standin {
       }
     }
     if (path === "/installation" && method === "GET") return json(installation());
+    if (path === "/sync" && method === "GET") {
+      // The demo has no settings copy, so Settings shows nothing about it.
+      return json({
+        configured: false,
+        token_problem: null,
+        url_problem: null,
+        show: false,
+        has_settings: false,
+        role: "backup",
+        last_copy_at: null,
+        last_attempt_at: null,
+        error: null,
+        pending_confirm: null,
+        skipped: [],
+        keep: [],
+        unheard_push: [],
+        monitors: null,
+        windows: null,
+        stale: false,
+        channel_problem: null,
+      });
+    }
     if (path === "/maintenance-windows" || path.startsWith("/maintenance-windows/")) {
       const rest = path.slice("/maintenance-windows".length);
       if (rest === "" && method === "GET") return json({ windows: state.windows.map((w) => publicWindow(w, now)) });

@@ -13,6 +13,7 @@ import {
   type AlertLimits,
 } from "./limits.ts";
 import {
+  backupHold,
   darkAnnounced,
   holdDecision,
   mainNote,
@@ -20,6 +21,8 @@ import {
   type NoteKind,
   type StandbyMonitor,
 } from "./standby.ts";
+import { parseSyncIn } from "../sync/state.ts";
+import { copiedAlertsEnabled } from "../sync/active.ts";
 
 /*
  * Alert delivery, after a tick's write batch has succeeded.
@@ -77,6 +80,10 @@ export interface DeliveryOptions {
    * the same `batch()` as the give-up (true when a heartbeat URL is set).
    */
   recordDegraded?: boolean;
+  /** Whether the settings copy is on here (valid SYNC_TOKEN and no SYNC_URL). */
+  copyOn?: boolean;
+  /** Whether SYNC_URL is set on this Canary, so it is a main and holds nothing. */
+  syncUrlSet?: boolean;
 }
 
 export interface DeliveryReport {
@@ -130,6 +137,7 @@ type MonitorRow = StandbyMonitor &
     | "notify_telegram_chat_id"
     | "notify_telegram_thread_id"
     | "notify_telegram_silent"
+    | "sync_alerts"
   >;
 
 interface StateRow {
@@ -326,6 +334,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const log = options.log ?? ((message: string) => console.warn(message));
   const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const maxSends = Math.max(0, Math.min(limits.maxSends, options.maxSends ?? limits.maxSends));
+  const copyOn = options.copyOn === true;
   const report: DeliveryReport = {
     waiting: 0,
     subrequests: 0,
@@ -360,16 +369,18 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     return report;
   }
 
-  const [monitorRows, stateRows, standbyRows] = await adapter.batch<Record<string, unknown>>([
+  const [monitorRows, stateRows, standbyRows, syncRows] = await adapter.batch<Record<string, unknown>>([
     adapter.prepare(
       `SELECT id, name, notify_type, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
               notify_telegram_thread_id, notify_telegram_silent,
-              type, paused, state, own_state, own_message, own_at, interval_seconds, grace_seconds, up_since FROM monitors`,
+              type, paused, state, own_state, own_message, own_at, interval_seconds, grace_seconds, up_since,
+              copied_from, sync_alerts FROM monitors`,
     ),
     adapter.prepare(
       "SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, sent_note FROM alert_status",
     ),
     adapter.prepare("SELECT value FROM settings WHERE key = 'standby_for'"),
+    adapter.prepare("SELECT value FROM settings WHERE key = 'sync_in'"),
   ]);
   const monitors = new Map<string, MonitorRow>();
   for (const row of (monitorRows?.results ?? []) as unknown as MonitorRow[]) monitors.set(row.id, row);
@@ -379,6 +390,42 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const view = standbyView(standbyFor, monitors, now);
   const aliveSince = view?.alive ? (monitors.get(view.mainId)?.up_since ?? null) : null;
   const mainMonitor = view === null ? undefined : monitors.get(view.mainId);
+  const syncState = parseSyncIn((syncRows?.results[0] as { value: string } | undefined)?.value ?? null);
+  const hold = backupHold({
+    standbyFor,
+    syncUrlSet: options.syncUrlSet === true,
+    pendingConfirm: syncState.pending_confirm !== null,
+    copyOn,
+    receivedCopy: syncState.last_success_at !== null,
+  });
+  // While the copy is on, a copied monitor alerts only when sync_alerts is 1,
+  // through the standby_for monitor's channel from these rows when it has one.
+  // With the copy off (or this is the main), its stored channel is used and
+  // sync_alerts is ignored.
+  for (const monitor of monitors.values()) {
+    if (monitor.copied_from === null) continue;
+    if (!copiedAlertsEnabled(monitor, copyOn)) {
+      monitor.notify_type = null;
+      monitor.notify_webhook_url = null;
+      monitor.notify_telegram_bot_token = null;
+      monitor.notify_telegram_chat_id = null;
+      monitor.notify_telegram_thread_id = null;
+      monitor.notify_telegram_silent = 0;
+      continue;
+    }
+    if (copyOn && mainMonitor !== undefined && mainMonitor.notify_type !== null) {
+      monitor.notify_type = mainMonitor.notify_type;
+      monitor.notify_webhook_url = mainMonitor.notify_webhook_url;
+      monitor.notify_telegram_bot_token = mainMonitor.notify_telegram_bot_token;
+      monitor.notify_telegram_chat_id = mainMonitor.notify_telegram_chat_id;
+      monitor.notify_telegram_thread_id = mainMonitor.notify_telegram_thread_id;
+      monitor.notify_telegram_silent = mainMonitor.notify_telegram_silent;
+    }
+  }
+  const unwatched = {
+    home: syncState.last_copy?.skipped.filter((entry) => entry.reason === "home").length ?? 0,
+    selfSigned: syncState.last_copy?.skipped.filter((entry) => entry.reason === "self-signed").length ?? 0,
+  };
   const mainDestination = mainMonitor === undefined ? null : destinationOf(mainMonitor);
   const darkOK =
     view !== null && view.dark
@@ -489,6 +536,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
         ? { send: true, dropIds: [], dark: false }
         : holdDecision({
             view,
+            hold,
             monitor: queue.monitor,
             rows: queue.rows,
             open: queue.open,
@@ -611,7 +659,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     const skipped = (queue.state?.skipped ?? 0) + queue.older;
     const note =
       view !== null && queue.monitor.id === view.mainId
-        ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting)
+        ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting, unwatched)
         : null;
     notes.set(queue, note?.kind ?? null);
     const standby = view === null ? null : { note: note?.text ?? null };

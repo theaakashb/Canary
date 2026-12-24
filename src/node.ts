@@ -3,7 +3,9 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { pathToFileURL } from "node:url";
 import { isPublicStatusPagePath, publicStatusPageNotFound } from "./access/gate.ts";
-import { nodeGatePolicy, withNodeGate } from "./access/node.ts";
+import { nodeGatePolicy, systemLookup, withNodeGate } from "./access/node.ts";
+import { HostnameCache } from "./access/rules.ts";
+import { formatAddress } from "./access/ip.ts";
 import { adminTokenProblemMessage, checkAdminToken } from "./api/auth.ts";
 import type { ApiBindings } from "./api/types.ts";
 import { isPublicStatusVisible } from "./api/visibility.ts";
@@ -132,6 +134,8 @@ export function startServer(options: {
       DB: db,
       ADMIN_TOKEN: process.env.ADMIN_TOKEN,
       HEARTBEAT_URL: process.env.HEARTBEAT_URL,
+      SYNC_TOKEN: process.env.SYNC_TOKEN,
+      SYNC_URL: process.env.SYNC_URL,
       TARGET: "node",
       STARTED_AT: health.startedAt,
       TICK_FAILED_AT: health.tickFailedAt,
@@ -188,8 +192,12 @@ async function main(): Promise<void> {
   await database.ready;
   const health: HealthState = { startedAt: Date.now() };
   const server = startServer({ database, healthState: health });
+  const syncHostnames = new HostnameCache(systemLookup, { sharePending: true });
   const scheduler = startNodeScheduler(database.db!, {
     heartbeatUrl: process.env.HEARTBEAT_URL,
+    syncToken: process.env.SYNC_TOKEN ?? "",
+    syncUrl: process.env.SYNC_URL,
+    resolveHost: async (hostname) => (await syncHostnames.addresses(hostname)).map(formatAddress),
     onError: (error) => {
       health.tickFailedAt = Date.now();
       console.error("scheduler tick failed:", error);

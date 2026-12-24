@@ -44,7 +44,12 @@ export const CLOUDFLARE_ROW_RESERVE_PER_DAY = 700;
  *                status snapshot's 5,765
  *
  * 192 x limit + 76,205 a day. A limit below 120 does not lower it at a 60 s
- * interval, where 2 x 60 pushes an hour are always allowed.
+ * interval, where 2 x 60 pushes an hour are always allowed. With HEARTBEAT_URL
+ * set, a tick that gives up a batch writes two more rows (the pending mark and
+ * the end of the hour), so sending is 240 rows an hour and the worst case is
+ * 192 x limit + 79,085: 102,125 at 120, over the 100,000 quota in that extreme
+ * case. An unchanged daily settings copy adds 3 rows on a Cloudflare backup
+ * (102,128); changed rows add about 2 rows each.
  */
 export function cloudflareRunawayRowsPerDay(limit: number): number {
   const change = ROW_COST.monitor + ROW_COST.event + ROW_COST.alert;
@@ -57,8 +62,10 @@ export function cloudflareRunawayRowsPerDay(limit: number): number {
 
 /**
  * The largest `push_limit_per_hour` that keeps one runaway push monitor and
- * the reserve inside Cloudflare's 100,000 D1 rows written per day: 120 gives
- * 99,245 (755 left); 121 gives 99,437 (563 left, under the 700 reserve).
+ * the reserve inside Cloudflare's 100,000 D1 rows written per day without
+ * HEARTBEAT_URL: 120 gives 99,245 (755 left); 121 gives 99,437 (563 left,
+ * under the 700 reserve). With HEARTBEAT_URL set, a give-up every tick adds
+ * 2,880 rows a day: 102,125 at 120, and 102,128 with a daily settings copy.
  */
 export const CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR = 120;
 /** On Docker there is no D1 quota; cap at one written push per second. */
