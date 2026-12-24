@@ -66,6 +66,8 @@ export interface SkippedPayload {
 export interface KeepPayload {
   id: string;
   name: string;
+  /** When this monitor's address first could not be looked up (epoch ms). */
+  since: number;
 }
 
 export interface SyncPayload {
@@ -143,25 +145,6 @@ export async function classifyPull(
   }
 }
 
-/** Whether the backup can reach this pull monitor's address from Cloudflare. */
-export async function isHomeCheck(row: Pick<MonitorRecord, "url">, resolveHost?: ResolveHost): Promise<boolean> {
-  if (row.url === null) return false;
-  const target = checkTarget(row.url, false);
-  if (!target.ok) return true;
-  const host = target.url.hostname.replace(/^\[|\]$/g, "");
-  if (parseAddress(host) !== null) return false;
-  if (resolveHost === undefined) return false;
-  try {
-    const addresses = await resolveHost(host);
-    return addresses.some((text) => {
-      const address = parseAddress(text);
-      return address !== null && isRefusedAddress(address);
-    });
-  } catch {
-    return true;
-  }
-}
-
 export interface BuiltSnapshot {
   mainId: string;
   monitors: SyncMonitorPayload[];
@@ -175,7 +158,12 @@ export interface BuiltSnapshot {
 export async function buildSnapshot(
   adapter: DbAdapter,
   mainId: string,
-  options: { resolveHost?: ResolveHost; backupOrigins?: readonly (string | null | undefined)[] } = {},
+  options: {
+    resolveHost?: ResolveHost;
+    backupOrigins?: readonly (string | null | undefined)[];
+    unknownSince?: ReadonlyMap<string, number>;
+    now?: number;
+  } = {},
 ): Promise<BuiltSnapshot> {
   const rows = await listMonitorRows(adapter);
   const windows = await readMaintenanceWindows(adapter);
@@ -193,7 +181,11 @@ export async function buildSnapshot(
     const row = rows[index];
     const check = checks[index];
     if (check === "keep") {
-      keep.push({ id: row.id, name: row.name });
+      keep.push({
+        id: row.id,
+        name: row.name,
+        since: options.unknownSince?.get(row.id) ?? options.now ?? Date.now(),
+      });
       continue;
     }
     if (check !== "copy") {
@@ -463,14 +455,17 @@ export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseR
     if (typeof entry.name !== "string" || entry.name.trim().length === 0 || entry.name.length > NAME_MAX) {
       return fail("invalid_copy", `keep ${index} is not valid.`);
     }
-    const unknownKeep = unknownField(entry, new Set(["id", "name"]));
+    if (!Number.isSafeInteger(entry.since) || (entry.since as number) < 0) {
+      return fail("invalid_copy", `keep ${index} is not valid.`);
+    }
+    const unknownKeep = unknownField(entry, new Set(["id", "name", "since"]));
     if (unknownKeep !== null) {
       return fail("unsupported_field", `This backup does not understand the field: ${unknownKeep} (keep ${index}). Update the backup Canary first.`);
     }
     if (monitorIds.has(entry.id)) return fail("invalid_copy", `keep ${index} is also in monitors.`);
     if (keepIds.has(entry.id)) return fail("invalid_copy", `keep ${index} has a duplicate id.`);
     keepIds.add(entry.id);
-    keep.push({ id: entry.id, name: entry.name });
+    keep.push({ id: entry.id, name: entry.name, since: entry.since as number });
   }
   const skipped: SkippedPayload[] = [];
   for (let index = 0; index < raw.skipped.length; index += 1) {

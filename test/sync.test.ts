@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { Hono } from "hono";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
@@ -221,7 +223,8 @@ both("copy marks monitors, keeps hand-made rows, maps windows and skips unreacha
     ["Home router - Example", "home"],
     ["Self signed - Example", "self-signed"],
   ]);
-  assert.deepEqual(snapshot.keep, [{ id: "m-flaky", name: "Flaky DNS - Example" }]);
+  assert.deepEqual(snapshot.keep.map((k) => ({ id: k.id, name: k.name })), [{ id: "m-flaky", name: "Flaky DNS - Example" }]);
+  assert.equal(typeof snapshot.keep[0].since, "number");
   const push = snapshot.monitors.find((m) => m.id === "m-push")!;
   assert.equal(push.interval_seconds, 60);
   assert.equal(push.timeout_ms, 8000);
@@ -253,7 +256,7 @@ both("copy marks monitors, keeps hand-made rows, maps windows and skips unreacha
   assert.equal(result.body.monitors, 2);
   assert.equal(result.body.windows, 2);
   assert.deepEqual(result.body.unheard_push, ["Backup job - Example"]);
-  assert.deepEqual(result.body.keep, ["Flaky DNS - Example"]);
+  assert.deepEqual((result.body.keep as { name: string; kept: boolean }[]).map((k) => [k.name, k.kept]), [["Flaky DNS - Example", false]]);
   assert.ok((result.body.skipped as { name: string; reason: string }[]).some(
     (s) => s.name === "Flaky DNS - Example" && s.reason === "unknown",
   ));
@@ -1264,6 +1267,7 @@ both("a name that cannot be looked up is kept, listed only without a copy, and r
     notify_type: "webhook",
     notify_webhook_url: fake.url("/hook/backup-home"),
   });
+  await insertWindow(main, { id: "w-all", name: "All - Example", monitor_ids: null });
   await setStandbyForStatement(backup, "home").run();
   await setMainId(main, "main-1");
 
@@ -1286,14 +1290,21 @@ both("a name that cannot be looked up is kept, listed only without a copy, and r
     timeoutMs: 500,
     allowPrivateTargets: false,
   });
-  assert.deepEqual(prepared.snapshot?.keep, [{ id: "site-a", name: "Site A - Example" }]);
+  assert.deepEqual(prepared.snapshot?.keep, [{ id: "site-a", name: "Site A - Example", since: H }]);
   let result = await applySync(backup, payloadOf(prepared.snapshot!), { target: "cloudflare", now: H });
   assert.equal(result.status, 200, JSON.stringify(result.body));
-  assert.deepEqual(result.body.keep, ["Site A - Example"]);
+  assert.deepEqual((result.body.keep as { name: string; since: number; kept: boolean }[]).map((k) => [k.name, k.since, k.kept]), [["Site A - Example", H, false]]);
   assert.ok((result.body.skipped as { name: string; reason: string }[]).some((s) => s.name === "Site A - Example" && s.reason === "unknown"));
   assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from = 'site-a'").first<{ n: number }>().then((r) => r?.n), 0);
   const copiedA = await backup.prepare("SELECT * FROM monitors WHERE copied_from = 'site-b'").first<MonitorRecord>();
   assert.ok(copiedA);
+  const backupStatusUnknown = (await (await call(envFor(backend), "GET", "/api/v1/sync")).json()) as { keep: { name: string; since: number; kept: boolean }[] };
+  assert.deepEqual(backupStatusUnknown.keep, [{ name: "Site A - Example", since: H, kept: false }]);
+  // Record the first unknown time on the main, as a real main does after its attempt.
+  const outRow = await main.prepare("SELECT value FROM settings WHERE key = 'sync_out'").first<{ value: string }>();
+  const outState = JSON.parse(outRow!.value) as Record<string, unknown>;
+  outState.unknown = [{ id: "site-a", name: "Site A - Example", since: H }];
+  await main.prepare("UPDATE settings SET value = ? WHERE key = 'sync_out'").bind(JSON.stringify(outState)).run();
 
   // Later, all names resolve: site-a is created, and a failure with a held alert is in progress.
   resolver = publicHost;
@@ -1310,6 +1321,8 @@ both("a name that cannot be looked up is kept, listed only without a copy, and r
   assert.deepEqual(prepared.snapshot?.keep, []);
   assert.equal((await applySync(backup, payloadOf(prepared.snapshot!), { target: "cloudflare", now: H + MIN })).status, 200);
   const rowA = (await backup.prepare("SELECT * FROM monitors WHERE copied_from = 'site-a'").first<MonitorRecord>())!;
+  const windowAll = await backup.prepare("SELECT monitor_ids FROM maintenance_windows WHERE copied_from = 'w-all'").first<{ monitor_ids: string }>();
+  assert.ok((JSON.parse(windowAll!.monitor_ids) as string[]).includes(rowA.id));
   await backup
     .prepare("UPDATE monitors SET state = 'down', last_state = 'down', own_state = 'down', own_at = ?, up_since = ?, evaluated_at = ? WHERE id = ?")
     .bind(H - MIN, H - MIN, H - MIN, rowA.id)
@@ -1345,6 +1358,17 @@ both("a name that cannot be looked up is kept, listed only without a copy, and r
   result = await applySync(backup, payloadOf(prepared.snapshot!), { target: "cloudflare", now: H + 2 * MIN });
   assert.equal(result.status, 200, JSON.stringify(result.body));
   assert.equal((result.body.skipped as { reason: string }[]).some((s) => s.reason === "unknown"), false);
+  assert.deepEqual(
+    (result.body.keep as { name: string; since: number; kept: boolean }[]).map((k) => [k.name, k.since, k.kept]),
+    [["Site A - Example", H, true], ["Site B - Example", H + 2 * MIN, true]],
+  );
+  const keptWindow = await backup.prepare("SELECT monitor_ids FROM maintenance_windows WHERE copied_from = 'w-all'").first<{ monitor_ids: string }>();
+  assert.ok((JSON.parse(keptWindow!.monitor_ids) as string[]).includes(rowA.id), "kept monitor stays in the all-monitors window");
+  const backupStatusKept = (await (await call(envFor(backend), "GET", "/api/v1/sync")).json()) as { keep: { name: string; since: number; kept: boolean }[] };
+  assert.deepEqual(backupStatusKept.keep, [
+    { name: "Site A - Example", since: H, kept: true },
+    { name: "Site B - Example", since: H + 2 * MIN, kept: true },
+  ]);
   assert.deepEqual(await getMonitor(backup, rowA.id), beforeA);
   assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM alerts WHERE monitor_id = ?").bind(rowA.id).first<{ n: number }>().then((r) => r?.n), beforeAlerts?.n);
   assert.equal((await getMonitor(backup, copiedA.id)).name, "Site B - Example");
@@ -1450,27 +1474,70 @@ both("all web lookups failing at the first copy copies nothing and is not refuse
   const result = await applySync(backup, payloadOf(prepared.snapshot!), { target: "cloudflare", now: H });
   assert.equal(result.status, 200, JSON.stringify(result.body));
   assert.equal(result.body.monitors, 0);
-  assert.deepEqual(result.body.keep, ["Site A - Example", "Site B - Example"]);
+  assert.deepEqual(
+    (result.body.keep as { name: string; since: number; kept: boolean }[]).map((k) => [k.name, k.since, k.kept]),
+    [["Site A - Example", H, false], ["Site B - Example", H, false]],
+  );
   assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from IS NOT NULL").first<{ n: number }>().then((r) => r?.n), 0);
   const status = await readSyncIn(backup);
   assert.equal(status.last_copy?.skipped.filter((s) => s.reason === "unknown").length, 2);
+
+  // Once copies exist, an all-unknown copy is not an empty copy: it keeps them.
+  const resolved: ResolveHost = async () => ["93.184.216.34"];
+  const publicPrepared = await prepareSync(main, {
+    token: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    heartbeatUrl: "https://backup.example/api/push/tok",
+    resolveHost: resolved,
+    fetch: (() => Promise.reject(new Error("unused"))) as FetchLike,
+    now: H + MIN,
+    timeoutMs: 500,
+    allowPrivateTargets: false,
+  });
+  assert.equal((await applySync(backup, payloadOf(publicPrepared.snapshot!), { target: "cloudflare", now: H + MIN })).status, 200);
+  assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from IS NOT NULL").first<{ n: number }>().then((r) => r?.n), 2);
+  const unknownPrepared = await prepareSync(main, {
+    token: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    heartbeatUrl: "https://backup.example/api/push/tok",
+    resolveHost: resolver,
+    fetch: (() => Promise.reject(new Error("unused"))) as FetchLike,
+    now: H + 2 * MIN,
+    timeoutMs: 500,
+    allowPrivateTargets: false,
+  });
+  assert.equal(unknownPrepared.snapshot?.monitors.length, 0);
+  const keptAgain = await applySync(backup, payloadOf(unknownPrepared.snapshot!), { target: "cloudflare", now: H + 2 * MIN });
+  assert.equal(keptAgain.status, 200, JSON.stringify(keptAgain.body));
+  assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from IS NOT NULL").first<{ n: number }>().then((r) => r?.n), 2);
 });
 
-both("a copy with an unknown lookup is due again a minute later", async (backend) => {
+both("a copy with an unknown lookup is retried once an hour, and on a change", async (backend) => {
   const { main } = sides(backend);
   await insertMonitor(main, { id: "site-a", name: "Site A - Example", type: "pull", url: "https://a.example.test/", interval_seconds: 60 });
   const resolver: ResolveHost = async () => {
     throw new Error("DNS timeout");
   };
+  const prepared = await prepareSync(main, {
+    token: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    heartbeatUrl: "https://backup.example/api/push/tok",
+    resolveHost: resolver,
+    fetch: (() => Promise.reject(new Error("unused"))) as FetchLike,
+    now: H,
+    timeoutMs: 500,
+    allowPrivateTargets: false,
+  });
   const fetchLike: FetchLike = async () => new Response(JSON.stringify({
     ok: true,
     version: 1,
+    fingerprint: prepared.snapshot!.fingerprint,
     at: H,
     monitors: 0,
     windows: 0,
     skipped: [{ name: "Site A - Example", reason: "unknown" }],
     unheard_push: [],
-    keep: ["Site A - Example"],
+    keep: [{ name: "Site A - Example", since: H, kept: true }],
   }), { status: 200, headers: { "content-type": "application/json" } });
   const options = {
     token: SYNC_TOKEN,
@@ -1482,12 +1549,362 @@ both("a copy with an unknown lookup is due again a minute later", async (backend
     timeoutMs: 500,
     allowPrivateTargets: false,
   };
-  const prepared = await prepareSync(main, options);
-  await runPreparedSync(main, prepared, options);
+  const state = await runPreparedSync(main, prepared, options);
+  assert.deepEqual(state?.unknown, [{ id: "site-a", name: "Site A - Example", since: H }]);
+  assert.deepEqual(state?.last_copy?.keep, [{ name: "Site A - Example", since: H, kept: true }]);
+  // The main status reports the kept copy and since when.
+  const mainStatus = (await (await call(envFor(backend, { DB: main, SYNC_URL: "https://backup.example" }), "GET", "/api/v1/sync")).json()) as { keep: { name: string; since: number; kept: boolean }[] };
+  assert.deepEqual(mainStatus.keep, [{ name: "Site A - Example", since: H, kept: true }]);
   const soon = await prepareSync(main, { ...options, now: H + 10_000 });
   assert.equal(soon.due, false);
   const minuteLater = await prepareSync(main, { ...options, now: H + 60_000 });
-  assert.equal(minuteLater.due, true);
+  assert.equal(minuteLater.due, false);
+  const almostHour = await prepareSync(main, { ...options, now: H + 3_599_000 });
+  assert.equal(almostHour.due, false);
+  const hourLater = await prepareSync(main, { ...options, now: H + 3_600_000 });
+  assert.equal(hourLater.due, true);
+  assert.equal(hourLater.snapshot?.keep[0].since, H, "the first unknown time is kept");
+  // A change on the main makes a copy due at once.
+  await main.prepare("UPDATE monitors SET name = 'Site A renamed - Example' WHERE id = 'site-a'").run();
+  const changed = await prepareSync(main, { ...options, now: H + 3_601_000 });
+  assert.equal(changed.due, true);
+});
+
+
+// ---------------------------------------------------------------- final review points
+
+both("Settings copy box appears only when a setting is set or copied monitors exist", async (backend) => {
+  const { main, backup } = sides(backend);
+  const none = envFor(backend, { DB: main, SYNC_TOKEN: undefined, SYNC_URL: undefined });
+  const noneStatus = (await (await call(none, "GET", "/api/v1/sync")).json()) as {
+    show: boolean; has_settings: boolean; configured: boolean; token_problem: string | null;
+  };
+  assert.equal(noneStatus.show, false);
+  assert.equal(noneStatus.has_settings, false);
+  assert.equal(noneStatus.configured, false);
+  assert.equal(noneStatus.token_problem, "SYNC_TOKEN is not set here");
+
+  const withToken = envFor(backend, { DB: main, SYNC_TOKEN: SYNC_TOKEN, SYNC_URL: undefined });
+  const tokenStatus = (await (await call(withToken, "GET", "/api/v1/sync")).json()) as { show: boolean; has_settings: boolean; configured: boolean };
+  assert.equal(tokenStatus.show, true);
+  assert.equal(tokenStatus.has_settings, true);
+  assert.equal(tokenStatus.configured, true);
+
+  const withUrl = envFor(backend, { DB: main, SYNC_TOKEN: undefined, SYNC_URL: "https://backup.example" });
+  const urlStatus = (await (await call(withUrl, "GET", "/api/v1/sync")).json()) as {
+    show: boolean; has_settings: boolean; configured: boolean; token_problem: string | null;
+  };
+  assert.equal(urlStatus.show, true);
+  assert.equal(urlStatus.has_settings, true);
+  assert.equal(urlStatus.configured, false);
+  assert.equal(urlStatus.token_problem, "SYNC_TOKEN is not set here");
+
+  await insertMonitor(backup, {
+    id: "copy-1",
+    name: "Copied - Example",
+    type: "push",
+    push_token: "push-token-main-0001",
+    copied_from: "main-1",
+    sync_alerts: 1,
+  });
+  const copiesOnly = envFor(backend, { DB: backup, SYNC_TOKEN: undefined, SYNC_URL: undefined });
+  const copiesStatus = (await (await call(copiesOnly, "GET", "/api/v1/sync")).json()) as {
+    show: boolean; has_settings: boolean; configured: boolean; role: string;
+  };
+  assert.equal(copiesStatus.show, true);
+  assert.equal(copiesStatus.has_settings, false);
+  assert.equal(copiesStatus.configured, false);
+  assert.equal(copiesStatus.role, "backup");
+});
+
+both("the backup says its token is missing, and the main stores that sentence", async (backend) => {
+  const { main, backup } = sides(backend);
+  await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });
+  const backupNoToken = envFor(backend, { DB: backup, SYNC_TOKEN: undefined });
+  const payload = payloadOf(await buildSnapshot(main, "main-1"));
+  const response = await call(backupNoToken, "POST", "/api/v1/sync", SYNC_TOKEN, payload);
+  assert.equal(response.status, 503);
+  assert.equal(((await response.json()) as { message: string }).message, "The backup has no SYNC_TOKEN");
+  const backupShort = envFor(backend, { DB: backup, SYNC_TOKEN: "short" });
+  const shortResponse = await call(backupShort, "POST", "/api/v1/sync", SYNC_TOKEN, payload);
+  assert.equal(shortResponse.status, 503);
+  assert.equal(
+    ((await shortResponse.json()) as { message: string }).message,
+    `The backup's SYNC_TOKEN is too short (at least ${SYNC_TOKEN_MIN_LENGTH} characters)`,
+  );
+
+  const backupEnv = backupNoToken;
+  const fetchLike: FetchLike = async (input, init) => {
+    const url = new URL(input);
+    if (url.hostname === "backup.example") return app.fetch(new Request(url, init), backupEnv);
+    throw new Error("unexpected request");
+  };
+  const options = {
+    token: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    heartbeatUrl: "https://backup.example/api/push/tok",
+    fetch: fetchLike,
+    now: H,
+    timeoutMs: 500,
+    allowPrivateTargets: true,
+  };
+  const prepared = await prepareSync(main, options);
+  const state = await runPreparedSync(main, prepared, options);
+  assert.equal(state?.last_error?.message, "The backup has no SYNC_TOKEN");
+  const mainStatus = (await (await call(envFor(backend, { DB: main, SYNC_URL: "https://backup.example" }), "GET", "/api/v1/sync")).json()) as {
+    error: { message: string } | null;
+  };
+  assert.equal(mainStatus.error?.message, "The backup has no SYNC_TOKEN");
+});
+
+both("a copy that worked before reports degraded after 2 days without a working SYNC_URL or SYNC_TOKEN", async (backend) => {
+  const { main } = sides(backend);
+  const cases = [
+    { name: "no SYNC_URL", token: SYNC_TOKEN, url: undefined },
+    { name: "no SYNC_TOKEN", token: undefined, url: "https://backup.example" },
+    { name: "bad SYNC_URL", token: SYNC_TOKEN, url: "http://backup.example" },
+    { name: "short SYNC_TOKEN", token: "short", url: "https://backup.example" },
+  ] as const;
+  for (const testCase of cases) {
+    await main.batch([
+      main.prepare("DELETE FROM settings WHERE key = 'sync_out'"),
+      main.prepare("DELETE FROM settings WHERE key = 'heartbeat_degraded'"),
+      main.prepare(
+        "INSERT INTO settings (key, value) VALUES ('sync_out', ?)",
+      ).bind(JSON.stringify({
+        main_id: "main-1",
+        first_attempt_at: H,
+        last_attempt_at: H,
+        last_success_at: H,
+        last_success_fingerprint: "fp",
+        last_error: null,
+        last_copy: null,
+        unknown: [],
+      })),
+    ]);
+    const run = (at: number) =>
+      runScheduledTick(main, {
+        limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+        alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+        subrequestLimit: Number.POSITIVE_INFINITY,
+        heartbeatUrl: "https://beat.example/beat",
+        syncToken: testCase.token,
+        syncUrl: testCase.url,
+        fetch: (() => Promise.resolve(new Response("{}", { status: 200 }))) as FetchLike,
+        now: at,
+        log: () => undefined,
+      });
+    assert.equal((await run(H + 2 * 86_400_000 - 60_000)).degraded, false, testCase.name);
+    assert.equal((await run(H + 2 * 86_400_000)).degraded, true, testCase.name);
+  }
+});
+
+both("with the copy switched off, copied rows are editable and alert at once", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/backup-home"),
+    state: "up",
+    own_state: "up",
+    own_at: H - 20_000,
+    deadline_at: H + 280_000,
+    up_since: H,
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await insertMonitor(backup, {
+    id: "copy-1",
+    name: "Copied - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 60,
+    push_token: "push-token-main-0001",
+    copied_from: "main-1",
+    sync_alerts: 1,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/backup-home"),
+  });
+  await insertWindow(backup, { id: "copy-w", name: "Copied window - Example", monitor_ids: ["copy-1"], copied_from: "main-w" });
+
+  const off = envFor(backend, { SYNC_TOKEN: undefined });
+  const list = (await (await call(off, "GET", "/api/v1/monitors")).json()) as { monitors: { id: string; copied: boolean; read_only: boolean }[] };
+  const copied = list.monitors.find((m) => m.id === "copy-1")!;
+  assert.equal(copied.copied, true);
+  assert.equal(copied.read_only, false);
+  assert.equal((await call(off, "PATCH", "/api/v1/monitors/copy-1", ADMIN_TOKEN, { name: "Renamed - Example" })).status, 200);
+  assert.equal((await call(off, "POST", "/api/v1/monitors/copy-1/pause", ADMIN_TOKEN)).status, 200);
+  assert.equal((await call(off, "POST", "/api/v1/monitors/copy-1/resume", ADMIN_TOKEN)).status, 200);
+  assert.equal((await call(off, "PATCH", "/api/v1/maintenance-windows/copy-w", ADMIN_TOKEN, { name: "Window renamed" })).status, 200);
+  assert.equal((await call(off, "DELETE", "/api/v1/maintenance-windows/copy-w", ADMIN_TOKEN)).status, 204);
+  assert.equal((await call(off, "DELETE", "/api/v1/monitors/copy-1", ADMIN_TOKEN)).status, 204);
+
+  // A backup made the new main (SYNC_URL set) can also edit and delete copied rows.
+  await insertMonitor(backup, {
+    id: "copy-2",
+    name: "Copied 2 - Example",
+    type: "push",
+    push_token: "push-token-main-0002",
+    copied_from: "main-2",
+    sync_alerts: 1,
+  });
+  const newMain = envFor(backend, { SYNC_URL: "https://backup.example" });
+  assert.equal((await call(newMain, "PATCH", "/api/v1/monitors/copy-2", ADMIN_TOKEN, { name: "Edited - Example" })).status, 200);
+  assert.equal((await call(newMain, "DELETE", "/api/v1/monitors/copy-2", ADMIN_TOKEN)).status, 204);
+
+  // With the copy on, a copied monitor alerts at once when the copy is switched off.
+  await insertMonitor(backup, {
+    id: "copy-3",
+    name: "Copied 3 - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 60,
+    push_token: "push-token-main-0003",
+    copied_from: "main-3",
+    sync_alerts: 1,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/backup-home"),
+  });
+  const context = await readSchedulerContext(backup);
+  await applyPush(backup, "copy-3", { status: "up", at: H - 15_000 }, context);
+  await applyPush(backup, "copy-3", { status: "down", at: H - 5_000 }, context);
+  await runScheduledTick(backup, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: "",
+    now: H,
+    log: () => undefined,
+  });
+  assert.ok(fake.hooks("/hook/backup-home").some((m) =>
+    (m.monitor as { id: string }).id === "copy-3" &&
+    (m.alerts as { to: string }[]).some((a) => a.to === "down"),
+  ), "copied monitor alerts at once when the copy is off");
+});
+
+both("a kept copy counts in the backup's keyword budget", async (backend) => {
+  const { main, backup } = sides(backend);
+  for (let i = 0; i < 4; i += 1) {
+    await insertMonitor(main, {
+      id: `k${i}`,
+      name: `Keyword ${i} - Example`,
+      type: "pull",
+      url: `https://k${i}.example.test/`,
+      interval_seconds: 60,
+      keyword: "ready",
+    });
+  }
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/backup-home"),
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await setMainId(main, "main-1");
+  const allPublic: ResolveHost = async () => ["93.184.216.34"];
+  const first = await prepareSync(main, {
+    token: SYNC_TOKEN, syncUrl: "https://backup.example", heartbeatUrl: "https://backup.example/api/push/tok",
+    resolveHost: allPublic, fetch: (() => Promise.reject(new Error("unused"))) as FetchLike,
+    now: H, timeoutMs: 500, allowPrivateTargets: false,
+  });
+  assert.equal((await applySync(backup, payloadOf(first.snapshot!), { target: "cloudflare", now: H })).status, 200);
+
+  // One kept keyword copy plus four new keyword monitors is over the 4-a-minute budget.
+  await insertMonitor(main, {
+    id: "k4", name: "Keyword 4 - Example", type: "pull", url: "https://k4.example.test/", interval_seconds: 60, keyword: "ready",
+  });
+  const oneUnknown: ResolveHost = async (host) => {
+    if (host === "k0.example.test") throw new Error("DNS timeout");
+    return ["93.184.216.34"];
+  };
+  const over = await prepareSync(main, {
+    token: SYNC_TOKEN, syncUrl: "https://backup.example", heartbeatUrl: "https://backup.example/api/push/tok",
+    resolveHost: oneUnknown, fetch: (() => Promise.reject(new Error("unused"))) as FetchLike,
+    now: H + MIN, timeoutMs: 500, allowPrivateTargets: false,
+  });
+  assert.deepEqual(over.snapshot?.keep.map((k) => k.id), ["k0"]);
+  const refused = await applySync(backup, payloadOf(over.snapshot!), { target: "cloudflare", now: H + MIN });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.error, "over_budget");
+  // Removing the new monitor leaves four in all: accepted and k0 kept.
+  await main.prepare("DELETE FROM monitors WHERE id = 'k4'").run();
+  const fits = await prepareSync(main, {
+    token: SYNC_TOKEN, syncUrl: "https://backup.example", heartbeatUrl: "https://backup.example/api/push/tok",
+    resolveHost: oneUnknown, fetch: (() => Promise.reject(new Error("unused"))) as FetchLike,
+    now: H + 2 * MIN, timeoutMs: 500, allowPrivateTargets: false,
+  });
+  assert.equal((await applySync(backup, payloadOf(fits.snapshot!), { target: "cloudflare", now: H + 2 * MIN })).status, 200);
+});
+
+both("the main does not follow a redirect from the backup", async (backend) => {
+  const { main } = sides(backend);
+  await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });
+  let secondHits = 0;
+  let firstHits = 0;
+  const listen = (server: ReturnType<typeof createServer>): Promise<number> =>
+    new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
+  const second = createServer((_request, response) => {
+    secondHits += 1;
+    response.end("{}");
+  });
+  const secondPort = await listen(second);
+  const first = createServer((_request, response) => {
+    firstHits += 1;
+    response.writeHead(307, { location: `http://127.0.0.1:${secondPort}/api/v1/sync` }).end();
+  });
+  const firstPort = await listen(first);
+  try {
+    const options = {
+      token: SYNC_TOKEN,
+      syncUrl: `http://127.0.0.1:${firstPort}`,
+      heartbeatUrl: "http://127.0.0.1:9/beat",
+      fetch: fetch as FetchLike,
+      now: H,
+      timeoutMs: 500,
+      allowPrivateTargets: true,
+    };
+    const prepared = await prepareSync(main, options);
+    const state = await runPreparedSync(main, prepared, options);
+    assert.equal(firstHits, 1);
+    assert.equal(secondHits, 0, "the redirect target received nothing");
+    assert.equal(state?.last_error?.code, "http_307");
+  } finally {
+    await new Promise<void>((resolve) => first.close(() => resolve()));
+    await new Promise<void>((resolve) => second.close(() => resolve()));
+  }
+});
+
+both("the main refuses a backup answer for a different copy", async (backend) => {
+  const { main } = sides(backend);
+  await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });
+  const prepared = await prepareSync(main, {
+    token: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    heartbeatUrl: "https://backup.example/api/push/tok",
+    fetch: (() => Promise.reject(new Error("unused"))) as FetchLike,
+    now: H,
+    timeoutMs: 500,
+    allowPrivateTargets: false,
+  });
+  const fetchLike: FetchLike = async () => new Response(JSON.stringify({
+    ok: true, version: 1, fingerprint: "different", at: H, monitors: 1, windows: 0, skipped: [], unheard_push: [], keep: [],
+  }), { status: 200, headers: { "content-type": "application/json" } });
+  const state = await runPreparedSync(main, prepared, {
+    token: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    heartbeatUrl: "https://backup.example/api/push/tok",
+    fetch: fetchLike,
+    now: H,
+    timeoutMs: 500,
+    allowPrivateTargets: false,
+  });
+  assert.equal(state?.last_error?.code, "bad_response");
+  assert.equal(state?.last_success_at, null);
 });
 
 // ---------------------------------------------------------------- main side, heartbeat, messages

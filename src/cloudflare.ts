@@ -56,7 +56,7 @@ export default {
       alertLimits: CLOUDFLARE_ALERT_LIMITS,
       subrequestLimit: CLOUDFLARE_SUBREQUESTS,
       heartbeatUrl: (env as OptionalEnv).HEARTBEAT_URL,
-      syncToken: (env as OptionalEnv).SYNC_TOKEN,
+      syncToken: (env as OptionalEnv).SYNC_TOKEN ?? "",
       syncUrl: (env as OptionalEnv).SYNC_URL,
     });
   },

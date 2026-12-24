@@ -305,17 +305,20 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
         <Seg<prefs.View> id="view" label="Monitors page" value={view} options={[["timeline", "Timeline"], ["tiles", "Tiles"]]} onChange={setView} hint="Timeline is a list with the last 30 days. Tiles are cards, one per monitor. Both are kept in this browser." />
       </fieldset>
 
+      {syncProblem || (sync && sync.show) ? (
       <section class="cn-fieldset" aria-labelledby="copy">
         <h2 class="cn-h2" id="copy">Settings copy</h2>
         {syncProblem ? (
           <Notice lead="Not loaded." problem>{syncProblem}</Notice>
-        ) : !sync ? (
-          <p class="cn-soft">Loading the copy's state…</p>
-        ) : !sync.configured ? (
+        ) : !sync ? null : !sync.configured ? (
           <div class="cn-stack">
-            <Notice lead="Settings copy is off." problem>
-              {[sync.url_problem, sync.token_problem].filter(Boolean).join(". ")}
-            </Notice>
+            {sync.has_settings ? (
+              <Notice lead="Settings copy is off." problem>
+                {[sync.url_problem, sync.token_problem].filter(Boolean).join(". ")}
+              </Notice>
+            ) : (
+              <p class="cn-soft">{`Settings copy is off. ${[sync.url_problem, sync.token_problem].filter(Boolean).join(". ")}`}</p>
+            )}
             <p class="cn-hint">The main Canary sets SYNC_URL and SYNC_TOKEN. The backup sets SYNC_TOKEN only.</p>
           </div>
         ) : (
@@ -377,6 +380,14 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                   .join(", ")}
               </p>
             ) : null}
+            {(sync.keep ?? []).some((k) => k.kept) ? (
+              <Notice lead="Copies kept as they were.">
+                {`Their address couldn't be looked up, so these copies stay as they were: ${(sync.keep ?? [])
+                  .filter((k) => k.kept)
+                  .map((k) => `${k.name} (since ${when(k.since, data.now)})`)
+                  .join(", ")}.`}
+              </Notice>
+            ) : null}
             {sync.pending_confirm ? (
               <Notice
                 lead="Copy waiting for confirmation."
@@ -410,6 +421,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
           </div>
         )}
       </section>
+      ) : null}
 
       {inst ? (
         <section class="cn-fieldset" aria-labelledby="inst">

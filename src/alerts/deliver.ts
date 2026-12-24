@@ -78,6 +78,8 @@ export interface DeliveryOptions {
    * the same `batch()` as the give-up (true when a heartbeat URL is set).
    */
   recordDegraded?: boolean;
+  /** Whether this Canary is a backup with the copy on; false holds nothing. */
+  copyActive?: boolean;
 }
 
 export interface DeliveryReport {
@@ -328,6 +330,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const log = options.log ?? ((message: string) => console.warn(message));
   const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const maxSends = Math.max(0, Math.min(limits.maxSends, options.maxSends ?? limits.maxSends));
+  const copyActive = options.copyActive !== false;
   const report: DeliveryReport = {
     waiting: 0,
     subrequests: 0,
@@ -510,6 +513,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
         ? { send: true, dropIds: [], dark: false }
         : holdDecision({
             view,
+            copyActive,
             monitor: queue.monitor,
             rows: queue.rows,
             open: queue.open,

@@ -195,7 +195,7 @@ async function main(): Promise<void> {
   const syncHostnames = new HostnameCache(systemLookup, { sharePending: true });
   const scheduler = startNodeScheduler(database.db!, {
     heartbeatUrl: process.env.HEARTBEAT_URL,
-    syncToken: process.env.SYNC_TOKEN,
+    syncToken: process.env.SYNC_TOKEN ?? "",
     syncUrl: process.env.SYNC_URL,
     resolveHost: async (hostname) => (await syncHostnames.addresses(hostname)).map(formatAddress),
     onError: (error) => {

@@ -17,6 +17,8 @@ import type { AlertLimits } from "./limits.ts";
 import { prepareSync, runPreparedSync, syncStale, type PreparedSync } from "../sync/client.ts";
 import type { ResolveHost } from "../sync/snapshot.ts";
 import type { SyncOutState } from "../sync/state.ts";
+import { checkSyncToken } from "../sync/token.ts";
+import { hasSyncUrl } from "../sync/url.ts";
 
 export interface ScheduledTickOptions extends TickOptions {
   alertLimits: AlertLimits;
@@ -83,6 +85,10 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
   }
   const syncDue = prepared !== null && prepared.configured && prepared.due;
   const left = options.subrequestLimit - tick.subrequests - (heartbeatUrl === "" ? 0 : 1) - (syncDue ? 1 : 0);
+  // Tests that do not configure the copy leave both options undefined and
+  // keep the old backup behaviour; the entrypoints pass "" when unset.
+  const copyTokenOn = options.syncToken === undefined ? true : checkSyncToken(options.syncToken).ok;
+  const copyActive = copyTokenOn && !hasSyncUrl(options.syncUrl);
   let trouble: boolean;
   try {
     report.alerts = await deliverAlerts(adapter, {
@@ -95,6 +101,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       telegramApi: options.telegramApi,
       log,
       recordDegraded: heartbeatUrl !== "",
+      copyActive,
     });
     report.subrequests += report.alerts.subrequests;
     trouble = report.alerts.trouble;

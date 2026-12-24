@@ -768,7 +768,11 @@ export async function applySync(
         windows: targetWindows.length,
         skipped: skippedOut,
         unheard_push: unheardPush,
-        keep: payload.keep.map((entry) => entry.name),
+        keep: payload.keep.map((entry) => ({
+          name: entry.name,
+          since: entry.since,
+          kept: existingByMain.has(entry.id),
+        })),
       },
       pending_confirm: null,
     };
@@ -810,7 +814,11 @@ export async function applySync(
         windows: targetWindows.length,
         skipped: skippedOut,
         unheard_push: unheardPush,
-        keep: payload.keep.map((entry) => entry.name),
+        keep: payload.keep.map((entry) => ({
+          name: entry.name,
+          since: entry.since,
+          kept: existingByMain.has(entry.id),
+        })),
         changed,
       },
     };

@@ -129,7 +129,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
     }
   }
 
-  if (existing?.copied) {
+  if (existing?.copied && (existing.read_only ?? true)) {
     return (
       <>
         <div class="cn-pagehead">

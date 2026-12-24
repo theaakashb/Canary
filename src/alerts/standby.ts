@@ -167,6 +167,8 @@ export function darkAnnounced(
 
 export interface HoldInput {
   view: StandbyView;
+  /** Whether this Canary is a backup with the copy on; otherwise nothing is held. */
+  copyActive?: boolean;
   monitor: StandbyMonitor;
   /** The waiting alerts carried by one message, oldest first. */
   rows: readonly { id: number; created_at: number }[];
@@ -198,6 +200,7 @@ const SEND: HoldDecision = { send: true, dropIds: [], dark: false };
  */
 export function holdDecision(input: HoldInput): HoldDecision {
   const { view, monitor, rows, open, sentState, now } = input;
+  if (input.copyActive === false) return SEND;
   if (open) return SEND;
   if (monitor.id === view.mainId) return SEND;
   // Only copied monitors are held. A monitor made here by hand is known to

@@ -129,7 +129,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 
   const notices: JSX.Element[] = [];
   const d = detail(m, kind, now, changes);
-  if (m.copied) {
+  const readOnly = m.read_only ?? m.copied === true;
+  if (readOnly) {
     notices.push(<Notice key="copied" lead="Copied from the main Canary.">Change it there.</Notice>);
   }
   if (kind === "down") {
@@ -263,7 +264,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </div>
       {notices.slice(0, 2)}
       <div class="cn-row-actions">
-        {m.copied ? null : m.paused && kind !== "maintenance" ? (
+        {readOnly ? null : m.paused && kind !== "maintenance" ? (
           <button type="button" class="cn-btn cn-btn-outline" disabled={busy} onClick={() => void resume()}>
             Resume
           </button>
@@ -272,7 +273,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
             Pause
           </button>
         )}
-        {m.copied ? null : (
+        {readOnly ? null : (
           <a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>
             Edit
           </a>

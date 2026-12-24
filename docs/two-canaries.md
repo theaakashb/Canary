@@ -27,7 +27,7 @@ No new code, only settings.
 
 2. **On the main one**, point its self-heartbeat at that monitor. With the
    [Docker](docker.md) setup, add this line to the `.env` file next to
-   `compose.yml`:
+   `compose.yaml`:
 
    ```sh
    HEARTBEAT_URL='https://canary.example.com/api/push/<push_token>?status=up&msg=OK'
@@ -165,7 +165,7 @@ A Canary with `SYNC_URL` set sends copies and never accepts one: a copy sent to 
    SYNC_URL=https://canary.example.com
    ```
 
-   Then recreate the container with `docker compose up -d --force-recreate`; a plain restart keeps the old environment. With `docker run`, pass `-e SYNC_TOKEN=<token>` on both Canaries and `-e SYNC_URL=https://canary.example.com` on the main one (or `--env-file .env`). An older `compose.yaml` copied at install time does not have these lines, and `.env` alone does not pass them in. If a value does not reach the container, Settings says so, for example "SYNC_TOKEN is not set" or "SYNC_TOKEN is too short (at least 32 characters)". The token opens only the copy endpoint; it is not the admin token.
+   Then recreate the container with `docker compose up -d --force-recreate`; a plain restart keeps the old environment. With `docker run`, pass `-e SYNC_TOKEN=<token>` on both Canaries and `-e SYNC_URL=https://canary.example.com` on the main one (or `--env-file .env`). An older `compose.yaml` copied at install time does not have these lines, and `.env` alone does not pass them in. If a value does not reach the container, Settings says so, for example "SYNC_TOKEN is not set here" or "SYNC_TOKEN is too short (at least 32 characters)". The token opens only the copy endpoint; it is not the admin token.
 
 4. **Keep the backup reachable from home.** The copy goes to `SYNC_URL`'s origin, and that address must be in the backup's `ALLOWED_CLIENTS` (the same setting that lets `Cloud Canary` and the heartbeat in). The copy stays behind the same access gate as the rest of the API.
 
@@ -177,9 +177,11 @@ A Canary with `SYNC_URL` set sends copies and never accepts one: a copy sent to 
 
 7. **Point every push sender at both Canaries.** A copied push monitor keeps the same push token as on the main Canary, so a sender reaches the backup with the same token. Send to the backup as well as the main one. Settings on the main lists push senders the backup has never heard from yet; until a sender reports to both, the backup cannot alert for that monitor.
 
-8. **Check what was skipped.** Home addresses, names that resolve to a home address, checks that accept unverified certificates, and checks to the backup itself are not copied. Settings lists them on both sides; the backup's own address is listed as "This is the backup itself" and is not counted among the checks at home. A name that cannot be looked up yet is not guessed: if the backup already has its copy, that monitor stays as it is, still watched and alerting; if it has none, it is listed as "Couldn't look up its address yet" and tried again with the next copy, a minute later. When the main Canary goes silent, the backup's message says how many checks at home are not being watched.
+8. **Check what was skipped.** Home addresses, names that resolve to a home address, checks that accept unverified certificates, and checks to the backup itself are not copied. Settings lists them on both sides; the backup's own address is listed as "This is the backup itself" and is not counted among the checks at home. A name that cannot be looked up yet is not guessed: if the backup already has its copy, that monitor stays as it is, still watched and alerting; if it has none, it is listed as "Couldn't look up its address yet". The next copy (a change, or the daily one) tries again, and one retry an hour runs while names are unknown. Settings names the copies kept this way and since when. When the main Canary goes silent, the backup's message says how many checks at home are not being watched.
 
-9. **If the main Canary is replaced or emptied,** for example after a dead SD card, the backup sees a different main id or an empty copy and refuses it. Its Settings screen shows **Copy waiting for confirmation** with a button. Press it only when you mean to replace or remove the copied monitors; monitors made by hand on the backup are never removed. The confirmation applies to that copy only; a later empty copy asks again.
+9. **If you switch the copy off on the backup** (no `SYNC_TOKEN`), or make that Canary the main (set `SYNC_URL`), its copied monitors and windows can be edited and deleted there like any other, and always alert at once.
+
+10. **If the main Canary is replaced or emptied,** for example after a dead SD card, the backup sees a different main id or an empty copy and refuses it. Its Settings screen shows **Copy waiting for confirmation** with a button. Press it only when you mean to replace or remove the copied monitors; monitors made by hand on the backup are never removed. The confirmation applies to that copy only; a later empty copy asks again.
 
 The copy is adjusted to the backup's limits: checks at least every 60 seconds, timeouts at most 8 seconds, push limits at most 120 an hour. Keyword checks are copied too and count against the backup's keyword limit. The whole copy must fit the backup's check budget together with its hand-made monitors, or it is refused whole and the last copy stays. It runs inside the existing scheduler tick, only when the settings changed, once a day, or again a minute later while a lookup is unknown, with no new timer. An unchanged daily copy writes 3 rows on a Cloudflare backup (taking the copy lock, storing the status and releasing the lock); changed rows add about 2 rows each. A refused copy writes its error state again each minute until it is solved. The write budget in [the spec](SPEC.md) includes these rows.
 

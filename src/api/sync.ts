@@ -39,7 +39,7 @@ export async function syncCopyHandler(c: Context<ApiEnv>, now = Date.now()): Pro
   }
   const configured = checkSyncToken(c.env.SYNC_TOKEN);
   if (!configured.ok) {
-    return errorResponse(c, 503, "sync_disabled", syncTokenProblemMessage(configured.reason));
+    return errorResponse(c, 503, "sync_disabled", syncTokenProblemMessage(configured.reason, "remote"));
   }
   if (!(await authorizeSyncRequest(c.req.header("authorization"), configured.token))) {
     return errorResponse(c, 401, "unauthorized", "A valid sync token is required", { "WWW-Authenticate": "Bearer" });
@@ -65,12 +65,17 @@ export interface SyncStatus {
   configured: boolean;
   token_problem: string | null;
   url_problem: string | null;
+  /** Whether to show the copy box in Settings at all. */
+  show: boolean;
+  /** Whether SYNC_URL or SYNC_TOKEN is set on this Canary. */
+  has_settings: boolean;
   role: "main" | "backup";
   last_copy_at: number | null;
   last_attempt_at: number | null;
   error: { code: string; message: string } | null;
   pending_confirm: { main_id: string; empty: boolean; at: number } | null;
   skipped: SkippedMonitor[];
+  keep: { name: string; since: number; kept: boolean }[];
   unheard_push: string[];
   monitors: number | null;
   windows: number | null;
@@ -88,10 +93,17 @@ export async function buildSyncStatus(
   const token = checkSyncToken(env.SYNC_TOKEN);
   const url = checkSyncUrl(env.SYNC_URL);
   const role: "main" | "backup" = hasSyncUrl(env.SYNC_URL) ? "main" : "backup";
+  const hasSettings = (env.SYNC_TOKEN?.trim() ?? "") !== "" || hasSyncUrl(env.SYNC_URL);
   const tokenProblem = token.ok ? null : syncTokenProblemMessage(token.reason);
   const urlProblem = role === "main" && !url.ok ? syncUrlProblemMessage(url.reason) : null;
   const configured = token.ok && (role === "backup" || url.ok);
-  const [standbyFor, out, incoming] = await Promise.all([getStandbyFor(db), readSyncOut(db), readSyncIn(db)]);
+  const [standbyFor, out, incoming, copied] = await Promise.all([
+    getStandbyFor(db),
+    readSyncOut(db),
+    readSyncIn(db),
+    db.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from IS NOT NULL").first<{ n: number }>(),
+  ]);
+  const show = hasSettings || (copied?.n ?? 0) > 0;
   if (role === "backup") {
     const [alerting, standbyChannel] = await Promise.all([
       db.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from IS NOT NULL AND sync_alerts = 1").first<{ n: number }>(),
@@ -105,12 +117,15 @@ export async function buildSyncStatus(
       configured,
       token_problem: tokenProblem,
       url_problem: null,
+      show,
+      has_settings: hasSettings,
       role,
       last_copy_at: incoming.last_success_at,
       last_attempt_at: incoming.last_attempt_at,
       error: incoming.last_error,
       pending_confirm: incoming.pending_confirm,
       skipped: incoming.last_copy?.skipped ?? [],
+      keep: incoming.last_copy?.keep ?? [],
       unheard_push: incoming.last_copy?.unheard_push ?? [],
       monitors: incoming.last_copy?.monitors ?? null,
       windows: incoming.last_copy?.windows ?? null,
@@ -122,12 +137,15 @@ export async function buildSyncStatus(
     configured,
     token_problem: tokenProblem,
     url_problem: urlProblem,
+    show,
+    has_settings: hasSettings,
     role,
     last_copy_at: out?.last_success_at ?? null,
     last_attempt_at: out?.last_attempt_at ?? null,
     error: out?.last_error ?? null,
     pending_confirm: null,
     skipped: out?.last_copy?.skipped ?? [],
+    keep: out?.last_copy?.keep ?? [],
     unheard_push: out?.last_copy?.unheard_push ?? [],
     monitors: out?.last_copy?.monitors ?? null,
     windows: out?.last_copy?.windows ?? null,

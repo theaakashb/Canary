@@ -21,6 +21,8 @@ import {
 
 /** Send within a minute of a change; retry a failed attempt no sooner than this. */
 export const SYNC_RETRY_MS = 60_000;
+/** Retry a copy whose name lookups are still unknown once an hour. */
+export const SYNC_KEEP_RETRY_MS = 3_600_000;
 /** A copy with no change still goes once a day, so the backup's last copy stays fresh. */
 export const SYNC_DAILY_MS = 24 * 60 * 60 * 1000;
 /** No successful copy for this long makes the main Canary's heartbeat say `degraded`. */
@@ -71,30 +73,37 @@ export function syncStale(state: SyncOutState | null, now: number): boolean {
  * no request happen here.
  */
 export async function prepareSync(adapter: DbAdapter, options: SyncOptions): Promise<PreparedSync> {
-  const token = checkSyncToken(options.token);
-  if (!token.ok) return { configured: false, due: false, state: null, mainId: "" };
-  const url = checkSyncUrl(options.syncUrl);
-  if (!url.ok) return { configured: false, due: false, state: null, mainId: "" };
+  // Read the state first: a Canary that copied before and whose SYNC_URL or
+  // SYNC_TOKEN is now missing or wrong still reports itself degraded after 2
+  // days without a copy.
   const state = await readSyncOut(adapter);
   const mainId = state?.main_id ?? crypto.randomUUID();
+  const token = checkSyncToken(options.token);
+  const url = checkSyncUrl(options.syncUrl);
+  if (!token.ok || !url.ok) return { configured: false, due: false, state, mainId };
   // A failed attempt waits a minute before the next one: no need to build the
   // snapshot or resolve hostnames meanwhile.
   if (state !== null && state.last_error !== null && options.now - (state.last_attempt_at ?? 0) < SYNC_RETRY_MS) {
     return { configured: true, due: false, state, mainId };
   }
   const heartbeatOrigin = originOf(options.heartbeatUrl);
+  const unknownSince = new Map((state?.unknown ?? []).map((entry) => [entry.id, entry.since]));
   const snapshot = await buildSnapshot(adapter, mainId, {
     resolveHost: options.resolveHost,
     backupOrigins: [url.origin, heartbeatOrigin],
+    unknownSince,
+    now: options.now,
   });
   const changed = state?.last_success_fingerprint !== snapshot.fingerprint;
   const daily =
     state?.last_success_at === null || state === null
       ? (state?.last_attempt_at ?? null) === null
       : options.now - state.last_success_at >= SYNC_DAILY_MS;
-  const keepPending =
-    state !== null && (state.last_copy?.keep.length ?? 0) > 0 && options.now - (state.last_attempt_at ?? 0) >= SYNC_RETRY_MS;
-  const due = changed || daily || keepPending;
+  const keepRetry =
+    state !== null &&
+    (state.last_copy?.keep.length ?? 0) > 0 &&
+    options.now - (state.last_attempt_at ?? 0) >= SYNC_KEEP_RETRY_MS;
+  const due = changed || daily || keepRetry;
   return { configured: true, due, state, mainId, snapshot, targetUrl: `${url.origin}/api/v1/sync` };
 }
 
@@ -128,9 +137,17 @@ function copySummaryFrom(response: Record<string, unknown>, payload: SyncPayload
   const unheard = Array.isArray(response.unheard_push)
     ? response.unheard_push.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
     : [];
-  const keep = Array.isArray(response.keep)
-    ? response.keep.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
-    : payload.keep.map((entry) => entry.name);
+  const keep: { name: string; since: number; kept: boolean }[] = [];
+  if (Array.isArray(response.keep)) {
+    for (const entry of response.keep) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const record = entry as { name?: unknown; since?: unknown; kept?: unknown };
+      if (typeof record.name !== "string" || typeof record.since !== "number" || !Number.isFinite(record.since)) continue;
+      keep.push({ name: record.name.slice(0, 200), since: record.since, kept: record.kept === true });
+    }
+  } else {
+    for (const entry of payload.keep) keep.push({ name: entry.name, since: entry.since, kept: true });
+  }
   return {
     monitors: typeof response.monitors === "number" ? response.monitors : payload.monitors.length,
     windows: typeof response.windows === "number" ? response.windows : payload.windows.length,
@@ -153,11 +170,13 @@ export async function runPreparedSync(
   const now = options.now;
   const base = prepared.state ?? emptySyncOut(prepared.mainId);
   const firstAttempt = base.first_attempt_at ?? now;
+  const unknown = prepared.snapshot.keep.map((entry) => ({ id: entry.id, name: entry.name, since: entry.since }));
   const failed = async (error: SyncError): Promise<SyncOutState> => {
     const secrets = [options.token];
     const safe = { code: error.code.slice(0, 80), message: redactSecrets(error.message, secrets).slice(0, 500) };
     const next: SyncOutState = {
       ...base,
+      unknown,
       first_attempt_at: firstAttempt,
       last_attempt_at: now,
       last_error: safe,
@@ -208,8 +227,12 @@ export async function runPreparedSync(
         message: "The backup uses a copy format this Canary does not understand. Update this Canary.",
       });
     }
+    if (record.fingerprint !== prepared.snapshot.fingerprint) {
+      return await failed({ code: "bad_response", message: "The backup gave an answer for a different copy. Try again." });
+    }
     const next: SyncOutState = {
       ...base,
+      unknown,
       first_attempt_at: firstAttempt,
       last_attempt_at: now,
       last_success_at: now,

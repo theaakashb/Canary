@@ -20,10 +20,17 @@ export function checkSyncToken(raw: string | undefined): SyncTokenCheck {
   return { ok: true, token: raw };
 }
 
-export function syncTokenProblemMessage(reason: "missing" | "too_short" | "invalid"): string {
-  if (reason === "missing") return "SYNC_TOKEN is not set";
-  if (reason === "too_short") return `SYNC_TOKEN is too short (at least ${SYNC_TOKEN_MIN_LENGTH} characters)`;
-  return "SYNC_TOKEN contains whitespace";
+export function syncTokenProblemMessage(
+  reason: "missing" | "too_short" | "invalid",
+  side: "local" | "remote" = "local",
+): string {
+  if (reason === "missing") return side === "remote" ? "The backup has no SYNC_TOKEN" : "SYNC_TOKEN is not set here";
+  if (reason === "too_short") {
+    return side === "remote"
+      ? `The backup's SYNC_TOKEN is too short (at least ${SYNC_TOKEN_MIN_LENGTH} characters)`
+      : `SYNC_TOKEN is too short (at least ${SYNC_TOKEN_MIN_LENGTH} characters)`;
+  }
+  return side === "remote" ? "The backup's SYNC_TOKEN contains whitespace" : "SYNC_TOKEN contains whitespace";
 }
 
 /** Whether a request's Bearer token matches the configured sync token, in constant time. */

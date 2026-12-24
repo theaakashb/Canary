@@ -439,7 +439,7 @@ export async function reconcileMaintenance(
 }
 
 /** The admin API's view of a window, with its currently active occurrence. */
-export function maintenanceWindowView(window: MaintenanceWindow, now: number) {
+export function maintenanceWindowView(window: MaintenanceWindow, now: number, readOnlyCopies = true) {
   const occurrence = activeOccurrence(window, now);
   return {
     id: window.id,
@@ -457,6 +457,7 @@ export function maintenanceWindowView(window: MaintenanceWindow, now: number) {
     timezone: window.timezone,
     current: occurrence === null ? null : { starts_at: occurrence.start, ends_at: occurrence.end },
     copied: window.copiedFrom !== null,
+    read_only: window.copiedFrom !== null && readOnlyCopies,
     created_at: window.createdAt,
     updated_at: window.updatedAt,
   };

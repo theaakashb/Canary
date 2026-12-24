@@ -20,14 +20,26 @@ export interface SkippedMonitor {
   reason: "home" | "self-signed" | "backup" | "unknown";
 }
 
+export interface KeptCopy {
+  name: string;
+  since: number;
+  kept: boolean;
+}
+
 export interface SyncCopySummary {
   monitors: number;
   windows: number;
   skipped: SkippedMonitor[];
   /** Names of copied push monitors the backup has never received a push for. */
   unheard_push: string[];
-  /** Names of monitors whose address lookup failed and were kept or skipped. */
-  keep: string[];
+  /** Monitors whose address lookup failed: kept in place, or not created. */
+  keep: KeptCopy[];
+}
+
+export interface UnknownLookup {
+  id: string;
+  name: string;
+  since: number;
 }
 
 export interface SyncOutState {
@@ -38,6 +50,8 @@ export interface SyncOutState {
   last_success_fingerprint: string | null;
   last_error: SyncError | null;
   last_copy: SyncCopySummary | null;
+  /** Monitors whose name could not be looked up at the last attempt, with when first seen. */
+  unknown: UnknownLookup[];
 }
 
 export interface PendingConfirm {
@@ -66,6 +80,7 @@ export function emptySyncOut(mainId: string): SyncOutState {
     last_success_fingerprint: null,
     last_error: null,
     last_copy: null,
+    unknown: [],
   };
 }
 
@@ -108,9 +123,15 @@ function parseCopySummary(value: unknown): SyncCopySummary | null {
   const unheard = Array.isArray(value.unheard_push)
     ? value.unheard_push.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
     : [];
-  const keep = Array.isArray(value.keep)
-    ? value.keep.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
-    : [];
+  const keep: KeptCopy[] = [];
+  if (Array.isArray(value.keep)) {
+    for (const entry of value.keep) {
+      if (!isObject(entry) || typeof entry.name !== "string") continue;
+      const since = parseNumber(entry.since);
+      if (since === null) continue;
+      keep.push({ name: entry.name.slice(0, 200), since, kept: entry.kept === true });
+    }
+  }
   return {
     monitors: value.monitors,
     windows: value.windows,
@@ -122,6 +143,19 @@ function parseCopySummary(value: unknown): SyncCopySummary | null {
 
 function parseNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function parseUnknown(value: unknown): UnknownLookup[] {
+  if (!Array.isArray(value)) return [];
+  const out: UnknownLookup[] = [];
+  for (const entry of value) {
+    if (!isObject(entry)) continue;
+    if (typeof entry.id !== "string" || typeof entry.name !== "string") continue;
+    const since = parseNumber(entry.since);
+    if (since === null) continue;
+    out.push({ id: entry.id, name: entry.name.slice(0, 200), since });
+  }
+  return out;
 }
 
 export function parseSyncOut(raw: string | null | undefined): SyncOutState | null {
@@ -138,6 +172,7 @@ export function parseSyncOut(raw: string | null | undefined): SyncOutState | nul
         typeof value.last_success_fingerprint === "string" ? value.last_success_fingerprint : null,
       last_error: parseError(value.last_error),
       last_copy: parseCopySummary(value.last_copy),
+      unknown: parseUnknown(value.unknown),
     };
   } catch {
     return null;

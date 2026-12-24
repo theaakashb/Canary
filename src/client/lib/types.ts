@@ -73,8 +73,10 @@ export interface ApiMonitor {
   alert_failure?: ApiAlertFailure | null;
   // Groups and thirty days.
   group?: string | null;
-  /** True when copied from the main Canary; read-only on the backup. */
+  /** True when copied from the main Canary. */
   copied?: boolean;
+  /** True when copied and the copy is on, so it is read-only here. */
+  read_only?: boolean;
   days_start?: number;
   days?: (ApiFigure | null)[];
   uptime_30d?: ApiShares | null;
@@ -96,8 +98,10 @@ export interface ApiMaintenanceWindow {
   timezone: string | null;
   /** The occurrence active now, or null. */
   current: { starts_at: number; ends_at: number } | null;
-  /** True when copied from the main Canary; read-only on the backup. */
+  /** True when copied from the main Canary. */
   copied?: boolean;
+  /** True when copied and the copy is on, so it is read-only here. */
+  read_only?: boolean;
   created_at: number;
   updated_at: number;
 }
@@ -142,12 +146,15 @@ export interface ApiSyncStatus {
   configured: boolean;
   token_problem: string | null;
   url_problem?: string | null;
+  show?: boolean;
+  has_settings?: boolean;
   role: "main" | "backup";
   last_copy_at: number | null;
   last_attempt_at: number | null;
   error: { code: string; message: string } | null;
   pending_confirm: { main_id: string; empty: boolean; at: number } | null;
   skipped: ApiSyncSkipped[];
+  keep?: { name: string; since: number; kept: boolean }[];
   unheard_push: string[];
   monitors: number | null;
   windows: number | null;

@@ -567,8 +567,10 @@ export interface AdminMonitor {
   keyword: string | null;
   /** The admin list's group, or null. Never public. */
   group: string | null;
-  /** True when this row was copied from the main Canary and is read-only here. */
+  /** True when this row was copied from the main Canary. */
   copied: boolean;
+  /** True when this row is read-only here (copied and the copy is on). */
+  read_only: boolean;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url_set: boolean;
@@ -618,6 +620,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     keyword: row.keyword ?? null,
     group: row.group_name ?? null,
     copied: row.copied_from !== null,
+    read_only: row.copied_from !== null,
     push_token: row.push_token,
     notify_type: row.notify_type,
     notify_webhook_url_set: row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
