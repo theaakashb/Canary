@@ -32,6 +32,11 @@ export const DEDUPE_WINDOW_MS = 30_000;
 export const OUTAGE_GAP_MS = 240_000;
 /** Consecutive pull failures that make a monitor `down`. */
 export const PULL_FAILURES_FOR_DOWN = 2;
+/**
+ * How long past its next check a monitor without a result keeps its state:
+ * one missed check changes nothing, the next one a minute later does.
+ */
+export const NO_RESULT_AFTER_MS = 30_000;
 /** One initial attempt plus up to three retries after a lost race. */
 export const MAX_WRITE_ATTEMPTS = 4;
 /**
@@ -262,6 +267,8 @@ export type MonitorOperation =
   | { kind: "push"; input: PushInput }
   | { kind: "pull"; input: PullResultInput }
   | { kind: "evaluate"; at: number }
+  /** A check ran, but its home route gave no result; `message` says why. */
+  | { kind: "no_result"; at: number; message: string; checkedKey: string }
   | {
       kind: "set_paused";
       paused: boolean;
@@ -1086,7 +1093,9 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
 
   draft.row.fail_count = failCount;
   draft.row.own_state = ownState;
+  // Also when there is no state yet: the reason for "no data" is over.
   if (!kept) draft.row.own_message = message;
+  else if (ownState === null) draft.row.own_message = null;
   draft.row.own_at = now;
   draft.row.deadline_at = now + periodMs(row);
   draft.results.push({ at: now, status: input.status, message, latency_ms: input.latencyMs ?? null });
@@ -1095,6 +1104,36 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
   recordStateChange(draft, previous, next, message || input.status, now, now, context);
+  return { kind: "write", write: draft };
+}
+
+/**
+ * Whether a monitor whose check gave no result is now shown as "no data":
+ * once it had no result for `NO_RESULT_AFTER_MS` past its next check. False
+ * when it already says so, so a long outage costs one write.
+ */
+export function isNoResultDue(row: MonitorRecord, now: number, message: string): boolean {
+  if (row.type !== "pull" || row.paused) return false;
+  if (row.own_state === null || row.own_at === null) return row.own_message !== message;
+  return now - row.own_at >= row.interval_seconds * 1000 + NO_RESULT_AFTER_MS;
+}
+
+/**
+ * "No data" for a monitor its home route cannot tell about, with the reason
+ * as its message. No event and no alert; `last_state` keeps the state from
+ * before for the next comparison, as after an outage of Canary itself. A
+ * failure from before no longer counts towards `down`.
+ */
+function planNoResult(row: MonitorRecord, operation: Extract<MonitorOperation, { kind: "no_result" }>, context: EngineContext): MonitorPlan {
+  const { at, message, checkedKey } = operation;
+  if (checkedKey !== pullCheckKey(row) || !isNoResultDue(row, at, message)) return skip(baseOutcome(row));
+  const draft = createDraft(row);
+  advance(draft, at, context);
+  if (row.own_state !== "down") draft.row.fail_count = 0;
+  draft.row.own_state = null;
+  draft.row.own_message = message;
+  draft.row.deadline_at = null;
+  draft.row.state = effectiveState(null, draft.subchecks);
   return { kind: "write", write: draft };
 }
 
@@ -1276,7 +1315,7 @@ function planReschedule(
 }
 
 function operationTime(operation: MonitorOperation): number {
-  if (operation.kind === "evaluate" || operation.kind === "set_paused" || operation.kind === "reschedule") {
+  if (operation.kind === "evaluate" || operation.kind === "no_result" || operation.kind === "set_paused" || operation.kind === "reschedule") {
     return operation.at;
   }
   return operation.input.at;
@@ -1294,6 +1333,7 @@ export function planOperation(
   let plan: MonitorPlan;
   if (operation.kind === "push") plan = planPush(row, operation.input, context);
   else if (operation.kind === "pull") plan = planPullResult(row, operation.input, context);
+  else if (operation.kind === "no_result") plan = planNoResult(row, operation, context);
   else if (operation.kind === "set_paused") plan = planSetPaused(row, operation, context);
   else if (operation.kind === "reschedule") plan = planReschedule(row, operation, context);
   else plan = planEvaluation(row, operation.at, context);

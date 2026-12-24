@@ -3,6 +3,7 @@ import { isPublicStatusPagePath, publicStatusPageNotFound } from "./access/gate.
 import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app } from "./app.ts";
 import { assetNotFound, isHashedAssetPath, publicPageFile, withPageHeaders } from "./page-headers.ts";
+import { homeRoutes } from "./home-routes.ts";
 import { CLOUDFLARE_ALERT_LIMITS } from "./alerts/limits.ts";
 import { runScheduledTick } from "./alerts/run.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS } from "./scheduler/limits.ts";
@@ -53,6 +54,7 @@ export default {
   async scheduled(_controller, env): Promise<void> {
     await runScheduledTick(env.DB, {
       limits: CLOUDFLARE_LIMITS,
+      homeRoutes: homeRoutes(env),
       alertLimits: CLOUDFLARE_ALERT_LIMITS,
       subrequestLimit: CLOUDFLARE_SUBREQUESTS,
       heartbeatUrl: (env as OptionalEnv).HEARTBEAT_URL,

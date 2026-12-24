@@ -179,6 +179,65 @@ test("preview: builds a Preview, migrates only canary-preview, sends its ID and 
   }
 });
 
+const HOME_LIST = JSON.stringify([
+  { origin: "http://10.0.0.5:8080", service: "service-id-for-photos" },
+  ...[6, 7, 8, 9].map((n) => ({ origin: `https://10.0.0.${n}:844${n}`, service: `service-id-for-device-${n}` })),
+  { check: true, service: "service-id-for-the-check" },
+]);
+/** What a build or deploy log must never show. */
+const HOME_SECRETS = /10\.0\.|844\d|service-id|HOME_ROUTE_/;
+
+function buildWith(homeRoutes: string, extra: Record<string, string> = {}): { status: number | null; output: string } {
+  const build = spawnSync(join(project, "node_modules", ".bin", "cf"), ["build"], {
+    cwd: project,
+    env: cfEnv({ HOME_ROUTES: homeRoutes, ...extra }),
+    encoding: "utf8",
+  });
+  return { status: build.status, output: build.stdout + build.stderr };
+}
+
+test("HOME_ROUTES: a production build binds the services, and neither log shows an address or a service id", TIMEOUT, async () => {
+  await resetProject();
+  const build = buildWith(HOME_LIST);
+  assert.equal(build.status, 0, build.output);
+  assert.doesNotMatch(build.output, HOME_SECRETS);
+  const api = await startFakeApi();
+  try {
+    const run = await runScript("production", api);
+    assert.equal(run.status, 0, run.output);
+    assert.doesNotMatch(run.output, HOME_SECRETS);
+    const { bindings } = uploadedMetadata(api, WORKER_VERSION) as { bindings: Record<string, unknown>[] };
+    const named = (name: string) => bindings.find((binding) => binding.name === name);
+    assert.deepEqual(named("HOME_ROUTE_1"), { name: "HOME_ROUTE_1", type: "vpc_service", service_id: "service-id-for-photos" });
+    assert.deepEqual(named("HOME_CHECK"), { name: "HOME_CHECK", type: "vpc_service", service_id: "service-id-for-the-check" });
+    assert.deepEqual(named("HOME_ROUTES"), { name: "HOME_ROUTES", type: "json", json: {
+      "http://10.0.0.5:8080": "HOME_ROUTE_1",
+      "https://10.0.0.6:8446": "HOME_ROUTE_2",
+      "https://10.0.0.7:8447": "HOME_ROUTE_3",
+      "https://10.0.0.8:8448": "HOME_ROUTE_4",
+      "https://10.0.0.9:8449": "HOME_ROUTE_5",
+    } });
+    // The rest of the log is still there.
+    assert.match(run.output, /env\.DB/);
+    assert.match(run.output, /Deploy complete/);
+  } finally {
+    await api.close();
+  }
+});
+
+test("HOME_ROUTES: a broken list stops the build without quoting it, and a Preview ignores the list", TIMEOUT, async () => {
+  await resetProject();
+  const broken = buildWith(HOME_LIST.slice(0, -1));
+  assert.notEqual(broken.status, 0);
+  assert.match(broken.output, /HOME_ROUTES is not valid JSON/);
+  assert.doesNotMatch(broken.output, HOME_SECRETS);
+
+  const preview = buildWith(HOME_LIST, { CLOUDFLARE_PREVIEW_BUILD: "true" });
+  assert.equal(preview.status, 0, preview.output);
+  const worker = await readFile(join(project, ".cloudflare", "output", "v1", "workers", "default", "worker.config.json"), "utf8");
+  assert.doesNotMatch(worker, /HOME_|10\.0\.0\.5/);
+});
+
 test("a failing migration stops before the deploy and is not recorded", TIMEOUT, async () => {
   await resetProject();
   await writeFile(join(project, "migrations", "9999_broken.sql"), "INSERT INTO table_that_does_not_exist VALUES (1);\n");

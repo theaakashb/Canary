@@ -22,3 +22,23 @@ test("Worker Previews bind their own database, never production's", () => {
   assert.deepEqual(preview.triggers, []);
   assert.deepEqual(preview.env.ALLOWED_CLIENTS, { type: "secret" });
 });
+
+test("HOME_ROUTES adds bindings to production and none to Previews; without it the config is as before", () => {
+  const before = config({ isPreview: false, mode: "production" }).worker.env;
+  assert.deepEqual(Object.keys(before), ["ASSETS", "DB", "ALLOWED_CLIENTS", "ADMIN_TOKEN"]);
+  process.env.HOME_ROUTES = '[{"origin":"http://10.0.0.5","service":"a-1"},{"check":true,"service":"c-1"}]';
+  try {
+    assert.deepEqual(config({ isPreview: false, mode: "production" }).worker.env, {
+      ...before,
+      HOME_ROUTES: { type: "json", value: { "http://10.0.0.5": "HOME_ROUTE_1" } },
+      HOME_ROUTE_1: { type: "vpc-service", id: "a-1" },
+      HOME_CHECK: { type: "vpc-service", id: "c-1" },
+    });
+    const preview = config({ isPreview: true, mode: "production" }).worker.env;
+    assert.deepEqual(Object.keys(preview), Object.keys(before));
+    process.env.HOME_ROUTES = "[";
+    assert.throws(() => config({ isPreview: false, mode: "production" }), /HOME_ROUTES is not valid JSON/);
+  } finally {
+    delete process.env.HOME_ROUTES;
+  }
+});

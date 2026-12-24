@@ -10,6 +10,7 @@
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export type Target = "production" | "preview";
@@ -28,16 +29,36 @@ interface D1Binding {
 
 const log = (message: string) => console.error(message);
 
-/** Runs the project's own `cf` with stdin closed, so it never prompts. */
-function cf(args: string[], options: { capture?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
+/**
+ * What `cf deploy` would print about the home routes (see src/home-routes.ts):
+ * the names of their bindings, the addresses and the service IDs.
+ */
+function homeValues(env: Record<string, { value?: unknown; id?: string }>): string[] {
+  const home = Object.entries(env).filter(([name]) => name.startsWith("HOME_"));
+  if (home.length === 0) return [];
+  return ["HOME_", ...home.flatMap(([, { value, id }]) => [...Object.keys(value ?? {}), ...(id ? [id] : [])])];
+}
+
+/**
+ * Runs the project's own `cf` with stdin closed, so it never prompts. Lines
+ * with a text from `hide` are left out of the log.
+ */
+function cf(args: string[], options: { capture?: boolean; env?: NodeJS.ProcessEnv; hide?: string[] } = {}): Promise<string> {
+  const hide = options.hide ?? [];
   return new Promise((resolve, reject) => {
     const child = spawn(join(ROOT, "node_modules", ".bin", "cf"), args, {
       cwd: ROOT,
       env: options.env ?? process.env,
-      stdio: ["ignore", options.capture ? "pipe" : "inherit", "inherit"],
+      stdio: ["ignore", options.capture || hide.length > 0 ? "pipe" : "inherit", hide.length > 0 ? "pipe" : "inherit"],
     });
     let stdout = "";
-    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    if (hide.length > 0) {
+      for (const stream of [child.stdout, child.stderr]) {
+        createInterface({ input: stream! }).on("line", (line) => {
+          if (!hide.some((text) => line.includes(text))) log(line);
+        });
+      }
+    } else child.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
     child.on("error", reject);
     child.on("close", (code) => {
       if (code === 0) resolve(stdout);
@@ -144,7 +165,7 @@ export async function deploy(target: Target): Promise<void> {
   writeFileSync(workerConfigPath, JSON.stringify(workerConfig));
 
   if (!isPreview) {
-    await cf(["deploy", "--prebuilt"], { env });
+    await cf(["deploy", "--prebuilt"], { env, hide: homeValues(workerConfig.env) });
     return;
   }
   // Without the report file Workers Builds gets no Preview URL to post on the

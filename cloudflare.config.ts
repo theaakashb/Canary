@@ -1,5 +1,19 @@
 import { bindings, defineConfig, triggers } from "cf/config";
 import * as entrypoint from "./src/cloudflare.ts" with { type: "cf-worker" };
+import { parseHomeRoutes } from "./src/home-routes.ts";
+
+/**
+ * Bindings for the devices listed in the build variable HOME_ROUTES, and the
+ * variable that maps their origins to them. Previews never get any.
+ */
+function homeRouteBindings(isPreview: boolean) {
+  const home = isPreview ? null : parseHomeRoutes(process.env.HOME_ROUTES);
+  if (home === null) return {};
+  return {
+    HOME_ROUTES: bindings.json(home.origins),
+    ...Object.fromEntries(Object.entries(home.services).map(([name, id]) => [name, bindings.vpcService({ id })])),
+  };
+}
 
 export default defineConfig(({ isPreview }) => ({
   worker: {
@@ -21,6 +35,7 @@ export default defineConfig(({ isPreview }) => ({
       DB: bindings.d1({ name: isPreview ? "canary-preview" : "canary" }),
       ALLOWED_CLIENTS: bindings.secret(),
       ADMIN_TOKEN: bindings.secret(),
+      ...homeRouteBindings(isPreview),
     },
   },
 }));
