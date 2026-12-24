@@ -140,6 +140,13 @@ export interface MonitorRecord {
   /** When a paused monitor resumes by itself (epoch ms); null means open-ended. */
   paused_until: number | null;
   /**
+   * When the monitor's effective state last became `up`, from down, degraded
+   * or no data (epoch ms); null if it has not. Backup mode reads it as
+   * `aliveSince`; written in the row update of the change itself, so it costs
+   * no extra write.
+   */
+  up_since: number | null;
+  /**
    * Why the monitor is paused: `manual` (also NULL, for rows from before
    * maintenance windows) or `maintenance` (set by an active window). NULL
    * while unpaused. A manual pause is never undone by a window ending.
@@ -1280,6 +1287,7 @@ export function planOperation(
   if (plan.kind === "write") {
     plan.write.row.rev = crypto.randomUUID();
     plan.write.row.updated_at = operationTime(operation);
+    if (plan.write.row.state === "up" && row.state !== "up") plan.write.row.up_since = operationTime(operation);
   }
   return plan;
 }
@@ -1299,7 +1307,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
            subchecks = ?, results = ?, evaluated_at = ?, deadline_at = ?,
            open_hour = ?, up_ms = ?, degraded_ms = ?, down_ms = ?,
            push_hour_start = ?, push_hour_count = ?, paused = ?, paused_until = ?, pause_reason = ?,
-           interval_seconds = ?, grace_seconds = ?, rev = ?, updated_at = ?
+           interval_seconds = ?, grace_seconds = ?, up_since = ?, rev = ?, updated_at = ?
          WHERE id = ? AND rev = ?`,
       )
       .bind(
@@ -1324,6 +1332,7 @@ export function writeStatements(adapter: DbAdapter, write: MonitorWrite): DbStat
         row.pause_reason ?? null,
         row.interval_seconds,
         row.grace_seconds,
+        row.up_since ?? null,
         row.rev,
         row.updated_at,
         row.id,

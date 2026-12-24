@@ -63,7 +63,9 @@ curl https://canary.example.com/api/health
 ```
 
 Replace `canary.example.com` with your Worker's address. The answer is
-`{"status":"ok"}`. If it still says "Hello World", the Canary build has not
+`{"status":"ok"}` once the cron trigger has run, within a minute of the
+deploy; before that, and whenever the last tick is over 4 minutes old, it is
+503 `{"status":"unavailable"}`. If it still says "Hello World", the Canary build has not
 deployed yet: check the build log under **Settings** > **Builds**. If you see
 Canary's 403 page, it shows the address Canary saw: add that address or name to
 `ALLOWED_CLIENTS`, or connect from a network you listed.
@@ -88,7 +90,8 @@ public, as described in [Access](access.md#for-the-worker).
 `HEARTBEAT_URL` is optional. Set it as a Worker secret after the first deploy,
 and do not declare it in `cloudflare.config.ts`. Canary then sends one `GET`
 to it after each tick whose database write succeeded. See
-[Configuration](configuration.md).
+[Configuration](configuration.md). To have another Canary watch this one, and
+take over its alerts, see [Two Canaries](two-canaries.md).
 
 ## Next steps
 
