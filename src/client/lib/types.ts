@@ -135,7 +135,7 @@ export interface ApiInstallation {
 
 export interface ApiSyncSkipped {
   name: string;
-  reason: "home" | "self-signed";
+  reason: "home" | "self-signed" | "backup";
 }
 
 export interface ApiSyncStatus {
@@ -151,6 +151,7 @@ export interface ApiSyncStatus {
   monitors: number | null;
   windows: number | null;
   stale: boolean;
+  channel_problem?: string | null;
 }
 
 export type Visibility = "off" | "status" | "details";

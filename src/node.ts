@@ -192,10 +192,18 @@ async function main(): Promise<void> {
   const health: HealthState = { startedAt: Date.now() };
   const server = startServer({ database, healthState: health });
   const syncHostnames = new HostnameCache(systemLookup, { sharePending: true });
+  const lastGood = new Map<string, string[]>();
   const scheduler = startNodeScheduler(database.db!, {
     heartbeatUrl: process.env.HEARTBEAT_URL,
     syncToken: process.env.SYNC_TOKEN,
-    resolveHost: async (hostname) => (await syncHostnames.addresses(hostname)).map(formatAddress),
+    resolveHost: async (hostname) => {
+      const addresses = (await syncHostnames.addresses(hostname)).map(formatAddress);
+      if (addresses.length > 0) {
+        lastGood.set(hostname, addresses);
+        return addresses;
+      }
+      return lastGood.get(hostname) ?? [];
+    },
     onError: (error) => {
       health.tickFailedAt = Date.now();
       console.error("scheduler tick failed:", error);

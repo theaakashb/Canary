@@ -304,7 +304,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
         ) : !sync ? (
           <p class="cn-soft">Loading the copy's state…</p>
         ) : !sync.configured ? (
-          <p class="cn-soft">Off. Set SYNC_TOKEN on both Canaries to copy settings from the main one to the backup.</p>
+          <p class="cn-soft">SYNC_TOKEN is not set. Add it to both Canaries to copy settings from the main one to the backup.</p>
         ) : (
           <div class="cn-stack">
             <p class="cn-soft">
@@ -334,6 +334,9 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                       sync.skipped.filter((s) => s.reason === "self-signed").length
                         ? `${sync.skipped.filter((s) => s.reason === "self-signed").length} with unverified certificates`
                         : "",
+                      sync.skipped.filter((s) => s.reason === "backup").length
+                        ? `${sync.skipped.filter((s) => s.reason === "backup").length} is the backup itself`
+                        : "",
                     ].filter(Boolean).join(", ")}
                   </dd>
                 </>
@@ -341,7 +344,9 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             </dl>
             {sync.skipped.length > 0 ? (
               <p class="cn-hint">
-                {sync.skipped.map((s) => `${s.name} (${s.reason === "home" ? "at home" : "unverified certificate"})`).join(", ")}
+                {sync.skipped
+                  .map((s) => `${s.name} (${s.reason === "home" ? "at home" : s.reason === "self-signed" ? "unverified certificate" : "This is the backup itself"})`)
+                  .join(", ")}
               </p>
             ) : null}
             {sync.pending_confirm ? (
@@ -361,6 +366,9 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
               <Notice lead="Copy not working." problem>{sync.error.message}</Notice>
             ) : null}
             {confirmProblem ? <Notice lead="Not confirmed." problem alert>{confirmProblem}</Notice> : null}
+            {sync.channel_problem ? (
+              <Notice lead="Copied monitors have no alert channel." problem>{sync.channel_problem}</Notice>
+            ) : null}
             {sync.stale ? (
               <Notice lead="No successful copy for 2 days." problem>
                 The Home Canary monitor reports degraded, which alerts you. Check the reason above.

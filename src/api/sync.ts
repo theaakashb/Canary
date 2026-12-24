@@ -27,7 +27,7 @@ function errorResponse(c: Context<ApiEnv>, status: number, code: string, message
 }
 
 /** POST /api/v1/sync: one settings snapshot from the main Canary. */
-export async function syncCopyHandler(c: Context<ApiEnv>): Promise<Response> {
+export async function syncCopyHandler(c: Context<ApiEnv>, now = Date.now()): Promise<Response> {
   const configured = checkSyncToken(c.env.SYNC_TOKEN);
   if (!configured.ok) {
     return errorResponse(c, 503, "sync_disabled", syncTokenProblemMessage(configured.reason));
@@ -46,7 +46,7 @@ export async function syncCopyHandler(c: Context<ApiEnv>): Promise<Response> {
   }
   const result = await applySync(c.env.DB, body, {
     target: c.env.TARGET ?? "cloudflare",
-    now: Date.now(),
+    now,
   });
   if (result.status === 200) resetPublicStatusCache();
   return c.json(result.body, result.status as 200, NO_STORE);
@@ -65,6 +65,8 @@ export interface SyncStatus {
   monitors: number | null;
   windows: number | null;
   stale: boolean;
+  /** A sentence when copied monitors that should alert have no channel to use. */
+  channel_problem: string | null;
 }
 
 /** The copy's state as both dashboards show it. Never contains a secret. */
@@ -75,8 +77,19 @@ export async function buildSyncStatus(
 ): Promise<SyncStatus> {
   const token = checkSyncToken(env.SYNC_TOKEN);
   const [standbyFor, out, incoming] = await Promise.all([getStandbyFor(db), readSyncOut(db), readSyncIn(db)]);
-  const role: "main" | "backup" = standbyFor !== null ? "backup" : out !== null ? "main" : incoming.main_id !== null ? "backup" : "main";
+  const role: "main" | "backup" =
+    standbyFor !== null || incoming.main_id !== null || incoming.pending_confirm !== null
+      ? "backup"
+      : "main";
   if (role === "backup") {
+    const [alerting, standbyChannel] = await Promise.all([
+      db.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from IS NOT NULL AND sync_alerts = 1").first<{ n: number }>(),
+      standbyFor === null ? Promise.resolve(null) : db.prepare("SELECT notify_type FROM monitors WHERE id = ?").bind(standbyFor).first<{ notify_type: string | null }>(),
+    ]);
+    const channelProblem =
+      (alerting?.n ?? 0) > 0 && (standbyChannel === null || standbyChannel.notify_type === null)
+        ? "Choose the monitor that watches your main Canary, and give it alerts, first."
+        : null;
     return {
       configured: token.ok,
       token_problem: token.ok ? null : syncTokenProblemMessage(token.reason),
@@ -90,6 +103,7 @@ export async function buildSyncStatus(
       monitors: incoming.last_copy?.monitors ?? null,
       windows: incoming.last_copy?.windows ?? null,
       stale: false,
+      channel_problem: channelProblem,
     };
   }
   return {
@@ -105,20 +119,21 @@ export async function buildSyncStatus(
     monitors: out?.last_copy?.monitors ?? null,
     windows: out?.last_copy?.windows ?? null,
     stale: syncStale(out, now),
+    channel_problem: null,
   };
 }
 
 /** GET /api/v1/sync (admin): the copy's state on this Canary. */
-export async function getSyncStatusHandler(c: Context<ApiEnv>): Promise<Response> {
+export async function getSyncStatusHandler(c: Context<ApiEnv>, now = Date.now()): Promise<Response> {
   if (c.env.DB === undefined) {
     return errorResponse(c, 503, "database_unavailable", "The database binding is not configured");
   }
-  const status = await buildSyncStatus(c.env.DB, c.env, Date.now());
+  const status = await buildSyncStatus(c.env.DB, c.env, now);
   return c.json(status, 200, NO_STORE);
 }
 
 /** POST /api/v1/sync/confirm (admin): the backup owner accepts a new or empty main. */
-export async function confirmSyncHandler(c: Context<ApiEnv>): Promise<Response> {
+export async function confirmSyncHandler(c: Context<ApiEnv>, now = Date.now()): Promise<Response> {
   if (c.env.DB === undefined) {
     return errorResponse(c, 503, "database_unavailable", "The database binding is not configured");
   }
@@ -143,7 +158,6 @@ export async function confirmSyncHandler(c: Context<ApiEnv>): Promise<Response> 
   if (fields.allow_empty !== undefined && typeof fields.allow_empty !== "boolean") {
     return errorResponse(c, 400, "invalid_request", "allow_empty must be a boolean");
   }
-  const now = Date.now();
   const lockId = await acquireSyncLock(c.env.DB, now);
   if (lockId === null) {
     return errorResponse(c, 409, "busy", "A copy is already being applied. Try again shortly.");

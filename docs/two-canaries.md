@@ -82,9 +82,9 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
   -d '{"standby_for":"<id of Home Canary>"}'
 ```
 
-`{"standby_for":null}` turns it off. Without it, a Canary behaves as before.
+`{"standby_for":null}` turns backup mode off. Copied monitors keep the alert channel they already have and alert at once. If you set `standby_for` again, give that monitor alerts first: a copy that should alert is refused until `standby_for` names a monitor with an alert channel, and Settings says why.
 
-The backup checks copied monitors all the time, but holds their alerts while the main Canary is alive. Copied monitors send through the backup's own alert settings: the channel you enter on its `Home Canary` monitor. The main Canary's bot token and webhook address are never copied.
+The backup checks copied monitors all the time, but holds their alerts while the main Canary is alive. Copied monitors send through the backup's own alert settings: the channel you enter on its `Home Canary` monitor. The main Canary's bot token and webhook address are never copied. If `Home Canary` is deleted later, copied monitors keep the channel they had and alert at once.
 
 | What happens | What you get |
 |---|---|
@@ -127,27 +127,48 @@ The main Canary sends its monitors and maintenance windows to the backup over HT
 
 1. **Update both Canaries first.** Update the backup (Cloudflare) before the main one. A backup that does not know a newer copy format, or a field, refuses it and keeps its last copy; the main's Settings screen says why. After 2 days without a successful copy, the main's heartbeat says `degraded`, so `Home Canary` turns degraded and alerts you.
 
-2. **Give both Canaries the same `SYNC_TOKEN`.** Use at least 32 characters with no spaces, for example `openssl rand -hex 24`. On Cloudflare, set it as a Worker secret named `SYNC_TOKEN`. On Docker, add it to the `.env` file next to `compose.yml` and recreate the container:
+2. **Give both Canaries the same `SYNC_TOKEN`.** Use at least 32 characters with no spaces, for example `openssl rand -hex 24`. On Cloudflare, set it as a Worker secret named `SYNC_TOKEN`.
+
+   On Docker, the token must reach the container in two places. In your `compose.yaml`, under `environment:`, add:
+
+   ```yaml
+   environment:
+     SYNC_TOKEN: ${SYNC_TOKEN}
+   ```
+
+   In the `.env` file next to `compose.yaml`, add:
 
    ```sh
    SYNC_TOKEN=<the same token on both Canaries>
    ```
 
-   `docker compose up -d --force-recreate` reads the new value; a plain restart keeps the old environment. This token opens only the copy endpoint. It is not the admin token, and the admin token does not open the copy.
+   Then recreate the container with `docker compose up -d --force-recreate`; a plain restart keeps the old environment. If you started the container with `docker run`, pass `-e SYNC_TOKEN=<token>` (or `--env-file .env`). An older `compose.yaml` copied at install time does not have the `SYNC_TOKEN` line, and `.env` alone does not pass it in. If the token does not reach the main container, Settings on the main says "SYNC_TOKEN is not set".
+
+   This token opens only the copy endpoint. It is not the admin token, and the admin token does not open the copy.
 
 3. **Keep the backup reachable from home.** The copy goes to the backup's address, taken from the origin of the main's `HEARTBEAT_URL` set in step 1. That address must be in the backup's `ALLOWED_CLIENTS` (the same setting that lets `Cloud Canary` and the heartbeat in). The copy stays behind the same access gate as the rest of the API. If `HEARTBEAT_URL` is not set, Settings says the backup address is missing.
 
+   The backup never checks itself: a web check whose address has the same origin as `HEARTBEAT_URL` is not copied, and is listed as "This is the backup itself". If the backup has a second address (for example both a `workers.dev` name and a custom domain), keep `HEARTBEAT_URL` and the `Cloud Canary` check on the same address. Pause or delete a check to the other address, or it is copied and the backup checks itself.
+
 4. **Give the backup its own channel and backup mode.** In step 1 you created `Home Canary` on the backup with a Telegram bot token and chat id (a second bot is best). Keep that channel: copied monitors send through it, and the main's token is never copied. Set `standby_for` to `Home Canary`'s id as in step 2.
 
-5. **Wait for the first copy, then look at Settings.** On both Canaries, open **Settings**. The **Settings copy** section shows the last copy time, or why it does not work (a refused format, the backup unreachable, over the backup's budget, a push token clash, or a copy waiting for confirmation). On the backup, the copied monitors are marked and read-only, with "Copied from the main Canary. Change it there." Copied maintenance windows are read-only there too. Change monitors, pauses and maintenance windows on the main Canary; deletes and renames arrive too. A monitor made on the backup by hand is never changed or deleted by a copy, and always alerts at once.
+5. **Wait for the first copy, then look at Settings.** On both Canaries, open **Settings**. The **Settings copy** section shows the last copy time, or why it does not work (a refused format, the backup unreachable, over the backup's budget, a push token clash, a missing alert channel, or a copy waiting for confirmation). On the backup, copied monitors show a **Copied** chip in the list and are read-only, with "Copied from the main Canary. Change it there." in their side page. Copied maintenance windows are read-only there too. Change monitors, pauses and maintenance windows on the main Canary; deletes and renames arrive too. A monitor made on the backup by hand is never changed or deleted by a copy, and always alerts at once.
 
 6. **Point every push sender at both Canaries.** A copied push monitor keeps the same push token as on the main Canary, so a sender reaches the backup with the same token. Send to the backup as well as the main one. Settings on the main lists push senders the backup has never heard from yet; until a sender reports to both, the backup cannot alert for that monitor.
 
-7. **Check what was skipped.** Home addresses, names that resolve to a home address, and checks that accept unverified certificates are not copied as checks. Settings lists them on both sides. When the main Canary goes silent, the backup's message says how many checks at home are not being watched.
+7. **Check what was skipped.** Home addresses, names that resolve to a home address, checks that accept unverified certificates, and checks to the backup itself are not copied. Settings lists them on both sides; the backup's own address is listed as "This is the backup itself" and is not counted among the checks at home. When the main Canary goes silent, the backup's message says how many checks at home are not being watched.
 
-8. **If the main Canary is replaced or emptied,** for example after a dead SD card, the backup sees a different main id or an empty copy and refuses it. Its Settings screen shows **Copy waiting for confirmation** with a button. Press it only when you mean to replace or remove the copied monitors; monitors made by hand on the backup are never removed.
+8. **If the backup already has the same monitors by hand,** from the older step 2: hand-made monitors are never changed or deleted by a copy. A hand-made push monitor with the same push token makes the copy refuse with a push token clash, and hand-made web checks alert twice. Delete the hand-made duplicates on the backup before the first copy, in this order:
 
-The copy is adjusted to the backup's limits: checks at least every 60 seconds, timeouts at most 8 seconds, push limits at most 120 an hour. Keyword checks are copied too and count against the backup's keyword limit. The whole copy must fit the backup's check budget together with its hand-made monitors, or it is refused whole and the last copy stays. It runs inside the existing scheduler tick, only when the settings changed or once a day, with no new timer. An unchanged daily copy writes 2 rows on a Cloudflare backup; changed rows add about 2 rows each. The write budget in [the spec](SPEC.md) includes these rows.
+   - **Push monitors:** delete the hand-made one on the backup first. The main Canary keeps watching it, so nothing is unwatched. Let the copy create it (within a minute), then point its sender at both Canaries with the same token.
+   - **Web checks:** delete the hand-made one on the backup first. The main Canary keeps checking; the copied check appears within a minute.
+   - **Maintenance windows:** delete a hand-made window on the backup that duplicates one on the main Canary. Copied windows cover copied monitors only.
+
+   Do not delete monitors on the main Canary.
+
+9. **If the main Canary is replaced or emptied,** for example after a dead SD card, the backup sees a different main id or an empty copy and refuses it. Its Settings screen shows **Copy waiting for confirmation** with a button. Press it only when you mean to replace or remove the copied monitors; monitors made by hand on the backup are never removed. The confirmation applies to that copy only; a later empty copy asks again.
+
+The copy is adjusted to the backup's limits: checks at least every 60 seconds, timeouts at most 8 seconds, push limits at most 120 an hour. Keyword checks are copied too and count against the backup's keyword limit. The whole copy must fit the backup's check budget together with its hand-made monitors, or it is refused whole and the last copy stays. It runs inside the existing scheduler tick, only when the settings changed or once a day, with no new timer. An unchanged daily copy writes 3 rows on a Cloudflare backup (taking the copy lock, storing the status and releasing the lock); changed rows add about 2 rows each. A refused copy writes its error state again each minute until it is solved. The write budget in [the spec](SPEC.md) includes these rows.
 
 ## Everything on one device
 

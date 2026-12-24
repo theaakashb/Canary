@@ -77,6 +77,57 @@ async function recordRefusal(
   }
 }
 
+async function refuseCopy(
+  adapter: DbAdapter,
+  state: SyncInState,
+  now: number,
+  lockId: string,
+  status: number,
+  code: string,
+  message: string,
+  pending: SyncInState["pending_confirm"] = null,
+): Promise<SyncApplyResult> {
+  await adapter.batch([
+    syncInStatement(adapter, errorState(state, now, { code, message }, pending)),
+    releaseSyncLockStatement(adapter, lockId),
+  ]);
+  return refusal(status, code, message);
+}
+
+function monitorMatches(row: MonitorRecord | undefined, target: MonitorTarget): boolean {
+  if (row === undefined || row.copied_from !== target.payload.id) return false;
+  const m = target.payload;
+  const c = target.channel;
+  const configOk =
+    row.name === m.name &&
+    row.type === m.type &&
+    row.interval_seconds === m.interval_seconds &&
+    row.grace_seconds === m.grace_seconds &&
+    row.url === m.url &&
+    row.method === m.method &&
+    row.expected_status === m.expected_status &&
+    row.timeout_ms === m.timeout_ms &&
+    row.latency_threshold_ms === m.latency_threshold_ms &&
+    row.follow_redirects === (m.follow_redirects ? 1 : 0) &&
+    (row.keyword ?? null) === m.keyword &&
+    (row.group_name ?? null) === m.group &&
+    row.sync_alerts === (m.alerts ? 1 : 0) &&
+    row.push_token === m.push_token &&
+    row.push_limit_per_hour === m.push_limit_per_hour &&
+    row.notify_type === c.notify_type &&
+    row.notify_webhook_url === c.notify_webhook_url &&
+    row.notify_telegram_bot_token === c.notify_telegram_bot_token &&
+    row.notify_telegram_chat_id === c.notify_telegram_chat_id &&
+    row.notify_telegram_thread_id === c.notify_telegram_thread_id &&
+    row.notify_telegram_silent === c.notify_telegram_silent;
+  const pauseOk = target.desired.paused
+    ? row.paused !== 0 &&
+      row.pause_reason === target.desired.reason &&
+      (row.paused_until ?? null) === target.desired.until
+    : row.paused === 0 && row.paused_until === null && row.pause_reason === null;
+  return configOk && pauseOk;
+}
+
 function sameIds(a: readonly string[] | null, b: readonly string[] | null): boolean {
   if (a === null || b === null) return a === b;
   return a.length === b.length && a.every((id, index) => id === b[index]);
@@ -366,6 +417,8 @@ export async function applySync(
     const handMade = rows.filter((row) => row.copied_from === null);
     const copiedWindows = windows.filter((window) => window.copiedFrom !== null);
     const handWindows = windows.filter((window) => window.copiedFrom === null);
+    const standby = standbyFor === null ? undefined : rows.find((row) => row.id === standbyFor);
+    const workingStandby = standby !== undefined && standby.notify_type !== null ? standby : undefined;
 
     // A new main, or an empty copy while copies exist, needs the owner's yes.
     const newMain = state.main_id !== payload.main_id && copied.length > 0;
@@ -382,6 +435,21 @@ export async function applySync(
       );
       await adapter.batch([syncInStatement(adapter, next), releaseSyncLockStatement(adapter, lockId)]);
       return refusal(409, "confirmation_required", message);
+    }
+
+    // A copy that should alert needs the backup's own channel: the Home Canary
+    // monitor must be set and have alerts. Otherwise nothing is changed, and
+    // copies made before keep the channel they already have.
+    if (payload.monitors.some((monitor) => monitor.alerts) && workingStandby === undefined) {
+      return refuseCopy(
+        adapter,
+        state,
+        now,
+        lockId,
+        400,
+        "no_alert_channel",
+        "Choose the monitor that watches your main Canary, and give it alerts, first.",
+      );
     }
 
     const existingByMain = new Map<string, MonitorRecord>();
@@ -462,7 +530,6 @@ export async function applySync(
     }
 
     const targetMaintenance = targetWindows.map((target) => asMaintenanceWindow(target, now));
-    const standby = standbyFor === null ? undefined : rows.find((row) => row.id === standbyFor);
     const context = await readSchedulerContext(adapter);
 
     const targets: MonitorTarget[] = payload.monitors.map((monitor) => {
@@ -472,7 +539,7 @@ export async function applySync(
         payload: monitor,
         localId,
         existing,
-        channel: channelFields(monitor.alerts, standby),
+        channel: channelFields(monitor.alerts, workingStandby),
         desired: desiredPauseFor(monitor, localId, targetMaintenance, now),
       };
     });
@@ -679,8 +746,24 @@ export async function applySync(
     };
     statements.push(syncInStatement(adapter, next));
     if (changed) statements.push(markPublicSnapshotDirty(adapter));
-    statements.push(releaseSyncLockStatement(adapter, lockId));
     await adapter.batch(statements);
+
+    // A guarded write can lose to a push or check result that landed meanwhile.
+    // The copy counts as done only if the rows now hold what was sent; otherwise
+    // it is reported as failed and the main tries again a minute later.
+    const afterRows = new Map((await listMonitorRows(adapter)).map((row) => [row.id, row]));
+    const written =
+      targets.every((target) => monitorMatches(afterRows.get(target.localId), target)) &&
+      copied.every((row) => wanted.has(row.copied_from ?? "") || !afterRows.has(row.id));
+    if (!written) {
+      const message = "The copy changed while it was being saved. It will be tried again.";
+      await adapter.batch([
+        syncInStatement(adapter, errorState(state, now, { code: "conflict", message })),
+        releaseSyncLockStatement(adapter, lockId),
+      ]);
+      return refusal(409, "conflict", message);
+    }
+    await releaseSyncLock(adapter, lockId);
 
     try {
       const reconciled = await reconcileMaintenance(adapter, now, context);

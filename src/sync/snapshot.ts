@@ -60,7 +60,7 @@ export interface SyncWindowPayload {
 
 export interface SkippedPayload {
   name: string;
-  reason: "home" | "self-signed";
+  reason: "home" | "self-signed" | "backup";
 }
 
 export interface SyncPayload {
@@ -104,13 +104,24 @@ export async function isHomeCheck(
   if (resolveHost === undefined) return false;
   try {
     const addresses = await resolveHost(host);
+    // A name with no answer now is skipped like a home address: never send an
+    // address to the backup that a short lookup fault could not clear.
+    if (addresses.length === 0) return true;
     return addresses.some((text) => {
       const address = parseAddress(text);
       return address !== null && isRefusedAddress(address);
     });
   } catch {
-    // A name the main Canary cannot resolve now is copied; the backup's own
-    // check reports what happens.
+    return true;
+  }
+}
+
+/** Whether a pull check points at the backup's own address. */
+function isBackupSelf(url: string | null, backupOrigin: string | null | undefined): boolean {
+  if (url === null || backupOrigin === null || backupOrigin === undefined) return false;
+  try {
+    return new URL(url).origin === backupOrigin;
+  } catch {
     return false;
   }
 }
@@ -127,22 +138,27 @@ export interface BuiltSnapshot {
 export async function buildSnapshot(
   adapter: DbAdapter,
   mainId: string,
-  options: { resolveHost?: ResolveHost } = {},
+  options: { resolveHost?: ResolveHost; backupOrigin?: string | null } = {},
 ): Promise<BuiltSnapshot> {
   const rows = await listMonitorRows(adapter);
   const windows = await readMaintenanceWindows(adapter);
   const monitors: SyncMonitorPayload[] = [];
   const skipped: SkippedPayload[] = [];
   // Resolve hostnames together, so a slow DNS answer does not add up per monitor.
-  const homeChecks = await Promise.all(rows.map((row) => (row.type === "pull" ? isHomeCheck(row, options.resolveHost) : false)));
+  const checks = await Promise.all(
+    rows.map(async (row): Promise<"backup" | "home" | "self-signed" | null> => {
+      if (row.type !== "pull") return null;
+      if (isBackupSelf(row.url, options.backupOrigin)) return "backup";
+      if (await isHomeCheck(row, options.resolveHost)) return "home";
+      if (row.ignore_tls !== 0) return "self-signed";
+      return null;
+    }),
+  );
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index];
-    if (homeChecks[index]) {
-      skipped.push({ name: row.name, reason: "home" });
-      continue;
-    }
-    if (row.type === "pull" && row.ignore_tls !== 0) {
-      skipped.push({ name: row.name, reason: "self-signed" });
+    const skip = checks[index];
+    if (skip !== null) {
+      skipped.push({ name: row.name, reason: skip });
       continue;
     }
     monitors.push({
@@ -272,7 +288,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits): { ok: 
   if (latency_threshold_ms !== null && (!Number.isSafeInteger(latency_threshold_ms) || (latency_threshold_ms as number) < 0)) return bad("latency_threshold_ms");
   if (typeof follow_redirects !== "boolean") return bad("follow_redirects");
   if (keyword !== null && (typeof keyword !== "string" || keyword.length === 0 || !keyword.isWellFormed() || /\p{Cc}/u.test(keyword) || Array.from(keyword).length > KEYWORD_MAX_LENGTH)) return bad("keyword");
-  if (group !== null && (typeof group !== "string" || group.length > GROUP_MAX)) return bad("group");
+  if (group !== null && (typeof group !== "string" || !group.isWellFormed() || /\p{Cc}|(?!\u200D)\p{Cf}/u.test(group) || group.replace(/[\s\u200D]/gu, "").length === 0 || Array.from(group).length > GROUP_MAX)) return bad("group");
   if (!Number.isSafeInteger(push_limit_per_hour) || (push_limit_per_hour as number) < 1 || (push_limit_per_hour as number) > limits.maxPushLimitPerHour) return bad("push_limit_per_hour");
   if (typeof paused !== "boolean") return bad("paused");
   if (paused_until !== null && !Number.isSafeInteger(paused_until)) return bad("paused_until");
@@ -400,7 +416,7 @@ export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseR
     if (!isRecord(entry) || typeof entry.name !== "string" || entry.name.length === 0 || entry.name.length > NAME_MAX) {
       return fail("invalid_copy", `skipped ${index} is not valid.`);
     }
-    if (entry.reason !== "home" && entry.reason !== "self-signed") return fail("invalid_copy", `skipped ${index} has an invalid reason.`);
+    if (entry.reason !== "home" && entry.reason !== "self-signed" && entry.reason !== "backup") return fail("invalid_copy", `skipped ${index} has an invalid reason.`);
     const unknownSkipped = unknownField(entry, new Set(["name", "reason"]));
     if (unknownSkipped !== null) {
       return fail("unsupported_field", `This backup does not understand the field: ${unknownSkipped} (skipped ${index}). Update the backup Canary first.`);

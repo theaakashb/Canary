@@ -10,14 +10,12 @@
 
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { Hono } from "hono";
-import { app } from "../src/app.ts";
+import { createApp } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { setStandbyForStatement } from "../src/api/settings.ts";
 import { runScheduledTick } from "../src/alerts/run.ts";
 import { NODE_ALERT_LIMITS } from "../src/alerts/limits.ts";
 import { NODE_LIMITS } from "../src/scheduler/limits.ts";
-import { createPushRoutes } from "../src/push/routes.ts";
 import type { FetchLike } from "../src/scheduler/http-check.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { readSyncIn } from "../src/sync/state.ts";
@@ -226,9 +224,7 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
   const clock = { now: H };
   const mainEnv: ApiBindings = { DB: mainDb, ADMIN_TOKEN, TARGET: "node", SYNC_TOKEN };
   const backupEnv: ApiBindings = { DB: backupDb, TARGET: "cloudflare", SYNC_TOKEN };
-  const simApp = new Hono<{ Bindings: ApiBindings }>();
-  simApp.route("/api/push", createPushRoutes({ now: () => clock.now }));
-  simApp.route("/", app);
+  const simApp = createApp({ now: () => clock.now });
   const hook = (path: string): Partial<MonitorRecordSeed> => ({
     notify_type: "webhook",
     notify_webhook_url: fake.url(path),
@@ -257,6 +253,22 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       ...hook(`/hook/main-${site.id}`),
     });
   }
+  await insertMonitor(mainDb, {
+    id: "sched-site",
+    name: "Scheduled site - Example",
+    type: "pull",
+    url: "http://site.example/sched-site",
+    interval_seconds: 60,
+    timeout_ms: SHORT,
+  });
+  await mainDb
+    .prepare(
+      `INSERT INTO maintenance_windows (id, name, monitor_ids, mode, starts_at, ends_at, weekdays, local_start,
+         duration_seconds, timezone, early_end_at, created_at, updated_at, copied_from)
+       VALUES ('sched-window', 'Scheduled window', ?, 'once', ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)`,
+    )
+    .bind(JSON.stringify(["sched-site"]), H + 10 * MIN, H + 20 * MIN, H, H)
+    .run();
   await insertMonitor(mainDb, {
     id: "home-check",
     name: "Home box - Example",
@@ -447,6 +459,8 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       if (minute === world.edits.windowRename && windowId !== null) {
         await apiMain("PATCH", `/api/v1/maintenance-windows/${windowId}`, { name: "Future window renamed" });
       }
+      if (minute === 22) await apiMain("POST", "/api/v1/monitors/sched-site/pause");
+      if (minute === 30) await apiMain("POST", "/api/v1/monitors/sched-site/resume");
     }
     // Main tick first, so the first copy is on the backup before the first
     // sender push reaches it.

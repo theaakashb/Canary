@@ -17,7 +17,7 @@ export interface SyncError {
 
 export interface SkippedMonitor {
   name: string;
-  reason: "home" | "self-signed";
+  reason: "home" | "self-signed" | "backup";
 }
 
 export interface SyncCopySummary {
@@ -95,7 +95,7 @@ function parseSkipped(value: unknown): SkippedMonitor[] {
   return value.flatMap((entry) => {
     if (!isObject(entry)) return [];
     if (typeof entry.name !== "string") return [];
-    if (entry.reason !== "home" && entry.reason !== "self-signed") return [];
+    if (entry.reason !== "home" && entry.reason !== "self-signed" && entry.reason !== "backup") return [];
     return [{ name: entry.name.slice(0, 200), reason: entry.reason }];
   });
 }

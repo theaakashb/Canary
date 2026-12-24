@@ -848,7 +848,8 @@ async function publicStatus(c: Context<ApiEnv>): Promise<Response> {
 }
 
 /** Mount the API routes on the shared app. */
-export function registerApiRoutes(app: Hono<ApiEnv>): void {
+export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => number } = {}): void {
+  const now = options.now ?? Date.now;
   app.get("/api/status", publicStatus);
 
   const v1 = new Hono<ApiEnv>();
@@ -856,7 +857,7 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
   // middleware that guards every other /api/v1 route.
   v1.post("/session", signIn);
   // The copy endpoint is authorised by SYNC_TOKEN alone, before the admin middleware.
-  v1.post("/sync", syncCopyHandler);
+  v1.post("/sync", (c) => syncCopyHandler(c, now()));
   v1.use("*", requireAdmin);
   // A change made through the admin API shows on the public endpoint at the
   // next request: this isolate forgets its copy, and a monitor change marks
@@ -901,8 +902,8 @@ export function registerApiRoutes(app: Hono<ApiEnv>): void {
   v1.get("/installation", getInstallation);
   v1.get("/settings", getSettings);
   v1.patch("/settings", patchSettings);
-  v1.get("/sync", getSyncStatusHandler);
-  v1.post("/sync/confirm", confirmSyncHandler);
+  v1.get("/sync", (c) => getSyncStatusHandler(c, now()));
+  v1.post("/sync/confirm", (c) => confirmSyncHandler(c, now()));
 
   app.route("/api/v1", v1);
 }

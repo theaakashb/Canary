@@ -13,6 +13,7 @@ import { checkSyncToken } from "./token.ts";
 import { buildSnapshot, payloadOf, type BuiltSnapshot, type ResolveHost, type SyncPayload } from "./snapshot.ts";
 import {
   emptySyncOut,
+  readSyncIn,
   readSyncOut,
   syncOutStatement,
   type SyncError,
@@ -64,7 +65,7 @@ export function syncStale(state: SyncOutState | null, now: number): boolean {
   return since !== null && now - since >= SYNC_STALE_MS;
 }
 
-function targetFrom(heartbeatUrl: string | undefined, allowPrivateTargets: boolean): { url?: string; error?: SyncError } {
+function targetFrom(heartbeatUrl: string | undefined, allowPrivateTargets: boolean): { url?: string; origin?: string; error?: SyncError } {
   const raw = heartbeatUrl?.trim() ?? "";
   if (raw === "") {
     return { error: { code: "no_backup_address", message: "Set HEARTBEAT_URL to the backup's address so settings can be copied." } };
@@ -82,7 +83,7 @@ function targetFrom(heartbeatUrl: string | undefined, allowPrivateTargets: boole
   if (!target.ok) {
     return { error: { code: "bad_backup_address", message: `The backup address cannot be used: ${target.reason}.` } };
   }
-  return { url: target.url.href };
+  return { url: target.url.href, origin };
 }
 
 /**
@@ -92,8 +93,12 @@ function targetFrom(heartbeatUrl: string | undefined, allowPrivateTargets: boole
 export async function prepareSync(adapter: DbAdapter, options: SyncOptions): Promise<PreparedSync> {
   const token = checkSyncToken(options.token);
   if (!token.ok) return { configured: false, due: false, state: null, mainId: "" };
-  // A backup receives copies; only a Canary with no standby_for sends them.
+  // A backup receives copies; only a Canary that is not a backup sends them.
   if ((await getStandbyFor(adapter)) !== null) {
+    return { configured: false, due: false, state: null, mainId: "" };
+  }
+  const incoming = await readSyncIn(adapter);
+  if (incoming.main_id !== null || incoming.pending_confirm !== null) {
     return { configured: false, due: false, state: null, mainId: "" };
   }
   const state = await readSyncOut(adapter);
@@ -103,16 +108,14 @@ export async function prepareSync(adapter: DbAdapter, options: SyncOptions): Pro
   if (state !== null && state.last_error !== null && options.now - (state.last_attempt_at ?? 0) < SYNC_RETRY_MS) {
     return { configured: true, due: false, state, mainId };
   }
-  const snapshot = await buildSnapshot(adapter, mainId, { resolveHost: options.resolveHost });
+  const target = targetFrom(options.heartbeatUrl, options.allowPrivateTargets);
+  const snapshot = await buildSnapshot(adapter, mainId, { resolveHost: options.resolveHost, backupOrigin: target.origin });
   const changed = state?.last_success_fingerprint !== snapshot.fingerprint;
   const daily =
     state?.last_success_at === null || state === null
       ? (state?.last_attempt_at ?? null) === null
       : options.now - state.last_success_at >= SYNC_DAILY_MS;
-  const retryBlocked =
-    state !== null && state.last_error !== null && options.now - (state.last_attempt_at ?? 0) < SYNC_RETRY_MS;
-  const due = !retryBlocked && (changed || daily);
-  const target = targetFrom(options.heartbeatUrl, options.allowPrivateTargets);
+  const due = changed || daily;
   return { configured: true, due, state, mainId, snapshot, targetUrl: target.url, targetError: target.error };
 }
 
