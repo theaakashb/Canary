@@ -78,6 +78,12 @@ export interface SyncPayload {
   windows: SyncWindowPayload[];
   keep: KeepPayload[];
   skipped: SkippedPayload[];
+  /**
+   * Origins of monitors sent because the backup said it has home routes for
+   * them. A backup that lost one refuses the copy. Absent when there are none,
+   * so a backup that does not know the field never gets it.
+   */
+  home_routes?: string[];
 }
 
 export type ResolveHost = (hostname: string) => Promise<readonly string[]>;
@@ -91,7 +97,7 @@ const WINDOW_FIELDS = new Set([
   "id", "name", "monitor_ids", "mode", "starts_at", "ends_at", "weekdays", "local_start",
   "duration_seconds", "timezone", "early_end_at",
 ]);
-const TOP_FIELDS = new Set(["version", "main_id", "fingerprint", "monitors", "windows", "keep", "skipped"]);
+const TOP_FIELDS = new Set(["version", "main_id", "fingerprint", "monitors", "windows", "keep", "skipped", "home_routes"]);
 const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 const LOCAL_START = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -156,6 +162,7 @@ export interface BuiltSnapshot {
   windows: SyncWindowPayload[];
   keep: KeepPayload[];
   skipped: SkippedPayload[];
+  home_routes?: string[];
   fingerprint: string;
 }
 
@@ -177,6 +184,7 @@ export async function buildSnapshot(
   const monitors: SyncMonitorPayload[] = [];
   const keep: KeepPayload[] = [];
   const skipped: SkippedPayload[] = [];
+  const routed = new Set<string>();
   const origins = options.backupOrigins ?? [];
   // Resolve hostnames together, so a slow DNS answer does not add up per monitor.
   const checks = await Promise.all(
@@ -199,6 +207,8 @@ export async function buildSnapshot(
       skipped.push({ name: row.name, reason: check });
       continue;
     }
+    const origin = row.type === "pull" && row.url !== null && URL.canParse(row.url) ? new URL(row.url).origin : null;
+    if (origin !== null && options.homeRoutes?.includes(origin)) routed.add(origin);
     monitors.push({
       id: row.id,
       name: row.name,
@@ -233,9 +243,10 @@ export async function buildSnapshot(
     windows: outWindows,
     keep,
     skipped,
+    ...(routed.size > 0 ? { home_routes: [...routed].sort() } : {}),
   };
   const fingerprint = await fingerprintOf(withoutFingerprint);
-  return { mainId, monitors, windows: outWindows, keep, skipped, fingerprint };
+  return { mainId, monitors, windows: outWindows, keep, skipped, home_routes: withoutFingerprint.home_routes, fingerprint };
 }
 
 function windowPayload(window: MaintenanceWindow): SyncWindowPayload {
@@ -267,6 +278,7 @@ export function payloadOf(snapshot: BuiltSnapshot): SyncPayload {
     windows: snapshot.windows,
     keep: snapshot.keep,
     skipped: snapshot.skipped,
+    ...(snapshot.home_routes ? { home_routes: snapshot.home_routes } : {}),
   };
 }
 
@@ -435,6 +447,10 @@ export function parseSyncPayload(raw: unknown, limits: TargetLimits, homeRoutes:
   if (!Array.isArray(raw.windows)) return fail("invalid_copy", "windows must be an array.");
   if (!Array.isArray(raw.keep)) return fail("invalid_copy", "keep must be an array.");
   if (!Array.isArray(raw.skipped)) return fail("invalid_copy", "skipped must be an array.");
+  if (raw.home_routes !== undefined && !Array.isArray(raw.home_routes)) return fail("invalid_copy", "home_routes must be an array.");
+  if (raw.home_routes?.some((origin: unknown) => !homeRoutes.includes(origin as string))) {
+    return fail("invalid_copy", "The copy has a home monitor this backup has no route to any more.");
+  }
   const monitors: SyncMonitorPayload[] = [];
   const monitorIds = new Set<string>();
   for (let index = 0; index < raw.monitors.length; index += 1) {

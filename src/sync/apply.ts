@@ -37,11 +37,15 @@ import { parseSyncPayload, type SyncMonitorPayload, type SyncPayload, type SyncW
 import { safeLine } from "../alerts/format.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import {
+  HOME_ROUTES_SEEN_KEY,
   acquireSyncLock,
+  parseHomeRoutesSeen,
+  readSettingRaw,
   readSyncIn,
   releaseSyncLock,
   releaseSyncLockStatement,
   syncInStatement,
+  writeSetting,
   type SyncError,
   type SyncInState,
 } from "./state.ts";
@@ -804,6 +808,14 @@ export async function applySync(
         releaseSyncLockStatement(adapter, lockId),
       ]);
       return refusal(409, "conflict", message);
+    }
+    // The main has now decided about every monitor without the routes that are
+    // gone, so forget those. Not while a copy is kept because its name could
+    // not be looked up: that one is still from before.
+    const routes = options.homeRoutes ?? [];
+    const seen = parseHomeRoutesSeen(await readSettingRaw(adapter, HOME_ROUTES_SEEN_KEY));
+    if (keepExisting.length === 0 && seen.some((origin) => !routes.includes(origin))) {
+      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify(routes));
     }
     await releaseSyncLock(adapter, lockId);
 

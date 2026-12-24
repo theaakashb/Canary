@@ -328,6 +328,33 @@ both("five devices at once: one tunnel check, for a dead tunnel and for dead dev
   for (const i of origins.keys()) assert.equal((await getMonitor(adapter, `device-${i}`)).state, "down");
 });
 
+both("a documented fault of the service goes down with a live tunnel, and gives no result with a dead one", async (adapter) => {
+  for (const [code, message] of [
+    ["connection_terminated", "connection closed"],
+    ["tls_certificate_error", "TLS error"],
+    ["tls_protocol_error", "TLS error"],
+    ["http_protocol_error", "invalid HTTP response"],
+    ["http_response_incomplete", "invalid HTTP response"],
+  ]) {
+    await adapter.batch([adapter.prepare("DELETE FROM monitors"), adapter.prepare("UPDATE scheduler_state SET last_run_at = NULL")]);
+    const home = new Home();
+    await insertDevice(adapter);
+    await tick(adapter, home, 0);
+    home.devices[ORIGIN] = `ProxyError: ${code}`;
+    home.check = GONE;
+    for (const minute of [1, 2, 3]) assert.deepEqual([(await tick(adapter, home, minute)).unclear, home.checks], [1, minute], code);
+    let row = await getMonitor(adapter, "photos");
+    assert.deepEqual([row.state, row.own_message], [null, HOME_UNREACHABLE], code);
+    assert.deepEqual(await changes(adapter), ["null>up"], code);
+    home.check = undefined;
+    await tick(adapter, home, 4);
+    await tick(adapter, home, 5);
+    row = await getMonitor(adapter, "photos");
+    assert.deepEqual([row.state, row.own_message], ["down", message], code);
+    assert.equal((await getAlerts(adapter, "photos")).length, 1, code);
+  }
+});
+
 test("a tunnel check that times out, answers or says anything else decides nothing", async () => {
   const { adapter } = sqlite;
   await insertDevice(adapter);
@@ -445,7 +472,7 @@ test("without HOME_ROUTES a private address is refused as before", async () => {
 const SYNC = { token: SYNC_TOKEN, syncUrl: "https://backup.example.com", timeoutMs: 5000, allowPrivateTargets: true };
 
 /** One tick's copy from `main` to a backup with this environment; the bodies that were sent. */
-async function copy(main: DbAdapter, backup: DbAdapter, env: Record<string, unknown>, now: number): Promise<{ sent: string[]; status: number | null }> {
+async function copy(main: DbAdapter, backup: DbAdapter, env: Record<string, unknown>, now: number, resolveHost?: (host: string) => Promise<string[]>): Promise<{ sent: string[]; status: number | null }> {
   const sent: string[] = [];
   let status: number | null = null;
   const fetch: FetchLike = async (url, init) => {
@@ -454,7 +481,7 @@ async function copy(main: DbAdapter, backup: DbAdapter, env: Record<string, unkn
     status = response.status;
     return response;
   };
-  const options = { ...SYNC, now, fetch };
+  const options = { ...SYNC, now, fetch, resolveHost };
   await runPreparedSync(main, await prepareSync(main, options), options);
   return { sent, status };
 }
@@ -510,6 +537,102 @@ both("the copy: a route that disappears takes its copy away and leaves the other
   assert.deepEqual(await copied(backup), ["other", "photos", "site"], "a refused copy changes nothing");
   assert.equal((await copy(main, backup, one.env(), H + 4 * MIN)).status, 200);
   assert.deepEqual(await copied(backup), ["other", "site"]);
+});
+
+const NAMED = "https://nas.example.test";
+
+/** A copied monitor by address, one by name, and one whose public site leads to the named device. */
+async function namedSetup(main: DbAdapter, backup: DbAdapter): Promise<Home> {
+  await copySetup(main, backup);
+  await insertDevice(main, { id: "nas", name: "NAS - Example", url: `${NAMED}/` });
+  await insertDevice(main, { id: "hop", name: "Hop - Example", url: "https://go.example.com/", follow_redirects: 1 });
+  const home = new Home({ [ORIGIN]: 200, [NAMED]: 200 });
+  await copy(main, backup, home.env(), H, PRIVATE_NAS);
+  await copy(main, backup, home.env(), H + MIN, PRIVATE_NAS);
+  assert.deepEqual(await copied(backup), ["hop", "nas", "photos", "site"]);
+  return home;
+}
+/** The main one's name lookup: the NAS has a home address. */
+const PRIVATE_NAS = async (host: string) => [host === "nas.example.test" ? "10.0.0.6" : "203.0.113.7"];
+
+const byMain = async (backup: DbAdapter, id: string) =>
+  (await backup.prepare("SELECT * FROM monitors WHERE copied_from = ?").bind(id).all<MonitorRecord>()).results[0];
+
+for (const [name, left] of [["one route", [ORIGIN]], ["HOME_ROUTES", []]] as const) {
+  both(`a removed route (${name}): the copied monitor gives no result and makes no request until the next copy, also by name`, async (backup, main) => {
+    const home = await namedSetup(main, backup);
+    const hits: string[] = [];
+    const web: FetchLike = async (url) => {
+      hits.push(url);
+      if (new URL(url).origin === NAMED) throw new Error("no such host");
+      return url === "https://go.example.com/" ? redirectTo(`${NAMED}/`)() : new Response("ok");
+    };
+    await tick(backup, home, 2, web);
+    for (const id of ["nas", "hop", "photos"]) assert.equal((await byMain(backup, id)).state, "up", id);
+
+    const after = new Home(Object.fromEntries(left.map((origin) => [origin, 200])));
+    const env = left.length > 0 ? after.env() : {};
+    const run = (minute: number) =>
+      runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + minute * MIN, fetch: web, homeRoutes: homeRoutes(env) });
+    for (let minute = 3; minute < 30; minute += 1) await run(minute);
+    for (const id of ["nas", "hop"]) {
+      const row = await byMain(backup, id);
+      assert.deepEqual([row.state, row.own_message, row.fail_count], [null, ROUTE_GONE, 0], id);
+      assert.deepEqual(await changes(backup, row.id), ["null>up"], id);
+      assert.equal((await getAlerts(backup, row.id)).length, 0, id);
+    }
+
+    // The main one's first copy was made for the old routes: refused, and the
+    // monitor stays without a request until the second one takes it away.
+    await main.prepare("UPDATE monitors SET name = 'Site 2 - Example' WHERE id = 'site'").run();
+    assert.equal((await copy(main, backup, env, H + 30 * MIN, PRIVATE_NAS)).status, 400);
+    await run(30);
+    assert.equal((await byMain(backup, "nas")).own_message, ROUTE_GONE);
+    assert.equal((await copy(main, backup, env, H + 31 * MIN, PRIVATE_NAS)).status, 200);
+    assert.deepEqual(await copied(backup), left.length > 0 ? ["hop", "photos", "site"] : ["hop", "site"]);
+    assert.ok(!hits.some((url) => url.startsWith(NAMED)), "never asked over the public internet");
+  });
+}
+
+both("a removed route: a name the main one finds on the internet is checked there after the next copy", async (backup, main) => {
+  await namedSetup(main, backup);
+  const everywhere = async () => ["203.0.113.7"];
+  await main.prepare("UPDATE monitors SET name = 'Site 2 - Example' WHERE id = 'site'").run();
+  assert.equal((await copy(main, backup, {}, H + 2 * MIN, everywhere)).status, 400);
+  assert.equal((await copy(main, backup, {}, H + 3 * MIN, everywhere)).status, 200);
+  await runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + 4 * MIN, fetch: async () => new Response("ok") });
+  assert.equal((await byMain(backup, "nas")).state, "up");
+});
+
+both("a removed route: a copy kept because its name cannot be looked up still makes no request", async (backup, main) => {
+  const home = await namedSetup(main, backup);
+  await tick(backup, home, 2, async () => new Response("ok"));
+  const nowhere = async (host: string) => (host === "nas.example.test" ? [] : ["203.0.113.7"]);
+  await main.prepare("UPDATE monitors SET name = 'Site 2 - Example' WHERE id = 'site'").run();
+  assert.equal((await copy(main, backup, {}, H + 3 * MIN, nowhere)).status, 400);
+  assert.equal((await copy(main, backup, {}, H + 4 * MIN, nowhere)).status, 200);
+  assert.ok((await copied(backup)).includes("nas"));
+  const hits: string[] = [];
+  await runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + 5 * MIN, fetch: async (url) => (hits.push(url), new Response("ok")) });
+  assert.ok(!hits.some((url) => url.startsWith(NAMED)));
+});
+
+both("the copy: a backup put back to a version without routes gets none after one refused copy", async (backup, main) => {
+  await copySetup(main, backup);
+  const env = new Home().env();
+  await copy(main, backup, env, H);
+  await main.prepare("UPDATE monitors SET name = 'Site 2 - Example' WHERE id = 'site'").run();
+  const sent: string[] = [];
+  const old: FetchLike = async (_url, init) => {
+    sent.push(String(init.body));
+    return Response.json({ ok: false, error: "unsupported_field", message: "This backup does not understand the field: home_routes." }, { status: 400 });
+  };
+  for (const minute of [2, 3]) {
+    const options = { ...SYNC, now: H + minute * MIN, fetch: old };
+    await runPreparedSync(main, await prepareSync(main, options), options);
+  }
+  assert.match(sent[0], /"home_routes"/);
+  assert.doesNotMatch(sent[1], /"home_routes"|10\.0\.0\./);
 });
 
 both("the copy: a backup without routes, old or new, gets no home monitor, also after it had some", async (backup, main) => {

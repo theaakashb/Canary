@@ -9,6 +9,12 @@ import type { DbAdapter, DbStatement } from "../db/types.ts";
 export const SYNC_OUT_KEY = "sync_out";
 export const SYNC_IN_KEY = "sync_in";
 export const SYNC_LOCK_KEY = "sync_lock";
+/**
+ * On a backup: every origin that had a home route since the last copy was
+ * applied, as a JSON list. Written by the tick when a route is new, and cut
+ * back to the present routes by a copy.
+ */
+export const HOME_ROUTES_SEEN_KEY = "home_routes_seen";
 
 export interface SyncError {
   code: string;
@@ -158,6 +164,14 @@ function parseNumber(value: unknown): number | null {
 
 export function parseHomeOrigins(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+export function parseHomeRoutesSeen(raw: string | null | undefined): string[] {
+  try {
+    return parseHomeOrigins(JSON.parse(raw ?? "[]"));
+  } catch {
+    return [];
+  }
 }
 
 function parseUnknown(value: unknown): UnknownLookup[] {

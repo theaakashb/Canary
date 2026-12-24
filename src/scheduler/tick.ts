@@ -18,6 +18,7 @@ import { hasKeyword } from "./keyword.ts";
 import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
 import type { HomeRoutes } from "../home-routes.ts";
+import { HOME_ROUTES_SEEN_KEY, parseHomeRoutesSeen, writeSetting } from "../sync/state.ts";
 import {
   activeMaintenanceByMonitor,
   maintenanceRequests,
@@ -318,7 +319,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     syncOut: null,
   };
 
-  const [claim, state, monitors, windowRows, syncOutRow] = await adapter.batch<Record<string, unknown>>([
+  const [claim, state, monitors, windowRows, syncOutRow, routesSeenRow] = await adapter.batch<Record<string, unknown>>([
     adapter
       .prepare(
         `INSERT INTO scheduler_state (id, last_run_at, lease_id, lease_until) VALUES (1, NULL, ?, ?)
@@ -338,6 +339,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     adapter.prepare("SELECT * FROM maintenance_windows"),
     // The main's copy state, in the same read batch: no query when the copy is off.
     adapter.prepare("SELECT value FROM settings WHERE key = 'sync_out'"),
+    adapter.prepare("SELECT value FROM settings WHERE key = ?").bind(HOME_ROUTES_SEEN_KEY),
   ]);
   report.syncOut = (syncOutRow?.results[0] as { value: string } | undefined)?.value ?? null;
   if ((claim?.meta.changes ?? 0) === 0) return report;
@@ -379,6 +381,14 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     report.due = plan.checks.length + plan.deferred.length;
     report.deferred = plan.deferred.length;
 
+    // Remember a new route before its first check, so that a copied monitor
+    // is never sent over the public internet once the route is gone.
+    const routes = options.homeRoutes?.routes;
+    const seen = new Set(parseHomeRoutesSeen((routesSeenRow?.results[0] as { value: string } | undefined)?.value));
+    const added = [...(routes?.keys() ?? [])].filter((origin) => !seen.has(origin));
+    if (added.length > 0) await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify([...seen, ...added]));
+    const goneRoutes = new Set([...seen].filter((origin) => !routes?.has(origin)));
+
     const results = new Map<string, { result: CheckResult; key: string }>();
     /** Failures that count only if the tunnel works. */
     const doubted = new Map<string, { result: CheckResult; key: string }>();
@@ -394,6 +404,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
         fetch: doFetch,
         insecureFetch: options.insecureFetch,
         homeRoutes: options.homeRoutes,
+        goneRoutes,
         signal: options.signal,
         now: clock,
       });

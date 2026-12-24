@@ -239,9 +239,10 @@ export async function runPreparedSync(
       const error = parseSafeError(parsedBody, response.status);
       error.message = redactSecrets(error.message, secrets);
       // A backup that refuses what it was sent and lists no routes has none
-      // (any more); any other failure says nothing about them.
+      // (any more), also one put back to a version that does not know the
+      // field; any other failure says nothing about them.
       const answer = (parsedBody ?? {}) as { home_routes?: unknown };
-      const told = answer.home_routes !== undefined || error.code === "invalid_copy";
+      const told = answer.home_routes !== undefined || error.code === "invalid_copy" || error.code === "unsupported_field";
       return await failed(error, told ? parseHomeOrigins(answer.home_routes) : undefined);
     }
     if (typeof parsedBody !== "object" || parsedBody === null || (parsedBody as { ok?: unknown }).ok !== true) {

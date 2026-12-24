@@ -335,8 +335,9 @@ backup then sees nothing at home.
    result, and send no alert.
 
 To remove a route, take its entry out of `HOME_ROUTES` and deploy again. The
-backup's copy of that monitor shows no data until the main Canary's next copies
-remove it. Without `HOME_ROUTES` nothing at home is checked.
+backup stops checking that monitor and shows no data for it until the main
+Canary's next copies remove it, also when the device's address is a name.
+Without `HOME_ROUTES` nothing at home is checked.
 
 What it cannot do:
 

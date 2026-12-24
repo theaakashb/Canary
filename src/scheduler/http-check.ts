@@ -55,6 +55,10 @@ function routeFailure(error: unknown): { message: string; needsTunnel: boolean }
   if (/^(\w+: )*TLS handshake failed\b/.test(text)) return { message: FAILURE.tls, needsTunnel: false };
   if (/\bdestination_unavailable\b/.test(text)) return { message: FAILURE.unreachable, needsTunnel: true };
   if (/\bconnection_(read_)?timeout\b/.test(text)) return { message: FAILURE.connectTimeout, needsTunnel: true };
+  // Documented as the service's own fault, never seen here: they count only with a live tunnel.
+  if (/\bconnection_terminated\b/.test(text)) return { message: FAILURE.closed, needsTunnel: true };
+  if (/\btls_(certificate|protocol)_error\b/.test(text)) return { message: FAILURE.tls, needsTunnel: true };
+  if (/\bhttp_(protocol_error|response_incomplete)\b/.test(text)) return { message: FAILURE.invalidResponse, needsTunnel: true };
   return null;
 }
 
@@ -131,12 +135,14 @@ function errorText(error: unknown): string {
  * monitor is `down` without a request.
  *
  * A hop whose exact origin has a home route goes through that route and
- * nothing else; every other hop follows the public rules.
+ * nothing else; every other hop follows the public rules. A copied monitor
+ * makes no request to an origin in `goneRoutes`, one that had a route before:
+ * by its name it would pass the public rules.
  */
 export async function runHttpCheck(
   row: MonitorRecord,
   limits: TickLimits,
-  options: { fetch: FetchLike; insecureFetch?: FetchLike; homeRoutes?: HomeRoutes; signal?: AbortSignal; now?: () => number },
+  options: { fetch: FetchLike; insecureFetch?: FetchLike; homeRoutes?: HomeRoutes; goneRoutes?: ReadonlySet<string>; signal?: AbortSignal; now?: () => number },
 ): Promise<CheckOutcome> {
   const now = options.now ?? Date.now;
   let subrequests = 0;
@@ -152,7 +158,13 @@ export async function runHttpCheck(
     return any.ok && routes?.has(any.url.origin) ? any : checkTarget(url, limits.allowPrivateTargets);
   };
 
+  const routeGone = (url: string): boolean => {
+    const any = checkTarget(url, true);
+    return Boolean(row.copied_from) && any.ok && options.goneRoutes?.has(any.url.origin) === true;
+  };
+
   if (row.url === null) return fail("no URL configured");
+  if (routeGone(row.url)) return unclear(ROUTE_GONE);
   const target = check(row.url);
   if (!target.ok) {
     // The main Canary copied it here because it had a route; the next copy takes it away.
@@ -217,6 +229,7 @@ export async function runHttpCheck(
         } catch {
           return fail(`redirect to an invalid URL`, latencyMs);
         }
+        if (routeGone(next.href)) return unclear(ROUTE_GONE);
         const checked = check(next.href);
         if (!checked.ok) return fail(`redirect refused: ${checked.reason}`, latencyMs);
         url = checked.url;
