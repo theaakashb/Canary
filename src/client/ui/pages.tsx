@@ -304,7 +304,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                 value={String(refresh)}
                 options={REFRESH.map(([seconds, word]) => [String(seconds), word] as const)}
                 onChange={(v) => setRefresh(refreshSecondsOf(Number(v)))}
-                hint="How old the page and its badges may get. Slower uses fewer requests and database reads."
+                hint="How often the page and its badges get a new answer. Slower uses fewer requests and database reads. If you switch the page off, a page someone already has open stays until its next refresh."
               />
             ) : null}
           </div>

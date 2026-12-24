@@ -24,6 +24,16 @@
 // Each isolate keeps the row in memory for `PUBLIC_MEMORY_MS`; an admin change
 // through the API forgets that copy and marks the stored snapshot dirty.
 //
+// After an admin change: every change adds one to `change_seq`, and a rebuild
+// stores the `change_seq` it read before its claim as `built_seq`. While
+// `built_seq` is behind, the snapshot predates a change: whatever the refresh
+// setting, it is always due for a rebuild and is served under the 60-second
+// rules (served while under 60 s old, `max-age` counted from 60 s,
+// `refresh_seconds` 60). Claiming clears `dirty` but not this, so a failed
+// rebuild or a request that loses the claim cannot bring the old answer back
+// as fresh. A rebuild is stored only if `change_seq` has not moved since its
+// read, so a change made while it runs is never lost.
+//
 // In-flight work: on Node, concurrent requests share one pending read. On
 // Workers a pending read belongs to the request that started it, so it is
 // never awaited by another request; a read is one row, so each request does
@@ -105,8 +115,12 @@ export interface StoredSnapshot {
   built_at: number;
   /** When the last claim to rebuild was made. */
   claimed_at: number;
-  /** 1 after an admin change: rebuild at the next request. */
+  /** 1 after an admin change: the next request may claim at once. Cleared by the claim. */
   dirty: number;
+  /** Counts admin changes; absent on older rows (0). */
+  change_seq?: number;
+  /** The `change_seq` this snapshot's rebuild read before its claim; behind `change_seq` means a change is not in it yet. */
+  built_seq?: number;
   visibility: Visibility;
   /** The refresh setting this snapshot is served under; absent on rows from before it existed, which read as 60. */
   refresh_seconds?: PublicRefreshSeconds;
@@ -225,10 +239,21 @@ async function rebuild(
   const base = stored ?? EMPTY_SNAPSHOT;
   const visibility = await getVisibility(db);
   const refreshSeconds = await getPublicRefreshSeconds(db);
+  // Read before the claim, so any change after that read leaves this snapshot behind.
+  const builtSeq = changeSeq(base);
   let next: StoredSnapshot;
   if (visibility === "off") {
     // Nothing is public: keep the totals, read no monitors.
-    next = { ...base, built_at: now, claimed_at: claimedAt, dirty: 0, visibility, refresh_seconds: refreshSeconds, monitors: [] };
+    next = {
+      ...base,
+      built_at: now,
+      claimed_at: claimedAt,
+      dirty: 0,
+      built_seq: builtSeq,
+      visibility,
+      refresh_seconds: refreshSeconds,
+      monitors: [],
+    };
   } else {
     // Days from yesterday on are read separately, so an hour closed after
     // midnight for yesterday still counts; older days are kept for hours.
@@ -260,6 +285,8 @@ async function rebuild(
       built_at: now,
       claimed_at: claimedAt,
       dirty: 0,
+      change_seq: builtSeq,
+      built_seq: builtSeq,
       visibility,
       refresh_seconds: refreshSeconds,
       history_day: fromDay,
@@ -271,14 +298,20 @@ async function rebuild(
     };
   }
   // Written only while this request still holds its claim and no admin change
-  // came in since; otherwise the next claim rebuilds again.
-  await db
+  // came in since its read (`change_seq` unchanged, `dirty` still clear);
+  // otherwise the next claim rebuilds again.
+  const written = await db
     .prepare(
       `UPDATE settings SET value = ?
-       WHERE key = ? AND json_extract(value, '$.claimed_at') = ? AND json_extract(value, '$.dirty') = 0`,
+       WHERE key = ? AND json_extract(value, '$.claimed_at') = ? AND json_extract(value, '$.dirty') = 0
+         AND COALESCE(json_extract(value, '$.change_seq'), 0) = ?`,
     )
-    .bind(JSON.stringify(next), SNAPSHOT_KEY, claimedAt)
+    .bind(JSON.stringify(next), SNAPSHOT_KEY, claimedAt, builtSeq)
     .run();
+  // Not stored: an admin change came in while it ran (or the claim was lost). This
+  // request still gets the answer, but under the 60-second rules, and the
+  // isolate's copy stays due for a rebuild.
+  if ((written.meta.changes ?? 0) === 0) return { ...next, change_seq: builtSeq + 1 };
   return next;
 }
 
@@ -335,7 +368,7 @@ export class PublicStatusCache {
 
   /** The answer from a snapshot that needs no rebuild, else null. */
   #fresh(stored: StoredSnapshot | null, now: number): PublicAnswer | null {
-    if (stored === null || stored.built_at <= 0 || stored.dirty) return null;
+    if (stored === null || stored.built_at <= 0 || stored.dirty || changePending(stored)) return null;
     // A snapshot dated far in the future (the clock was set back) is stale.
     const age = elapsedSince(now, stored.built_at);
     if (age === null || age >= publicRebuildAfterMs(snapshotRefresh(stored))) return null;
@@ -474,9 +507,23 @@ export class PublicStatusCache {
   }
 }
 
-/** The refresh setting a stored snapshot is served under; a row from before the setting existed reads as 60 s. */
+function changeSeq(stored: StoredSnapshot): number {
+  return typeof stored.change_seq === "number" ? stored.change_seq : 0;
+}
+
+/** An admin change was made that no stored rebuild has started after. */
+function changePending(stored: StoredSnapshot): boolean {
+  const built = typeof stored.built_seq === "number" ? stored.built_seq : 0;
+  return changeSeq(stored) > built;
+}
+
+/**
+ * The refresh setting a stored snapshot is served under: 60 s while an admin
+ * change is not in it yet, otherwise its own; a row from before the setting
+ * existed reads as 60 s.
+ */
 function snapshotRefresh(stored: StoredSnapshot): PublicRefreshSeconds {
-  return refreshSecondsOf(stored.refresh_seconds);
+  return changePending(stored) ? 60 : refreshSecondsOf(stored.refresh_seconds);
 }
 
 /**
@@ -490,14 +537,16 @@ export function markPublicSnapshotDirty(
   visibility?: Visibility,
   refreshSeconds?: PublicRefreshSeconds,
 ): DbStatement {
+  // Already dirty means no claim since the last change, so the next rebuild reads after this one too.
+  const bump = "'$.change_seq', COALESCE(json_extract(value, '$.change_seq'), 0) + 1";
   if (visibility === undefined && refreshSeconds === undefined) {
     return db
       .prepare(
-        "UPDATE settings SET value = json_set(value, '$.dirty', 1) WHERE key = ? AND json_extract(value, '$.dirty') = 0",
+        `UPDATE settings SET value = json_set(value, '$.dirty', 1, ${bump}) WHERE key = ? AND json_extract(value, '$.dirty') = 0`,
       )
       .bind(SNAPSHOT_KEY);
   }
-  const sets = ["'$.dirty', 1"];
+  const sets = ["'$.dirty', 1", bump];
   const binds: unknown[] = [];
   if (visibility !== undefined) {
     sets.push("'$.visibility', ?");

@@ -48,7 +48,7 @@ import {
   type HistoryKey,
 } from "../src/client/lib/history.ts";
 import { ApiError, api, saveFailure, serverNow, serverSkew } from "../src/client/lib/api.ts";
-import { loadPublicStatus, publicAnswerTooOld } from "../src/client/lib/public-status.ts";
+import { loadPublicStatus, publicRefreshLoop, readPublicAnswer } from "../src/client/lib/public-status.ts";
 import { wellFormed } from "../src/client/lib/form.ts";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -1841,26 +1841,157 @@ test("the public page's 20-second limit covers the whole answer, body included",
   }
 });
 
-test("the public page's too-old warning follows the refresh setting, with the server's 5-second tolerance", () => {
-  const at = 1_800_000_000_000;
+test("the public page marks an answer older than its setting as out of date, measured on the server's clock", () => {
+  const server = 1_800_000_000_000;
   for (const refresh of [60, 300, 900]) {
-    assert.equal(publicAnswerTooOld(at, at + refresh * 1000, refresh), false, `${refresh}: at the setting`);
-    assert.equal(publicAnswerTooOld(at, at + refresh * 1000 + 5_000, refresh), false, `${refresh}: within the tolerance`);
-    assert.equal(publicAnswerTooOld(at, at + refresh * 1000 + 5_001, refresh), true, `${refresh}: past it`);
+    const at = (ageMs: number) => readPublicAnswer({ refresh_seconds: refresh, updated_at: server - ageMs, monitors: [] }, server, server);
+    assert.equal(at(refresh * 1000).outOfDate, false, `${refresh}: at the setting`);
+    assert.equal(at(refresh * 1000 + 5_000).outOfDate, false, `${refresh}: within the 5 s tolerance`);
+    assert.equal(at(refresh * 1000 + 5_001).outOfDate, true, `${refresh}: past it`);
   }
-  // A 4-minute-old answer is too old at 60 s, not at 300 s.
-  assert.equal(publicAnswerTooOld(at, at + 240_000, 60), true);
-  assert.equal(publicAnswerTooOld(at, at + 240_000, 300), false);
+  // 14 minutes old is fine at 900 and out of date at 60 and 300.
+  assert.equal(readPublicAnswer({ refresh_seconds: 900, updated_at: server - 840_000 }, server, server).outOfDate, false);
+  assert.equal(readPublicAnswer({ refresh_seconds: 300, updated_at: server - 840_000 }, server, server).outOfDate, true);
+  assert.equal(readPublicAnswer({ refresh_seconds: 60, updated_at: server - 840_000 }, server, server).outOfDate, true);
+  // A device clock 90 minutes off either way: the age comes from the server's Date, the time shown is on the device's clock.
+  for (const off of [-90 * 60_000, 90 * 60_000]) {
+    const device = server + off;
+    const answer = readPublicAnswer({ refresh_seconds: 300, updated_at: server - 400_000 }, server, device);
+    assert.equal(answer.ageMs, 400_000);
+    assert.equal(answer.outOfDate, true);
+    assert.equal(answer.updatedAt, device - 400_000);
+    const fresh = readPublicAnswer({ refresh_seconds: 300, updated_at: server - 10_000 }, server, device);
+    assert.equal(fresh.outOfDate, false, "no false warning from a device clock that is off");
+  }
+  // Without a Date header the device clock is used.
+  assert.equal(readPublicAnswer({ refresh_seconds: 60, updated_at: server - 70_000 }, null, server).outOfDate, true);
+  // A missing or unknown setting reads as 60.
+  assert.equal(readPublicAnswer({ refresh_seconds: 120, updated_at: server }, server, server).refreshSeconds, 60);
 });
 
-test("the public page takes its timer from the answer and says when it was updated", () => {
-  const status = readFileSync(join(import.meta.dirname, "..", "src", "client", "status", "main.ts"), "utf8");
-  assert.ok(status.includes("refreshSecondsOf(body.refresh_seconds)"), "the page reads the refresh setting from each answer");
-  assert.ok(status.includes("setTimeout(() => void load().finally(schedule), refreshSeconds * 1000)"), "the one timer follows the setting of the last answer");
-  assert.ok(!status.includes("setInterval("), "no second timer");
-  assert.ok(status.includes("load().finally(schedule)"), "the timer is set again after each visible load");
-  assert.ok(status.includes("Updated ${clock(updatedAt)}"), "the page says when the answer was built");
-  assert.ok(!status.includes("Updated less than a minute ago"), "the page no longer claims an answer is under a minute old");
+test("the public page waits the rest of the answer's setting, at least a minute", () => {
+  const server = 1_800_000_000_000;
+  const wait = (refresh: number, ageMs: number) =>
+    readPublicAnswer({ refresh_seconds: refresh, updated_at: server - ageMs }, server, server).waitMs;
+  // At 60 always a minute, as before.
+  for (const age of [0, 29_000, 59_000, 90_000]) assert.equal(wait(60, age), 60_000);
+  // At 300 and 900 the rest of the setting, so a shown answer is at most the setting plus a minute old.
+  assert.equal(wait(300, 0), 300_000);
+  assert.equal(wait(300, 149_000), 151_000);
+  assert.equal(wait(300, 280_000), 60_000);
+  assert.equal(wait(900, 0), 900_000);
+  assert.equal(wait(900, 445_000), 455_000);
+  assert.equal(wait(900, 840_000), 60_000, "a 14-minute-old answer at 900: ask again in a minute");
+  assert.equal(wait(900, 2_000_000), 60_000);
+  // The setting comes from the answer: the same age waits differently under each setting.
+  assert.notEqual(wait(300, 10_000), wait(900, 10_000));
+});
+
+/** A fake clock and timers for the page's refresh loop. */
+function loopHarness(loads: number[]) {
+  let now = 0;
+  let hidden = false;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  let nextId = 1;
+  const asked: number[] = [];
+  let pending: ((wait: number) => void) | undefined;
+  const loop = publicRefreshLoop({
+    load: () => {
+      asked.push(now);
+      return new Promise<number>((resolve) => {
+        pending = resolve;
+      });
+    },
+    setTimer: (run, ms) => {
+      const id = nextId++;
+      timers.set(id, { at: now + ms, run });
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id as number);
+    },
+    now: () => now,
+    hidden: () => hidden,
+  });
+  const settle = async () => {
+    const answer = loads.shift() ?? 60_000;
+    const resolve = pending;
+    pending = undefined;
+    resolve?.(answer);
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+  return {
+    loop,
+    asked,
+    timers,
+    get loading() {
+      return pending !== undefined;
+    },
+    setHidden(value: boolean) {
+      hidden = value;
+      loop.visibilityChanged();
+    },
+    async advance(ms: number, settleLoads = true) {
+      const until = now + ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, t]) => t.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].run();
+        if (pending && settleLoads) await settle();
+      }
+      now = until;
+    },
+    settle,
+  };
+}
+
+test("the refresh loop asks after each load's wait, retries a failure after a minute, and asks nothing while hidden", async () => {
+  // An answer at 900 that was 445 s old (wait 455 s), then a failed load (60 s), then a fresh answer (900 s).
+  const h = loopHarness([455_000, 60_000, 900_000]);
+  h.loop.start();
+  await h.settle();
+  assert.deepEqual(h.asked, [0]);
+  await h.advance(454_999);
+  assert.deepEqual(h.asked, [0], "not before the rest of the setting");
+  await h.advance(1);
+  assert.deepEqual(h.asked, [0, 455_000]);
+  await h.advance(60_000);
+  assert.deepEqual(h.asked, [0, 455_000, 515_000], "a failed load is retried after a minute");
+  await h.advance(899_999);
+  assert.equal(h.asked.length, 3);
+  await h.advance(1);
+  assert.equal(h.asked.length, 4);
+  assert.ok(h.timers.size <= 1, "never more than one timer");
+
+  // Hidden: nothing for two hours; shown when due: asks at once.
+  h.setHidden(true);
+  assert.equal(h.timers.size, 0);
+  await h.advance(2 * 3_600_000);
+  assert.equal(h.asked.length, 4);
+  h.setHidden(false);
+  assert.equal(h.asked.length, 5, "asks at once when shown with its answer due");
+  await h.settle();
+
+  // Shown again before the answer is due: waits for the rest, does not ask.
+  const before = h.asked.length;
+  h.setHidden(true);
+  await h.advance(10_000);
+  h.setHidden(false);
+  assert.equal(h.asked.length, before, "not due yet: no ask");
+  assert.equal(h.timers.size, 1);
+  // Quick hide and show while a load runs never starts a second one.
+  await h.advance(60_000, false);
+  assert.equal(h.asked.length, before + 1);
+  assert.ok(h.loading);
+  for (let i = 0; i < 5; i++) {
+    h.setHidden(true);
+    h.setHidden(false);
+  }
+  assert.equal(h.asked.length, before + 1, "one load at a time");
+  await h.settle();
+  assert.equal(h.timers.size, 1);
 });
 
 test("a save that got no answer says it could not be told, never Not saved; a real refusal keeps Not saved", () => {

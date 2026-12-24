@@ -3,6 +3,7 @@
 // or cannot be read is an error, never an empty answer.
 
 import type { PublicMonitor } from "./types.ts";
+import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
 
 export const PUBLIC_STATUS_LIMIT_MS = 20_000;
 
@@ -17,10 +18,93 @@ export type PublicStatusResult =
 
 /** Up to 5 s of clock tolerance, as the server allows: an answer this close to the setting is not too old yet. */
 export const PUBLIC_ANSWER_TOLERANCE_MS = 5_000;
+/** The page never asks more often than this, and waits this long after a failed load. */
+export const PUBLIC_MIN_WAIT_MS = 60_000;
 
-/** Whether an answer is older than its refresh setting allows, counting the clock tolerance. */
-export function publicAnswerTooOld(updatedAt: number, now: number, refreshSeconds: number): boolean {
-  return now - updatedAt > refreshSeconds * 1000 + PUBLIC_ANSWER_TOLERANCE_MS;
+/** One answer as the page shows it: its age is measured on the server's clock, its time given in the device's. */
+export interface ReadAnswer {
+  monitors: PublicMonitor[];
+  refreshSeconds: PublicRefreshSeconds;
+  /** When the answer was built, on this device's clock. */
+  updatedAt: number;
+  ageMs: number;
+  /** Older than the setting plus the tolerance: never shown as live. */
+  outOfDate: boolean;
+  /** How long to wait before asking again: the rest of the setting, at least a minute. */
+  waitMs: number;
+}
+
+/**
+ * Read an answer. `serverDate` is the server's clock from the Date header (the
+ * request is never answered from a cache), or null; `deviceNow` is this
+ * device's clock when the answer arrived. A device clock that is off changes
+ * neither the age nor the wait.
+ */
+export function readPublicAnswer(
+  body: { monitors?: unknown; refresh_seconds?: unknown; updated_at?: unknown },
+  serverDate: number | null,
+  deviceNow: number,
+): ReadAnswer {
+  const refreshSeconds = refreshSecondsOf(body.refresh_seconds);
+  const serverNow = serverDate ?? deviceNow;
+  const builtAt = typeof body.updated_at === "number" && Number.isFinite(body.updated_at) ? body.updated_at : serverNow;
+  const ageMs = Math.max(0, serverNow - builtAt);
+  return {
+    monitors: Array.isArray(body.monitors) ? (body.monitors as PublicMonitor[]) : [],
+    refreshSeconds,
+    updatedAt: deviceNow - ageMs,
+    ageMs,
+    outOfDate: ageMs > refreshSeconds * 1000 + PUBLIC_ANSWER_TOLERANCE_MS,
+    waitMs: Math.max(PUBLIC_MIN_WAIT_MS, refreshSeconds * 1000 - ageMs),
+  };
+}
+
+export interface RefreshLoopDeps {
+  /** Ask once and show the result; resolves to how long to wait before the next ask. Never rejects. */
+  load(): Promise<number>;
+  setTimer(run: () => void, ms: number): unknown;
+  clearTimer(id: unknown): void;
+  now(): number;
+  hidden(): boolean;
+}
+
+/**
+ * The page's one timer. After each load it waits what the load returned; a
+ * hidden page asks nothing, and when shown again asks at once if its answer is
+ * due, otherwise waits for the rest. Only one load runs at a time.
+ */
+export function publicRefreshLoop(deps: RefreshLoopDeps): { start(): void; visibilityChanged(): void } {
+  let timer: unknown;
+  let dueAt: number | undefined;
+  let loading = false;
+  const clear = (): void => {
+    if (timer !== undefined) deps.clearTimer(timer);
+    timer = undefined;
+  };
+  const arm = (): void => {
+    clear();
+    if (deps.hidden() || dueAt === undefined) return;
+    timer = deps.setTimer(run, Math.max(0, dueAt - deps.now()));
+  };
+  function run(): void {
+    clear();
+    if (loading) return;
+    loading = true;
+    void deps.load().then((waitMs) => {
+      loading = false;
+      dueAt = deps.now() + waitMs;
+      arm();
+    });
+  }
+  return {
+    start: run,
+    visibilityChanged() {
+      clear();
+      if (deps.hidden() || loading) return;
+      if (dueAt === undefined || deps.now() >= dueAt) run();
+      else arm();
+    },
+  };
 }
 
 type Fetcher = (input: string, init: RequestInit) => Promise<Response>;

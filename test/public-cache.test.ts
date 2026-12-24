@@ -14,6 +14,7 @@ import {
   publicRebuildAfterMs,
   PublicUnavailable,
   SNAPSHOT_KEY,
+  markPublicSnapshotDirty,
   resetPublicStatusCache,
   type PublicAnswer,
   type StoredSnapshot,
@@ -958,3 +959,213 @@ test("steady traffic reads and writes fewer rows at 300 and 900, measured on loc
   assert.ok(results[300].rowsWritten < results[60].rowsWritten, "300 writes fewer rows than 60");
   assert.ok(results[900].rowsWritten < results[300].rowsWritten, "900 writes fewer rows than 300");
 });
+
+// ------------------------------------------- after an admin change, at every setting
+
+const maxAge = (cache: PublicStatusCache, answer: PublicAnswer): number =>
+  Number(/max-age=(\d+)/.exec(cache.cacheControl(answer))![1]);
+
+async function changeSetup(backend: TestBackend, refresh: PublicRefreshSeconds, T: number): Promise<string> {
+  await backend.adapter.prepare("DELETE FROM settings WHERE key = ?").bind(SNAPSHOT_KEY).run();
+  await backend.adapter.prepare("DELETE FROM monitors").run();
+  await seedLarge(backend, 2, 2);
+  await setVisibility(backend.adapter, "status");
+  await setRefresh(backend.adapter, refresh);
+  const built = await new PublicStatusCache({ now: () => T }).get(backend.adapter, { sharePending: false });
+  assert.deepEqual(names(built), ["Public 0 - Example", "Public 1 - Example"]);
+  // The admin deletes a monitor; the route marks the snapshot in the same way.
+  const row = await backend.adapter.prepare("SELECT id FROM monitors ORDER BY created_at DESC LIMIT 1").first<{ id: string }>();
+  await backend.adapter.prepare("DELETE FROM monitors WHERE id = ?").bind(row!.id).run();
+  await markPublicSnapshotDirty(backend.adapter).run();
+  return row!.id;
+}
+
+for (const refresh of [60, 300, 900] as const) {
+  both(`after an admin change a failed rebuild never brings the old answer back as fresh (${refresh} s)`, async (backend) => {
+    const T = MIDNIGHT + 3_600_000;
+    await changeSetup(backend, refresh, T);
+    // The first rebuild after the change fails.
+    await assert.rejects(
+      new PublicStatusCache({ now: () => T + 26_000, rebuildTimeoutMs: 50 }).get(stoppingAdapter(backend.adapter, CURRENT_QUERY), {
+        sharePending: false,
+      }),
+      PublicUnavailable,
+    );
+    // While that claim holds, another request gets the old answer only under the 60-second rules.
+    for (const at of [27_000, 40_000]) {
+      const cache = new PublicStatusCache({ now: () => T + at });
+      const old = await cache.get(backend.adapter, { sharePending: false });
+      assert.deepEqual(names(old), ["Public 0 - Example", "Public 1 - Example"]);
+      assert.equal(old.kind === "ok" && old.payload.refresh_seconds, 60, `${refresh}: sent as 60`);
+      assert.equal(maxAge(cache, old), Math.floor((60_000 - at) / 1000), `${refresh}: max-age counted from 60`);
+    }
+    // Once 60 s old it is never served, even at 900 and with another claim holding.
+    await backend.adapter
+      .prepare("UPDATE settings SET value = json_set(value, '$.claimed_at', ?) WHERE key = ?")
+      .bind(T + 60_000, SNAPSHOT_KEY)
+      .run();
+    await assert.rejects(new PublicStatusCache({ now: () => T + 61_000 }).get(backend.adapter, { sharePending: false }), PublicUnavailable);
+    // The claim runs out: the next request rebuilds, and the setting applies again.
+    const later = T + 60_000 + PUBLIC_CLAIM_MS;
+    const cache = new PublicStatusCache({ now: () => later });
+    const rebuilt = await cache.get(backend.adapter, { sharePending: false });
+    assert.deepEqual(names(rebuilt), ["Public 0 - Example"]);
+    assert.equal(rebuilt.kind === "ok" && rebuilt.payload.refresh_seconds, refresh);
+    assert.equal(maxAge(cache, rebuilt), refresh);
+    // Stored: a fresh request elsewhere serves it without rebuilding.
+    const meter = meteredAdapter(backend.adapter);
+    const elsewhere = await new PublicStatusCache({ now: () => later + 1_000 }).get(meter.adapter, { sharePending: false });
+    assert.deepEqual(names(elsewhere), ["Public 0 - Example"]);
+    assert.equal(meter.queries(CURRENT_QUERY), 0);
+  });
+
+  both(`after an admin change a second request at the same time gets the old answer only under the 60-second rules (${refresh} s)`, async (backend) => {
+    const T = MIDNIGHT + 3_600_000;
+    await changeSetup(backend, refresh, T);
+    // X claims and is still rebuilding; Y arrives at the same time and loses the claim.
+    let claimed: () => void = () => {};
+    const xClaimed = new Promise<void>((resolve) => (claimed = resolve));
+    const xAdapter: DbAdapter = {
+      prepare(query: string): DbStatement {
+        if (!CURRENT_QUERY.test(query)) return backend.adapter.prepare(query);
+        claimed();
+        const statement: DbStatement = {
+          bind: () => statement,
+          first: () => new Promise(() => {}),
+          all: () => new Promise(() => {}),
+          run: () => new Promise(() => {}),
+        };
+        return statement;
+      },
+      batch: (statements) => backend.adapter.batch(statements),
+    };
+    const x = new PublicStatusCache({ now: () => T + 20_000, rebuildTimeoutMs: 200 })
+      .get(xAdapter, { sharePending: false })
+      .then(() => "served", (error: unknown) => error);
+    await xClaimed;
+    const yCache = new PublicStatusCache({ now: () => T + 20_000 });
+    const y = await yCache.get(backend.adapter, { sharePending: false });
+    assert.deepEqual(names(y), ["Public 0 - Example", "Public 1 - Example"]);
+    assert.equal(y.kind === "ok" && y.payload.refresh_seconds, 60);
+    assert.equal(maxAge(yCache, y), 40);
+    // A badge at the same moment follows the same rule.
+    const badge = await new PublicStatusCache({ now: () => T + 20_000 }).badge(backend.adapter);
+    assert.equal(badge.kind, "ok");
+    if (badge.kind === "ok") {
+      assert.equal(badge.payload.refresh_seconds, 60);
+      assert.equal(maxAge(yCache, badge), 40);
+    }
+    assert.ok((await x) instanceof PublicUnavailable, "X's rebuild never finished");
+    // Past 60 s the badge is grey, whatever the setting.
+    await backend.adapter
+      .prepare("UPDATE settings SET value = json_set(value, '$.claimed_at', ?) WHERE key = ?")
+      .bind(T + 61_000, SNAPSHOT_KEY)
+      .run();
+    assert.equal((await new PublicStatusCache({ now: () => T + 61_000 }).badge(backend.adapter)).kind, "unknown");
+  });
+
+  both(`a rebuild that started before an admin change does not count (${refresh} s)`, async (backend) => {
+    const T = MIDNIGHT + 3_600_000;
+    await changeSetup(backend, refresh, T);
+    // A first rebuild after the change is stored: the change is in it.
+    const first = await new PublicStatusCache({ now: () => T + 1_000 }).get(backend.adapter, { sharePending: false });
+    assert.deepEqual(names(first), ["Public 0 - Example"]);
+
+    // A rebuild is due (past half the setting) and is held right before its write while another change comes in.
+    const due = T + 1_000 + (refresh * 1000) / 2;
+    let reachedWrite: () => void = () => {};
+    const atWrite = new Promise<void>((resolve) => (reachedWrite = resolve));
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const racing: DbAdapter = {
+      prepare(query: string): DbStatement {
+        const statement = backend.adapter.prepare(query);
+        if (!/^UPDATE settings SET value = \?/.test(query)) return statement;
+        const wrap = (inner: DbStatement): DbStatement => ({
+          bind: (...values: unknown[]) => wrap(inner.bind(...values)),
+          first: inner.first.bind(inner) as DbStatement["first"],
+          all: inner.all.bind(inner) as DbStatement["all"],
+          run: (async () => {
+            reachedWrite();
+            await held;
+            return inner.run();
+          }) as DbStatement["run"],
+        });
+        return wrap(statement);
+      },
+      batch: (statements) => backend.adapter.batch(statements),
+    };
+    const lateCache = new PublicStatusCache({ now: () => due });
+    const late = lateCache.get(racing, { sharePending: false });
+    await atWrite;
+    await backend.adapter.prepare("UPDATE monitors SET name = 'Renamed - Example'").run();
+    await markPublicSnapshotDirty(backend.adapter).run();
+    release();
+    const lateAnswer = await late;
+    // That request gets what it built, but only under the 60-second rules.
+    assert.equal(lateAnswer.kind === "ok" && lateAnswer.payload.refresh_seconds, 60);
+    assert.ok(maxAge(lateCache, lateAnswer) <= 60);
+    // Its isolate does not reuse it as fresh, and the next request elsewhere rebuilds with the change.
+    const meter = meteredAdapter(backend.adapter);
+    const again = await lateCache.get(meter.adapter, { sharePending: false });
+    assert.deepEqual(names(again), ["Renamed - Example"]);
+    assert.equal(meter.queries(CURRENT_QUERY), 1);
+  });
+
+  both(`a change between a rebuild's read and its claim leaves the stored answer due (${refresh} s)`, async (backend) => {
+    const T = MIDNIGHT + 3_600_000;
+    await changeSetup(backend, refresh, T);
+    await new PublicStatusCache({ now: () => T + 1_000 }).get(backend.adapter, { sharePending: false });
+    const due = T + 1_000 + (refresh * 1000) / 2;
+    // X reads the row, then waits before its claim while the admin changes something.
+    let readDone: () => void = () => {};
+    const xRead = new Promise<void>((resolve) => (readDone = resolve));
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let held = false;
+    const afterRead: DbAdapter = {
+      prepare(query: string): DbStatement {
+        const statement = backend.adapter.prepare(query);
+        if (held || !/^SELECT value FROM settings WHERE key = \?$/.test(query)) return statement;
+        held = true;
+        const wrap = (inner: DbStatement): DbStatement => ({
+          bind: (...values: unknown[]) => wrap(inner.bind(...values)),
+          first: inner.first.bind(inner) as DbStatement["first"],
+          run: inner.run.bind(inner) as DbStatement["run"],
+          all: (async () => {
+            const result = await inner.all();
+            readDone();
+            await gate;
+            return result;
+          }) as DbStatement["all"],
+        });
+        return wrap(statement);
+      },
+      batch: (statements) => backend.adapter.batch(statements),
+    };
+    const x = new PublicStatusCache({ now: () => due }).get(afterRead, { sharePending: false });
+    await xRead;
+    await markPublicSnapshotDirty(backend.adapter).run();
+    release();
+    await x;
+    const row = await stored(backend.adapter);
+    assert.ok((row?.change_seq ?? 0) > (row?.built_seq ?? 0), "still behind the change");
+    // X's write was refused, so the older stored answer stays. While X's claim holds, others
+    // get that answer only under the 60-second rules: served while under 60 s old, else refused.
+    const holdCache = new PublicStatusCache({ now: () => due + 1_000 });
+    const oldAge = due + 1_000 - (T + 1_000);
+    if (oldAge < 60_000) {
+      const meanwhile = await holdCache.get(backend.adapter, { sharePending: false });
+      assert.equal(meanwhile.kind === "ok" && meanwhile.payload.refresh_seconds, 60);
+      assert.equal(maxAge(holdCache, meanwhile), Math.floor((60_000 - oldAge) / 1000));
+    } else {
+      await assert.rejects(holdCache.get(backend.adapter, { sharePending: false }), PublicUnavailable);
+    }
+    const meter = meteredAdapter(backend.adapter);
+    const next = await new PublicStatusCache({ now: () => due + PUBLIC_CLAIM_MS }).get(meter.adapter, { sharePending: false });
+    assert.equal(next.kind, "ok");
+    assert.equal(meter.queries(CURRENT_QUERY), 1, "rebuilt again");
+    const settled = await stored(backend.adapter);
+    assert.equal(settled?.change_seq, settled?.built_seq);
+  });
+}
