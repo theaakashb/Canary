@@ -168,10 +168,8 @@ const REFRESH: [PublicRefreshSeconds, string][] = [
 export function SettingsPage({ data, actions }: { data: Data; actions: Actions }) {
   const [saved, setSaved] = useState<Visibility>();
   const [vis, setVis] = useState<Visibility>();
-  const [savedRefresh, setSavedRefresh] = useState<PublicRefreshSeconds>();
   const [refresh, setRefresh] = useState<PublicRefreshSeconds>();
   // undefined: not loaded; null: off.
-  const [savedBackup, setSavedBackup] = useState<string | null>();
   const [backup, setBackup] = useState<string | null>();
   const [loadProblem, setLoadProblem] = useState<string>();
   const [problem, setProblem] = useState<{ lead: string; text: string }>();
@@ -179,8 +177,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [theme, setTheme] = useState(prefs.theme());
   const [view, setView] = useState(prefs.view());
   const [busy, setBusy] = useState(false);
-  // A save failed, so what is "saved" here may not be what Canary has.
-  const unsure = useRef(false);
+  // The fields changed on this page and not yet saved: only these are sent.
+  const marked = useRef(new Set<keyof SavedSettings>());
   const problemBox = useRef<HTMLDivElement>(null);
   useEffect(() => problemBox.current?.focus(), [problem]);
   const [sync, setSync] = useState<ApiSyncStatus>();
@@ -190,15 +188,12 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const inst = data.installation;
   const loaded = vis !== undefined;
 
-  function showSaved(s: SavedSettings) {
-    setSaved(s.visibility);
-    setSavedRefresh(refreshSecondsOf(s.public_refresh_seconds));
-    setSavedBackup(s.standby_for);
-  }
+  /** Fills the form from the server, leaving the fields changed here and not yet saved. */
   function show(s: SavedSettings) {
-    setVis(s.visibility);
-    setRefresh(refreshSecondsOf(s.public_refresh_seconds));
-    setBackup(s.standby_for);
+    setSaved(s.visibility);
+    if (!marked.current.has("visibility")) setVis(s.visibility);
+    if (!marked.current.has("public_refresh_seconds")) setRefresh(refreshSecondsOf(s.public_refresh_seconds));
+    if (!marked.current.has("standby_for")) setBackup(s.standby_for);
   }
 
   // Load the visibility; a 401 asks the person to sign in and the load runs again once they have.
@@ -208,8 +203,6 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     api.settings().then(
       (s) => {
         if (!live) return;
-        unsure.current = false;
-        showSaved(s);
         show(s);
       },
       (error: unknown) => {
@@ -267,18 +260,14 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     actions.say("");
     prefs.setTheme(theme);
     prefs.setView(view);
-    const form = { visibility: vis, public_refresh_seconds: refresh, standby_for: backup };
-    const before = { visibility: saved!, public_refresh_seconds: savedRefresh!, standby_for: savedBackup };
     setBusy(true);
     try {
-      const next = await saveSettingsForm(form, before, unsure.current, showSaved);
-      unsure.current = false;
-      showSaved(next);
-      show(next);
+      const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, standby_for: backup }, marked.current);
       // The settings copy's warning about this monitor is read with the next refresh.
-      if (next.standby_for !== savedBackup) void actions.refresh();
+      if (marked.current.has("standby_for")) void actions.refresh();
+      marked.current.clear();
+      show(next);
     } catch (error) {
-      unsure.current = true;
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else {
         setProblem(saveFailure(error));
@@ -320,7 +309,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
           <div>
             {LEVELS.map(([value, word, note]) => (
               <label class="cn-choice" key={value}>
-                <input type="radio" name="vis" value={value} checked={vis === value} disabled={vis === undefined} onChange={() => setVis(value)} />
+                <input type="radio" name="vis" value={value} checked={vis === value} disabled={busy} onChange={() => { marked.current.add("visibility"); setVis(value); }} />
                 <span>
                   {word}
                   <small>{note}</small>
@@ -333,7 +322,11 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                 label="Refresh"
                 value={String(refresh)}
                 options={REFRESH.map(([seconds, word]) => [String(seconds), word] as const)}
-                onChange={(v) => setRefresh(refreshSecondsOf(Number(v)))}
+                disabled={busy}
+                onChange={(v) => {
+                  marked.current.add("public_refresh_seconds");
+                  setRefresh(refreshSecondsOf(Number(v)));
+                }}
                 hint="How often the status page and its badges update. Updating less often uses fewer requests and database reads. After you switch the page off, a page that is already open stays visible until its next refresh."
               />
             ) : null}
@@ -355,7 +348,10 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
           {choices.length > 1 ? (
             <div class="cn-field">
               <label for="backup">Monitor that watches the main Canary</label>
-              <select class="cn-select" id="backup" aria-describedby="backup-what" disabled={busy} value={backup ?? ""} onChange={(e) => setBackup(e.currentTarget.value || null)}>
+              <select class="cn-select" id="backup" aria-describedby="backup-what" disabled={busy} value={backup ?? ""} onChange={(e) => {
+                marked.current.add("standby_for");
+                setBackup(e.currentTarget.value || null);
+              }}>
                 {choices.map(([value, word]) => (
                   <option key={value} value={value}>
                     {word}

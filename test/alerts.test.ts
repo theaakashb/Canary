@@ -3,6 +3,7 @@ import { after, before, beforeEach, test } from "node:test";
 import config from "../cloudflare.config.ts";
 import { deliverAlerts, type DeliveryOptions } from "../src/alerts/deliver.ts";
 import { alertContent, cutUnits, formatDuration, safeLine } from "../src/alerts/format.ts";
+import { sendToDestination } from "../src/alerts/channels.ts";
 import { sendHeartbeat } from "../src/alerts/heartbeat.ts";
 import {
   ALERT_SEND_ROWS_PER_TICK,
@@ -533,6 +534,17 @@ both("without a heartbeat URL none is sent", async (adapter) => {
   });
   assert.equal(report.heartbeat, null);
   assert.equal(fake.requests.length, 0);
+});
+
+test("a destination that never answers is reported in seconds", async () => {
+  const silent = ((_url: string, init: RequestInit) =>
+    new Promise((_resolve, reject) => init.signal!.addEventListener("abort", () => reject(new Error("aborted"))))) as unknown as typeof fetch;
+  const outcome = await sendToDestination({ kind: "webhook", url: "https://example.com/hook" }, { text: "invented", payload: {} } as never, {
+    fetch: silent,
+    timeoutMs: 1000,
+    allowPrivateTargets: true,
+  });
+  assert.equal(!outcome.ok && outcome.error, "no answer within 1 second");
 });
 
 test("the heartbeat has a timeout, no redirects, and never reports its URL", async () => {

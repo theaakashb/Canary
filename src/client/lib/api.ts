@@ -133,13 +133,8 @@ export const api = {
   uptime: (id: string) => call<ApiUptime>("GET", `/monitors/${encodeURIComponent(id)}/uptime`),
   history: (id: string) => call<ApiHistory>("GET", `/monitors/${encodeURIComponent(id)}/history`),
   settings: () => call<ApiSettings>("GET", "/settings"),
-  /** `standbyFor` is sent only when it changed: undefined leaves it as it is, null turns backup mode off. */
-  saveSettings: (visibility: Visibility, refreshSeconds: PublicRefreshSeconds, standbyFor?: string | null) =>
-    call<ApiSettings>("PATCH", "/settings", {
-      visibility,
-      public_refresh_seconds: refreshSeconds,
-      standby_for: standbyFor,
-    }),
+  /** A field left out stays as it is; `standby_for: null` turns backup mode off. */
+  saveSettings: (fields: Partial<ApiSettings>) => call<ApiSettings>("PATCH", "/settings", fields),
   sync: () => call<ApiSyncStatus>("GET", "/sync"),
   confirmSync: (mainId: string, allowEmpty: boolean) =>
     call<ApiSyncStatus>("POST", "/sync/confirm", { main_id: mainId, allow_empty: allowEmpty }),
