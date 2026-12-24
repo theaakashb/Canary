@@ -20,6 +20,8 @@ export interface CreateMonitorRequest {
   expected_status?: number | null;
   timeout_ms?: number;
   follow_redirects?: boolean;
+  /** Exact, case-sensitive text that must appear in the response body. */
+  keyword?: string;
   /** Sent only for the Docker/Node target; the API refuses it on Cloudflare. */
   ignore_tls?: boolean;
   notify_type?: "telegram" | "webhook";
@@ -200,6 +202,11 @@ export interface KumaImportOptions {
   target: ImportTarget;
   /** Include secret values in the preview and request bodies. Defaults to false. */
   includeSecrets?: boolean;
+  /**
+   * Keep Uptime Kuma push tokens on push monitors. Defaults to the value of
+   * `includeSecrets`, so callers that only have one opt-in keep both together.
+   */
+  includePushTokens?: boolean;
   /** Override how sql.js is loaded (the import page supplies the WASM URL). */
   loadSqlJs?: LoadSqlJs;
   /** Passed to sql.js when the default loader is used. */
@@ -249,6 +256,8 @@ export interface TargetImportLimits {
   allowPrivateTargets: boolean;
   maxPullPerMinute: number | null;
   maxTotalPerMinute: number | null;
+  maxKeywordPerMinute: number | null;
+  keywordBodyLimitBytes: number;
 }
 
 /**
@@ -289,6 +298,8 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
       allowPrivateTargets: true,
       maxPullPerMinute: null,
       maxTotalPerMinute: null,
+      maxKeywordPerMinute: null,
+      keywordBodyLimitBytes: 1_048_576,
     };
   }
   return {
@@ -302,6 +313,8 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
     allowPrivateTargets: false,
     maxPullPerMinute: 40,
     maxTotalPerMinute: 50,
+    maxKeywordPerMinute: 4,
+    keywordBodyLimitBytes: 65_536,
   };
 }
 

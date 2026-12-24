@@ -3,11 +3,12 @@
 // page pays for the WASM bundle.
 
 import { KumaImportError, type KumaImportOptions, type KumaPreview } from "./kuma-types.ts";
-import { readBackupJson, readDatabase } from "./kuma-parse.ts";
+import { readBackupJson, readDatabase, type RawSnapshot } from "./kuma-parse.ts";
 import { buildPreview } from "./kuma-preview.ts";
 
 export * from "./kuma-types.ts";
-export { buildCreateRequests } from "./kuma-preview.ts";
+export type { RawSnapshot } from "./kuma-parse.ts";
+export { buildCreateRequests, buildPreview } from "./kuma-preview.ts";
 
 const SQLITE_HEADER = [
   0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
@@ -45,16 +46,15 @@ export function parseKumaBackupJson(input: KumaImportInput, options: KumaImportO
 }
 
 /**
- * Auto-detect the input: SQLite bytes for a kuma.db, or JSON text/bytes for a
- * v1 backup. Anything else gets a clear error.
+ * Auto-detect the input and read it once: SQLite bytes for a kuma.db, or JSON
+ * text/bytes for a v1 backup. Anything else gets a clear error. The snapshot
+ * can then be turned into a preview with buildPreview, for example after the
+ * user changes a secret opt-in, without reading the file again.
  */
-export async function parseKumaImport(input: KumaImportInput, options: KumaImportOptions): Promise<KumaPreview> {
-  if (typeof input === "string") return parseKumaBackupJson(input, options);
+export async function readKumaSnapshot(input: KumaImportInput, options: KumaImportOptions): Promise<RawSnapshot> {
+  if (typeof input === "string") return readBackupJson(input, options);
   const bytes = inputBytes(input);
-  if (hasSqliteHeader(bytes)) {
-    const snapshot = await readDatabase(bytes, options);
-    return buildPreview(snapshot, options);
-  }
+  if (hasSqliteHeader(bytes)) return readDatabase(bytes, options);
   if (bytes.byteLength === 0) {
     throw new KumaImportError("invalid_file", "File is empty. Choose an Uptime Kuma kuma.db or a v1 JSON backup.");
   }
@@ -71,9 +71,18 @@ export async function parseKumaImport(input: KumaImportInput, options: KumaImpor
   } catch {
     throw new KumaImportError("invalid_file", "File is neither a SQLite database nor a JSON backup.");
   }
-  if (text.trimStart().startsWith("{")) return parseKumaBackupJson(text, options);
+  if (text.trimStart().startsWith("{")) return readBackupJson(text, options);
   throw new KumaImportError(
     "invalid_file",
     "File is not a SQLite database or a JSON backup. Choose an Uptime Kuma kuma.db or a v1 JSON backup.",
   );
+}
+
+/**
+ * Auto-detect the input: SQLite bytes for a kuma.db, or JSON text/bytes for a
+ * v1 backup. Anything else gets a clear error.
+ */
+export async function parseKumaImport(input: KumaImportInput, options: KumaImportOptions): Promise<KumaPreview> {
+  const snapshot = await readKumaSnapshot(input, options);
+  return buildPreview(snapshot, options);
 }
