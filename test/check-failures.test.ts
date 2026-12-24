@@ -81,6 +81,7 @@ function row(url: string, ignoreTls: boolean, timeoutMs: number): MonitorRecord 
     visibility: "off",
     paused: 0,
     paused_until: null,
+    up_since: null,
     pause_reason: null,
     state: null,
     last_state: null,
