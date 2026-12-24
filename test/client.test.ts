@@ -2342,6 +2342,19 @@ test("an answer that arrives too old is drawn out of date once, and no status fo
   assert.equal(after.kind === "failed" ? after.last : "not failed", undefined, "no last answer after no status");
 });
 
+test("long monitor names wrap whole on Alerts and are cut with an ellipsis on the tiles", () => {
+  const css = readFileSync(join(import.meta.dirname, "..", "src", "client", "styles", "canary.css"), "utf8");
+  const pages = readFileSync(join(import.meta.dirname, "..", "src", "client", "ui", "pages.tsx"), "utf8");
+  const overview = readFileSync(join(import.meta.dirname, "..", "src", "client", "ui", "overview.tsx"), "utf8");
+  // Alerts: the name is the row header of the only plain table, and wraps anywhere inside its column.
+  assert.ok(pages.includes('<table class="cn-table cn-table-plain">') && pages.includes('<th scope="row">{m.name}</th>'), "the Alerts name cell moved");
+  assert.ok(css.includes(".cn-table-plain tbody th { padding-right: 16px; overflow-wrap: anywhere; }"), "a long name runs out of its Alerts column");
+  // Tiles: one line cut with an ellipsis; the link still holds the whole name, and the side page shows it.
+  assert.ok(overview.includes('<span class="cn-name">\n                        {m.name}'), "the tile name moved");
+  assert.ok(css.includes(".cn-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }"), "a long tile name is not cut cleanly");
+  assert.ok(css.includes(".cn-tiles > li > .cn-tile { flex: 1 1 auto; min-width: 0; }"), "a long tile name can widen its tile");
+});
+
 test("the side page and public page wire the tested helpers in place", () => {
   const ui = join(import.meta.dirname, "..", "src", "client", "ui");
   const side = readFileSync(join(ui, "side.tsx"), "utf8");
