@@ -1,8 +1,8 @@
 # Canary documentation
 
-Guides for people who run Canary themselves. Monitors are created
-and changed in the dashboard or through the API. There is no Uptime Kuma import
-page yet. Start with [First steps](first-steps.md).
+Guides for people who run Canary themselves. Monitors are created and changed
+in the dashboard or through the API, or imported from
+[Uptime Kuma](import.md). Start with [First steps](first-steps.md).
 
 ## Choosing Docker or Cloudflare
 
@@ -30,6 +30,7 @@ page yet. Start with [First steps](first-steps.md).
 - [HTTP checks](http-checks.md) — how pull monitors are checked and scheduled.
 - [Two Canaries](two-canaries.md) — two Canaries that watch each other, and a quiet backup that alerts only while the main one cannot.
 - [Deploying to Cloudflare from GitHub](deploy.md) — deploy `main` and branch Previews from GitHub with Workers Builds.
+- [Importing from Uptime Kuma](import.md) — export `kuma.db` safely, preview monitors, secrets and push tokens, Watchdog pairs, retry and limits.
 - [Specification](SPEC.md) — the v1 design reference, not a user guide.
 
 ## Planned guides
@@ -39,4 +40,4 @@ Each guide is written with the feature it covers.
 | Guide | Covers | Status |
 |---|---|---|
 | Alerts | Telegram and JSON webhook notifications | Planned; settings and test alerts are in [API and public status](api.md#test-alerts) |
-| Uptime Kuma import | Importing monitors from `kuma.db` | Planned; no import page yet |
+| Uptime Kuma import | Importing monitors from `kuma.db` | Written in [Importing from Uptime Kuma](import.md) |

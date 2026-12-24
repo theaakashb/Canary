@@ -13,6 +13,7 @@ import { adminDisabled, dialogCancelled, dialogSignedIn, type SessionState } fro
 import type { ApiMonitor } from "../lib/types.ts";
 import { AlertsPage, SettingsPage } from "./pages.tsx";
 import { EditPage } from "./edit.tsx";
+import { ImportPage } from "./import.tsx";
 import { MaintenancePage } from "./maintenance.tsx";
 import { MonitorsPage } from "./overview.tsx";
 import { Bird, Notice } from "./parts.tsx";
@@ -185,6 +186,7 @@ export function App() {
       edit: "Edit monitor",
       alerts: "Alerts",
       settings: "Settings",
+      import: "Import from Uptime Kuma",
       maintenance: "Maintenance",
       "maintenance-new": "New window",
       "maintenance-edit": "Edit window",
@@ -248,6 +250,8 @@ function Screen({ route, data, actions }: { route: Route; data: Data; actions: A
       return <AlertsPage data={data} actions={actions} />;
     case "settings":
       return <SettingsPage data={data} actions={actions} />;
+    case "import":
+      return <ImportPage data={data} actions={actions} />;
     // Separate keys, so the list reads the windows again after a save, a delete or End now.
     case "maintenance":
       return <MaintenancePage key="maintenance-list" data={data} actions={actions} />;

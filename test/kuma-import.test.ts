@@ -856,7 +856,7 @@ test("a paused group pauses its children in a database, like a backup", async ()
   const preview = await parseKumaDatabase(bytes, options());
   assert.equal(monitorByName(preview, "Child In Group").paused, true);
   assert.equal(monitorByName(preview, "Child Awake").paused, false);
-  assert.ok(monitorByName(preview, "Child In Group").gaps.some((gap) => gap.includes("parent")));
+  assert.ok(monitorByName(preview, "Child In Group").gaps.some((gap) => gap.includes("Monitor group membership is not imported")));
   const plan = buildCreateRequests(preview);
   assert.equal(plan.requests.find((request) => request.body.name === "Child In Group")?.paused, true);
 
@@ -879,7 +879,8 @@ test("Cloudflare check budget warns above 40 pull checks a minute", async () => 
     }
   });
   const cloudflare = await parseKumaDatabase(bytes, options());
-  assert.ok(cloudflare.warnings.some((warning) => warning.includes("45 pull checks a minute")));
+  // Uptime Kuma follows redirects by default, so each web check counts as 4.
+  assert.ok(cloudflare.warnings.some((warning) => warning.includes("180 pull checks a minute")));
   const node = await parseKumaDatabase(bytes, options({ target: "node" }));
   assert.ok(!node.warnings.some((warning) => warning.includes("pull checks a minute")));
 });
@@ -1298,7 +1299,7 @@ test("URL fragments are dropped and percent-encoded length is checked", async ()
 test("budget warning matches the API: paused, joined halves and exact rates", async () => {
   const exact = buildDatabase(false, (db) => {
     for (let i = 0; i < 120; i++) {
-      insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Exact ${i}`, type: "http", url: `https://exact-${i}.example.test/`, interval: 180 }));
+      insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Exact ${i}`, type: "http", url: `https://exact-${i}.example.test/`, interval: 180, maxredirects: 0 }));
     }
   });
   const exactPreview = await parseKumaDatabase(exact, options());
@@ -1306,7 +1307,7 @@ test("budget warning matches the API: paused, joined halves and exact rates", as
 
   const paused = buildDatabase(false, (db) => {
     for (let i = 0; i < 45; i++) {
-      insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Paused ${i}`, type: "http", url: `https://paused-${i}.example.test/`, active: i < 5 ? 0 : 1 }));
+      insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Paused ${i}`, type: "http", url: `https://paused-${i}.example.test/`, active: i < 5 ? 0 : 1, maxredirects: 0 }));
     }
   });
   const pausedPreview = await parseKumaDatabase(paused, options());
@@ -1461,7 +1462,7 @@ test("maintenance on a group is listed for its children", async () => {
 test("paused monitors come first in the plan and say they are paused right away", async () => {
   const bytes = buildDatabase(false, (db) => {
     for (let i = 0; i < 40; i++) {
-      insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Active ${i}`, type: "http", url: `https://a-${i}.example.test/` }));
+      insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Active ${i}`, type: "http", url: `https://a-${i}.example.test/`, maxredirects: 0 }));
     }
     insertRow(db, "monitor", monitorRow({ id: 41, name: "Paused Last", type: "http", url: "https://p.example.test/", active: 0 }));
   });

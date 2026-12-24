@@ -418,6 +418,57 @@ dialog.cn-side::backdrop { background: var(--veil); }
 .cn-pcount.cn-is-degraded { color: var(--degraded); }
 .cn-pcount.cn-is-down { color: var(--down); }
 
+
+/* Uptime Kuma import: compact rows like the board, details behind each row, and a bar that stays in view. */
+.cn-import-step { display: flex; flex-direction: column; gap: 12px; }
+.cn-import-file-line { justify-content: space-between; gap: 8px 16px; }
+.cn-import-options { display: flex; flex-direction: column; gap: 14px; padding: 0 4px; }
+.cn-import-card { padding: 8px 28px 12px; }
+.cn-import-group + .cn-import-group { border-top: 1px solid var(--line); }
+.cn-import-group-title { display: flex; align-items: baseline; gap: 12px; padding: 14px 0 4px; font-size: 18px; font-weight: 500; }
+.cn-import-list > li { border-bottom: 1px solid var(--line); }
+.cn-import-list > li:last-child { border-bottom: 0; }
+.cn-import-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-height: var(--row); padding: 6px 0; }
+.cn-import-tick { display: flex; flex: none; align-items: center; justify-content: center; width: 32px; min-height: var(--control); cursor: pointer; }
+.cn-import-tick input { width: 22px; height: 22px; margin: 0; accent-color: var(--text); }
+.cn-import-main { display: flex; flex: 1 1 180px; flex-direction: column; gap: 2px; min-width: 0; }
+.cn-import-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
+.cn-import-line .cn-chip { flex: none; }
+.cn-import-name { font-weight: 500; overflow-wrap: anywhere; }
+.cn-import-what { font: 400 15px/1.5 var(--font-mono); color: var(--soft); overflow-wrap: anywhere; }
+.cn-import-side { display: flex; flex: 1 1 220px; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 12px; }
+.cn-import-pair { display: flex; align-items: center; gap: 6px; font-size: 15px; cursor: pointer; }
+.cn-import-pair input { width: 18px; height: 18px; margin: 0; accent-color: var(--text); }
+.cn-import-note { font-size: 15px; color: var(--soft); }
+.cn-import-more { padding: 0 8px; }
+.cn-import-details { display: flex; flex-direction: column; gap: 10px; padding: 0 0 16px 44px; }
+.cn-import-redirects { padding: 8px 0; }
+.cn-import-facts { margin: 0; }
+.cn-import-facts > * { padding: 6px 0; }
+.cn-import-notes { display: flex; flex-direction: column; gap: 4px; padding: 0 4px; }
+.cn-import-bar { position: sticky; bottom: 0; z-index: 5; padding: 12px 0 14px; border-top: 1px solid var(--line); background: var(--page); }
+.cn-import-bar-row { justify-content: flex-start; }
+.cn-import-refused-row { align-items: flex-start; justify-content: space-between; }
+.cn-import-check { padding: 8px 0; border-bottom: 0; }
+.cn-import-fix { padding: 20px 22px; }
+@media (max-width: 720px) {
+  .cn-import-card { padding-left: 20px; padding-right: 20px; }
+  .cn-import-row { align-items: flex-start; }
+  .cn-import-details { padding-left: 0; }
+  .cn-import-side { flex-basis: 100%; justify-content: flex-start; padding-left: 44px; }
+}
+
+.cn-import-todo-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.cn-import-copy { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.cn-import-copy-manual { flex-basis: 100%; }
+.cn-import-differences { padding: 0 4px; }
+.cn-import-differences > summary { margin-left: 0; }
+.cn-import-differences .cn-more-body { padding-top: 10px; }
+
+html:has(.cn-import-bar) { scroll-padding-bottom: 110px; }
+.cn-import-no-alerts { padding: 0 4px; font-weight: 500; color: var(--text); }
+.cn-import-progress { font-weight: 500; color: var(--text); }
+
 @media (prefers-reduced-motion: no-preference) {
   .cn-chevron { transition: transform 0.15s ease-out; }
   .cn-switch input::before { transition: left 0.15s ease-out; }
