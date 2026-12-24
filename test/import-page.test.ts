@@ -20,11 +20,13 @@ import {
   fileSizeProblem,
   importPhase,
   joinablePairs,
+  matchFileMonitors,
   planImport,
   refusedCount,
   runImport,
   skipOutcome,
   startsWithSqliteHeader,
+  type FileMonitorKey,
   type ImportApi,
 } from "../src/client/lib/import.ts";
 import {
@@ -1953,6 +1955,9 @@ test("keywords: keyword monitors import, inverted ones do not, and the 200-chara
   assert.equal(fivePlan.budget.overRateText, "5");
   assert.equal(fivePlan.budget.keywordAfter, 5);
   assert.equal(fivePlan.budget.keywordLimit, 4);
+  // Four a minute and one a day is 4.000694: shown as 4.01, never 4.00.
+  const fourAndDaily = backupPreview([...keywordBackup(4), keywordMonitor(5, "K daily", "ok", { interval: 86_400 })]);
+  assert.equal(planImport(fourAndDaily, [], defaultSelection(fourAndDaily, []), new Set()).budget.overRateText, "4.01");
   const four = backupPreview(keywordBackup(4));
   assert.equal(planImport(four, [], defaultSelection(four, []), new Set()).budget.ok, true);
   const existingKeyword = existingMonitor({ id: "ek", name: "Existing K", type: "pull", url: "https://existing-k.example.test/", interval_seconds: 60, keyword: "ok" });
@@ -2977,5 +2982,179 @@ test("a combination that no longer holds is dropped, and a Health half ticked on
   assert.equal(creates, 1);
   assert.equal(controller.run?.outcomes[0]!.name, "Watchdog - Pair Health");
   assert.equal(controller.run?.outcomes[0]!.status, "created");
+  assert.equal(server.length, 2);
+});
+
+test("matching: name, type and address or kept token come before name and type alone", () => {
+  // Two web monitors named Website; only beta is in Canary. Beta is the match, alpha is still new.
+  const web: FileMonitorKey[] = [
+    { sourceId: "alpha", name: "Website", type: "pull", url: "https://alpha.example.test/" },
+    { sourceId: "beta", name: "Website", type: "pull", url: "https://beta.example.test/" },
+  ];
+  const betaInCanary = existingMonitor({ id: "beta-old", name: "Website", type: "pull", url: "https://beta.example.test/" });
+  const webMatches = matchFileMonitors(web, [betaInCanary]);
+  assert.equal(webMatches.get("beta")?.id, "beta-old");
+  assert.equal(webMatches.has("alpha"), false, "alpha is not marked Already in Canary");
+  // The same with two push monitors told apart by their kept tokens.
+  const push: FileMonitorKey[] = [
+    { sourceId: "one", name: "Backup", type: "push", pushToken: "token-one" },
+    { sourceId: "two", name: "Backup", type: "push", pushToken: "token-two" },
+  ];
+  const twoInCanary = existingMonitor({ id: "two-old", name: "Backup", type: "push", push_token: "token-two" });
+  const pushMatches = matchFileMonitors(push, [twoInCanary]);
+  assert.equal(pushMatches.get("two")?.id, "two-old");
+  assert.equal(pushMatches.has("one"), false);
+
+  // Through the preview: alpha stays ticked, beta is unticked.
+  const preview = backupPreview([
+    httpBackup(1, "Website", { url: "https://alpha.example.test/" }),
+    httpBackup(2, "Website", { url: "https://beta.example.test/" }),
+  ]);
+  const selection = defaultSelection(preview, [betaInCanary]);
+  assert.deepEqual([...selection].map((id) => preview.monitors.find((m) => m.sourceId === id)?.draft?.url), ["https://alpha.example.test/"]);
+});
+
+test("matching: each step decides on its own, in order", () => {
+  // Name and type beat the same name of another type, even at another address.
+  const pushShop = existingMonitor({ id: "push-shop", name: "Shop", type: "push" });
+  const webShop = existingMonitor({ id: "web-shop", name: "Shop", type: "pull", url: "https://old.example.test/" });
+  const byType = matchFileMonitors([{ sourceId: "s", name: "Shop", type: "pull", url: "https://new.example.test/" }], [pushShop, webShop]);
+  assert.equal(byType.get("s")?.id, "web-shop");
+  // A kept push token finds a renamed monitor.
+  const renamed = existingMonitor({ id: "renamed", name: "Old name", type: "push", push_token: "kept-token" });
+  const byToken = matchFileMonitors([{ sourceId: "s", name: "New name", type: "push", pushToken: "kept-token" }], [renamed]);
+  assert.equal(byToken.get("s")?.id, "renamed");
+  // The same name of another type still counts.
+  const bySameName = matchFileMonitors([{ sourceId: "s", name: "Shop", type: "push", pushToken: null }], [webShop]);
+  assert.equal(bySameName.get("s")?.id, "web-shop");
+  // The address alone finds a renamed web monitor.
+  const byAddress = matchFileMonitors([{ sourceId: "s", name: "Other", type: "pull", url: "https://old.example.test/" }], [webShop]);
+  assert.equal(byAddress.get("s")?.id, "web-shop");
+});
+
+test("the page is never left locked: a failed list read in Skip, nothing left to import, and skipping a refused monitor", async () => {
+  // Skip this monitor: the list read fails once, then works.
+  const stuck = await readKumaSnapshot(JSON.stringify({ version: "1", monitorList: [pushBackup(1, "Broken Push")] }), options());
+  let listFails = false;
+  const stuckController = new ImportController({
+    api: {
+      async create() {
+        throw new ApiError(502, "bad_gateway", "Bad gateway");
+      },
+      async pause() {
+        throw new Error("not used");
+      },
+      async list() {
+        if (listFails) throw new ApiError(500, "internal", "Server error");
+        return [];
+      },
+    },
+    target: "cloudflare",
+    origin: "https://canary.example",
+    existing: [],
+  });
+  stuckController.setSnapshot(stuck);
+  await stuckController.start();
+  assert.equal(stuckController.run?.outcomes[0]!.status, "unknown");
+  listFails = true;
+  assert.equal(await stuckController.skipStopped(), false);
+  assert.equal(stuckController.busy, false, "unlocked after a failed list read");
+  listFails = false;
+  assert.equal(await stuckController.skipStopped(), true, "Skip works again");
+  assert.equal(stuckController.run?.outcomes[0]!.status, "skipped");
+  assert.equal(stuckController.busy, false);
+
+  // Import pressed, but another tab created the only ticked monitor meanwhile.
+  const one = await readKumaSnapshot(JSON.stringify({ version: "1", monitorList: [pushBackup(1, "One Push")] }), options());
+  let creates = 0;
+  const emptyController = new ImportController({
+    api: {
+      async create() {
+        creates += 1;
+        throw new Error("not used");
+      },
+      async pause() {
+        throw new Error("not used");
+      },
+      async list() {
+        return [existingMonitor({ id: "other-tab", name: "One Push", type: "push" })];
+      },
+    },
+    target: "cloudflare",
+    origin: "https://canary.example",
+    existing: [],
+  });
+  emptyController.setSnapshot(one);
+  await emptyController.start();
+  assert.equal(emptyController.run, undefined, "nothing was started");
+  assert.equal(creates, 0);
+  assert.equal(emptyController.busy, false, "unlocked when nothing is left to import");
+
+  // A refused monitor is skipped.
+  const refused = await readKumaSnapshot(JSON.stringify({ version: "1", monitorList: [pushBackup(1, "Refused Push"), pushBackup(2, "Good Push")] }), options());
+  const server: ApiMonitor[] = [];
+  const refusedController = new ImportController({
+    api: {
+      async create(body) {
+        if (body.name === "Refused Push") throw new ApiError(400, "invalid_request", "bad request");
+        const m = existingMonitor({ id: "good", name: body.name, type: "push" });
+        server.push(m);
+        return m;
+      },
+      async pause() {
+        throw new Error("not used");
+      },
+      async list() {
+        return [...server];
+      },
+    },
+    target: "cloudflare",
+    origin: "https://canary.example",
+    existing: [],
+  });
+  refusedController.setSnapshot(refused);
+  await refusedController.start();
+  assert.equal(refusedController.run?.outcomes[0]!.status, "refused");
+  refusedController.skipOutcome(0);
+  assert.equal(refusedController.run?.outcomes[0]!.status, "skipped");
+  assert.equal(refusedController.busy, false, "unlocked after skipping a refused monitor");
+});
+
+test("a monitor found during Skip counts as created by this run, so a second one of the same name is still created", async () => {
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({ version: "1", monitorList: [pushBackup(1, "Stuck Push"), pushBackup(2, "Stuck Push")] }),
+    options(),
+  );
+  const server: ApiMonitor[] = [];
+  let creates = 0;
+  const controller = new ImportController({
+    api: {
+      async create(body) {
+        creates += 1;
+        const monitor = existingMonitor({ id: `stuck-${creates}`, name: body.name, type: "push" });
+        server.push(monitor);
+        // The first create is stored, but its answer is a 502.
+        if (creates === 1) throw new ApiError(502, "bad_gateway", "Bad gateway");
+        return monitor;
+      },
+      async pause() {
+        throw new Error("not used");
+      },
+      async list() {
+        return [...server];
+      },
+    },
+    target: "cloudflare",
+    origin: "https://canary.example",
+    existing: [],
+  });
+  controller.setSnapshot(snapshot);
+  await controller.start();
+  assert.equal(controller.run?.outcomes[0]!.status, "unknown");
+  assert.equal(await controller.skipStopped(), true);
+  assert.equal(controller.run?.outcomes[0]!.status, "created");
+  assert.equal(controller.run?.outcomes[0]!.monitor?.id, "stuck-1");
+  assert.equal(controller.run?.createdIds.has("stuck-1"), true);
+  assert.equal(controller.run?.outcomes[1]!.status, "created", "the second monitor is not taken for one another tab made");
   assert.equal(server.length, 2);
 });

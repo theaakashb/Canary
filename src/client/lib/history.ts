@@ -138,11 +138,13 @@ export function historyWordsState(read: HistoryState, live: HistoryState, pendin
 /**
  * When the history is read: the monitor's state and the newest entry of its
  * "Changes" list. `change` is undefined while the list for the latest refresh
- * has not arrived; "" when the list is empty.
+ * has not arrived; "" when the list is empty. `refresh` names the monitor
+ * list refresh the key comes from (its `updatedAt`).
  */
 export interface HistoryKey {
   kind: Kind;
   change: string | undefined;
+  refresh?: number;
 }
 
 /** The newest change's identity, for HistoryKey; "" when there is none. */
@@ -155,14 +157,25 @@ export function newestChangeKey(changes: readonly { at: number; to: string }[]):
  * Whether a new key needs a history read, and the key now known. The first
  * key reads (the panel opened). A new state reads. A list that has not arrived
  * yet changes nothing. A list that arrives after a read made before it was
- * known (on opening, or with a new state from the same refresh) is taken
- * without a second read. A different newest change reads.
+ * known (on opening, or with a new state) is taken without a second read
+ * only when it comes from the same refresh as that read; a list from a later
+ * refresh may hold a change the read did not see, so it reads. A different
+ * newest change reads.
  */
 export function nextHistoryRead(known: HistoryKey | undefined, next: HistoryKey): { read: boolean; known: HistoryKey } {
   if (known === undefined || next.kind !== known.kind) return { read: true, known: next };
   if (next.change === undefined || next.change === known.change) return { read: false, known };
-  if (known.change === undefined) return { read: false, known: next };
+  if (known.change === undefined && next.refresh === known.refresh) return { read: false, known: next };
   return { read: true, known: next };
+}
+
+/**
+ * Whether the shown history may be older than the live state: a newer read
+ * is under way, or the state it was read for is not the state now (drawn
+ * before the read for the new state was started).
+ */
+export function historyReadPending(shown: { seq: number; kind: Kind }, readSeq: number, kind: Kind): boolean {
+  return shown.seq !== readSeq || shown.kind !== kind;
 }
 
 export interface HistoryReader {

@@ -2931,6 +2931,37 @@ test("a failure after a recovery the backup told is sent, whichever side of the 
   assert.equal(decide(H + 10 * MIN + HOLD - 1, "up").send, true);
 });
 
+test("a failure from 3 x H to 4 x H after the main's return, less than H after its last up, is still sent", () => {
+  const HOLD = 5 * MIN + 30_000;
+  const aliveSince = H + 10 * MIN;
+  const main: StandbyMonitor = {
+    id: "home", type: "push", paused: 0, state: "up", own_state: "up", own_message: null,
+    own_at: H + 60 * MIN - 20_000, interval_seconds: 60, grace_seconds: 240, notify_type: "webhook", up_since: aliveSince, copied_from: null,
+  };
+  const now = H + 60 * MIN;
+  const view = standbyView("home", new Map([["home", main]]), now)!;
+  const job: StandbyMonitor = {
+    id: "job", type: "push", paused: 0, state: "down", own_state: "down", own_message: "missed push",
+    own_at: now - 30_000, interval_seconds: 60, grace_seconds: 60, notify_type: "webhook", up_since: null, copied_from: "main-job",
+  };
+  // Up at 3.2 x H, down at 3.5 x H: the main one has seen that up only at 4 x H (not 4.2 x H), so the failure is sent.
+  const upAt = aliveSince + Math.round(3.2 * HOLD);
+  const downAt = aliveSince + Math.round(3.5 * HOLD);
+  assert.ok(downAt + HOLD <= now, "no longer held");
+  const decide = (monitor: StandbyMonitor) =>
+    holdDecision({
+      view, hold: "copy", monitor, open: false, sentState: "up", aliveSince, now, darkAnnounced: false,
+      rows: [
+        { id: 1, created_at: upAt, to_state: "up" },
+        { id: 2, created_at: downAt, to_state: "down" },
+      ],
+    });
+  assert.equal(decide(job).send, true);
+  // Recovered since: deleted, and the told recovery stands, as the failure came before 4 x H.
+  const recovered = decide({ ...job, state: "up", own_state: "up" });
+  assert.deepEqual(recovered, { send: false, dropIds: [1, 2], dark: false });
+});
+
 /**
  * A backup with the copy on, one tick a minute: `home` hears the main
  * Canary (60 s + 240 s, so H is 5 min 30 s for a push monitor), and `job` is
@@ -3108,6 +3139,52 @@ both("the events reads for many monitors go in one batch", async (backend) => {
   });
   assert.equal(report.heldDropped, 50, "every failure deleted: the main one saw each up for H");
   assert.ok(recorder.batchCount() + recorder.readCount() <= 6, `queries: ${recorder.batchCount()} batches, ${recorder.readCount()} reads`);
+});
+
+both("each events read in the batch decides for its own monitor", async (backend) => {
+  const db = backend.adapter;
+  const now = H + 10 * MIN;
+  await insertMonitor(db, {
+    id: "home", name: "Home Canary - Example", type: "push", interval_seconds: 60, grace_seconds: 240,
+    push_token: "home-token-00000001", notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+    state: "up", last_state: "up", own_state: "up", own_at: now - 20_000, deadline_at: now + 280_000, up_since: H - 10 * MIN,
+  });
+  await setStandbyForStatement(db, "home").run();
+  await syncInStatement(db, {
+    main_id: "main-1", allow_empty: false, last_attempt_at: now, last_success_at: now, last_success_fingerprint: "fp",
+    last_error: null, last_copy: { monitors: 2, windows: 0, skipped: [], unheard_push: [], keep: [] },
+    pending_confirm: null, confirmed_awaiting_copy: null,
+  }).run();
+  // Two copied monitors with a told recovery and a failure at H - 2 min, up again since: their last up
+  // before it is only in events. H is 5 min 30 s, and the main one is alive since H - 10 min.
+  // early: last up at H - 20 min, so the main one saw it at H - 4.5 min, before the failure: the told recovery is cleared.
+  // close: last up at H - 3 min, seen at H + 2.5 min, after the failure: the told recovery stands.
+  for (const [id, upAt, token] of [["early", H - 20 * MIN, "push-token-early-001"], ["close", H - 3 * MIN, "push-token-close-001"]] as const) {
+    await insertMonitor(db, {
+      id, name: `Copied ${id} - Example`, type: "push", interval_seconds: 60, grace_seconds: 60,
+      push_token: token, copied_from: `main-${id}`, sync_alerts: 1,
+      notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+      state: "up", last_state: "up", own_state: "up", own_at: now - 30_000, deadline_at: now + 90_000, up_since: H + 5 * MIN,
+    });
+    await db.batch([
+      db.prepare("INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'down', 'up', NULL, ?)").bind(id, upAt),
+      db.prepare("INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'up', 'down', NULL, ?)").bind(id, H - 2 * MIN),
+      db.prepare("INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'down', 'up', NULL, ?)").bind(id, H + 5 * MIN),
+      db.prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, sent_at, attempts, next_attempt_at) VALUES (?, 'up', 'down', 'msg', ?, NULL, 0, ?)").bind(id, H - 2 * MIN, H - 2 * MIN),
+      db.prepare("INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state) VALUES (?, 0, 0, NULL, NULL, NULL, 0, 'up')").bind(id),
+    ]);
+  }
+  const report = await deliverAlerts(db, {
+    limits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    now,
+    copyOn: true,
+    log: () => undefined,
+  });
+  assert.equal(report.heldDropped, 2, "both failures deleted: each monitor is up again");
+  const sentState = async (id: string) =>
+    (await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = ?").bind(id).first<{ sent_state: string | null }>())?.sent_state;
+  assert.equal(await sentState("early"), null, "early: its own last up, 20 min before");
+  assert.equal(await sentState("close"), "up", "close: its own last up, 3 min before");
 });
 
 both("after a told recovery, a failure as the main Canary returns is still sent", async (backend) => {

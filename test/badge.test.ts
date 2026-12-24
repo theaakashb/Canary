@@ -359,28 +359,33 @@ both("5 and 20 badges at once with an old snapshot all load: one rebuilds, the r
   resetVisibilityCache();
   const primed = await app.fetch(new Request("https://canary.example/api/status"), env);
   assert.equal(primed.status, 200);
+  // The cache's clock stands still at T, so its cache time does not depend on how fast the machine is.
+  // The waits between badge reads are real timers.
+  const T = Date.now();
   // The snapshot is now older than the 60 s staleness limit, and the monitor changed to down since.
   await backend.adapter.prepare("UPDATE monitors SET state = 'down' WHERE id = ?").bind(m.id).run();
   await backend.adapter
     .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', 0) WHERE key = 'public_snapshot'")
-    .bind(Date.now() - 120_000)
+    .bind(T - 120_000)
     .run();
   for (const count of [5, 20]) {
-    resetPublicStatusCache();
-    // No artificial delay here: twenty waiting badges each re-reading the row would queue behind it on D1.
-    const slowEnv = envFor(backend, backend.adapter);
-    const responses = await Promise.all(Array.from({ length: count }, () => badge(slowEnv, m.id)));
-    const statuses = responses.map((r) => r.status);
-    assert.deepEqual(statuses, Array(count).fill(200), `${count} badges at once: ${statuses}`);
-    for (const response of responses) {
-      const body = await response.text();
-      assert.ok(body.includes(">Down</text>"), "every badge shows the rebuilt state");
-      assert.match(response.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
+    // One cache for all of them, as in one isolate. No artificial delay here: twenty waiting badges each
+    // re-reading the row would queue behind it on D1.
+    const cache = new PublicStatusCache({ now: () => T });
+    const answers = await Promise.all(Array.from({ length: count }, () => cache.badge(backend.adapter)));
+    const kinds = answers.map((a) => a.kind);
+    assert.deepEqual(kinds, Array(count).fill("ok"), `${count} badges at once: ${kinds}`);
+    for (const answer of answers) {
+      assert.ok(answer.kind === "ok");
+      const monitor = answer.monitors.find((entry) => entry.id === m.id);
+      assert.ok(monitor, "every badge finds its monitor");
+      assert.ok(badgeSvg(monitor).includes(">Down</text>"), "every badge shows the rebuilt state");
+      assert.equal(cache.cacheControl(answer), "public, max-age=60");
     }
     // Age the snapshot again for the next round.
     await backend.adapter
       .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', 0) WHERE key = 'public_snapshot'")
-      .bind(Date.now() - 120_000)
+      .bind(T - 120_000)
       .run();
   }
 });

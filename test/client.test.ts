@@ -39,6 +39,7 @@ import {
   historyBarHeight,
   historyBars,
   historyKeyScroll,
+  historyReadPending,
   historySummary,
   historyView,
   historyWordsState,
@@ -68,6 +69,7 @@ import {
   refreshUnauthorized,
   signedOut,
 } from "../src/client/lib/session.ts";
+import { shortBudgetRate } from "../src/budget.ts";
 import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, toMsAmount, addressProblem, PUSH_UNITS, TIMEOUT_UNITS } from "../src/client/lib/form.ts";
 import { ago, duration, every, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
@@ -591,13 +593,13 @@ test("keyword: sent exactly, cleared as null, validated at the field, and only s
     ),
     "This would take keyword checks to 4.2 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
   );
-  // A rate barely over the limit keeps its extra digits instead of printing "4.00" against "at most 4".
+  // A rate barely over the limit is rounded up to two decimals instead of printing "4.00" against "at most 4".
   assert.equal(
     saveProblem(
       "over_budget",
       "Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run 4.000694 per minute.",
     ),
-    "This would take keyword checks to 4.000694 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
+    "This would take keyword checks to 4.01 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
   );
   // A full but allowed budget is not shown as over.
   assert.deepEqual(meter(4, 4), { text: "4 of 4", share: 1, over: false });
@@ -701,12 +703,23 @@ test("refused saves go to the field the API names, otherwise to the notice", () 
   assert.match(unknown.text, /Canary answered/);
 });
 
+test("budget rates for people have at most two decimals, rounded up", () => {
+  assert.equal(shortBudgetRate(41), "41");
+  assert.equal(shortBudgetRate(4.2), "4.2");
+  assert.equal(shortBudgetRate(50.5), "50.5");
+  assert.equal(shortBudgetRate(4.000694), "4.01", "just over 4 never reads as 4");
+  assert.equal(shortBudgetRate(40.142857), "40.15");
+  assert.equal(shortBudgetRate(4.000000000000001), "4", "floating-point noise is not a hundredth");
+  assert.equal(shortBudgetRate(60 / 31_536_000), "0.01");
+});
+
 test("refused saves are said in the page's words", () => {
   assert.equal(
     saveProblem("over_budget", "Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run 41 per minute."),
     "This would take web checks to 41 a minute. Cloudflare Free allows 40. Check less often, or pause another web monitor.",
   );
-  assert.match(saveProblem("over_budget", "Configuration is over the Cloudflare budget: at most 50 results per minute (pull and push) are allowed, but this configuration would need 50.50 per minute."), /to 50\.50 a minute\. Cloudflare Free allows 50\./);
+  assert.match(saveProblem("over_budget", "Configuration is over the Cloudflare budget: at most 50 results per minute (pull and push) are allowed, but this configuration would need 50.50 per minute."), /to 50\.5 a minute\. Cloudflare Free allows 50\./);
+  assert.match(saveProblem("over_budget", "Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run 40.142857 per minute."), /to 40\.15 a minute\. Cloudflare Free allows 40\./);
   assert.match(saveProblem("push_token_in_use", "push_token is already in use"), /Another monitor/);
   assert.equal(saveProblem("invalid_request", "name must be 1 to 200 characters"), "Canary answered: name must be 1 to 200 characters");
 });
@@ -1585,8 +1598,14 @@ test("the maintenance page and the side page wire the tested helpers in place", 
   assert.ok(side.includes("createHistoryReader(\n      () => api.history(m.id),"), "the history is read through the tested reader");
   assert.ok(side.includes("return () => r.close();\n  }, [m.id]);"), "answers for another monitor are dropped");
   assert.ok(side.includes('extra.state === "ok" && extra.for === data.updatedAt ? newestChangeKey(extra.value.changes) : undefined'), "only this refresh's Changes list counts for the key");
-  assert.ok(side.includes("r.see({ kind, change: newestChange })") && side.includes("}, [m.id, kind, newestChange]);"), "the key is the state and the newest change");
-  assert.ok(side.includes("historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status }, history.seq !== readSeq)"), "saved state counts only while a newer read is pending");
+  assert.ok(side.includes("r.see({ kind, change: newestChange, refresh: data.updatedAt })") && side.includes("}, [m.id, kind, newestChange, data.updatedAt]);"), "the key is the state, the newest change and its refresh");
+  assert.ok(side.includes("historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status }, historyReadPending(history, readSeq, kind))"), "saved state counts only while a newer read is pending");
+  // The Changes list is noted with the refresh it was asked for, and each read with the state it was read for.
+  assert.ok(side.includes("const asked = data.updatedAt;") && side.includes('setExtra({ state: "ok", value, for: asked })'), "the list is noted with its own refresh");
+  assert.ok(
+    side.includes("if (!r.see({ kind, change: newestChange, refresh: data.updatedAt })) return;\n    // The answer arrives later, so the state it was read for is noted now.\n    readFor.current = { kind, latest: m.results.at(-1)?.status };\n    setReadSeq(r.seq);"),
+    "a started read notes its state and its number",
+  );
   assert.ok(side.includes('historyView("hours", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }'), "hourly strip gets the history data and the current state");
   assert.ok(side.includes('historyView("days", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }'), "daily strip gets the history data and the current state");
   assert.ok(side.includes('history.state === "failed" ?') && side.includes("The longer history could not be loaded."), "a failed history read shows an error, not strips that could say No failures");
@@ -2256,6 +2275,86 @@ test("an error while drawing never makes the page ask before the next normal wai
   assert.equal(h.asked.length, 12, "one a minute, never a tight loop");
 });
 
+test("hiding and showing the page during a slow request keeps the out-of-date mark", async () => {
+  // At 60 the due request takes 15 s; the tab is hidden and shown 1 s in. The mark is due 5 s into the request.
+  const h = pageHarness([{ refresh: 60, age: 0 }, { refresh: 60, age: 0, latency: 15_000 }]);
+  await h.flush();
+  await h.advance(61_000);
+  assert.equal(h.asked.length, 2);
+  await h.setHidden(true);
+  await h.setHidden(false);
+  assert.deepEqual(marked(h), [], "not due yet when shown");
+  await h.advance(4_001);
+  assert.equal(marked(h).length, 1, "marked 5 s into the request");
+  assert.ok(marked(h)[0].at <= 65_001);
+
+  // The device sleeps 8 hours during a request that never finishes, then the page is shown: marked at once.
+  const s = pageHarness([{ refresh: 60, age: 0 }, { refresh: 60, age: 0, latency: 100 * 3_600_000 }]);
+  await s.flush();
+  await s.advance(61_000);
+  await s.setHidden(true);
+  s.sleep(8 * 3_600_000, true);
+  const woke = s.t;
+  await s.setHidden(false);
+  assert.equal(marked(s).length, 1, "the 8-hour-old answer is marked when shown");
+  assert.equal(marked(s)[0].at, woke);
+});
+
+test("an answer that cannot be drawn is a failed load, and the last good answer stays the one shown with it", async () => {
+  // The second answer (refresh 300) throws whenever it is drawn, as an answer or behind a failure.
+  const broken = (view: PublicPageView) =>
+    (view.kind === "answer" && view.answer.refreshSeconds === 300) || (view.kind === "failed" && view.last?.refreshSeconds === 300);
+  const h = pageHarness([{ refresh: 60, age: 0 }, { refresh: 300, age: 0 }, { refresh: 60, age: 0 }], { throwOn: broken });
+  await h.flush();
+  await h.advance(60_000);
+  const failed = lastView(h);
+  assert.equal(failed.kind, "failed", "the page says it could not be loaded");
+  assert.equal(failed.kind === "failed" ? failed.last?.refreshSeconds : undefined, 60, "with the last good answer, not the broken one");
+  await h.advance(60_000);
+  assert.equal(h.asked.length, 3, "and asks again a minute later");
+  assert.equal(lastView(h).kind, "answer");
+});
+
+test("an answer that arrives too old is drawn out of date once, and no status forgets the last answer", async () => {
+  // At 60 an answer 70 s old is past 60 + 5 s when it arrives: marked on arrival, and not drawn again
+  // before the next answer, also while the next request takes 10 s.
+  const h = pageHarness([{ refresh: 60, age: 70_000 }, { refresh: 60, age: 0, latency: 10_000 }]);
+  await h.flush();
+  assert.equal(h.views.length, 1);
+  const first = lastView(h);
+  assert.equal(first.kind === "answer" && first.outOfDate, true, "marked as it arrives");
+  await h.advance(69_000);
+  assert.equal(h.asked.length, 2);
+  assert.equal(h.views.length, 1, "the mark is not drawn a second time");
+  await h.advance(1_000);
+  assert.equal(h.views.length, 2);
+  const next = lastView(h);
+  assert.equal(next.kind === "answer" && next.outOfDate, false, "the new answer is not marked");
+
+  // A page switched off: the list it showed is not brought back by a later failure.
+  const off = pageHarness([{ refresh: 60, age: 0 }, "none", "fail"]);
+  await off.flush();
+  await off.advance(60_000);
+  assert.equal(lastView(off).kind, "no-status");
+  await off.advance(60_000);
+  const after = lastView(off);
+  assert.equal(after.kind, "failed");
+  assert.equal(after.kind === "failed" ? after.last : "not failed", undefined, "no last answer after no status");
+});
+
+test("long monitor names wrap whole on Alerts and are cut with an ellipsis on the tiles", () => {
+  const css = readFileSync(join(import.meta.dirname, "..", "src", "client", "styles", "canary.css"), "utf8");
+  const pages = readFileSync(join(import.meta.dirname, "..", "src", "client", "ui", "pages.tsx"), "utf8");
+  const overview = readFileSync(join(import.meta.dirname, "..", "src", "client", "ui", "overview.tsx"), "utf8");
+  // Alerts: the name is the row header of the only plain table, and wraps anywhere inside its column.
+  assert.ok(pages.includes('<table class="cn-table cn-table-plain">') && pages.includes('<th scope="row">{m.name}</th>'), "the Alerts name cell moved");
+  assert.ok(css.includes(".cn-table-plain tbody th { padding-right: 16px; overflow-wrap: anywhere; }"), "a long name runs out of its Alerts column");
+  // Tiles: one line cut with an ellipsis; the link still holds the whole name, and the side page shows it.
+  assert.ok(overview.includes('<span class="cn-name">\n                        {m.name}'), "the tile name moved");
+  assert.ok(css.includes(".cn-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }"), "a long tile name is not cut cleanly");
+  assert.ok(css.includes(".cn-tiles > li > .cn-tile { flex: 1 1 auto; min-width: 0; }"), "a long tile name can widen its tile");
+});
+
 test("the side page and public page wire the tested helpers in place", () => {
   const ui = join(import.meta.dirname, "..", "src", "client", "ui");
   const side = readFileSync(join(ui, "side.tsx"), "utf8");
@@ -2420,6 +2519,68 @@ test("history reads: once on opening, none without a change, one per change, and
   // The newest change's identity: its time and new state, "" for no changes.
   assert.equal(newestChangeKey([{ at: 3000, to: "up" }, { at: 2000, to: "down" }]), "3000:up");
   assert.equal(newestChangeKey([]), "");
+});
+
+test("history reads: a first list from a later refresh than the read reads again", () => {
+  // Opened at refresh 1, whose Changes list failed; the history was read then.
+  const opened: HistoryKey = { kind: "up", change: undefined, refresh: 1 };
+  const first = nextHistoryRead(undefined, opened);
+  assert.equal(first.read, true);
+  // Refresh 1's list arrives late but still belongs to it: no second read.
+  assert.equal(nextHistoryRead(first.known, { kind: "up", change: "1000:up", refresh: 1 }).read, false);
+  // Refreshes 2 to 4 have no list either: nothing changes.
+  let known = first.known;
+  for (const refresh of [2, 3, 4]) {
+    const step = nextHistoryRead(known, { kind: "up", change: undefined, refresh });
+    assert.equal(step.read, false);
+    known = step.known;
+  }
+  // Refresh 5's list shows an outage that started and ended while the tab was hidden: it reads.
+  assert.equal(nextHistoryRead(known, { kind: "up", change: "5000:up", refresh: 5 }).read, true);
+  // A new state from refresh 6, then refresh 6's list: one read, not two.
+  const down = nextHistoryRead({ kind: "up", change: "5000:up", refresh: 5 }, { kind: "down", change: undefined, refresh: 6 });
+  assert.equal(down.read, true);
+  assert.equal(nextHistoryRead(down.known, { kind: "down", change: "6000:down", refresh: 6 }).read, false);
+});
+
+test("history reader: the key sequences read as nextHistoryRead says, and keep the key of the last read", () => {
+  const count = (keys: HistoryKey[]): number => {
+    let loads = 0;
+    const reader = createHistoryReader(
+      () => {
+        loads++;
+        return new Promise<never>(() => undefined);
+      },
+      () => undefined,
+    );
+    for (const key of keys) reader.see(key);
+    assert.equal(reader.seq, loads);
+    return loads;
+  };
+  const opened: HistoryKey = { kind: "up", change: undefined, refresh: 1 };
+  const list: HistoryKey = { kind: "up", change: "1000:up", refresh: 1 };
+  assert.equal(count([opened, list]), 1);
+  // An ordinary refresh, its list not there yet, then its list with a newer change: a second read.
+  assert.equal(count([opened, list, { kind: "up", change: undefined, refresh: 2 }, { kind: "up", change: "2000:up", refresh: 2 }]), 2);
+  // The same newest change at every refresh: no more reads.
+  const same: HistoryKey[] = [opened, list];
+  for (let refresh = 2; refresh < 10; refresh++) same.push({ kind: "up", change: undefined, refresh }, { kind: "up", change: "1000:up", refresh });
+  assert.equal(count(same), 1);
+  // A new state and then its list, from one refresh: one more read.
+  assert.equal(count([opened, list, { kind: "down", change: undefined, refresh: 2 }, { kind: "down", change: "2000:down", refresh: 2 }]), 2);
+});
+
+test("history words: a read counts as pending while the state it was read for is not the live state", () => {
+  // The read for the new state has not started yet (the frame before the effect): still pending.
+  assert.equal(historyReadPending({ seq: 1, kind: "down" }, 1, "up"), true);
+  // A newer read is under way.
+  assert.equal(historyReadPending({ seq: 1, kind: "up" }, 2, "up"), true);
+  // The shown answer is the newest read, for the live state.
+  assert.equal(historyReadPending({ seq: 2, kind: "up" }, 2, "up"), false);
+  // At a recovery, that frame keeps "Down now." instead of the live state's words.
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const words = historyWordsState({ state: "down", latest: "down" }, { state: "up", latest: "up" }, historyReadPending({ seq: 1, kind: "down" }, 1, "up"));
+  assert.equal(historySummary("hours", Array(168).fill(up), words), "Down now.");
 });
 
 test("history reader: a late answer or error for an earlier key or after close is ignored", async () => {
