@@ -22,7 +22,7 @@ On Cloudflare, set `HEARTBEAT_URL`, `SYNC_TOKEN` and `SYNC_URL` as Worker
 secrets and do not declare them in `cloudflare.config.ts`: every declared
 secret must be set, or the deploy stops. In Docker Compose, a setting reaches
 the container only if `compose.yaml` names it under `environment:`, as well
-as `.env` setting it; with `docker run`, pass `-e SYNC_TOKEN=...` and so on.
+as `.env` setting it; with `docker run`, pass `-e SYNC_TOKEN=...`, `-e SYNC_URL=...` and so on.
 
 ## Self-heartbeat
 
