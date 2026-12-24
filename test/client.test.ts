@@ -33,7 +33,20 @@ import {
   lengthPhrase,
 } from "../src/client/lib/maintenance.ts";
 import { AppController } from "../src/client/lib/app-state.ts";
-import { badgeUrl, historyBarHeight, historyBars, historyKeyScroll, historySummary, historyView, showsBadge } from "../src/client/lib/history.ts";
+import {
+  badgeUrl,
+  createHistoryReader,
+  historyBarHeight,
+  historyBars,
+  historyKeyScroll,
+  historySummary,
+  historyView,
+  historyWordsState,
+  newestChangeKey,
+  nextHistoryRead,
+  showsBadge,
+  type HistoryKey,
+} from "../src/client/lib/history.ts";
 import { ApiError, api, saveFailure, serverNow, serverSkew } from "../src/client/lib/api.ts";
 import { loadPublicStatus } from "../src/client/lib/public-status.ts";
 import { wellFormed } from "../src/client/lib/form.ts";
@@ -1569,8 +1582,14 @@ test("the maintenance page and the side page wire the tested helpers in place", 
   assert.ok(maintenance.includes('autoReadFailure(error) === "refresh"'), "automatic 401 uses the quiet refresh");
   const side = readFileSync(join(root, "side.tsx"), "utf8");
   assert.ok(side.includes("showsBadge(visibility)"), "Copy badge follows public visibility");
-  assert.ok(side.includes('historyView("hours", { ...history.value, created_at: m.created_at }'), "hourly strip gets the history data");
-  assert.ok(side.includes('historyView("days", { ...history.value, created_at: m.created_at }'), "daily strip gets the history data");
+  assert.ok(side.includes("createHistoryReader(\n      () => api.history(m.id),"), "the history is read through the tested reader");
+  assert.ok(side.includes("return () => r.close();\n  }, [m.id]);"), "answers for another monitor are dropped");
+  assert.ok(side.includes('extra.state === "ok" && extra.for === data.updatedAt ? newestChangeKey(extra.value.changes) : undefined'), "only this refresh's Changes list counts for the key");
+  assert.ok(side.includes("r.see({ kind, change: newestChange })") && side.includes("}, [m.id, kind, newestChange]);"), "the key is the state and the newest change");
+  assert.ok(side.includes("historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status }, history.seq !== readSeq)"), "saved state counts only while a newer read is pending");
+  assert.ok(side.includes('historyView("hours", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }'), "hourly strip gets the history data and the current state");
+  assert.ok(side.includes('historyView("days", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }'), "daily strip gets the history data and the current state");
+  assert.ok(side.includes('history.state === "failed" ?') && side.includes("The longer history could not be loaded."), "a failed history read shows an error, not strips that could say No failures");
 });
 
 test("window edits use the stored exact end when only Starts changes; save plans and refresh delays", () => {
@@ -1914,6 +1933,207 @@ test("history words: since it was added only when created_at lies inside the per
   assert.equal(historySummary("hours", Array(168).fill(up), { createdAt: oldCreated, first: hoursStart }), "No failures in the last 7 days.");
   // Without created_at, a leading gap is a gap.
   assert.equal(historySummary("hours", pausedHours), "No failures in the recorded time. 48 hours without data.");
+});
+
+test("history words never deny a failure going on now or a failed latest result, on either strip", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const hours = Array(168).fill(up);
+  const days = Array(365).fill(up);
+  assert.equal(historySummary("hours", hours, { state: "down" }), "Down now.");
+  assert.equal(historySummary("days", days, { state: "down" }), "Down now.");
+  assert.equal(historySummary("hours", [...Array(165).fill(up), null, null, null], { state: "down" }), "Down now. 3 hours without data.");
+  assert.equal(historySummary("days", days, { latest: "down" }), "Latest result failed.");
+  // Paused with a failed latest result still never says No failures.
+  assert.equal(historySummary("hours", hours, { state: "paused", latest: "down" }), "Latest result failed.");
+  // Up and healthy still says No failures.
+  assert.equal(historySummary("hours", hours, { state: "up", latest: "up" }), "No failures in the last 7 days.");
+  // historyView passes both to the summary on both strips.
+  const start = Date.UTC(2026, 11, 20, 0, 0);
+  const hourView = historyView("hours", { hours_start: start, hours, days_start: 0, days: [], state: "down", latest: "down" }, T0, "UTC");
+  assert.equal(hourView.summary, "Down now.");
+  assert.ok(!hourView.hint.includes("No failures") && !hourView.label.includes("No failures"));
+  const dStart = Date.UTC(2025, 11, 26, 0, 0);
+  const dayView = historyView("days", { hours_start: 0, hours: [], days_start: dStart, days, state: "paused", latest: "down" }, T0, "UTC");
+  assert.equal(dayView.summary, "Latest result failed.");
+  assert.ok(!dayView.hint.includes("No failures") && !dayView.label.includes("No failures"));
+});
+
+test("history words while a state change is being read keep a failure lead and never say No failures", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const hours = Array(168).fill(up);
+  const days = Array(365).fill(up);
+  // Recovery with the new read pending: the old answer still leads with Down now.
+  const afterRecovery = historyWordsState({ state: "down", latest: "up" }, { state: "up", latest: "up" }, true);
+  assert.equal(historySummary("hours", hours, afterRecovery), "Down now.");
+  assert.equal(historySummary("days", days, afterRecovery), "Down now.");
+  // Going down with the new read pending: never No failures meanwhile.
+  const whileDown = historyWordsState({ state: "up", latest: "up" }, { state: "down", latest: "up" }, true);
+  assert.equal(historySummary("hours", hours, whileDown), "Down now.");
+  assert.equal(historySummary("days", days, whileDown), "Down now.");
+  const latestRead = historyWordsState({ state: "up", latest: "down" }, { state: "up", latest: "up" }, true);
+  assert.equal(historySummary("hours", hours, latestRead), "Latest result failed.");
+  // Healthy at both times still says No failures.
+  const healthy = historyWordsState({ state: "up", latest: "up" }, { state: "up", latest: "up" }, true);
+  assert.equal(historySummary("hours", hours, healthy), "No failures in the last 7 days.");
+});
+
+test("a single failed check that never changed the state: Latest result failed, gone at the next good check without a read", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const hours = Array(168).fill(up);
+  const days = Array(365).fill(up);
+  // The panel opens right after one failed check of an up web monitor: one read, saved with that result.
+  const saved = { state: "up" as const, latest: "down" as const };
+  const opened = historyWordsState(saved, { state: "up", latest: "down" }, false);
+  assert.equal(historySummary("hours", hours, opened), "Latest result failed.");
+  assert.equal(historySummary("days", days, opened), "Latest result failed.");
+  // The next check succeeds: the state and the newest change are the same, so no read.
+  const key: HistoryKey = { kind: "up", change: "1000:up" };
+  assert.equal(nextHistoryRead(key, { kind: "up", change: "1000:up" }).read, false);
+  // No read is pending, so the live good result counts and both strips lose the lead.
+  const after = historyWordsState(saved, { state: "up", latest: "up" }, false);
+  assert.equal(historySummary("hours", hours, after), "No failures in the last 7 days.");
+  assert.equal(historySummary("days", days, after), "No failures in the last year.");
+});
+
+test("history reads: once on opening, none without a change, one per change, and a hidden outage reads again", () => {
+  const reads = (keys: HistoryKey[]): number => {
+    let known: HistoryKey | undefined;
+    let n = 0;
+    for (const key of keys) {
+      const step = nextHistoryRead(known, key);
+      known = step.known;
+      if (step.read) n++;
+    }
+    return n;
+  };
+  const opened: HistoryKey = { kind: "up", change: undefined };
+  const list: HistoryKey = { kind: "up", change: "1000:up" };
+  // Opening reads once; the first list after it sets the key without a second read.
+  assert.equal(reads([opened]), 1);
+  assert.equal(reads([opened, list]), 1);
+  // Eight refreshes in the same state: each new list is pending, then the same newest change. No extra read.
+  const same: HistoryKey[] = [opened, list];
+  for (let i = 0; i < 8; i++) same.push({ kind: "up", change: undefined }, list);
+  assert.equal(reads(same), 1);
+  // One change of state: the new state arrives with the refresh, then its list. One read, not two.
+  assert.equal(reads([opened, list, { kind: "down", change: undefined }, { kind: "down", change: "2000:down" }]), 2);
+  // Both parts in the same step also read once.
+  assert.equal(reads([opened, list, { kind: "down", change: "2000:down" }]), 2);
+  // Down and up again between two refreshes (a background tab): same state, a newer change. It reads.
+  assert.equal(reads([opened, list, { kind: "up", change: undefined }, { kind: "up", change: "3000:up" }]), 2);
+  // Two changes seen in separate refreshes read twice.
+  assert.equal(reads([opened, list, { kind: "down", change: "2000:down" }, { kind: "up", change: "3000:up" }]), 3);
+  // The newest change's identity: its time and new state, "" for no changes.
+  assert.equal(newestChangeKey([{ at: 3000, to: "up" }, { at: 2000, to: "down" }]), "3000:up");
+  assert.equal(newestChangeKey([]), "");
+});
+
+test("history reader: a late answer or error for an earlier key or after close is ignored", async () => {
+  const pending: { resolve(value: string): void; reject(error: unknown): void }[] = [];
+  const delivered: string[] = [];
+  const reader = createHistoryReader(
+    () => new Promise<string>((resolve, reject) => pending.push({ resolve, reject })),
+    (result) => delivered.push(result.ok ? `${result.seq}:${result.value}` : `${result.seq}:error`),
+  );
+  assert.equal(reader.see({ kind: "down", change: undefined }), true);
+  assert.equal(reader.see({ kind: "up", change: undefined }), true);
+  assert.equal(reader.seq, 2);
+  // The read for the earlier key answers after the newer one started: dropped, answer and error alike.
+  pending[0].resolve("old");
+  pending[0].reject(new Error("late"));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(delivered, []);
+  pending[1].resolve("new");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(delivered, ["2:new"]);
+  // A late error for an earlier key is dropped too.
+  assert.equal(reader.see({ kind: "down", change: undefined }), true);
+  assert.equal(reader.see({ kind: "up", change: undefined }), true);
+  pending[2].reject(new Error("late"));
+  pending[3].reject(new Error("now"));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(delivered, ["2:new", "4:error"]);
+  // Another monitor: the panel closes this reader, and its answer in flight is dropped.
+  assert.equal(reader.see({ kind: "down", change: undefined }), true);
+  reader.close();
+  pending[4].resolve("other monitor");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(delivered, ["2:new", "4:error"]);
+  assert.equal(reader.see({ kind: "up", change: undefined }), false, "a closed reader starts no read");
+});
+
+test("history sentence leads with the current failure on both strips, before the counts or empty words", () => {
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  const up = { up_ms: HOUR, degraded_ms: 0, down_ms: 0 };
+  const downHour = { up_ms: 0, degraded_ms: 0, down_ms: HOUR };
+  const downDay = { up_ms: DAY - HOUR, degraded_ms: 0, down_ms: HOUR };
+  // Down now with failures recorded in both strips: lead first, then the counts.
+  assert.equal(historySummary("hours", [...Array(167).fill(up), downHour], { state: "down", latest: "down" }), `Down now. 1 hour with a failure, 1${NBSP}h down in all.`);
+  assert.equal(historySummary("days", [...Array(364).fill(up), downDay], { state: "down", latest: "down" }), `Down now. 1 day with a failure, 1${NBSP}h down in all.`);
+  // Latest result failed while not down now: its lead comes first too.
+  assert.equal(historySummary("hours", [...Array(167).fill(up), downHour], { state: "paused", latest: "down" }), `Latest result failed. 1 hour with a failure, 1${NBSP}h down in all.`);
+  assert.equal(historySummary("days", [...Array(364).fill(up), downDay], { state: "paused", latest: "down" }), `Latest result failed. 1 day with a failure, 1${NBSP}h down in all.`);
+  // A first push that fails: lead first, then Nothing recorded yet, on both strips.
+  assert.equal(historySummary("hours", Array(168).fill(null), { createdAt: T0 - 1000, first: T0 - 167 * HOUR, state: "down", latest: "down" }), "Down now. Nothing recorded yet.");
+  assert.equal(historySummary("days", Array(365).fill(null), { createdAt: T0 - 1000, first: T0 - 364 * DAY, state: "down", latest: "down" }), "Down now. Nothing recorded yet.");
+  // Older monitor: the week has nothing recorded, the year has an earlier failure; both start the same way.
+  const olderCreated = T0 - 30 * DAY;
+  assert.equal(historySummary("hours", Array(168).fill(null), { createdAt: olderCreated, first: T0 - 6 * DAY, state: "down" }), "Down now. Nothing recorded in the last 7 days.");
+  assert.equal(historySummary("days", [...Array(364).fill(up), downDay], { createdAt: olderCreated, first: T0 - 364 * DAY, state: "down" }), `Down now. 1 day with a failure, 1${NBSP}h down in all.`);
+  // Degraded earlier in the year and down now: both strips lead with Down now.
+  const slowDay = { up_ms: 0, degraded_ms: DAY, down_ms: 0 };
+  assert.equal(historySummary("hours", Array(168).fill(up), { state: "down", latest: "up" }), "Down now.");
+  assert.equal(historySummary("days", [...Array(363).fill(up), slowDay, up], { state: "down", latest: "up" }), "Down now. 1 day degraded.");
+  // historyView passes the same lead through on both strips.
+  const hourView = historyView("hours", { hours_start: T0 - 167 * HOUR, hours: Array(168).fill(up), days_start: 0, days: [], state: "down", latest: "down" }, T0, "UTC");
+  const dayView = historyView("days", { hours_start: 0, hours: [], days_start: T0 - 364 * DAY, days: Array(365).fill(up), state: "down", latest: "down" }, T0, "UTC");
+  assert.ok(hourView.summary.startsWith("Down now.") && dayView.summary.startsWith("Down now."));
+  assert.ok(hourView.label.startsWith("Last 7 days, one bar per hour.") && hourView.hint.includes("Down now."));
+  assert.ok(dayView.label.includes("Down now.") && dayView.hint.includes("Down now."));
+});
+
+test("a strip empty in its own period says so truthfully for a monitor older than it", () => {
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  const day10 = Date.UTC(2026, 11, 10);
+  const weekStart = day10 - 6 * DAY;
+  const created = day10 - 12 * DAY;
+  const hours = Array(168).fill(null);
+  const week = historyView("hours", { hours_start: weekStart, hours, days_start: 0, days: [], created_at: created }, day10, "UTC");
+  assert.equal(week.summary, "Nothing recorded in the last 7 days.");
+  assert.ok(week.hint.startsWith("Nothing recorded in the last 7 days."));
+  assert.ok(week.label.includes("Nothing recorded in the last 7 days."));
+  assert.ok(!week.hint.includes("Nothing recorded yet") && !week.label.includes("Nothing recorded yet"));
+  const yearStart = day10 - 364 * DAY;
+  const year = historyView("days", { hours_start: 0, hours: [], days_start: yearStart, days: Array(365).fill(null), created_at: day10 - 365 * DAY }, day10, "UTC");
+  assert.equal(year.summary, "Nothing recorded in the last year.");
+  assert.ok(!year.hint.includes("Nothing recorded yet"));
+  // A monitor added inside the period still says Nothing recorded yet.
+  assert.equal(historySummary("hours", hours, { createdAt: day10 - 2 * HOUR, first: weekStart }), "Nothing recorded yet.");
+});
+
+test("history words: historyView passes created_at on, and its period edges are respected", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  const hourNow = Date.UTC(2026, 11, 10, 12);
+  const hoursStart = hourNow - 167 * HOUR;
+  // A monitor added two hours ago: the 166 empty hours before it are before it was added.
+  const hours = [...Array(166).fill(null), up, up];
+  const created = hourNow - 2 * HOUR + 1000;
+  const view = historyView("hours", { hours_start: hoursStart, hours, days_start: 0, days: [], created_at: created }, hourNow, "UTC");
+  assert.equal(view.summary, "No failures since it was added. 166 hours without data before it was added.");
+  assert.ok(view.hint.includes("before it was added") && view.label.includes("since it was added"));
+  // Added exactly at the start of the period is inside it.
+  assert.equal(historySummary("hours", Array(168).fill(up), { createdAt: hoursStart, first: hoursStart }), "No failures since it was added.");
+  // Added exactly at the end of the period is outside it.
+  const dayStart = Date.UTC(2025, 11, 26);
+  const days = [...Array(100).fill(null), ...Array(265).fill(up)];
+  assert.equal(
+    historySummary("days", days, { createdAt: dayStart + 365 * DAY, first: dayStart }),
+    "No failures in the recorded time. 100 days without data.",
+  );
 });
 
 test("history strips react only to plain Left, Right, Home and End, never with Alt, Ctrl, Meta or Shift", () => {

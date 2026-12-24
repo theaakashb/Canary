@@ -22,16 +22,31 @@ import {
   toShares,
   tone,
   where,
+  type Kind,
 } from "../lib/monitor.ts";
-import { badgeUrl, historyBarHeight, historyKeyScroll, historyView, showsBadge } from "../lib/history.ts";
+import {
+  badgeUrl,
+  createHistoryReader,
+  historyBarHeight,
+  historyKeyScroll,
+  historyView,
+  historyWordsState,
+  newestChangeKey,
+  showsBadge,
+  type HistoryReader,
+} from "../lib/history.ts";
 import { deviceTimeZone } from "../lib/maintenance.ts";
-import type { ApiHistory, ApiMonitor, ApiUptime, Visibility } from "../lib/types.ts";
+import type { ApiHistory, ApiMonitor, ApiState, ApiUptime, Visibility } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { PauseDialog } from "./dialogs.tsx";
 import { Bird, Chip, CloseIcon, Days, Notice, Split } from "./parts.tsx";
 
-type Loaded = { state: "loading" } | { state: "ok"; value: ApiUptime } | { state: "absent" } | { state: "failed"; text: string };
-type HistoryLoaded = { state: "loading" } | { state: "ok"; value: ApiHistory; at: number } | { state: "absent" } | { state: "failed" };
+type Loaded = { state: "loading" } | { state: "ok"; value: ApiUptime; for: number | undefined } | { state: "absent" } | { state: "failed"; text: string };
+type HistoryLoaded =
+  | { state: "loading" }
+  | { state: "ok"; value: ApiHistory; at: number; seq: number; kind: Kind; latest?: ApiState }
+  | { state: "absent" }
+  | { state: "failed" };
 
 const CHANNEL = { telegram: "Telegram", webhook: "Webhook" } as const;
 
@@ -111,8 +126,9 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   // while the side page is open; the figures on screen stay until the new ones arrive.
   useEffect(() => {
     let live = true;
+    const asked = data.updatedAt;
     api.uptime(m.id).then(
-      (value) => live && setExtra({ state: "ok", value }),
+      (value) => live && setExtra({ state: "ok", value, for: asked }),
       (error: unknown) => {
         if (!live) return;
         setExtra((old) => {
@@ -128,22 +144,40 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     };
   }, [m.id, data.updatedAt]);
 
-  // The longer history is read once when the side page opens: about 530 rows, so not on every refresh.
+  // The longer history is about 530 rows a read, so it is read only when the side page
+  // opens and when its key changes: the monitor's state and the newest entry of
+  // "Changes" from this refresh. The strips keep the last answer, with the state it was
+  // read for, until the new one arrives; a late answer for an earlier key or another
+  // monitor is ignored.
+  const reader = useRef<HistoryReader | undefined>(undefined);
+  const readFor = useRef<{ kind: Kind; latest?: ApiState }>({ kind });
+  const [readSeq, setReadSeq] = useState(0);
   useEffect(() => {
-    let live = true;
-    api.history(m.id).then(
-      (value) => live && setHistory({ state: "ok", value, at: Date.now() }),
-      (error: unknown) => {
-        if (!live) return;
+    const r = createHistoryReader(
+      () => api.history(m.id),
+      (result) => {
+        if (result.ok) {
+          setHistory({ state: "ok", value: result.value, at: Date.now(), seq: result.seq, ...readFor.current });
+          return;
+        }
+        const error = result.error;
         // An older Canary has no such route: leave the bars out.
         if (error instanceof ApiError && error.status === 404 && error.code !== "not_found") setHistory({ state: "absent" });
         else setHistory({ state: "failed" });
       },
     );
-    return () => {
-      live = false;
-    };
+    reader.current = r;
+    return () => r.close();
   }, [m.id]);
+  const newestChange = extra.state === "ok" && extra.for === data.updatedAt ? newestChangeKey(extra.value.changes) : undefined;
+  useEffect(() => {
+    const r = reader.current;
+    if (!r) return;
+    if (!r.see({ kind, change: newestChange })) return;
+    // The answer arrives later, so the state it was read for is noted now.
+    readFor.current = { kind, latest: m.results.at(-1)?.status };
+    setReadSeq(r.seq);
+  }, [m.id, kind, newestChange]);
 
   // Whether the public status page is on: the badge button is offered only then.
   useEffect(() => {
@@ -160,6 +194,10 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   const changes = extra.state === "ok" ? extra.value.changes : undefined;
   const last = m.results.at(-1);
   const lastPush = push ? m.own_at : null;
+  const historyWords =
+    history.state === "ok"
+      ? historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status }, history.seq !== readSeq)
+      : { state: kind, latest: last?.status };
 
   const notices: JSX.Element[] = [];
   const d = detail(m, kind, now, changes);
@@ -329,8 +367,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 
       {history.state === "ok" ? (
         <>
-          <HistoryBars caption="Last 7 days" view={historyView("hours", { ...history.value, created_at: m.created_at }, now, deviceTimeZone(), history.at)} />
-          <HistoryBars caption="Last year" view={historyView("days", { ...history.value, created_at: m.created_at }, now, deviceTimeZone(), history.at)} />
+          <HistoryBars caption="Last 7 days" view={historyView("hours", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }, now, deviceTimeZone(), history.at)} />
+          <HistoryBars caption="Last year" view={historyView("days", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }, now, deviceTimeZone(), history.at)} />
         </>
       ) : history.state === "failed" ? (
         <p class="cn-hint">The longer history could not be loaded. Close and open this monitor to try again.</p>

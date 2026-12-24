@@ -4,7 +4,8 @@
 // degraded, outlined when down, and a short stub when there is no data.
 
 import { clock, duration, NBSP } from "./format.ts";
-import type { ApiFigure, Visibility } from "./types.ts";
+import type { Kind } from "./monitor.ts";
+import type { ApiFigure, ApiState, Visibility } from "./types.ts";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -58,47 +59,157 @@ function listWords(parts: string[]): string {
  * any other empty bar is a gap. "No failures since it was added" is said only
  * when created_at lies inside the period shown; with a gap at the start of a
  * period the monitor predates, it says "No failures in the recorded time."
- * A history with nothing recorded says so, and never "No failures".
+ * A monitor down now starts with "Down now."; otherwise one whose latest
+ * result failed starts with "Latest result failed."; then the rest follows,
+ * on both strips. A history with nothing in the period says "Nothing recorded
+ * yet." only while the monitor was added inside it; an older monitor gets
+ * "Nothing recorded in the last 7 days." (or "the last year").
  */
 export function historySummary(
   kind: HistoryKind,
   figures: readonly (ApiFigure | null)[],
-  options: { createdAt?: number; first?: number } = {},
+  options: { createdAt?: number; first?: number; state?: Kind; latest?: ApiState } = {},
 ): string {
   const bars = historyBars(figures);
-  if (bars.every((b) => b === "none")) return "Nothing recorded yet.";
   const step = kind === "hours" ? HOUR_MS : DAY_MS;
   const n = bars.length;
   const first = options.first;
   const createdAt = options.createdAt;
+  const span = kind === "hours" ? "the last 7 days" : "the last year";
   // The monitor was added inside the period shown only when its creation time falls in it.
   const addedInside = createdAt !== undefined && first !== undefined && createdAt >= first && createdAt < first + n * step;
-  let beforeAdded = 0;
-  if (addedInside) {
-    for (let i = 0; i < n; i++) {
-      if (bars[i] === "none" && first! + i * step < createdAt!) beforeAdded++;
+  const olderThanPeriod = createdAt !== undefined && first !== undefined && createdAt < first;
+  const lead = options.state === "down" ? "Down now." : options.latest === "down" ? "Latest result failed." : undefined;
+  let rest: string;
+  if (bars.every((b) => b === "none")) {
+    rest = olderThanPeriod ? `Nothing recorded in ${span}.` : "Nothing recorded yet.";
+  } else {
+    let beforeAdded = 0;
+    if (addedInside) {
+      for (let i = 0; i < n; i++) {
+        if (bars[i] === "none" && first! + i * step < createdAt!) beforeAdded++;
+      }
+    }
+    const firstData = bars.findIndex((b) => b !== "none");
+    const leading = firstData < 0 ? 0 : firstData;
+    const count = (k: HistoryBarKind) => bars.filter((b) => b === k).length;
+    const down = count("down");
+    const degraded = count("degraded");
+    const nodata = count("none");
+    const gaps = nodata - beforeAdded;
+    const downMs = figures.reduce((sum, f) => sum + (f === null ? 0 : Math.max(0, f.down_ms)), 0);
+    const unit = (n: number) => (kind === "hours" ? (n === 1 ? "hour" : "hours") : n === 1 ? "day" : "days");
+    const parts: string[] = [];
+    if (down) parts.push(`${down} ${unit(down)} with a failure${downMs >= 1000 ? `, ${duration(downMs)} down in all` : ""}`);
+    if (degraded) parts.push(`${degraded} ${unit(degraded)} degraded`);
+    if (gaps) parts.push(`${gaps} ${unit(gaps)} without data`);
+    if (beforeAdded) parts.push(`${beforeAdded} ${unit(beforeAdded)} without data before it was added`);
+    if (!down && !degraded && lead === undefined) {
+      const since = addedInside ? "since it was added" : leading > 0 ? "in the recorded time" : `in ${span}`;
+      rest = parts.length ? `No failures ${since}. ${listWords(parts)}.` : `No failures ${since}.`;
+    } else {
+      rest = parts.length ? `${listWords(parts)}.` : "";
     }
   }
-  const firstData = bars.findIndex((b) => b !== "none");
-  const leading = firstData < 0 ? 0 : firstData;
-  const count = (k: HistoryBarKind) => bars.filter((b) => b === k).length;
-  const down = count("down");
-  const degraded = count("degraded");
-  const nodata = count("none");
-  const gaps = nodata - beforeAdded;
-  const downMs = figures.reduce((sum, f) => sum + (f === null ? 0 : Math.max(0, f.down_ms)), 0);
-  const unit = (n: number) => (kind === "hours" ? (n === 1 ? "hour" : "hours") : n === 1 ? "day" : "days");
-  const span = kind === "hours" ? "the last 7 days" : "the last year";
-  const parts: string[] = [];
-  if (down) parts.push(`${down} ${unit(down)} with a failure${downMs >= 1000 ? `, ${duration(downMs)} down in all` : ""}`);
-  if (degraded) parts.push(`${degraded} ${unit(degraded)} degraded`);
-  if (gaps) parts.push(`${gaps} ${unit(gaps)} without data`);
-  if (beforeAdded) parts.push(`${beforeAdded} ${unit(beforeAdded)} without data before it was added`);
-  if (!down && !degraded) {
-    const since = addedInside ? "since it was added" : leading > 0 ? "in the recorded time" : `in ${span}`;
-    return parts.length ? `No failures ${since}. ${listWords(parts)}.` : `No failures ${since}.`;
-  }
-  return `${listWords(parts)}.`;
+  if (lead === undefined) return rest;
+  return rest ? `${lead} ${rest}` : lead;
+}
+
+export interface HistoryState {
+  state?: Kind;
+  latest?: ApiState;
+}
+
+/**
+ * The state and latest result to word a history answer with. While a newer
+ * read is pending, the state and result saved with the shown answer count too:
+ * a failure then or now keeps its lead, so old history never meets a newer
+ * state to say "No failures". Otherwise only the live ones count, so a single
+ * failed check loses "Latest result failed." at the next good one.
+ */
+export function historyWordsState(read: HistoryState, live: HistoryState, pending: boolean): HistoryState {
+  if (!pending) return { state: live.state, latest: live.latest };
+  return {
+    state: live.state === "down" || read.state === "down" ? "down" : live.state,
+    latest: live.latest === "down" || read.latest === "down" ? "down" : live.latest,
+  };
+}
+
+/**
+ * When the history is read: the monitor's state and the newest entry of its
+ * "Changes" list. `change` is undefined while the list for the latest refresh
+ * has not arrived; "" when the list is empty.
+ */
+export interface HistoryKey {
+  kind: Kind;
+  change: string | undefined;
+}
+
+/** The newest change's identity, for HistoryKey; "" when there is none. */
+export function newestChangeKey(changes: readonly { at: number; to: string }[]): string {
+  const newest = changes[0];
+  return newest === undefined ? "" : `${newest.at}:${newest.to}`;
+}
+
+/**
+ * Whether a new key needs a history read, and the key now known. The first
+ * key reads (the panel opened). A new state reads. A list that has not arrived
+ * yet changes nothing. A list that arrives after a read made before it was
+ * known (on opening, or with a new state from the same refresh) is taken
+ * without a second read. A different newest change reads.
+ */
+export function nextHistoryRead(known: HistoryKey | undefined, next: HistoryKey): { read: boolean; known: HistoryKey } {
+  if (known === undefined || next.kind !== known.kind) return { read: true, known: next };
+  if (next.change === undefined || next.change === known.change) return { read: false, known };
+  if (known.change === undefined) return { read: false, known: next };
+  return { read: true, known: next };
+}
+
+export interface HistoryReader {
+  /** The number of the newest read started; 0 before the first. */
+  readonly seq: number;
+  /** Look at a new key; starts a read and returns true when it needs one. */
+  see(next: HistoryKey): boolean;
+  /** Ignore every answer from now on (the panel closed or shows another monitor). */
+  close(): void;
+}
+
+/**
+ * Reads one monitor's history when its key says so, and hands over only the
+ * newest read's answer or error: a late answer for an earlier key, or one that
+ * arrives after close(), is dropped.
+ */
+export function createHistoryReader<T>(
+  load: () => Promise<T>,
+  deliver: (result: { seq: number; ok: true; value: T } | { seq: number; ok: false; error: unknown }) => void,
+): HistoryReader {
+  let known: HistoryKey | undefined;
+  let seq = 0;
+  let closed = false;
+  return {
+    get seq() {
+      return seq;
+    },
+    see(next) {
+      if (closed) return false;
+      const step = nextHistoryRead(known, next);
+      known = step.known;
+      if (!step.read) return false;
+      const mine = ++seq;
+      load().then(
+        (value) => {
+          if (!closed && mine === seq) deliver({ seq: mine, ok: true, value });
+        },
+        (error: unknown) => {
+          if (!closed && mine === seq) deliver({ seq: mine, ok: false, error });
+        },
+      );
+      return true;
+    },
+    close() {
+      closed = true;
+    },
+  };
 }
 
 export interface HistoryData {
@@ -108,6 +219,10 @@ export interface HistoryData {
   days: readonly (ApiFigure | null)[];
   /** When the monitor was added (ApiMonitor.created_at), so empty bars before it can be told from gaps. */
   created_at?: number;
+  /** The monitor's current state, so the words never deny a failure going on now. */
+  state?: Kind;
+  /** Its latest recorded result, for the same reason when a job reports its own failure. */
+  latest?: ApiState;
 }
 
 /**
@@ -122,12 +237,17 @@ export function historyView(kind: HistoryKind, data: HistoryData, now: number, z
   const bars = historyBars(figures);
   const step = kind === "hours" ? HOUR_MS : DAY_MS;
   const firstStart = start ?? (kind === "hours" ? Math.floor(now / HOUR_MS) * HOUR_MS : Math.floor(now / DAY_MS) * DAY_MS) - (bars.length - 1) * step;
-  const summary = historySummary(kind, figures, { createdAt: data.created_at, first: firstStart });
+  const summary = historySummary(kind, figures, {
+    createdAt: data.created_at,
+    first: firstStart,
+    state: data.state,
+    latest: data.latest,
+  });
   const read = readAt === undefined ? "" : ` Read at ${clock(readAt)}.`;
   if (bars.length === 0) return { bars, summary: "Nothing recorded yet.", label: "No history yet.", hint: "Nothing recorded yet." };
   if (bars.every((b) => b === "none")) {
-    const label = kind === "hours" ? `Last 7 days, one bar per hour. Nothing recorded yet.` : `Last year, one bar per UTC day. Nothing recorded yet.`;
-    return { bars, summary, label, hint: `Nothing recorded yet.${kind === "hours" ? ` Times are in ${zone}.` : " Days are UTC days."}${read}` };
+    const label = kind === "hours" ? `Last 7 days, one bar per hour. ${summary}` : `Last year, one bar per UTC day. ${summary}`;
+    return { bars, summary, label, hint: `${summary}${kind === "hours" ? ` Times are in ${zone}.` : " Days are UTC days."}${read}` };
   }
   if (kind === "hours") {
     const first = firstStart;
