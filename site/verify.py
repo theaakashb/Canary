@@ -976,7 +976,8 @@ class Checker:
         page.wait_for_timeout(400)
         self.expect(not page.locator('a[href="/status"]').is_visible(), f"{label}: the status page link is visible in the demo")
         self.expect(not page.get_by_role("button", name="Sign out").is_visible(), f"{label}: the sign out button is visible in the demo")
-        self.expect(not page.locator('.cn-fieldset:has(a[href="/import"])').is_visible(), f"{label}: the import fieldset is visible in Settings")
+        self.expect(not page.get_by_text("Import from Uptime Kuma").is_visible(), f"{label}: the importer is visible in Settings")
+        self.expect(not page.get_by_role("link", name="Open the importer").is_visible(), f"{label}: the importer button is visible in Settings")
         page.locator(".cn-nav a", has_text="Monitors").click()
         page.wait_for_timeout(400)
         page.get_by_role("button", name="Open all").click()
@@ -1008,6 +1009,21 @@ class Checker:
         storage = page.evaluate("localStorage.getItem('canary.demo.v1') || ''")
         self.expect("typed-invented-token-000000" not in storage, f"{label}: typed bot token was stored")
         self.expect("typed-invented-token-000000" not in page.content(), f"{label}: typed bot token is in the page")
+        # The empty board hides the importer too.
+        page.evaluate(
+            """() => {
+              const s = JSON.parse(localStorage.getItem('canary.demo.v1'));
+              s.monitors = [];
+              localStorage.setItem('canary.demo.v1', JSON.stringify(s));
+            }"""
+        )
+        page.reload(wait_until="networkidle")
+        page.wait_for_timeout(500)
+        page.locator(".cn-nav a", has_text="Monitors").click()
+        page.wait_for_timeout(400)
+        self.expect(page.locator(".cn-headline").inner_text() == "No monitors yet", f"{label}: the board did not empty")
+        self.expect(not page.get_by_text("Import from Uptime Kuma").is_visible(), f"{label}: the importer is visible on the empty board")
+        self.expect(not page.get_by_role("link", name="Import from Uptime Kuma").is_visible(), f"{label}: the importer button is visible on the empty board")
         if errors:
             self.problem(f"{label}: {errors}")
         context.close()
@@ -1191,13 +1207,21 @@ class Checker:
         self.expect("https://YOUR-DOMAIN" not in index, "built index still has the YOUR-DOMAIN placeholder")
         self.expect('property="og:image" content="https://example.com/card.png"' in index, "og:image is not the built SITE_URL card")
         self.expect('property="og:url" content="https://example.com/"' in index, "og:url is not the built SITE_URL")
+        self.expect('<link rel="canonical" href="https://example.com/" />' in index, "the built page has no canonical link")
         self.expect('name="twitter:card" content="summary_large_image"' in index, "twitter:card missing")
         self.expect('name="twitter:image:alt"' in index, "twitter:image:alt missing")
         self.expect("connect-src 'none'" in headers and "default-src 'none'" in headers, "_headers CSP is not strict")
         self.expect("unsafe-inline" not in headers, "_headers CSP still allows inline styles")
         self.expect(not list(DIST.rglob("*.wasm")), "a WASM file is in dist-site")
-        for src in re.findall(r'<script[^>]+src="([^"]+)"', index) + re.findall(r'<link[^>]+href="([^"]+)"', index):
+        for src in re.findall(r'<script[^>]+src="([^"]+)"', index):
             self.expect(not src.startswith("/") and "://" not in src, f"index has an absolute asset address: {src}")
+        for tag in re.findall(r"<link[^>]+>", index):
+            if 'rel="canonical"' in tag:
+                continue
+            match = re.search(r'href="([^"]+)"', tag)
+            if match:
+                src = match.group(1)
+                self.expect(not src.startswith("/") and "://" not in src, f"index has an absolute asset address: {src}")
         for url in re.findall(r'url\(([^)]+)\)', css):
             u = url.strip().strip("\"'")
             self.expect(not u.startswith("/") and "://" not in u, f"site.css has an absolute address: {u}")

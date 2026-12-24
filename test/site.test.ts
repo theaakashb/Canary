@@ -435,7 +435,12 @@ test("the page's sources keep their strict CSP, relative addresses and notices",
   assert.ok(readFileSync(join(ROOT, "src/client/ui/app.tsx"), "utf8").includes("setRoute(pushRoute(to, replace))"), "navigate no longer reads the router's route");
   const mainSource = readFileSync(join(ROOT, "site/main.tsx"), "utf8");
   assert.ok(mainSource.includes("initialHash(last, location.hash)"), "the first screen gets no hash address");
+  assert.ok(mainSource.includes('history.replaceState(null, "", firstHash)'), "the first screen's hash address is not written");
+  assert.ok(mainSource.includes('if (location.hash && location.hash !== "#")'), "a plain anchor no longer returns to the board");
   assert.ok(mainSource.includes("hashLinks(app)"), "demo links do not carry hash addresses");
+  assert.ok(mainSource.includes("new MutationObserver(() => hashLinks(app))"), "new demo links are not rewritten");
+  assert.ok(css.includes(".st-app .cn-badge { display: none; }"), "the badge section is not hidden in the demo");
+  assert.ok(!readFileSync(join(ROOT, "site/index.html"), "utf8").includes('rel="canonical"'), "the source page has a canonical link without SITE_URL");
   const appCss = readFileSync(join(ROOT, "src/client/styles/canary.css"), "utf8");
   assert.ok(appCss.includes(".cn-headline {") && appCss.includes("letter-spacing: -0.03em; overflow-wrap: anywhere;"), "headlines do not break long words");
   assert.ok(appCss.includes(".cn-lead { max-width: 560px; font-size: 18px; color: var(--soft); overflow-wrap: anywhere; }"), "lead text does not break long words");
@@ -556,6 +561,16 @@ test("saved state with the wrong version, a missing field or a broken shape star
     ["wrong days length", (raw) => {
       const s = JSON.parse(raw);
       s.monitors[0].days = [];
+      return JSON.stringify(s);
+    }],
+    ["wrong hours length", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors[0].hours = [];
+      return JSON.stringify(s);
+    }],
+    ["missing hours", (raw) => {
+      const s = JSON.parse(raw);
+      delete s.monitors[0].hours;
       return JSON.stringify(s);
     }],
     ["invalid visibility", (raw) => {
@@ -1007,7 +1022,9 @@ test("demo address rules: /import with trailing slashes, unknown hashes and hash
   assert.equal(hashHref("/monitors/api", origin), "#/monitors/api");
   assert.equal(hashHref("/add?type=push", origin), "#/add?type=push");
   assert.equal(hashHref("/", origin), "#/");
-  assert.equal(hashHref("/import", origin), "#/import");
+  assert.equal(hashHref("/import", origin), null);
+  assert.equal(hashHref("/import/", origin), null);
+  assert.equal(hashHref("/import///", origin), null);
   assert.equal(hashHref("https://github.com/theaakashb/Canary", origin), null);
   assert.equal(hashHref("#/settings", origin), null);
   assert.equal(hashHref("/api/v1/monitors", origin), null);
@@ -1036,6 +1053,8 @@ test("the site build swaps the import page for a stub and emits no WASM", () => 
   assert.equal(text.includes("sql-wasm"), false, "the site script contains sql.js");
   assert.equal(text.includes("Uptime Kuma database (v1)"), false, "the import page is still in the site script");
   assert.equal(text.includes("readKumaSnapshot"), false, "the import page code is still in the site script");
+  const builtHtml = readFileSync(join(ROOT, "dist-site", "index.html"), "utf8");
+  assert.ok(builtHtml.includes('<link rel="canonical" href="https://example.com/" />'), "the built page has no canonical link with SITE_URL");
 });
 
 
@@ -1097,6 +1116,38 @@ test("history figures agree with the 60 results, days, uptime split and incident
       }
       assert.deepEqual(history.days[d] ?? { up_ms: 0, degraded_ms: 0, down_ms: 0 }, sum, `${m.id}: day ${d} does not match its hours`);
     }
+    // Uptime rows come from the same figures the bars show.
+    const uptime = (await env.call("GET", `/monitors/${m.id}/uptime`)).data as unknown as ApiUptime;
+    const last24 = sharesOf(history.hours.slice(-24));
+    const week = sharesOf(history.hours);
+    if (last24 === null) assert.equal(uptime.uptime["24h"], null, m.id);
+    else assert.ok(uptime.uptime["24h"] && close(uptime.uptime["24h"]!.up, last24.up) && close(uptime.uptime["24h"]!.down, last24.down), `${m.id}: 24h`);
+    if (week === null) assert.equal(uptime.uptime["7d"], null, m.id);
+    else assert.ok(uptime.uptime["7d"] && close(uptime.uptime["7d"]!.up, week.up) && close(uptime.uptime["7d"]!.down, week.down), `${m.id}: 7d`);
+    // Every result agrees with its hour and day, not just the newest one.
+    for (const result of m.results) {
+      const ds = Math.floor(result.at / DAY) * DAY;
+      const day = history.days[Math.round((ds - history.days_start) / DAY)];
+      assert.ok(day, `${m.id}: result without a day`);
+      const key = result.status === "up" ? "up_ms" : result.status === "degraded" ? "degraded_ms" : "down_ms";
+      assert.ok(day[key] > 0, `${m.id}: ${result.status} result on a day without it`);
+      if (result.at >= history.hours_start && result.at < history.hours_start + 168 * HOUR) {
+        const hour = history.hours[Math.floor((result.at - history.hours_start) / HOUR)];
+        assert.ok(hour && hour[key] > 0, `${m.id}: ${result.status} result in an hour without it`);
+      }
+    }
+    // Every seeded change sits in an hour and day that show it.
+    for (const alert of env.standin.getAlerts(m.id)) {
+      if (alert.to_state === "up") continue;
+      const key = alert.to_state === "down" ? "down_ms" : "degraded_ms";
+      const ds = Math.floor(alert.created_at / DAY) * DAY;
+      const day = history.days[Math.round((ds - history.days_start) / DAY)];
+      assert.ok(day && day[key] > 0, `${m.id}: ${alert.to_state} change on a day without it`);
+      if (alert.created_at >= history.hours_start && alert.created_at < history.hours_start + 168 * HOUR) {
+        const hour = history.hours[Math.floor((alert.created_at - history.hours_start) / HOUR)];
+        assert.ok(hour && hour[key] > 0, `${m.id}: ${alert.to_state} change in an hour without it`);
+      }
+    }
     // The newest result and newest change agree with the monitor's state.
     if (m.state !== null) {
       assert.ok(m.results.length > 0, m.id);
@@ -1143,4 +1194,62 @@ test("history figures agree with the 60 results, days, uptime split and incident
   assert.equal(uptime.changes[1].to, "down");
   assert.ok(uptime.uptime["24h"] && uptime.uptime["7d"] && uptime.uptime["30d"]);
   assert.equal(env.standin.getAlerts(created.id).at(-1)!.to_state, "up");
+});
+
+
+test("seeded changes are ordered and recovery spells match at 00:01, 12:00 and 23:59 UTC", async () => {
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  const sharesOf = (figures: readonly (ApiFigure | null)[]): ApiShares | null => {
+    let up = 0;
+    let degraded = 0;
+    let down = 0;
+    for (const f of figures) {
+      if (!f) continue;
+      up += f.up_ms;
+      degraded += f.degraded_ms;
+      down += f.down_ms;
+    }
+    const total = up + degraded + down;
+    return total > 0 ? { up: up / total, degraded: degraded / total, down: down / total } : null;
+  };
+  for (const iso of ["2026-12-23T00:01:00Z", "2026-12-23T12:00:00Z", "2026-12-23T23:59:00Z"]) {
+    const now = Date.parse(iso);
+    const standin = createStandin({ storage: new MemoryStorage(), now: () => now, autoTick: false });
+    for (const m of standin.listMonitors()) {
+      const alerts = standin.getAlerts(m.id);
+      for (let i = 1; i < alerts.length; i++) {
+        assert.ok(alerts[i].created_at >= alerts[i - 1].created_at, `${iso} ${m.id}: changes out of order`);
+      }
+      for (let i = 0; i < alerts.length; i++) {
+        const alert = alerts[i];
+        if (alert.to_state !== "up" || !alert.spell) continue;
+        let first = i;
+        while (first > 0 && alerts[first - 1].to_state !== "up") first--;
+        assert.equal(alert.spell.ms, alert.created_at - alerts[first].created_at, `${iso} ${m.id}: recovery spell`);
+      }
+      const history = (await (await standin.request(`/api/v1/monitors/${m.id}/history`, { method: "GET" })).json()) as ApiHistory;
+      const uptime = (await (await standin.request(`/api/v1/monitors/${m.id}/uptime`, { method: "GET" })).json()) as ApiUptime;
+      assert.deepEqual(uptime.uptime["7d"], sharesOf(history.hours), `${iso} ${m.id}: 7d row is not the 168 hours`);
+      assert.deepEqual(history.days.slice(-30), m.days, `${iso} ${m.id}: 30-day slice`);
+      for (let i = 0; i < history.hours.length; i++) {
+        const hour = history.hours[i];
+        if (!hour) continue;
+        const ds = Math.floor((history.hours_start + i * HOUR) / DAY) * DAY;
+        const day = history.days[Math.round((ds - history.days_start) / DAY)];
+        assert.ok(day && hour.up_ms <= day.up_ms && hour.degraded_ms <= day.degraded_ms && hour.down_ms <= day.down_ms, `${iso} ${m.id}: hour exceeds day`);
+      }
+    }
+  }
+});
+
+test("hour bars move on with time and saved hours are checked", async () => {
+  const env = setup();
+  const first = (await env.call("GET", "/monitors/shop/history")).data as unknown as ApiHistory;
+  env.advance(2 * 3_600_000 + 5000);
+  const later = (await env.call("GET", "/monitors/shop/history")).data as unknown as ApiHistory;
+  assert.equal(later.hours_start, first.hours_start + 2 * 3_600_000);
+  assert.ok((later.hours.at(-1)?.up_ms ?? 0) > 0);
+  assert.equal(later.hours.length, 168);
+  assert.deepEqual(later.days.slice(-30), (await env.call("GET", "/monitors/shop")).data.days);
 });

@@ -188,15 +188,16 @@ function dayWindows(dayStartMs: number, figure: ApiFigure, timeOfDay: number): {
     const start = Math.max(dayStartMs, Math.min(dayStartMs + timeOfDay - Math.floor(length / 2), dayEnd - length));
     return { start, end: start + length };
   };
-  const down = figure.down_ms > 0 ? place(figure.down_ms) : null;
+  let down: Interval | null = null;
   let degraded: Interval | null = null;
-  if (figure.degraded_ms > 0) {
-    if (down) {
-      if (down.start - figure.degraded_ms >= dayStartMs) degraded = { start: down.start - figure.degraded_ms, end: down.start };
-      else if (down.end + figure.degraded_ms <= dayEnd) degraded = { start: down.end, end: down.end + figure.degraded_ms };
-      else degraded = { start: dayEnd - figure.degraded_ms, end: dayEnd };
-    } else degraded = place(figure.degraded_ms);
-  }
+  if (figure.down_ms > 0 && figure.degraded_ms > 0) {
+    // Degraded always comes directly before down; move both later when the day has no room before.
+    const total = figure.degraded_ms + figure.down_ms;
+    const start = Math.max(dayStartMs, Math.min(dayStartMs + timeOfDay - Math.floor(total / 2), dayEnd - total));
+    degraded = { start, end: start + figure.degraded_ms };
+    down = { start: degraded.end, end: degraded.end + figure.down_ms };
+  } else if (figure.down_ms > 0) down = place(figure.down_ms);
+  else if (figure.degraded_ms > 0) degraded = place(figure.degraded_ms);
   return { degraded, down };
 }
 
@@ -321,7 +322,10 @@ function seedAlerts(days: readonly (ApiFigure | null)[], daysStart: number, now:
     if (windows.degraded) push("degraded", windows.degraded.start, null);
     if (windows.down) {
       push("down", windows.down.start, null);
-      push("up", windows.down.end, { ms: windows.down.end - windows.down.start, states: ["down"] });
+      push("up", windows.down.end, {
+        ms: windows.down.end - Math.min(windows.down.start, windows.degraded?.start ?? Infinity),
+        states: windows.degraded ? ["degraded", "down"] : ["down"],
+      });
     } else if (windows.degraded) {
       push("up", windows.degraded.end, { ms: windows.degraded.end - windows.degraded.start, states: ["degraded"] });
     }
@@ -1098,7 +1102,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
     return {
       uptime: {
         "24h": last24,
-        "7d": sharesOf(m.days.slice(-7)),
+        "7d": sharesOf(m.hours),
         "30d": sharesOf(m.days.slice(-DAYS_SHOWN)),
       },
       changes,

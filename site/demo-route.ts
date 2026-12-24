@@ -31,5 +31,7 @@ export function hashHref(href: string, origin: string): string | null {
   }
   if (url.origin !== origin) return null;
   if (url.pathname.startsWith("/api") || url.pathname.startsWith("/status")) return null;
+  // The importer stays hidden: its link keeps the address the CSS hides.
+  if (url.pathname.replace(/\/+$/, "") === "/import") return null;
   return `#${url.pathname}${url.search}`;
 }

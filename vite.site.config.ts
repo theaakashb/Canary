@@ -57,7 +57,8 @@ function sitePlugin(base: string): Plugin {
       return null;
     },
     transformIndexHtml(html) {
-      return html.replaceAll(PLACEHOLDER, base);
+      const canonical = `  <link rel="canonical" href="${base}/" />\n`;
+      return html.replaceAll(PLACEHOLDER, base).replace("</head>", `${canonical}</head>`);
     },
     generateBundle(_options, bundle) {
       for (const file of Object.values(bundle)) {
