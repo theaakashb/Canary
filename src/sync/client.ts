@@ -72,8 +72,9 @@ export function syncStale(state: SyncOutState | null, now: number, syncUrl: stri
 
 /**
  * Read the state and build the snapshot, and decide whether a copy is due.
- * A Canary sends only when both SYNC_URL and SYNC_TOKEN are set. No write and
- * no request happen here.
+ * A Canary sends only when both SYNC_URL and SYNC_TOKEN are set. No request
+ * happens here; the only write marks needs_copy while the copy is off or
+ * misconfigured.
  */
 export async function prepareSync(adapter: DbAdapter, options: SyncOptions): Promise<PreparedSync> {
   const state = await readSyncOut(adapter);

@@ -19,6 +19,7 @@ import type { ResolveHost } from "../sync/snapshot.ts";
 import type { SyncOutState } from "../sync/state.ts";
 import { checkSyncToken } from "../sync/token.ts";
 import { hasSyncUrl } from "../sync/url.ts";
+import { syncCopiedChannels } from "../sync/channel.ts";
 
 export interface ScheduledTickOptions extends TickOptions {
   alertLimits: AlertLimits;
@@ -59,12 +60,25 @@ export interface ScheduledTickReport {
  * that gets through, and is kept in the database so a restart keeps it.
  */
 export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTickOptions): Promise<ScheduledTickReport> {
+  const log = options.log ?? ((message: string) => console.warn(message));
+  const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
+  // A backup with the copy on keeps copied monitors on its own alert channel
+  // before anything is queued or sent. Copy off or main: no query at all.
+  if (
+    options.syncToken !== undefined &&
+    checkSyncToken(options.syncToken).ok &&
+    !hasSyncUrl(options.syncUrl) &&
+    !options.signal?.aborted
+  ) {
+    try {
+      await syncCopiedChannels(adapter);
+    } catch (error) {
+      log(`copied alert channels could not be updated: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   const tick = await runTick(adapter, options);
   const report: ScheduledTickReport = { tick, alerts: null, heartbeat: null, subrequests: tick.subrequests };
   if (!tick.ran || options.signal?.aborted) return report;
-
-  const log = options.log ?? ((message: string) => console.warn(message));
-  const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const heartbeatUrl = options.heartbeatUrl?.trim() ?? "";
   const now = options.now ?? Date.now();
   let prepared: PreparedSync | null = null;

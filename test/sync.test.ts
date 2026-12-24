@@ -1035,16 +1035,28 @@ both("an interval change moves the copy's pending deadline and a changed channel
   assert.equal(moved.state, "up");
   assert.equal(moved.deadline_at, H + 30_000 + (120 + 60) * 1000);
 
-  // Changing the channel on the backup's Home Canary reaches copied monitors at once.
+  // Changing the channel on the backup's Home Canary reaches copied monitors on the next backup tick.
   const nodeEnv = envFor(backend, { TARGET: "node" });
   const edited = await call(nodeEnv, "PATCH", "/api/v1/monitors/home", ADMIN_TOKEN, {
     notify_webhook_url: fake.url("/hook/new-channel"),
   });
   assert.equal(edited.status, 200, await edited.clone().text());
+  assert.equal((await getMonitor(backup, copied.id)).notify_webhook_url, fake.url("/hook/old-channel"));
+  const backupTick = (at: number) =>
+    runScheduledTick(backup, {
+      limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+      alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      syncToken: SYNC_TOKEN,
+      now: at,
+      log: () => undefined,
+    });
+  await backupTick(H + MIN);
   assert.equal((await getMonitor(backup, copied.id)).notify_webhook_url, fake.url("/hook/new-channel"));
   // Removing it does not clear the channel the copies already have.
   const removed = await call(nodeEnv, "PATCH", "/api/v1/monitors/home", ADMIN_TOKEN, { notify_type: null });
   assert.equal(removed.status, 200);
+  await backupTick(H + 2 * MIN);
   assert.equal((await getMonitor(backup, copied.id)).notify_webhook_url, fake.url("/hook/new-channel"));
 });
 
@@ -1800,7 +1812,7 @@ both("with the copy switched off, copied rows are editable and alert at once", a
     (m.alerts as { to: string }[]).some((a) => a.to === "down"),
   ), "copied monitor alerts at once when the copy is off");
 
-  // With the copy off, changing Home Canary's channel leaves the copies alone.
+  // With the copy off, changing Home Canary's channel or standby_for leaves the copies alone.
   const nodeOff = envFor(backend, { SYNC_TOKEN: undefined, TARGET: "node" });
   assert.equal((await call(nodeOff, "PATCH", "/api/v1/monitors/copy-3", ADMIN_TOKEN, {
     notify_webhook_url: fake.url("/hook/copy-custom"),
@@ -1808,6 +1820,16 @@ both("with the copy switched off, copied rows are editable and alert at once", a
   assert.equal((await call(nodeOff, "PATCH", "/api/v1/monitors/home", ADMIN_TOKEN, {
     notify_webhook_url: fake.url("/hook/home-new"),
   })).status, 200);
+  assert.equal((await getMonitor(backup, "copy-3")).notify_webhook_url, fake.url("/hook/copy-custom"));
+  await insertMonitor(backup, {
+    id: "home-2",
+    name: "Second Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000002",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/home-2"),
+  });
+  assert.equal((await call(nodeOff, "PATCH", "/api/v1/settings", ADMIN_TOKEN, { standby_for: "home-2" })).status, 200);
   assert.equal((await getMonitor(backup, "copy-3")).notify_webhook_url, fake.url("/hook/copy-custom"));
 
   // A backup made the main alerts at once too, with SYNC_URL set and a valid token.
@@ -2030,6 +2052,274 @@ both("switching the copy on again restores copies deleted on the backup at the f
   const payload = payloadOf(await buildSnapshot(main, "main-1"));
   assert.equal((await applySync(backup, payload, { target: "cloudflare", now: H + 3 * MIN })).status, 200);
   assert.equal(await backup.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from = 'm1'").first<{ n: number }>().then((r) => r?.n), 1);
+});
+
+both("switching the backup's copy off and on updates copied channels before the main dies", async (backend) => {
+  const { main, backup } = sides(backend);
+  await insertMonitor(main, {
+    id: "m1",
+    name: "Job - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 60,
+    push_token: "push-token-main-0001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/main-job"),
+  });
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 240,
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/old-channel"),
+    state: "up",
+    own_state: "up",
+    own_at: H - 20_000,
+    deadline_at: H + 280_000,
+    up_since: H,
+  });
+  await setStandbyForStatement(backup, "home").run();
+  const first = payloadOf(await buildSnapshot(main, "main-1"));
+  assert.equal((await applySync(backup, first, { target: "cloudflare", now: H })).status, 200);
+  const copied = (await backup.prepare("SELECT * FROM monitors WHERE copied_from = 'm1'").first<MonitorRecord>())!;
+  assert.equal(copied.notify_webhook_url, fake.url("/hook/old-channel"));
+
+  // Copy off on the backup: Home Canary's channel changes, copies keep the old one.
+  const nodeOff = envFor(backend, { SYNC_TOKEN: undefined, TARGET: "node" });
+  assert.equal((await call(nodeOff, "PATCH", "/api/v1/monitors/home", ADMIN_TOKEN, {
+    notify_webhook_url: fake.url("/hook/new-channel"),
+  })).status, 200);
+  const offTick = (at: number) =>
+    runScheduledTick(backup, {
+      limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+      alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      syncToken: "",
+      now: at,
+      log: () => undefined,
+    });
+  await offTick(H + MIN);
+  assert.equal((await getMonitor(backup, copied.id)).notify_webhook_url, fake.url("/hook/old-channel"));
+
+  // Copy on again: the next backup tick moves copies to the new channel with no copy from the main.
+  const onTick = (at: number) =>
+    runScheduledTick(backup, {
+      limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+      alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      syncToken: SYNC_TOKEN,
+      now: at,
+      log: () => undefined,
+    });
+  await onTick(H + 2 * MIN);
+  assert.equal((await getMonitor(backup, copied.id)).notify_webhook_url, fake.url("/hook/new-channel"));
+
+  // The main dies and a job fails: the alert arrives on the new channel, not the old.
+  fake.reset();
+  await backup
+    .prepare("UPDATE monitors SET state = 'up', own_state = 'up', own_message = '', own_at = ?, deadline_at = ? WHERE id = 'home'")
+    .bind(H + 2 * MIN, H + 2 * MIN + 300_000)
+    .run();
+  const context = await readSchedulerContext(backup);
+  await applyPush(backup, copied.id, { status: "up", at: H + 2 * MIN + 10_000 }, context);
+  await applyPush(backup, copied.id, { status: "down", at: H + 2 * MIN + 20_000 }, context);
+  await onTick(H + 10 * MIN);
+  const newMessages = fake.hooks("/hook/new-channel");
+  assert.ok(newMessages.some((m) =>
+    (m.monitor as { id: string }).id === copied.id &&
+    (m.alerts as { to: string }[]).some((a) => a.to === "down"),
+  ), "the failed job's alert arrives on the new channel");
+  assert.equal(fake.hooks("/hook/old-channel").length, 0, "nothing goes to the old channel");
+});
+
+both("the tick channel update writes nothing when every copy already matches", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/backup-home"),
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await insertMonitor(backup, {
+    id: "copy-1",
+    name: "Copied - Example",
+    type: "push",
+    push_token: "push-token-main-0001",
+    copied_from: "main-1",
+    sync_alerts: 1,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/backup-home"),
+  });
+  const run = (adapter: DbAdapter, syncToken: string) =>
+    runScheduledTick(adapter, {
+      limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+      alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      syncToken,
+      now: H,
+      log: () => undefined,
+    });
+  const offRecorder = recordingAdapter(backup);
+  await run(offRecorder.adapter, "");
+  const baseline = offRecorder.rowsWritten();
+  const onRecorder = recordingAdapter(backup);
+  await run(onRecorder.adapter, SYNC_TOKEN);
+  assert.equal(onRecorder.rowsWritten(), baseline, "no channel write when nothing differs");
+});
+
+both("a failed attempt is retried after a minute even with no change, and keeps needs_copy", async (backend) => {
+  const { main } = sides(backend);
+  await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });
+  const snapshot = await buildSnapshot(main, "main-1");
+  const seed = async (state: Record<string, unknown>) => {
+    await main.batch([
+      main.prepare("DELETE FROM settings WHERE key = 'sync_out'"),
+      main.prepare("INSERT INTO settings (key, value) VALUES ('sync_out', ?)").bind(JSON.stringify({
+        main_id: "main-1", first_attempt_at: H, last_attempt_at: H, last_success_at: H,
+        last_success_fingerprint: snapshot.fingerprint, last_error: null, last_copy: null, unknown: [], needs_copy: false,
+        ...state,
+      })),
+    ]);
+  };
+  const options = {
+    token: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    heartbeatUrl: "https://backup.example/api/push/tok",
+    fetch: (() => Promise.reject(new Error("unused"))) as FetchLike,
+    timeoutMs: 500,
+    allowPrivateTargets: false,
+  };
+  // No change, but a failed attempt: due after 60 s, not before.
+  await seed({ last_error: { code: "busy", message: "A copy is already being applied. Try again shortly." } });
+  assert.equal((await prepareSync(main, { ...options, now: H + 10_000 })).due, false);
+  assert.equal((await prepareSync(main, { ...options, now: H + 60_000 })).due, true);
+  // Without the error, the same unchanged state is not due.
+  await seed({});
+  assert.equal((await prepareSync(main, { ...options, now: H + 60_000 })).due, false);
+
+  // A failed attempt does not clear needs_copy; the successful retry does.
+  await seed({ needs_copy: true });
+  const prepared = await prepareSync(main, { ...options, now: H + MIN });
+  assert.equal(prepared.due, true);
+  const failingFetch: FetchLike = async () => new Response(JSON.stringify({
+    ok: false, error: "busy", message: "A copy is already being applied. Try again shortly.",
+  }), { status: 409, headers: { "content-type": "application/json" } });
+  const failed = await runPreparedSync(main, prepared, { ...options, fetch: failingFetch, now: H + MIN });
+  assert.equal(failed?.last_error?.code, "busy");
+  assert.equal(failed?.needs_copy, true);
+  const okFetch: FetchLike = async () => new Response(JSON.stringify({
+    ok: true, version: 1, fingerprint: prepared.snapshot!.fingerprint, at: H + 2 * MIN,
+    monitors: 1, windows: 0, skipped: [], unheard_push: [], keep: [],
+  }), { status: 200, headers: { "content-type": "application/json" } });
+  const retried = await runPreparedSync(main, await prepareSync(main, { ...options, now: H + 2 * MIN }), {
+    ...options, fetch: okFetch, now: H + 2 * MIN,
+  });
+  assert.equal(retried?.last_error, null);
+  assert.equal(retried?.needs_copy, false);
+});
+
+both("a copy that is off writes its state at most once and reports stale only with SYNC_URL set", async (backend) => {
+  const { main } = sides(backend);
+  await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });
+  const snapshot = await buildSnapshot(main, "main-1");
+  await main.batch([
+    main.prepare("DELETE FROM settings WHERE key = 'sync_out'"),
+    main.prepare("INSERT INTO settings (key, value) VALUES ('sync_out', ?)").bind(JSON.stringify({
+      main_id: "main-1", first_attempt_at: H, last_attempt_at: H, last_success_at: H,
+      last_success_fingerprint: snapshot.fingerprint, last_error: null, last_copy: null, unknown: [], needs_copy: false,
+    })),
+  ]);
+  const offOptions = {
+    token: SYNC_TOKEN,
+    syncUrl: undefined,
+    heartbeatUrl: undefined,
+    fetch: (() => Promise.reject(new Error("unused"))) as FetchLike,
+    timeoutMs: 500,
+    allowPrivateTargets: false,
+  };
+  // First off tick marks needs_copy once; later off ticks write nothing.
+  const recorder = recordingAdapter(main);
+  await prepareSync(recorder.adapter, { ...offOptions, now: H + MIN });
+  const firstReads = recorder.readCount();
+  await prepareSync(recorder.adapter, { ...offOptions, now: H + 2 * MIN });
+  const secondReads = recorder.readCount() - firstReads;
+  assert.equal(secondReads, 1, "one state read and no write on a later off tick");
+  assert.equal((await readSyncOut(main))?.needs_copy, true);
+
+  // GET /api/v1/sync reports stale only when SYNC_URL is set and the last copy is 2 days old.
+  const oldState = await readSyncOut(main);
+  await main.prepare("UPDATE settings SET value = ? WHERE key = 'sync_out'").bind(JSON.stringify({
+    ...oldState, last_success_at: H - 3 * 86_400_000,
+  })).run();
+  const withUrl = envFor(backend, { DB: main, SYNC_URL: "https://backup.example", SYNC_TOKEN: SYNC_TOKEN });
+  const staleStatus = (await (await call(withUrl, "GET", "/api/v1/sync")).json()) as { stale: boolean };
+  assert.equal(staleStatus.stale, true);
+  const withoutUrl = envFor(backend, { DB: main, SYNC_URL: undefined, SYNC_TOKEN: SYNC_TOKEN });
+  const offStatus = (await (await call(withoutUrl, "GET", "/api/v1/sync")).json()) as { stale: boolean };
+  assert.equal(offStatus.stale, false);
+  // A missing token with SYNC_URL set still reports stale in Settings/status.
+  const missingToken = envFor(backend, { DB: main, SYNC_URL: "https://backup.example", SYNC_TOKEN: undefined });
+  const missingStatus = (await (await call(missingToken, "GET", "/api/v1/sync")).json()) as { stale: boolean; token_problem: string | null };
+  assert.equal(missingStatus.stale, true);
+  assert.equal(missingStatus.token_problem, "SYNC_TOKEN is not set here");
+});
+
+both("the tick queries alert channels only on a backup with the copy on", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/backup-home"),
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await insertMonitor(backup, {
+    id: "copy-1",
+    name: "Copied - Example",
+    type: "push",
+    push_token: "push-token-main-0001",
+    copied_from: "main-1",
+    sync_alerts: 1,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/old-channel"),
+  });
+  const channelQuery = (query: string) =>
+    query.includes("SELECT notify_type, notify_webhook_url") ||
+    query.includes("SELECT id FROM monitors WHERE copied_from IS NOT NULL AND sync_alerts = 1");
+  const runWithSpy = async (syncToken: string, syncUrl: string | undefined): Promise<string[]> => {
+    const queries: string[] = [];
+    const spy: DbAdapter = {
+      prepare: (query: string) => {
+        queries.push(query);
+        return backup.prepare(query);
+      },
+      batch: (statements) => backup.batch(statements),
+    };
+    await runScheduledTick(spy, {
+      limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+      alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      syncToken,
+      syncUrl,
+      fetch: (() => Promise.resolve(new Response("{}", { status: 500 }))) as FetchLike,
+      now: H,
+      log: () => undefined,
+    });
+    return queries.filter(channelQuery);
+  };
+  // Copy off on the backup: no channel query.
+  assert.deepEqual(await runWithSpy("", undefined), []);
+  // A main (SYNC_URL set): no channel query.
+  assert.deepEqual(await runWithSpy(SYNC_TOKEN, "https://backup.example"), []);
+  assert.equal((await getMonitor(backup, "copy-1")).notify_webhook_url, fake.url("/hook/old-channel"));
 });
 
 // ---------------------------------------------------------------- main side, heartbeat, messages

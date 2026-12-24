@@ -320,6 +320,11 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
               <p class="cn-soft">{`Settings copy is off. ${[sync.url_problem, sync.token_problem].filter(Boolean).join(". ")}`}</p>
             )}
             <p class="cn-hint">The main Canary sets SYNC_URL and SYNC_TOKEN. The backup sets SYNC_TOKEN only.</p>
+            {sync.stale ? (
+              <Notice lead="No successful copy for 2 days." problem>
+                The Home Canary monitor reports degraded, which alerts you.
+              </Notice>
+            ) : null}
           </div>
         ) : (
           <div class="cn-stack">

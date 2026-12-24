@@ -76,7 +76,6 @@ import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts"
 import { badgeHeaders, badgeNotFound, badgeSvg, badgeUnknownSvg } from "./badge.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
 import { confirmSyncHandler, getSyncStatusHandler, syncCopyHandler } from "./sync.ts";
-import { propagateStandbyChannel } from "../sync/channel.ts";
 import { checkSyncToken } from "../sync/token.ts";
 import { hasSyncUrl } from "../sync/url.ts";
 
@@ -354,10 +353,6 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
     resetPublicStatusCache();
   }
   const [visibility, standbyFor] = await Promise.all([getVisibility(db), getStandbyFor(db)]);
-  if ("standby_for" in fields && standbyFor !== null && copyReadOnly(c)) {
-    const standby = await getMonitorRow(db, standbyFor);
-    await propagateStandbyChannel(db, standby);
-  }
   return c.json({ visibility, standby_for: standbyFor }, 200, { "Cache-Control": "no-store" });
 }
 
@@ -530,11 +525,6 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
         if (change.code === "conflict") continue;
         return errorResponse(c, change.status, change.code, change.message);
       }
-    }
-    const standbyFor = await getStandbyFor(db);
-    if (standbyFor === id && copyReadOnly(c)) {
-      const standby = await getMonitorRow(db, id);
-      await propagateStandbyChannel(db, standby);
     }
     const final = await presentOne(db, id, copyReadOnly(c));
     if (final === null) return errorResponse(c, 404, "not_found", "monitor not found");
