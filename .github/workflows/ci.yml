@@ -67,11 +67,13 @@ jobs:
             exit "$status"
           }
           trap cleanup EXIT
+          # Any answer means the Worker is up. No cron tick runs under cf dev,
+          # so its health check truthfully says unavailable, and nothing more.
           for _ in $(seq 1 40); do
-            curl -fsS http://127.0.0.1:5174/api/health >/dev/null 2>&1 && break
+            curl -sS -o /dev/null http://127.0.0.1:5174/api/health >/dev/null 2>&1 && break
             sleep 0.5
           done
-          curl -fsS http://127.0.0.1:5174/api/health | grep -q '"status":"ok"'
+          test "$(curl -sS -w ' %{http_code}' http://127.0.0.1:5174/api/health)" = '{"status":"unavailable"} 503'
           curl -fsS http://127.0.0.1:5174/ | grep -q "<title>Canary</title>"
           curl -fsS http://127.0.0.1:5174/src/client/main.ts >/dev/null
       - name: cf dev refuses a client outside ALLOWED_CLIENTS
