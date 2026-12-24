@@ -219,6 +219,7 @@ The list is cheap to poll: the settled days of every monitor come from one store
 
 - On Docker/Node `platform` is `"node"`, the limits are 10, 30000 and 86400, `allowed` is `null` (no budget), `unverified_certificates` is `true` and `keyword_body_limit_bytes` is 1048576.
 - `used` is the checks a minute the budget counts now, and may be fractional: a pull monitor that follows redirects counts 4, an open-ended pause nothing, a timed pause its rate.
+- `home_routes` lists the home origins this Canary has routes for, and is there only when [`HOME_ROUTES`](two-canaries.md#let-the-backup-see-your-home) is set.
 - `heartbeat_configured` says whether `HEARTBEAT_URL` is set. The URL is never returned, and Canary does not store when it last sent one.
 
 ## Pausing

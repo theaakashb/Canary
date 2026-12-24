@@ -11,7 +11,7 @@ One TypeScript codebase, two targets. Items marked **(default)** are provisional
 | Scheduler | One Cron Trigger, `* * * * *` | In-process timer |
 | Shortest pull interval | 60 s | 10 s **(default)** |
 | Shortest push interval | 60 s, which bounds the write quota (see Runaway senders) | 10 s **(default)** |
-| Private-network hosts | No | Yes |
+| Private-network hosts | Only with a home route (see Home routes) | Yes |
 | Pull capacity | 40 checks per minute, see below | Limited by the host |
 | Tooling | `cf` 1.x, `cloudflare.config.ts`, Cloudflare Vite plugin. No Wrangler | `Dockerfile` |
 
@@ -67,7 +67,7 @@ Both targets share the UI (Vite SPA), schema, API and state logic. Target differ
 - Only `GET` and `HEAD` are sent.
 - The latency is the time to the final response's headers. Without a keyword the body is never read and is cancelled; with a keyword it is read as described next, and the latency still measures only to the headers.
 - Requests are sent with `cache: "no-store"`, so Cloudflare never answers a check from its cache (a cached 200 would hide a dead target).
-- Target URLs are hostile input: http and https only, no credentials in the URL. On Cloudflare, no private-network or local host: literal private, loopback, link-local, CGNAT, multicast or reserved addresses, including NAT64 and 6to4 forms; `localhost`, single-label names and local suffixes such as `.local`, `.lan`, `.internal`, `.home.arpa`. This is checked again on every redirect hop. A refused target is a failure and makes no request.
+- Target URLs are hostile input: http and https only, no credentials in the URL. On Cloudflare, no private-network or local host without a home route (see Home routes): literal private, loopback, link-local, CGNAT, multicast or reserved addresses, including NAT64 and 6to4 forms; `localhost`, single-label names and local suffixes such as `.local`, `.lan`, `.internal`, `.home.arpa`. This is checked again on every redirect hop. A refused target is a failure and makes no request.
 - Cloudflare cannot resolve names without a subrequest, so a public name that resolves to a private address is not caught; Cloudflare's network does not route to private addresses either.
 
 ### Keyword check
@@ -98,6 +98,19 @@ An optional `keyword` per pull monitor (column `keyword`, migration 0010): exact
 - The independent review measured 25 to 68 ms added on a busy machine, and a V8 profile 10 to 65 ms.
 - The scanner alone took about 56 µs CPU per 64 KB check (87 µs with 4 KB chunks), so reading and decoding through `fetch` is most of the cost.
 - On Node, 40 checks of 1 MB took about 85 to 95 ms CPU in total in a local run (about 2 to 2.5 ms per check); the review measured 30 to 300 ms total.
+
+### Home routes
+
+A Canary on Cloudflare can check chosen devices in the owner's home through Workers VPC services, so a backup still sees them when the main Canary is dead.
+
+- **Configuration.** The build variable `HOME_ROUTES` is a JSON list of `{"origin", "service"}` entries and exactly one `{"check": true, "service"}`. `cloudflare.config.ts` turns it into one VPC binding per entry and one plain variable that maps each origin to its binding. Previews get none of these. A broken list, a repeated origin or a missing check entry fails the build; the message names the entry by number and quotes no value. Unset, nothing changes. Docker ignores it.
+- **Choice of route.** By the exact origin (scheme, host, port) of the address, again on every redirect hop. A private address without a route is refused as before, without a request. A route whose binding is missing makes no request and gives no result.
+- **Verdict.** An HTTP answer, a refused connection and a TLS error count as for any web check. `destination_unavailable` means a dead device or a dead tunnel, and a timeout can too, so after either the tick asks the tunnel check, once for all monitors and after the last check, with a limit of 2 s. It connects to a port on the tunnel's own device where nothing listens. Only `connection_refused` proves the tunnel alive, and then the failures count. Any other outcome, and any unknown error text on a route, is no result.
+- **No result.** Nothing is written for the first missed check. Once a monitor is 30 s past its next check without a result, it shows no data with the reason ("Home can't be reached right now" when the tunnel is not proven alive), in one write of its row. There is no event, no alert and no uptime minute, and a single failure from before no longer counts towards `down`. The state from before is kept for the next comparison, so the same state afterwards raises no event and a different one does.
+- **Order.** Monitors in this state stay due every tick and go last, keyword checks too, so a dead tunnel does not take the slots of checks that work.
+- **Cost.** A check through a route is one subrequest, like any other, and counts towards the pull budget. The tunnel check adds at most one a tick.
+- **Privacy.** Origins are returned only to the admin (`GET /api/v1/installation`) and in the answer to a settings copy, and service ids nowhere. The stored messages are fixed texts without an address. `npm run deploy:production` leaves the lines that contain either out of its log.
+- **Known limit.** A tunnel that recovers between a failed check and the tunnel check in the same tick gives one false failure. `down` needs two in a row.
 
 ### Unverified certificates
 
@@ -195,7 +208,7 @@ Limits read from Cloudflare's docs on 2026-12-22. D1 quotas are shared by the wh
 | Worker requests | 100,000/day on the Free plan | With `runWorkerFirst: true`, every request runs the Worker, including static assets and refused requests, so one page load uses a request per file fetched. Cloudflare's docs do not say whether asset requests that invoke the Worker count; assume they do |
 | D1 rows written | 100,000/day | The binding limit. See Writes |
 | D1 rows read | 5 million/day | With `HEARTBEAT_URL` set, each tick also reads the one `heartbeat_degraded` settings row (1,440 rows a day); `alert_status` is read only when alerts wait, as for any waiting alert. The overview reads monitor rows and daily rollups only (see Admin page reads). Public status traffic reads at most about 760,000 rows a day at 50 monitors and 100,000 requests a day with the public page refreshing every minute (the default), about 530,000 every 5 minutes and 470,000 every 15 minutes, from one stored snapshot (see Public status snapshot) |
-| External subrequests | 50/invocation, redirects included | At most 40 checks per tick, and at most 40 subrequests for them, redirect hops reserved in advance; then at most 9 alert requests, never more than the checks left over, and the self-heartbeat: 50. Alerts and the heartbeat never follow redirects. A test alert uses one subrequest of its own request |
+| External subrequests | 50/invocation, redirects included | At most 40 checks per tick, and at most 40 subrequests for them, redirect hops reserved in advance, and with home routes at most one tunnel check; then at most 9 alert requests, never more than those left over, and the self-heartbeat: 50. Alerts and the heartbeat never follow redirects. A test alert uses one subrequest of its own request |
 | D1 queries | 50/invocation; one `batch()` counts as one | See D1 queries below |
 | Open connections | 6 waiting for headers | Checks queue, so at most 6 checks run at once, each timeout starts with its own check, and timeouts are at most 8 s: 40 dead targets then take 56 s, inside one tick |
 | CPU | 10 ms/invocation | See CPU below |
@@ -579,7 +592,9 @@ The main Canary copies its monitors and maintenance windows to its backup, in on
 
 **What is copied:** monitor name, type, interval (at least 60 s), grace, URL, method, expected status, timeout (at most 8 s), latency threshold, redirects, keyword, group, push token, push limit (at most 120), manual pause and its end time, maintenance pause (with the windows), and whether it alerts.
 
-- Skipped and listed: pull checks at private or local addresses, names resolving to one (resolved on the main Canary), the backup's own origin, and `ignore_tls` checks.
+- Skipped and listed: pull checks at private or local addresses, names resolving to one (resolved on the main Canary), the backup's own origin, and `ignore_tls` checks. The exception is a check whose exact origin the backup has a home route for: it is copied, also with `ignore_tls`.
+- The backup lists the origins of its home routes as `home_routes` in its answer to every authorized copy it can read, refusals included, when it has any. The main stores the list and uses it from its next copy on, so no home address leaves before the backup has listed it. A backup without the list, such as an older version, gets no home check.
+- When a route is gone, the backup refuses a copy that still contains its monitor (400 `invalid_copy`), and the main leaves the monitor out a minute later. Until then the copied monitor gives no result ("This Canary has no route to this device"). A failure that says nothing about routes, such as a 503 or 409 without the list, keeps the stored list.
 - A pull check whose origin is `SYNC_URL`'s or `HEARTBEAT_URL`'s is skipped as the backup itself, with reason `backup`. It is listed as "This is the backup itself" and is not counted among the home checks. The guide explains a backup reachable under a second hostname.
 - The count of home checks is stored on the backup and added to the message sent when the main Canary goes silent (`N checks at home aren't being watched`).
 - Windows are copied with their fields and early end. Their monitor ids are mapped to the backup's copied monitors. A window covering all monitors covers every copied monitor and never a hand-made one, and a window left covering none is not copied.

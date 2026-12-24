@@ -122,6 +122,10 @@ commands above fail at the migration step until you add:
 |---|---|---|
 | Account | **D1 Edit** | Finding and creating the database, applying migrations |
 
+If you set [`HOME_ROUTES`](two-canaries.md#let-the-backup-see-your-home), add
+the account permission **Connectivity Directory Bind** too. Without it the
+deploy stops with error 10196.
+
 Edit the token under **My Profile** > **API Tokens**, or create one with these
 permissions and select it in the build settings.
 
@@ -152,6 +156,13 @@ pull request: treat it as public.
 - On `workers.dev` a Preview URL is
   `<branch>-canary.<your-subdomain>.workers.dev`, which anyone who knows your
   production URL can guess. `ALLOWED_CLIENTS` is what keeps visitors out.
+
+## Home addresses in the build log
+
+With [`HOME_ROUTES`](two-canaries.md#let-the-backup-see-your-home) set,
+`npm run deploy:production` leaves the lines of `cf deploy` that contain a
+home address or a VPC service id out of the log. A plain `cf deploy` prints
+them.
 
 ## Deploy by hand
 

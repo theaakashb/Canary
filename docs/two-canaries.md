@@ -14,6 +14,8 @@ There are three steps, and you can stop after any of them:
 [watch each other](#step-1-watch-each-other),
 [keep the backup quiet](#step-2-the-backup-stays-quiet-while-the-main-one-runs),
 and [copy the settings](#step-3-copy-the-settings-from-the-main-canary).
+After step 3 you can also
+[let the backup see your home](#let-the-backup-see-your-home).
 
 ## Step 1: watch each other
 
@@ -233,8 +235,9 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
 8. **Check what was skipped.** These are not copied, and Settings lists them on
    both sides:
 
-   - home addresses, and names that resolve to a home address;
-   - checks that accept unverified certificates;
+   - home addresses, and names that resolve to a home address, unless the
+     backup [has a route to them](#let-the-backup-see-your-home);
+   - checks that accept unverified certificates, with the same exception;
    - checks to the backup itself, listed as "This is the backup itself" and
      not counted among the checks at home.
 
@@ -248,6 +251,111 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
    while names are unknown. Settings names the copies kept this way and since
    when.
 
+## Let the backup see your home
+
+This part is optional. The backup on Cloudflare can check devices in your home
+that you choose, through a Cloudflare Tunnel and
+[Workers VPC](https://developers.cloudflare.com/workers-vpc/). It then still
+sees them when the main Canary is dead.
+
+Workers VPC is a beta. Today it is free on the Free and Paid plans; Cloudflare
+can change that, and how it works. You need step 3 and a backup deployed with
+[Workers Builds](deploy.md).
+
+The tunnel is a small program, `cloudflared`, that runs at home and connects
+out to Cloudflare. **Run it on a different device from the main Canary if you
+can.** On the same device it works too, but it dies with that device, and the
+backup then sees nothing at home.
+
+1. **Update both Canaries**, the backup first.
+
+2. **Create the tunnel.** In the Cloudflare dashboard open **Workers VPC** >
+   **Tunnels**, select **Create**, name the tunnel and select **Save tunnel**.
+   Run the install command it shows on the device you chose. `cloudflared`
+   must be version 2025.7.0 or newer, and your router must let it send UDP to
+   port 7844. Leave its protocol on `auto` or `quic`; `http2` does not work
+   here.
+
+3. **Create one VPC service for each device address.** Under **Workers VPC** >
+   **VPC Services**, select **Create**. Choose the tunnel, enter the device's
+   address, for example `10.0.0.5`, and set the port the device answers on.
+   Keep the Service ID it shows at the end.
+
+   - Canary's monitor and the service must agree. For a monitor of
+     `http://10.0.0.5:8080/`, the service needs HTTP port 8080. Workers VPC
+     uses the service's port and ignores the one in the monitor's address, so
+     a wrong port here checks the wrong program.
+   - For an `https` device with a certificate it signed itself, set the
+     service's certificate verification to **Disabled**. The monitor's own
+     setting for unverified certificates does not matter on this route.
+
+4. **Create one more service for the tunnel check**, on the same tunnel: host
+   `127.0.0.1`, with an HTTP port where nothing listens on the tunnel's
+   device, for example `9`. When a device does not answer, the backup tries
+   this port. A refused connection proves that the tunnel works, so the
+   device is the problem. If a program does listen there, the backup can
+   never tell, and a device that is switched off shows no data instead of
+   `down`.
+
+5. **Let the build use the services.** Add the account permission
+   **Connectivity Directory Bind** to the
+   [build token](deploy.md#build-token-permissions). Without it the deploy
+   stops with error 10196.
+
+6. **Set `HOME_ROUTES`.** In the backup's Worker, open **Settings** >
+   **Builds** and add a build variable `HOME_ROUTES`, as a secret so that the
+   dashboard hides it. It is a JSON list with one entry for each device and
+   one for the tunnel check:
+
+   ```json
+   [
+     {"origin": "http://10.0.0.5:8080", "service": "<Service ID>"},
+     {"origin": "https://10.0.0.6", "service": "<Service ID>"},
+     {"check": true, "service": "<Service ID of the tunnel check>"}
+   ]
+   ```
+
+   `origin` is the start of the monitor's address: `http` or `https`, the
+   host, and the port if the address has one. If one device has monitors on
+   two ports, give it two services and two entries. Keep the list out of your
+   repository.
+
+7. **Deploy the backup again.** Retry its last build on `main`. A mistake in
+   the list stops the build with a message that names the entry by its number.
+
+8. **Wait for two copies.** The main Canary learns the routes from the
+   backup's answer to a copy, and the next copy, a minute later, brings the
+   monitors. A copy runs when something changes, or once a day. To start one
+   now, rename a monitor on the main Canary.
+
+9. **Try it.** On the backup, the home monitors show a **Copied** chip and are
+   `up`. Switch one device off: it goes `down` there after two failed checks.
+   Then stop `cloudflared`: after about two minutes the home monitors show no
+   data and "Home can't be reached right now", with the time of the last
+   result, and send no alert.
+
+To remove a route, take its entry out of `HOME_ROUTES` and deploy again. The
+backup's copy of that monitor shows no data until the main Canary's next copies
+remove it. Without `HOME_ROUTES` nothing at home is checked.
+
+What it cannot do:
+
+- With the tunnel down, or home cut off, the backup knows nothing about your
+  devices. They show no data, and that time does not count as up or down. The
+  message about `Home Canary` still comes, as in step 2.
+- A monitor uses a route only when its scheme, host and port are exactly those
+  of an `origin`. The backup refuses every other home address, also when a
+  device redirects to it.
+- If the tunnel comes back in the seconds between a failed check and the
+  tunnel check, that one failure counts. A monitor goes `down` only after two
+  in a row.
+- Worker Previews get no routes, and a Canary on Docker ignores
+  `HOME_ROUTES`: it reaches your home by itself.
+- Only the addresses in `HOME_ROUTES` leave your home with the copy. The other
+  home monitors are skipped and listed, by name, as before.
+- A build with `npm run deploy:production` keeps the addresses and Service IDs
+  out of its log. A plain `cf deploy` prints them.
+
 ## What you get
 
 With all three steps done:
@@ -257,6 +365,7 @@ With all three steps done:
 | The main Canary or its machine dies, home is fine | `Home Canary`: "Silent. Other senders still report, so the main Canary or its machine is down. This backup is alerting." Then normal alerts from the backup |
 | Home internet or power is out | One message at first: "Silent, and nothing else at home reports: probably internet or power." It says how many push monitors wait and how many checks at home are not watched. Public sites still alert; missed pushes wait until some sender reports again, or are sent if that message could not go out. When the connection is back there are usually a few more messages, not one: see below |
 | A home server dies, the main Canary is fine | The main Canary alerts; the backup stays quiet |
+| The main Canary's machine and a home server die, and the backup [sees your home](#let-the-backup-see-your-home) through another device | `Home Canary` goes `down`, and the backup alerts for the server too |
 | A home server dies while home is cut off | The backup reports it when the main Canary is back, if it is still failing |
 | The main Canary cannot deliver its alerts, or has not copied for 2 days | It reports itself `degraded`, and the backup alerts |
 | The backup dies, or runs out of quota | The main Canary's `Cloud Canary` alerts, and the main one carries on |
@@ -346,9 +455,10 @@ backup by hand is never changed or deleted by a copy.
 
 ## What it does not cover
 
-- Checks of hosts inside your home: the backup on Cloudflare cannot reach
-  private addresses, names that resolve to one, or self-signed checks. The
-  copy skips them and lists them, and the silent message says how many checks
+- Checks of hosts inside your home, unless you
+  [give the backup a route](#let-the-backup-see-your-home): without one, the
+  backup on Cloudflare cannot reach private addresses, names that resolve to
+  one, or self-signed checks. The copy skips them and lists them, and the silent message says how many checks
   at home are not watched.
 - Senders that report only to the main Canary: the backup never hears them.
   Every copied push monitor keeps the main's push token, so its sender must
