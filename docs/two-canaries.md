@@ -192,7 +192,8 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
    If the **Settings copy** section is missing in Settings, neither value
    reached the container. If only one is missing or wrong, the section says so,
    for example "SYNC_TOKEN is not set here" or "SYNC_TOKEN is too short (at
-   least 32 characters)".
+   least 32 characters)". If the main Canary's section says that it receives
+   its settings, `SYNC_URL` did not reach it.
 
 4. **Keep the backup reachable from home.** The copy stays behind the same
    access gate as the rest of the API, so the main's address must be in the
@@ -303,10 +304,11 @@ without a break for H. Then:
   able to tell it. The alert is sent if the monitor is still failing, and
   deleted if it has recovered and the backup never told you about it.
 - **If the backup already told you a monitor recovered** and it fails again soon
-  after the main one returns, the backup sends that failure too, because the
-  main one may have missed the recovery. You may hear it twice, never not at
-  all. This applies to failures that start less than 4 × H after the return and
-  before the main one has seen the monitor up for H. They are held for H first,
+  after the main one returns, the backup holds that failure for H and sends it
+  if the monitor is still failing then, because the main one may have missed
+  the recovery. You may hear of it twice. If the monitor has recovered by then,
+  the backup deletes the alert. This applies to failures that start less than
+  4 × H after the return and before the main one has seen the monitor up for H,
   so the last can arrive 5 × H after the return.
 
 **Recoveries follow failures.** If the backup told you something failed, it
@@ -333,7 +335,7 @@ counted from the first heartbeat that gets through after the give-up, so it
 still reaches the backup after a long internet cut.
 
 **The longest wait** for a web check is its interval + D. A daily check can wait
-24 h 5 min 30 s with the values above, or 24 h 10 min 30 s with a grace of 10
+24 h 5 min 30 s with the values above, or 24 h 11 min 30 s with a grace of 10
 minutes (intervals can be up to a year). It counts from the change or from the
 main one's return, whichever is later, and starts again after any `degraded`
 spell. While the main one is `degraded`, the backup sends at once.

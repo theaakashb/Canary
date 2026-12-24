@@ -340,7 +340,7 @@ Call the setting R. The answer comes from one stored snapshot for the whole depl
 **After a change through the API** (visibility, including turning it `off` or from `details` to `status`, a new R, or a change to monitors and maintenance windows), the next request rebuilds the snapshot.
 
 - The server instance that handled the change applies it at once. Another instance can still send the answer it holds in memory, with the full R, for up to 5 seconds.
-- Until the rebuild is stored, Canary serves the old answer only while it is under 60 seconds old, whatever R is, and tells the browser the same. Badges follow the same rule.
+- After that, until the rebuild is stored, Canary serves the old answer only while it is under 60 seconds old, whatever R is, and tells the browser the same. Badges follow the same rule.
 - A browser that already holds an answer or a badge can keep it for what is left of its `max-age`, and a page someone already has open keeps showing its answer until its next refresh. The public page itself never uses a cached answer.
 
 A check's result is not a change through the API: a monitor that goes down reaches the public answer within R. Uptime figures can lag by up to 10 minutes. While the snapshot is being rebuilt and no copy young enough exists, or after a database failure, the endpoint answers 503 with `no-store` and `Retry-After`; nothing is cached then. The network gate's exemption for outsiders keeps its 60-second limit whatever R is, so turning visibility `off` closes the page to outsiders within a minute, and a visibility read that fails or takes more than 2 seconds refuses outsiders.

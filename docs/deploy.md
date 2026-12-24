@@ -86,6 +86,14 @@ If two production builds overlap, the slower one can fail with
 the newer commit is the one that fails, production stays on the older version
 until you retry that build.
 
+**A setting changed in the dashboard can stop the next deploy.** Adding a
+secret there is fine. After a change that `cloudflare.config.ts` does not have,
+such as a plain variable, a different cron or `workers.dev` turned off,
+`cf deploy` stops with "Aborting the upload operation because of conflicts",
+and the version already deployed keeps running. Undo the change in the
+dashboard or make the same change in `cloudflare.config.ts`, then retry the
+build.
+
 All Previews share `canary-preview`, and Previews get no Cron Trigger, so
 nothing runs on a schedule there. A migration from a branch stays in the
 Preview database even if the branch is never merged. To start the Preview
