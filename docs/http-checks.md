@@ -72,15 +72,19 @@ combination with 400.
   Docker / Node): Canary reports only what it verified and says how much it
   read, so it does not call a monitor `up` on text it did not see. Match a
   text that appears early in the page, or check an API that answers less.
-- On Cloudflare, at most **4 keyword checks a minute** are allowed for the
-  whole installation, in the same budget as web checks a minute: a monitor
-  checked every 5 minutes counts one fifth, and each keyword monitor counts
-  one keyword check per run (following redirects does not multiply it). The
-  API refuses a create, change or resume over it with 400 `over_budget`, and
-  the form shows the reason at the keyword field. The scheduler starts at
-  most 4 keyword checks in one tick, after a gap too; the rest wait for the
-  next tick, oldest first, without delaying monitors that have no keyword.
-  Docker / Node has no keyword budget.
+- On Cloudflare, Canary allows at most **4 keyword checks a minute** for the
+  whole installation, counted like web checks a minute: a monitor checked
+  every 5 minutes counts one fifth, and each keyword monitor counts one
+  keyword check per run (following redirects does not multiply it). This is
+  Canary's own limit, not a Cloudflare quota. The API refuses a create, change
+  or resume that raises the use over it with 400 `over_budget`, and the form
+  shows the reason at the keyword field; a change that does not raise the use
+  (a rename, a slower interval, removing a keyword) is still allowed when an
+  installation is already over a limit. The scheduler starts at most 4
+  keyword checks in one tick, after a gap too; it picks them by when they were
+  due, shorter interval first on a tie, and the rest wait for the next tick
+  without delaying monitors that have no keyword. Docker / Node has no
+  keyword budget.
 - The body is decoded as UTF-8, as a browser's `fetch` does. A match works
   across chunk borders and inside multi-byte characters; invalid bytes become
   `U+FFFD`. Only UTF-8 pages match letters beyond plain English ones (Workers

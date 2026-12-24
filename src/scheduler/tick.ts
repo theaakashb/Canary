@@ -105,19 +105,48 @@ export function isCheckDue(row: MonitorRecord, now: number, limits: Pick<TickLim
 }
 
 /**
+ * When a keyword monitor's next check was due, in whole minutes: its last
+ * result plus its interval, rounded to the nearest minute. A monitor never
+ * checked is due at once, ahead of every checked one. Ordering keyword checks
+ * by this, with the shorter interval first on a tie, keeps a 1-minute keyword
+ * monitor from losing its turns to slower ones that happen to have an older
+ * last result inside the keyword cap. A tie at the same due minute goes to
+ * the shorter interval, so a 1-minute monitor keeps its rhythm when a group
+ * of slower monitors comes due in the same minute.
+ */
+function keywordDueMinute(row: MonitorRecord): number {
+  if (row.own_at === null) return Number.NEGATIVE_INFINITY;
+  return Math.round((row.own_at + row.interval_seconds * 1000) / 60_000);
+}
+
+function compareKeywordDue(a: MonitorRecord, b: MonitorRecord): number {
+  const dueA = keywordDueMinute(a);
+  const dueB = keywordDueMinute(b);
+  if (dueA !== dueB) return dueA < dueB ? -1 : 1;
+  if (a.interval_seconds !== b.interval_seconds) return a.interval_seconds - b.interval_seconds;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
  * Choose the pull checks for a tick: due monitors, oldest result first (never
  * checked first), up to `maxChecks`, the subrequest budget and
- * `keywordChecksPerTick`. A keyword check over that cap is left for the next
- * tick without blocking the monitors behind it, so monitors without a keyword
- * are not delayed and the deferred keyword checks stay oldest and go first on
- * the next tick. For the subrequest budget, selection stops at the first
- * monitor that does not fit, so one that follows redirects is not passed over
- * by cheaper ones and goes first on the next tick.
+ * `keywordChecksPerTick`. Keyword checks are ordered among their own slots by
+ * when they were due and then by shorter interval (see `keywordDueMinute`),
+ * leaving the order of monitors without a keyword alone. A keyword check over
+ * the cap is left for the next tick without blocking the monitors behind it.
+ * For the subrequest budget, selection stops at the first monitor that does
+ * not fit, so one that follows redirects is not passed over by cheaper ones
+ * and goes first on the next tick.
  */
 export function planChecks(rows: readonly MonitorRecord[], now: number, limits: TickLimits): TickPlan {
-  const due = rows
+  const base = rows
     .filter((row) => isCheckDue(row, now, limits))
     .sort((a, b) => (a.own_at ?? -1) - (b.own_at ?? -1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  // Put the keyword monitors in due order into the keyword positions of the
+  // base order; monitors without a keyword stay exactly where they were.
+  const keywordRows = base.filter((row) => hasKeyword(row)).sort(compareKeywordDue);
+  let keywordIndex = 0;
+  const due = base.map((row) => (hasKeyword(row) ? keywordRows[keywordIndex++]! : row));
   const checks: MonitorRecord[] = [];
   const deferred: MonitorRecord[] = [];
   let reserved = 0;

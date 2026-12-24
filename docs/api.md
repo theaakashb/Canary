@@ -85,7 +85,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
 | `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Changing `url` keeps it: switch it off when the new host has a valid certificate. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
-| `keyword` | `null` | Pull only. Exact, case-sensitive text that must appear in the response body; empty or `null` is no keyword. At most 200 Unicode characters; control characters and text that is not valid Unicode are refused. Not trimmed: spaces are part of the text. Refused on push monitors, and refused with `method: "HEAD"` when `method` or `keyword` is part of the request (a `HEAD` answer has no body). The body read limit is 64 KB on Cloudflare and 1 MB on Docker/Node. On Cloudflare at most 4 keyword checks a minute are allowed across all monitors (a 5-minute monitor counts one fifth); a create, change or resume over it is refused with 400 `over_budget`. The admin API returns it; the public status endpoint never does, and messages never quote the body or the keyword. See [HTTP checks](http-checks.md#keyword-checks). |
+| `keyword` | `null` | Pull only. Exact, case-sensitive text that must appear in the response body; empty or `null` is no keyword. At most 200 Unicode characters; control characters and text that is not valid Unicode are refused. Not trimmed: spaces are part of the text. Refused on push monitors, and refused with `method: "HEAD"` when `method` or `keyword` is part of the request (a `HEAD` answer has no body). The body read limit is 64 KB on Cloudflare and 1 MB on Docker/Node. On Cloudflare Canary allows at most 4 keyword checks a minute across all monitors (a 5-minute monitor counts one fifth); a create, change or resume that raises the use over it is refused with 400 `over_budget`. The admin API returns it; the public status endpoint never does, and messages never quote the body or the keyword. See [HTTP checks](http-checks.md#keyword-checks). |
 | `push_limit_per_hour` | `120` | 1 to 120 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. A supplied token must be random (the push endpoint has no other protection), not a guessable value such as `aaaaaaaaaa` or `1234567890`, which Canary does not detect and accepts. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
@@ -109,7 +109,7 @@ Unknown fields are refused with 400. A created push monitor gets a random `push_
 
 - **Intervals:** under 60 s is refused on Cloudflare and under 10 s on Docker/Node, with a message naming the target.
 - **Push limit:** `push_limit_per_hour` above 120 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
-- **Pull budget (Cloudflare only):** at most 40 pull checks per minute and 50 results per minute in total (pull and push). A create, change, resume or resume-all that would exceed either is refused with 400 `over_budget` and the reason. Paused monitors are left out, except timed pauses, which resume by themselves and still count. Docker has no such budget.
+- **Pull budget (Cloudflare only):** at most 40 pull checks per minute, 50 results per minute in total (pull and push), and Canary's own limit of 4 keyword checks per minute. A create, change, resume or resume-all that would exceed a limit is refused with 400 `over_budget` and the reason, unless it does not raise the use of a limit already over its limit (for example a rename, a slower interval, removing a keyword, or a monitor without a keyword), so an over-budget installation can be edited back down. Paused monitors are left out, except timed pauses, which resume by themselves and still count. Docker has no such budget. The figures are rounded to 6 decimals, so a full budget shows as its limit.
 
 Example: create a pull monitor:
 
@@ -177,7 +177,7 @@ The list is cheap to poll: the settled days of every monitor come from one store
 
 ## Installation
 
-`GET /api/v1/installation` gives the facts the settings page shows, and the limits for form hints:
+`GET /api/v1/installation` gives the facts the settings page shows, and the limits for form hints (the keyword check limit is Canary's own, not a Cloudflare quota):
 
 ```json
 {

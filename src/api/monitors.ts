@@ -882,15 +882,21 @@ export async function budgetMonitors(
 
 /**
  * Check the candidate monitor against the budget together with every other
- * monitor. Returns an error message or null.
+ * monitor. `previous` is the monitor as it is stored before this change, or
+ * null when it does not exist yet (a create); omitted means no baseline, so
+ * any over-limit configuration is refused. With a baseline, a change that
+ * does not raise the use of a budget already over its limit is allowed.
+ * Returns an error message or null.
  */
 export async function checkMonitorBudget(
   db: DbAdapter,
   limits: TargetLimits,
   excludeId: string | null,
   candidate: BudgetMonitor,
+  previous?: BudgetMonitor | null,
 ): Promise<string | null> {
   const others = await budgetMonitors(db, excludeId);
-  const result = checkCheckBudget([...others, candidate], limits);
+  const previousSet = previous === undefined ? undefined : previous === null ? others : [...others, previous];
+  const result = checkCheckBudget([...others, candidate], limits, previousSet);
   return result.ok ? null : result.message;
 }

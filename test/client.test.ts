@@ -554,22 +554,32 @@ test("keyword: sent exactly, cleared as null, validated at the field, and only s
   assert.deepEqual(
     apiProblem(
       "over_budget",
-      "Keyword configuration is over the Cloudflare budget: at most 4 keyword checks per minute are allowed, but this configuration would run 5 per minute.",
+      "Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run 5 per minute.",
       "pull",
       CLOUDFLARE,
     ),
     {
       field: "keyword",
-      text: "This would take keyword checks to 5 a minute. Cloudflare Free allows 4. Check less often, or remove the keyword from another web monitor.",
+      text: "This would take keyword checks to 5 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
     },
   );
   assert.equal(
     saveProblem(
       "over_budget",
-      "Keyword configuration is over the Cloudflare budget: at most 4 keyword checks per minute are allowed, but this configuration would run 4.2 per minute.",
+      "Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run 4.2 per minute.",
     ),
-    "This would take keyword checks to 4.2 a minute. Cloudflare Free allows 4. Check less often, or remove the keyword from another web monitor.",
+    "This would take keyword checks to 4.2 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
   );
+  // A rate barely over the limit keeps its extra digits instead of printing "4.00" against "at most 4".
+  assert.equal(
+    saveProblem(
+      "over_budget",
+      "Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run 4.000694 per minute.",
+    ),
+    "This would take keyword checks to 4.000694 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
+  );
+  // A full but allowed budget is not shown as over.
+  assert.deepEqual(meter(4, 4), { text: "4 of 4", share: 1, over: false });
 });
 
 test("telegram settings: topic ID and silent are sent when changed, and saved secrets stay saved", () => {

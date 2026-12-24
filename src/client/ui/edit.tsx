@@ -46,6 +46,10 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   const minText = inst ? (inst.min_interval_seconds === 60 ? "1 minute" : everyText(inst.min_interval_seconds)) : undefined;
   const maxTimeout = inst ? inst.max_timeout_ms / 1000 : undefined;
   const cloudflare = inst?.platform === "cloudflare";
+  const keywordHint =
+    "The monitor is down if this text is missing from the page's source; capital letters matter. " +
+    "Canary reads the first 64 KB (1 MB on Docker), and only UTF-8 pages match letters beyond plain English." +
+    (cloudflare ? " On Cloudflare, Canary allows 4 keyword checks a minute across all monitors." : "");
   const back = existing ? `/monitors/${encodeURIComponent(existing.id)}` : "/";
 
   async function save(e: Event) {
@@ -218,7 +222,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                   value={v.keyword}
                   onInput={(x) => set("keyword", x)}
                   problem={p.keyword}
-                  hint="Capital letters matter: Canary looks at the page's source in the first 64 KB (1 MB on Docker), and only UTF-8 pages match letters beyond plain English."
+                  hint={keywordHint}
                 />
                 <Switch label="Follow redirects" note={cloudflare ? "Up to 3 hops. Counts as 4 checks toward the limit." : "Up to 3 hops."} checked={v.follow} onChange={(x) => set("follow", x)} />
                 <Switch

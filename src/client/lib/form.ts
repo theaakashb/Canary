@@ -382,7 +382,7 @@ export function saveProblem(code: string, message: string): string {
   }
   const keyword = message.match(/at most (\d+) keyword checks per minute are allowed, but this configuration would run ([\d.]+) per minute/);
   if (code === "over_budget" && keyword) {
-    return `This would take keyword checks to ${keyword[2]} a minute. Cloudflare Free allows ${keyword[1]}. Check less often, or remove the keyword from another web monitor.`;
+    return `This would take keyword checks to ${keyword[2]} a minute. Canary allows ${keyword[1]}. Check less often, or remove the keyword from another web monitor.`;
   }
   if (code === "push_token_in_use") return "Another monitor already uses this push token. Type a different one, or leave it empty.";
   return message ? `Canary answered: ${message}` : "Canary did not save it. Try again.";

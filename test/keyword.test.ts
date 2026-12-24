@@ -32,7 +32,7 @@ import {
   NODE_LIMITS,
   type TickLimits,
 } from "../src/scheduler/limits.ts";
-import { runTick } from "../src/scheduler/tick.ts";
+import { planChecks, runTick } from "../src/scheduler/tick.ts";
 import type { MonitorRecord, ResultEntry } from "../src/state/engine.ts";
 import {
   createD1Backend,
@@ -714,6 +714,117 @@ export default { async fetch() {
   }
 });
 
+// ------------------------------------------------ keyword ordering (mixed intervals)
+
+const SIM_LIMITS: TickLimits = { ...CLOUDFLARE_LIMITS, allowPrivateTargets: true };
+
+/** The five mixed-interval setups from the review; each stays inside the 4-a-minute keyword limit. */
+const MIXED_SETUPS: { name: string; intervals: number[] }[] = [
+  { name: "1 x 1 min, 5 x 5 min", intervals: [60, ...Array(5).fill(300)] },
+  { name: "3 x 1 min, 5 x 5 min", intervals: [60, 60, 60, ...Array(5).fill(300)] },
+  { name: "1 x 1 min, 10 x 5 min", intervals: [60, ...Array(10).fill(300)] },
+  { name: "1 x 1 min, 30 x 15 min", intervals: [60, ...Array(30).fill(900)] },
+  { name: "1 x 1 min, 15 x 5 min", intervals: [60, ...Array(15).fill(300)] },
+];
+
+async function simulateKeywordSchedule(
+  adapter: DbAdapter,
+  intervals: readonly number[],
+  options: { sameStart: boolean; gapStart: number | null },
+): Promise<Map<string, number[]>> {
+  await resetBackend(adapter);
+  await adapter
+    .prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1")
+    .run();
+  const totalMinutes = 240;
+  const gapStart = options.gapStart;
+  const gapEnd = gapStart === null ? -1 : gapStart + 9;
+  const pending = new Map<number, string[]>();
+  const intervalById = new Map<string, number>();
+  intervals.forEach((interval, index) => {
+    const id = `s${String(index).padStart(2, "0")}`;
+    const created = options.sameStart ? 0 : index;
+    intervalById.set(id, interval);
+    pending.set(created, [...(pending.get(created) ?? []), id]);
+  });
+  const checkedAt = new Map<string, number[]>();
+  for (const id of intervalById.keys()) checkedAt.set(id, []);
+  const fakeFetch = async (): Promise<Response> => new Response("NEEDLE", { status: 200 });
+  for (let minute = 0; minute <= totalMinutes; minute++) {
+    for (const id of pending.get(minute) ?? []) {
+      await insertMonitor(adapter, {
+        id,
+        type: "pull",
+        url: "https://example.com/",
+        interval_seconds: intervalById.get(id)!,
+        grace_seconds: 0,
+        timeout_ms: 8000,
+        keyword: "NEEDLE",
+        created_at: H + minute * MIN,
+      });
+    }
+    if (gapStart !== null && minute >= gapStart && minute <= gapEnd) continue;
+    const now = H + minute * MIN;
+    await runTick(adapter, { limits: SIM_LIMITS, now, clock: () => now, fetch: fakeFetch });
+    const rows = await adapter
+      .prepare("SELECT id, own_at FROM monitors")
+      .all<{ id: string; own_at: number | null }>();
+    for (const row of rows.results) {
+      if (row.own_at === now) checkedAt.get(row.id)?.push(minute);
+    }
+  }
+  return checkedAt;
+}
+
+function assertFullRhythm(
+  checkedAt: Map<string, number[]>,
+  intervals: readonly number[],
+  label: string,
+): void {
+  intervals.forEach((interval, index) => {
+    const id = `s${String(index).padStart(2, "0")}`;
+    const minutes = checkedAt.get(id) ?? [];
+    const actual = minutes.filter((minute) => minute >= 100 && minute <= 240);
+    assert.ok(actual.length > 0, `${label}: ${id} (every ${interval} s) was never checked in minutes 100-240`);
+    // From its first check in the window, every monitor runs at its full rhythm:
+    // no due minute is missed and no check is skipped, so no monitor starves.
+    const step = interval / 60;
+    const expected: number[] = [];
+    for (let minute = actual[0]!; minute <= 240; minute += step) expected.push(minute);
+    assert.deepEqual(actual, expected, `${label}: ${id} (every ${interval} s) kept its rhythm in minutes 100-240`);
+  });
+}
+
+test("keyword checks are ordered by due time, shorter interval first on a tie, leaving plain monitors alone", () => {
+  const row = (id: string, ownAt: number | null, interval: number, keyword: string | null): MonitorRecord =>
+    ({ id, type: "pull", url: "https://example.com/", paused: 0, own_at: ownAt, interval_seconds: interval, keyword, follow_redirects: 0 }) as MonitorRecord;
+  const rows = [
+    row("plain-old", H - 10 * MIN, 60, null),
+    row("slow-due-same", H - 5 * MIN, 300, "NEEDLE"),
+    row("fast-due-same", H - 1 * MIN, 60, "NEEDLE"),
+    row("plain-new", H - 2 * MIN, 60, null),
+    row("slow-due-earlier", H - 6 * MIN, 300, "NEEDLE"),
+  ];
+  const plan = planChecks(rows, H, SIM_LIMITS);
+  // Keyword checks: the 5-minute monitor due at H-1 min goes first; then the tie at H gives the 1-minute monitor the place.
+  const keywordOrder = plan.checks.filter((entry) => entry.keyword !== null).map((entry) => entry.id);
+  assert.deepEqual(keywordOrder, ["slow-due-earlier", "fast-due-same", "slow-due-same"]);
+  // Plain monitors keep their oldest-result order.
+  const plainOrder = plan.checks.filter((entry) => entry.keyword === null).map((entry) => entry.id);
+  assert.deepEqual(plainOrder, ["plain-old", "plain-new"]);
+});
+
+for (const setup of MIXED_SETUPS) {
+  test(`mixed intervals, monitors created in different minutes with a 10-minute gap: full rhythm [${setup.name}]`, async () => {
+    const checkedAt = await simulateKeywordSchedule(sqlite.adapter, setup.intervals, { sameStart: false, gapStart: 50 });
+    assertFullRhythm(checkedAt, setup.intervals, "staggered + gap");
+  });
+  test(`mixed intervals, monitors started in the same minute: full rhythm [${setup.name}]`, async () => {
+    const checkedAt = await simulateKeywordSchedule(sqlite.adapter, setup.intervals, { sameStart: true, gapStart: null });
+    assertFullRhythm(checkedAt, setup.intervals, "same start");
+  });
+}
+
 // -------------------------------------------------------------- API and UI
 
 function envFor(backend: TestBackend): ApiBindings {
@@ -950,6 +1061,135 @@ for (const [backend, get] of BACKENDS) {
     const resumeAll = await call(env, "POST", "/api/v1/monitors/resume");
     assert.equal(resumeAll.status, 400);
     assert.match(await resumeAll.text(), /at most 4 keyword checks per minute/);
+  });
+
+  test(`a full keyword budget shows as its limit and refuses a rate barely over it [${backend}]`, async () => {
+    const env: ApiBindings = { DB: get().adapter, ADMIN_TOKEN, TARGET: "cloudflare" };
+    // Twenty every-five-minute keyword monitors are exactly 4 a minute.
+    for (let i = 0; i < 20; i++) {
+      const created = await call(env, "POST", "/api/v1/monitors", {
+        name: `Five ${i}`,
+        type: "pull",
+        interval_seconds: 300,
+        url: "https://example.com/",
+        keyword: "ok",
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+    }
+    const installation = (await (await call(env, "GET", "/api/v1/installation")).json()) as {
+      keyword_checks_per_minute: { used: number; allowed: number | null };
+    };
+    assert.deepEqual(installation.keyword_checks_per_minute, { used: 4, allowed: 4 });
+    // One more every-five-minute monitor is 4.2 a minute.
+    const over = await call(env, "POST", "/api/v1/monitors", {
+      name: "Five over",
+      type: "pull",
+      interval_seconds: 300,
+      url: "https://example.com/",
+      keyword: "ok",
+    });
+    assert.equal(over.status, 400);
+    const overText = await over.text();
+    assert.match(overText, /would run 4\.2 per minute/);
+  });
+
+  test(`a rate barely over the keyword limit keeps its digits in the refusal [${backend}]`, async () => {
+    const env: ApiBindings = { DB: get().adapter, ADMIN_TOKEN, TARGET: "cloudflare" };
+    for (let i = 0; i < 4; i++) {
+      const created = await call(env, "POST", "/api/v1/monitors", {
+        name: `Minute ${i}`,
+        type: "pull",
+        interval_seconds: 60,
+        url: "https://example.com/",
+        keyword: "ok",
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+    }
+    // Four a minute plus one a day is 4.000694; it must not read "4.00" against "at most 4".
+    const daily = await call(env, "POST", "/api/v1/monitors", {
+      name: "Daily",
+      type: "pull",
+      interval_seconds: 86_400,
+      url: "https://example.com/",
+      keyword: "ok",
+    });
+    assert.equal(daily.status, 400);
+    const text = await daily.text();
+    assert.match(text, /at most 4 keyword checks per minute/);
+    assert.match(text, /would run 4\.000694 per minute/);
+    assert.doesNotMatch(text, /would run 4\.00 per minute/);
+  });
+
+  test(`an installation over budget can still be renamed or reduced [${backend}]`, async () => {
+    const adapter = get().adapter;
+    // Build an over-budget installation directly, as rows copied into the database would be.
+    const env: ApiBindings = { DB: adapter, ADMIN_TOKEN, TARGET: "cloudflare" };
+    for (let i = 0; i < 8; i++) {
+      await insertMonitor(adapter, {
+        id: `over-k${i}`,
+        type: "pull",
+        url: "https://example.com/",
+        interval_seconds: 60,
+        keyword: "ok",
+      });
+    }
+    await insertMonitor(adapter, { id: "over-push", type: "push", interval_seconds: 60 });
+    await insertMonitor(adapter, { id: "over-plain", type: "pull", url: "https://example.com/", interval_seconds: 60 });
+
+    // Changes that do not raise keyword use are allowed.
+    const renameKeyword = await call(env, "PATCH", "/api/v1/monitors/over-k0", { name: "Renamed - Example" });
+    assert.equal(renameKeyword.status, 200, await renameKeyword.clone().text());
+    assert.equal((await call(env, "PATCH", "/api/v1/monitors/over-push", { name: "Push renamed" })).status, 200);
+    assert.equal((await call(env, "PATCH", "/api/v1/monitors/over-plain", { name: "Plain renamed" })).status, 200);
+    const removed = await call(env, "PATCH", "/api/v1/monitors/over-k1", { keyword: null });
+    assert.equal(removed.status, 200, await removed.clone().text());
+    const slower = await call(env, "PATCH", "/api/v1/monitors/over-k2", { interval_seconds: 120 });
+    assert.equal(slower.status, 200, await slower.clone().text());
+    const plainCreate = await call(env, "POST", "/api/v1/monitors", {
+      name: "New plain",
+      type: "pull",
+      interval_seconds: 60,
+      url: "https://example.com/",
+    });
+    assert.equal(plainCreate.status, 201, await plainCreate.clone().text());
+
+    // Changes that raise keyword use are still refused.
+    const keywordCreate = await call(env, "POST", "/api/v1/monitors", {
+      name: "New keyword",
+      type: "pull",
+      interval_seconds: 60,
+      url: "https://example.com/",
+      keyword: "ok",
+    });
+    assert.equal(keywordCreate.status, 400);
+    assert.match(await keywordCreate.text(), /over_budget/);
+    const addKeyword = await call(env, "PATCH", "/api/v1/monitors/over-plain", { keyword: "ok" });
+    assert.equal(addKeyword.status, 400);
+    const faster = await call(env, "PATCH", "/api/v1/monitors/over-k2", { interval_seconds: 60 });
+    assert.equal(faster.status, 400);
+    // Pausing frees a place; resuming into the over-budget set raises the use and is refused.
+    assert.equal((await call(env, "POST", "/api/v1/monitors/over-k0/pause")).status, 200);
+    const resume = await call(env, "POST", "/api/v1/monitors/over-k0/resume");
+    assert.equal(resume.status, 400);
+    assert.match(await resume.text(), /over_budget/);
+
+    // The same for the 40-check pull limit: rename and slower interval work, a new pull monitor does not.
+    await resetBackend(adapter);
+    for (let i = 0; i < 41; i++) {
+      await insertMonitor(adapter, { id: `pull-${i}`, type: "pull", url: "https://example.com/", interval_seconds: 60 });
+    }
+    const pullRename = await call(env, "PATCH", "/api/v1/monitors/pull-0", { name: "Renamed - Example" });
+    assert.equal(pullRename.status, 200, await pullRename.clone().text());
+    const pullSlower = await call(env, "PATCH", "/api/v1/monitors/pull-1", { interval_seconds: 120 });
+    assert.equal(pullSlower.status, 200, await pullSlower.clone().text());
+    const pullCreate = await call(env, "POST", "/api/v1/monitors", {
+      name: "One more",
+      type: "pull",
+      interval_seconds: 60,
+      url: "https://example.com/",
+    });
+    assert.equal(pullCreate.status, 400);
+    assert.match(await pullCreate.text(), /over_budget/);
   });
 }
 
