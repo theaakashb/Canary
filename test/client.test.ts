@@ -48,7 +48,7 @@ import {
   type HistoryKey,
 } from "../src/client/lib/history.ts";
 import { ApiError, api, saveFailure, serverNow, serverSkew } from "../src/client/lib/api.ts";
-import { loadPublicStatus } from "../src/client/lib/public-status.ts";
+import { loadPublicStatus, publicAnswerTooOld } from "../src/client/lib/public-status.ts";
 import { wellFormed } from "../src/client/lib/form.ts";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -1829,11 +1829,38 @@ test("the public page's 20-second limit covers the whole answer, body included",
     // 4. A good answer and a 404.
     const good = await loadPublicStatus(async () => new Response(JSON.stringify({ monitors: [{ name: "Example" }] }), { status: 200 }));
     assert.equal(good.kind, "ok");
+    assert.equal(good.kind === "ok" && good.serverDate, null, "no Date header, no server clock");
+    const dated = await loadPublicStatus(async () =>
+      new Response("{}", { status: 200, headers: { date: "Thu, 24 Dec 2026 10:00:00 GMT" } }),
+    );
+    assert.equal(dated.kind === "ok" && dated.serverDate, Date.UTC(2026, 11, 24, 10));
     const gone = await loadPublicStatus(async () => new Response("Not Found", { status: 404 }));
     assert.equal(gone.kind, "no-status");
   } finally {
     t.mock.timers.reset();
   }
+});
+
+test("the public page's too-old warning follows the refresh setting, with the server's 5-second tolerance", () => {
+  const at = 1_800_000_000_000;
+  for (const refresh of [60, 300, 900]) {
+    assert.equal(publicAnswerTooOld(at, at + refresh * 1000, refresh), false, `${refresh}: at the setting`);
+    assert.equal(publicAnswerTooOld(at, at + refresh * 1000 + 5_000, refresh), false, `${refresh}: within the tolerance`);
+    assert.equal(publicAnswerTooOld(at, at + refresh * 1000 + 5_001, refresh), true, `${refresh}: past it`);
+  }
+  // A 4-minute-old answer is too old at 60 s, not at 300 s.
+  assert.equal(publicAnswerTooOld(at, at + 240_000, 60), true);
+  assert.equal(publicAnswerTooOld(at, at + 240_000, 300), false);
+});
+
+test("the public page takes its timer from the answer and says when it was updated", () => {
+  const status = readFileSync(join(import.meta.dirname, "..", "src", "client", "status", "main.ts"), "utf8");
+  assert.ok(status.includes("refreshSecondsOf(body.refresh_seconds)"), "the page reads the refresh setting from each answer");
+  assert.ok(status.includes("setTimeout(() => void load().finally(schedule), refreshSeconds * 1000)"), "the one timer follows the setting of the last answer");
+  assert.ok(!status.includes("setInterval("), "no second timer");
+  assert.ok(status.includes("load().finally(schedule)"), "the timer is set again after each visible load");
+  assert.ok(status.includes("Updated ${clock(updatedAt)}"), "the page says when the answer was built");
+  assert.ok(!status.includes("Updated less than a minute ago"), "the page no longer claims an answer is under a minute old");
 });
 
 test("a save that got no answer says it could not be told, never Not saved; a real refusal keeps Not saved", () => {

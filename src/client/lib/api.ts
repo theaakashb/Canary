@@ -3,6 +3,7 @@
 
 import { ApiError, problemText } from "./problem.ts";
 import type { ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
+import type { PublicRefreshSeconds } from "../../public-refresh.ts";
 
 export { ApiError, problemText } from "./problem.ts";
 
@@ -124,8 +125,12 @@ export const api = {
   testAlert: (id: string) => call<{ ok: true }>("POST", `/monitors/${encodeURIComponent(id)}/test-alert`),
   uptime: (id: string) => call<ApiUptime>("GET", `/monitors/${encodeURIComponent(id)}/uptime`),
   history: (id: string) => call<ApiHistory>("GET", `/monitors/${encodeURIComponent(id)}/history`),
-  settings: () => call<{ visibility: Visibility }>("GET", "/settings"),
-  saveSettings: (visibility: Visibility) => call<{ visibility: Visibility }>("PATCH", "/settings", { visibility }),
+  settings: () => call<{ visibility: Visibility; public_refresh_seconds: PublicRefreshSeconds }>("GET", "/settings"),
+  saveSettings: (visibility: Visibility, refreshSeconds: PublicRefreshSeconds) =>
+    call<{ visibility: Visibility; public_refresh_seconds: PublicRefreshSeconds }>("PATCH", "/settings", {
+      visibility,
+      public_refresh_seconds: refreshSeconds,
+    }),
   sync: () => call<ApiSyncStatus>("GET", "/sync"),
   confirmSync: (mainId: string, allowEmpty: boolean) =>
     call<ApiSyncStatus>("POST", "/sync/confirm", { main_id: mainId, allow_empty: allowEmpty }),

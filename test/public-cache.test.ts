@@ -10,13 +10,16 @@ import {
   PUBLIC_REBUILD_AFTER_MS,
   PUBLIC_RECENT_MS,
   PublicStatusCache,
+  publicMaxStalenessMs,
+  publicRebuildAfterMs,
   PublicUnavailable,
   SNAPSHOT_KEY,
   resetPublicStatusCache,
   type PublicAnswer,
   type StoredSnapshot,
 } from "../src/api/public-cache.ts";
-import { setVisibility } from "../src/api/settings.ts";
+import { setPublicRefreshSecondsStatement, setVisibility } from "../src/api/settings.ts";
+import type { PublicRefreshSeconds } from "../src/public-refresh.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
 import type { DbAdapter, DbResult, DbStatement } from "../src/db/types.ts";
@@ -810,4 +813,148 @@ both("after midnight a stopped rebuild does not count yesterday twice", async (b
     sharePending: false,
   });
   assert.equal(up(next), 0.5, "day N-1 is counted once");
+});
+
+// ------------------------------------------------------ refresh setting
+
+async function setRefresh(adapter: DbAdapter, seconds: PublicRefreshSeconds): Promise<void> {
+  await setPublicRefreshSecondsStatement(adapter, seconds).run();
+}
+
+both("the refresh setting drives staleness, rebuild interval and browser cache time", async (backend) => {
+  await seedLarge(backend, 2, 3);
+  await setVisibility(backend.adapter, "details");
+  for (const refresh of [300, 900] as const) {
+    await backend.adapter.prepare("DELETE FROM settings WHERE key = ?").bind(SNAPSHOT_KEY).run();
+    await setRefresh(backend.adapter, refresh);
+    let now = MIDNIGHT + 3_600_000 + refresh * 1000;
+    const cache = new PublicStatusCache({ now: () => now });
+    const first = await cache.get(backend.adapter, { sharePending: false });
+    assert.equal(first.kind, "ok");
+    if (first.kind === "ok") {
+      assert.equal(first.payload.refresh_seconds, refresh);
+      assert.equal(first.payload.updated_at, now);
+    }
+    assert.equal(cache.cacheControl(first), `public, max-age=${refresh}`);
+    assert.equal(publicMaxStalenessMs(refresh), refresh * 1000);
+    assert.equal(publicRebuildAfterMs(refresh), refresh * 500);
+
+    // Served without a rebuild until half the setting has passed.
+    const meter = meteredAdapter(backend.adapter);
+    now += publicRebuildAfterMs(refresh) - 1;
+    const served = await cache.get(meter.adapter, { sharePending: false });
+    assert.equal(served.kind, "ok");
+    assert.equal(meter.queries(CURRENT_QUERY), 0, `${refresh}: not rebuilt before half the setting`);
+    assert.equal(
+      cache.cacheControl(served),
+      `public, max-age=${Math.floor((refresh * 1000 - (publicRebuildAfterMs(refresh) - 1)) / 1000)}`,
+    );
+
+    // At half the setting the next request rebuilds.
+    now += 1;
+    const rebuilt = await cache.get(meter.adapter, { sharePending: false });
+    assert.equal(rebuilt.kind, "ok");
+    assert.equal(meter.queries(CURRENT_QUERY), 1, `${refresh}: rebuilt at half the setting`);
+    if (rebuilt.kind === "ok") assert.equal(rebuilt.payload.updated_at, now);
+    assert.equal(cache.cacheControl(rebuilt), `public, max-age=${refresh}`);
+  }
+});
+
+both("an old snapshot without a refresh setting is served as 60 s", async (backend) => {
+  await seedLarge(backend, 1, 1);
+  await setVisibility(backend.adapter, "status");
+  const now = MIDNIGHT + 3_600_000;
+  await new PublicStatusCache({ now: () => now }).get(backend.adapter, { sharePending: false });
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_remove(value, '$.refresh_seconds') WHERE key = ?")
+    .bind(SNAPSHOT_KEY)
+    .run();
+  const answer = await new PublicStatusCache({ now: () => now + 1000 }).get(backend.adapter, { sharePending: false });
+  assert.equal(answer.kind, "ok");
+  if (answer.kind === "ok") assert.equal(answer.payload.refresh_seconds, 60);
+  assert.equal(new PublicStatusCache({ now: () => now + 1000 }).cacheControl(answer), "public, max-age=59");
+});
+
+both("a changed refresh setting applies at once, and turning the page off takes effect at once at 900", async (backend) => {
+  const env = envFor(backend);
+  await admin(env, "PATCH", "/api/v1/settings", { visibility: "status", public_refresh_seconds: 900 });
+  const created = (await (
+    await admin(env, "POST", "/api/v1/monitors", { name: "First - Example", type: "push", interval_seconds: 60 })
+  ).json()) as { id: string };
+  const first = await getStatus(env);
+  assert.equal(first.status, 200);
+  assert.match(first.headers.get("cache-control") ?? "", /^public, max-age=(899|900)$/);
+  const firstBody = (await first.json()) as { refresh_seconds: number; monitors: { name: string }[] };
+  assert.equal(firstBody.refresh_seconds, 900);
+  assert.deepEqual(firstBody.monitors.map((m) => m.name), ["First - Example"]);
+
+  // A monitor change by the admin still shows on the next public request, not 450 s later.
+  await admin(env, "POST", "/api/v1/monitors", { name: "Second - Example", type: "push", interval_seconds: 60 });
+  const second = (await (await getStatus(env)).json()) as { monitors: { name: string }[] };
+  assert.deepEqual(second.monitors.map((m) => m.name), ["First - Example", "Second - Example"]);
+  await admin(env, "DELETE", `/api/v1/monitors/${created.id}`);
+  assert.deepEqual(
+    ((await (await getStatus(env)).json()) as { monitors: { name: string }[] }).monitors.map((m) => m.name),
+    ["Second - Example"],
+  );
+
+  // Changing the setting back to 60 applies at once in this isolate and in another.
+  const changed = await admin(env, "PATCH", "/api/v1/settings", { public_refresh_seconds: 60 });
+  assert.deepEqual(await changed.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60 });
+  const after = await getStatus(env);
+  assert.match(after.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
+  assert.equal(((await after.json()) as { refresh_seconds: number }).refresh_seconds, 60);
+  const other = await new PublicStatusCache().get(backend.adapter, { sharePending: false });
+  assert.equal(other.kind === "ok" && other.payload.refresh_seconds, 60);
+
+  // Turning the page off through the API answers 404 on the next request, whatever the setting.
+  await admin(env, "PATCH", "/api/v1/settings", { public_refresh_seconds: 900 });
+  assert.equal((await getStatus(env)).status, 200);
+  await admin(env, "PATCH", "/api/v1/settings", { visibility: "off" });
+  assert.equal((await getStatus(env)).status, 404);
+  const elsewhere = await new PublicStatusCache().get(backend.adapter, { sharePending: false });
+  assert.equal(elsewhere.kind, "off");
+});
+
+// ------------------------------------------------------ measured cost per choice
+
+test("steady traffic reads and writes fewer rows at 300 and 900, measured on local D1", async () => {
+  await seedLarge(d1, 50, 400);
+  await setVisibility(d1.adapter, "status");
+  const results: Record<number, { rowsRead: number; rowsWritten: number; rebuilds: number }> = {};
+  for (const refresh of [60, 300, 900] as const) {
+    resetPublicStatusCache();
+    await d1.adapter.prepare("DELETE FROM settings WHERE key = ?").bind(SNAPSHOT_KEY).run();
+    await setRefresh(d1.adapter, refresh);
+    const meter = meteredAdapter(d1.adapter);
+    const isolates = Array.from({ length: 200 }, () => {
+      const clock = { now: 0 };
+      return { clock, cache: new PublicStatusCache({ now: () => clock.now }) };
+    });
+    const start = MIDNIGHT + DAY_MS - 30 * 60_000;
+    const requests = Math.floor(3_600_000 / 864);
+    for (let index = 0; index < requests; index += 1) {
+      const isolate = isolates[index % isolates.length];
+      isolate.clock.now = start + index * 864;
+      const answer = await isolate.cache.get(meter.adapter, { sharePending: false });
+      assert.ok(answer.kind === "ok" || answer.kind === "off");
+    }
+    const rebuilds = meter.queries(CURRENT_QUERY);
+    const historyScans = meter.queries(HISTORY_QUERY);
+    assert.ok(rebuilds <= 3_600_000 / publicRebuildAfterMs(refresh) + 1, `${refresh}: ${rebuilds} rebuilds in an hour`);
+    assert.ok(meter.queries(RECENT_QUERY) <= 3_600_000 / PUBLIC_RECENT_MS + 2);
+    const historyRows = 20_000 + 2_000;
+    const rowsRead = (meter.rowsRead() - historyScans * historyRows) * 24 + 5 * historyRows;
+    const rowsWritten = (meter.rowsWritten() - historyScans) * 24 + 5;
+    results[refresh] = { rowsRead, rowsWritten, rebuilds };
+    const rebuildsPerDay = 86_400_000 / publicRebuildAfterMs(refresh);
+    const recentEvery = Math.ceil(PUBLIC_RECENT_MS / publicRebuildAfterMs(refresh)) * publicRebuildAfterMs(refresh);
+    const readBound = 300_000 + rebuildsPerDay * 102 + (86_400_000 / recentEvery) * 500 + 100_000;
+    assert.ok(rowsRead <= readBound, `${refresh}: about ${rowsRead} rows read a day, bound ${readBound}`);
+    assert.ok(rowsWritten <= 2 * rebuildsPerDay + 5 + 48, `${refresh}: about ${rowsWritten} rows written a day`);
+  }
+  assert.ok(results[300].rowsRead < results[60].rowsRead, "300 reads fewer rows than 60");
+  assert.ok(results[900].rowsRead < results[300].rowsRead, "900 reads fewer rows than 300");
+  assert.ok(results[300].rowsWritten < results[60].rowsWritten, "300 writes fewer rows than 60");
+  assert.ok(results[900].rowsWritten < results[300].rowsWritten, "900 writes fewer rows than 300");
 });

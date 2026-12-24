@@ -6,6 +6,7 @@ import { every, meter, sentence, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
 import type { ApiMeter, ApiMonitor, ApiSyncStatus, Visibility } from "../lib/types.ts";
+import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
 import type { Actions, Data } from "./app.tsx";
 import { Seg } from "./fields.tsx";
 import { Chip, Fig, Notice } from "./parts.tsx";
@@ -156,9 +157,17 @@ const LEVELS: [Visibility, string, string][] = [
   ["details", "State, uptime and details", "Also shows messages and the names of sub-checks."],
 ];
 
+const REFRESH: [PublicRefreshSeconds, string][] = [
+  [60, "Every minute"],
+  [300, "Every 5 minutes"],
+  [900, "Every 15 minutes"],
+];
+
 export function SettingsPage({ data, actions }: { data: Data; actions: Actions }) {
   const [saved, setSaved] = useState<Visibility>();
   const [vis, setVis] = useState<Visibility>();
+  const [savedRefresh, setSavedRefresh] = useState<PublicRefreshSeconds>();
+  const [refresh, setRefresh] = useState<PublicRefreshSeconds>();
   const [loadProblem, setLoadProblem] = useState<string>();
   const [problem, setProblem] = useState<{ lead: string; text: string }>();
   const [signOutProblem, setSignOutProblem] = useState<string>();
@@ -179,8 +188,11 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     api.settings().then(
       (s) => {
         if (!live) return;
+        const loadedRefresh = refreshSecondsOf(s.public_refresh_seconds);
         setSaved(s.visibility);
         setVis(s.visibility);
+        setSavedRefresh(loadedRefresh);
+        setRefresh(loadedRefresh);
       },
       (error: unknown) => {
         if (!live) return;
@@ -232,15 +244,18 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   async function save(e: Event) {
     e.preventDefault();
     // Never say "Saved." for a public-page setting that was never loaded or sent.
-    if (!loaded) return;
+    if (!loaded || refresh === undefined) return;
     setProblem(undefined);
     prefs.setTheme(theme);
     prefs.setView(view);
-    if (vis && vis !== saved) {
+    if ((vis && vis !== saved) || refresh !== savedRefresh) {
       setBusy(true);
       try {
-        const s = await api.saveSettings(vis);
+        const s = await api.saveSettings(vis ?? saved!, refresh);
+        const next = refreshSecondsOf(s.public_refresh_seconds);
         setSaved(s.visibility);
+        setSavedRefresh(next);
+        setRefresh(next);
       } catch (error) {
         if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
         else setProblem(saveFailure(error));
@@ -282,11 +297,22 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                 </span>
               </label>
             ))}
+            {refresh !== undefined ? (
+              <Seg
+                id="refresh"
+                label="Refresh"
+                value={String(refresh)}
+                options={REFRESH.map(([seconds, word]) => [String(seconds), word] as const)}
+                onChange={(v) => setRefresh(refreshSecondsOf(Number(v)))}
+                hint="How old the page and its badges may get. Slower uses fewer requests and database reads."
+              />
+            ) : null}
           </div>
         )}
         {vis === "status" || vis === "details" ? (
           <p class="cn-hint">
-            Addresses, tokens and alert settings are never public. A change can take a minute to show.{" "}
+            Addresses, tokens and alert settings are never public. A change can take up to{" "}
+            {refresh === 60 ? "a minute" : every(refresh ?? 60)} to show on an open page.{" "}
             {saved !== "off" ? <a href="/status">Open the status page</a> : null}
           </p>
         ) : null}

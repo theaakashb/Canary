@@ -6,7 +6,22 @@ import type { PublicMonitor } from "./types.ts";
 
 export const PUBLIC_STATUS_LIMIT_MS = 20_000;
 
-export type PublicStatusResult = { kind: "no-status" } | { kind: "ok"; body: { monitors?: PublicMonitor[] } };
+export type PublicStatusResult =
+  | { kind: "no-status" }
+  | {
+      kind: "ok";
+      body: { monitors?: PublicMonitor[]; refresh_seconds?: unknown; updated_at?: unknown };
+      /** The server's clock from the Date header, or null; the request is never answered from a cache. */
+      serverDate: number | null;
+    };
+
+/** Up to 5 s of clock tolerance, as the server allows: an answer this close to the setting is not too old yet. */
+export const PUBLIC_ANSWER_TOLERANCE_MS = 5_000;
+
+/** Whether an answer is older than its refresh setting allows, counting the clock tolerance. */
+export function publicAnswerTooOld(updatedAt: number, now: number, refreshSeconds: number): boolean {
+  return now - updatedAt > refreshSeconds * 1000 + PUBLIC_ANSWER_TOLERANCE_MS;
+}
 
 type Fetcher = (input: string, init: RequestInit) => Promise<Response>;
 
@@ -24,7 +39,8 @@ export async function loadPublicStatus(fetcher: Fetcher, limitMs: number = PUBLI
     if (response.status === 404) return { kind: "no-status" };
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const body = (await Promise.race([response.json(), aborted])) as { monitors?: PublicMonitor[] };
-    return { kind: "ok", body };
+    const date = Date.parse(response.headers.get("date") ?? "");
+    return { kind: "ok", body, serverDate: Number.isFinite(date) ? date : null };
   } finally {
     clearTimeout(timer);
   }

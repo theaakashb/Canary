@@ -4,10 +4,11 @@
 
 import "../styles/canary.css";
 import { BIRD_LABELS, draw, type Mood } from "../lib/bird.ts";
-import { clock, isAre, pct, sharesLabel, type Shares } from "../lib/format.ts";
+import { clock, every, isAre, pct, sharesLabel, type Shares } from "../lib/format.ts";
 import { applyTheme } from "../lib/prefs.ts";
-import { loadPublicStatus } from "../lib/public-status.ts";
+import { loadPublicStatus, publicAnswerTooOld } from "../lib/public-status.ts";
 import type { ApiShares, PublicMonitor } from "../lib/types.ts";
+import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
 
 const SVG = "http://www.w3.org/2000/svg";
 
@@ -74,15 +75,19 @@ function headline(list: PublicMonitor[]): { mood: Mood; title: string; lead: str
 
 const root = document.getElementById("status")!;
 const brand = document.getElementById("brand")!;
-let last: { monitors: PublicMonitor[]; at: number } | undefined;
+let last: { monitors: PublicMonitor[]; updatedAt: number; refreshSeconds: PublicRefreshSeconds } | undefined;
 
-function hero(mood: Mood, title: string, lead: string, side: string, label?: string): HTMLElement {
+function sideLine(text: string, warn = false): HTMLElement {
+  return el("p", { class: `cn-data ${warn ? "cn-is-down" : "cn-soft"}` }, text);
+}
+
+function hero(mood: Mood, title: string, lead: string, side: HTMLElement[], label?: string): HTMLElement {
   return el(
     "section",
     { class: "cn-hero" },
     el("div", { class: "cn-hero-bird" }, bird(mood, false, label)),
     el("div", { class: "cn-hero-text" }, el("h1", { class: "cn-headline" }, title), el("p", { class: "cn-lead" }, lead)),
-    el("div", { class: "cn-hero-side" }, el("p", { class: "cn-data cn-soft" }, side)),
+    el("div", { class: "cn-hero-side" }, ...side),
   );
 }
 
@@ -118,6 +123,15 @@ function show(nodes: HTMLElement[]): void {
 }
 
 let loadSeq = 0;
+let refreshSeconds: PublicRefreshSeconds = 60;
+let timer: ReturnType<typeof setTimeout> | undefined;
+
+// The one timer: ask again after the refresh setting of the last answer, while the page is visible.
+function schedule(): void {
+  clearTimeout(timer);
+  timer = undefined;
+  if (!document.hidden) timer = setTimeout(() => void load().finally(schedule), refreshSeconds * 1000);
+}
 
 async function load(): Promise<void> {
   // A newer load replaces an older one: a slow answer that arrives later is ignored.
@@ -127,29 +141,38 @@ async function load(): Promise<void> {
     if (mine !== loadSeq) return;
     if (result.kind === "no-status") {
       last = undefined;
-      show([hero("nodata", "No status", "This Canary does not publish a status page.", "", "Grey outline of a canary: no status")]);
+      show([hero("nodata", "No status", "This Canary does not publish a status page.", [], "Grey outline of a canary: no status")]);
       return;
     }
     const body = result.body;
-    last = { monitors: Array.isArray(body.monitors) ? body.monitors : [], at: Date.now() };
+    const refresh = refreshSecondsOf(body.refresh_seconds);
+    // Measured on the server's clock when it sent one, so a device clock that is off does not change the age.
+    const serverNow = result.serverDate ?? Date.now();
+    const skew = serverNow - Date.now();
+    const updatedAt = typeof body.updated_at === "number" && Number.isFinite(body.updated_at) ? body.updated_at - skew : Date.now();
+    last = { monitors: Array.isArray(body.monitors) ? body.monitors : [], updatedAt, refreshSeconds: refresh };
+    refreshSeconds = refresh;
+    const stale = publicAnswerTooOld(updatedAt, Date.now(), refresh);
     const h = headline(last.monitors);
-    show([hero(h.mood, h.title, h.lead, "Updated less than a minute ago"), ...(last.monitors.length ? [table(last.monitors, false)] : [])]);
+    const side = [
+      sideLine(`Updated ${clock(updatedAt)}`),
+      stale ? sideLine(`Out of date: it should refresh every ${every(refresh)}`, true) : sideLine(`Refreshes every ${every(refresh)}`),
+    ];
+    show([hero(h.mood, h.title, h.lead, side), ...(last.monitors.length ? [table(last.monitors, stale)] : [])]);
   } catch {
     if (mine !== loadSeq) return;
-    const lead = "The status could not be loaded. This page tries again every minute.";
-    show([hero("nodata", "No status", lead, last ? `Last update ${clock(last.at)}` : "", "Grey outline of a canary: no status"), ...(last?.monitors.length ? [table(last.monitors, true)] : [])]);
+    const lead = `The status could not be loaded. This page tries again every ${every(refreshSeconds)}.`;
+    show([
+      hero("nodata", "No status", lead, last ? [sideLine(`Last update ${clock(last.updatedAt)}`)] : [], "Grey outline of a canary: no status"),
+      ...(last?.monitors.length ? [table(last.monitors, true)] : []),
+    ]);
   }
 }
 
 applyTheme();
-void load();
-// About once a minute while the page is visible.
-let timer: ReturnType<typeof setInterval> | undefined = document.hidden ? undefined : setInterval(() => void load(), 60_000);
+void load().finally(schedule);
 document.addEventListener("visibilitychange", () => {
-  clearInterval(timer);
+  clearTimeout(timer);
   timer = undefined;
-  if (!document.hidden) {
-    void load();
-    timer = setInterval(() => void load(), 60_000);
-  }
+  if (!document.hidden) void load().finally(schedule);
 });

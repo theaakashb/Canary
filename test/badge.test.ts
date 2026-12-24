@@ -6,7 +6,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import { badgeName, badgeSvg, escapeXml } from "../src/api/badge.ts";
 import { BADGE_READS, PUBLIC_CLAIM_MS, PublicStatusCache, resetPublicStatusCache } from "../src/api/public-cache.ts";
-import { setVisibility } from "../src/api/settings.ts";
+import { setPublicRefreshSecondsStatement, setVisibility } from "../src/api/settings.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
 import type { DbAdapter, DbResult, DbStatement } from "../src/db/types.ts";
@@ -452,6 +452,49 @@ both("while someone else rebuilds, a badge reads the stored row at most 5 times 
   const oldBody = await old.text();
   assert.ok(oldBody.includes(">unknown</text>") && !oldBody.includes(">Up</text>") && !oldBody.includes("Wait one"));
   assert.equal(meter2.queries(), 5, "five reads, then the grey badge");
+});
+
+both("a badge at 300 or 900 s keeps the setting's cache time and never shows a state older than the setting allows", async (backend) => {
+  for (const refresh of [300, 900] as const) {
+    const env = envFor(backend);
+    await backend.adapter.prepare("DELETE FROM settings WHERE key = 'public_snapshot'").run();
+    const m = await insertMonitor(backend.adapter, { id: `mon-${refresh}`, name: "Setting one", state: "up" });
+    await setVisibility(backend.adapter, "status");
+    await setPublicRefreshSecondsStatement(backend.adapter, refresh).run();
+    resetPublicStatusCache();
+    resetVisibilityCache();
+    const primed = await app.fetch(new Request("https://canary.example/api/status"), env);
+    assert.equal(primed.status, 200);
+    assert.match(primed.headers.get("cache-control") ?? "", new RegExp(`^public, max-age=(${refresh - 1}|${refresh})$`));
+    const fresh = await badge(env, m.id);
+    assert.equal(fresh.status, 200);
+    assert.ok((await fresh.text()).includes(">Up</text>"));
+    assert.match(fresh.headers.get("cache-control") ?? "", new RegExp(`^public, max-age=(${refresh - 1}|${refresh})$`));
+
+    // Another request holds the claim: an answer just inside the setting is served, one past it is not.
+    const within = Date.now() - (refresh - 5) * 1000;
+    await backend.adapter
+      .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', ?) WHERE key = 'public_snapshot'")
+      .bind(within, Date.now())
+      .run();
+    resetPublicStatusCache();
+    const served = await badge(env, m.id);
+    assert.equal(served.status, 200);
+    assert.ok((await served.text()).includes(">Up</text>"), `${refresh}: served within the setting`);
+    assert.match(served.headers.get("cache-control") ?? "", /^public, max-age=(4|5)$/);
+
+    const past = Date.now() - (refresh + 1) * 1000;
+    await backend.adapter
+      .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', ?) WHERE key = 'public_snapshot'")
+      .bind(past, Date.now())
+      .run();
+    resetPublicStatusCache();
+    const grey = await badge(env, m.id);
+    assert.equal(grey.status, 200);
+    assert.equal(grey.headers.get("cache-control"), "no-store");
+    const greyBody = await grey.text();
+    assert.ok(greyBody.includes(">unknown</text>") && !greyBody.includes(">Up</text>") && !greyBody.includes("Setting one"));
+  }
 });
 
 both("a failed read or rebuild holds off both badges and /api/status for a few seconds, the same rule for both", async (backend) => {

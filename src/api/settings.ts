@@ -1,6 +1,11 @@
 // Settings stored in the `settings` key-value table (migration 0002).
 
 import type { DbAdapter, DbStatement } from "../db/types.ts";
+import {
+  DEFAULT_PUBLIC_REFRESH_SECONDS,
+  isPublicRefreshSeconds,
+  type PublicRefreshSeconds,
+} from "../public-refresh.ts";
 
 export const VISIBILITY_VALUES = ["off", "status", "details"] as const;
 export type Visibility = (typeof VISIBILITY_VALUES)[number];
@@ -29,6 +34,27 @@ export function setVisibilityStatement(db: DbAdapter, value: Visibility): DbStat
 
 export async function setVisibility(db: DbAdapter, value: Visibility): Promise<void> {
   await setVisibilityStatement(db, value).run();
+}
+
+/** How often the public status page refreshes; an absent or unknown row means 60 s. */
+export const PUBLIC_REFRESH_KEY = "public_refresh_seconds";
+
+export async function getPublicRefreshSeconds(db: DbAdapter): Promise<PublicRefreshSeconds> {
+  const row = await db
+    .prepare("SELECT value FROM settings WHERE key = ?")
+    .bind(PUBLIC_REFRESH_KEY)
+    .first<{ value: string }>();
+  const value = Number(row?.value);
+  return isPublicRefreshSeconds(value) ? value : DEFAULT_PUBLIC_REFRESH_SECONDS;
+}
+
+export function setPublicRefreshSecondsStatement(db: DbAdapter, value: PublicRefreshSeconds): DbStatement {
+  return db
+    .prepare(
+      "INSERT INTO settings (key, value) VALUES (?, ?) " +
+        "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(PUBLIC_REFRESH_KEY, String(value));
 }
 
 /**

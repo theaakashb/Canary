@@ -217,7 +217,10 @@ both("public status paths pass the gate only while visible, and only as exact GE
   const status = await callGate(backend, adapter, "/api/status");
   assert.equal(status.status, 200);
   assertPublicCacheControl(status);
-  assert.deepEqual(await status.json(), { visibility: "status", monitors: [] });
+  const statusBody = (await status.json()) as Record<string, unknown>;
+  assert.equal(typeof statusBody.updated_at, "number");
+  delete statusBody.updated_at;
+  assert.deepEqual(statusBody, { visibility: "status", refresh_seconds: 60, monitors: [] });
   // The page paths pass the gate and serve the public page's own files, with
   // the page headers, to outsiders and allowed clients alike.
   for (const [path, expected] of [
