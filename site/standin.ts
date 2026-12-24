@@ -1092,6 +1092,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       keyword_body_limit_bytes: 64 * 1024,
       unverified_certificates: false,
       heartbeat_configured: false,
+      home_routes: [],
     };
   }
 

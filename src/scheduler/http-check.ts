@@ -1,8 +1,9 @@
 import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 import type { TickLimits } from "./limits.ts";
-import { failureMessage } from "./failure.ts";
+import { FAILURE, failureMessage } from "./failure.ts";
+import type { HomeRoutes } from "../home-routes.ts";
 import { hasKeyword, keywordBodyLimitLabel, scanBodyForKeyword } from "./keyword.ts";
-import { checkTarget } from "./target.ts";
+import { checkTarget, type TargetCheck } from "./target.ts";
 
 /** Extra choices a check makes of its request function. */
 export interface FetchOptions {
@@ -23,10 +24,60 @@ export interface CheckResult {
 }
 
 export interface CheckOutcome {
-  /** Null when the check was cut short by the tick stopping: no result is recorded. */
+  /** Null when there is no result to record: the tick stopped, or see `unclear`. */
   result: CheckResult | null;
+  /** Why a home route gave no result; the monitor shows it. */
+  unclear?: string;
+  /** The result counts only if the tunnel to the home works (`tunnelAlive`). */
+  needsTunnel?: boolean;
   /** Outbound requests made, redirect hops included. */
   subrequests: number;
+}
+
+/** Shown while home routes give no result. Never an address: only these fixed texts are stored. */
+export const HOME_UNREACHABLE = "Home can't be reached right now";
+export const ROUTE_UNCLEAR = "The route to this device gives no clear answer";
+export const ROUTE_GONE = "This Canary has no route to this device";
+
+const TUNNEL_CHECK_TIMEOUT_MS = 2_000;
+
+/** The errors a VPC binding throws when a live device refused the connection. */
+const REFUSED = /ProxyError: connection_refused$/;
+
+/**
+ * What an error from a VPC binding says. `unreachable` is a device that is off
+ * or a tunnel that is down: both give the same text, so the tunnel check
+ * decides. Workers VPC is a beta: a text not known here is never a verdict.
+ */
+function routeFailure(error: unknown): { message: string; needsTunnel: boolean } | null {
+  const text = String(error);
+  if (REFUSED.test(text)) return { message: FAILURE.refused, needsTunnel: false };
+  if (/^(\w+: )*TLS handshake failed\b/.test(text)) return { message: FAILURE.tls, needsTunnel: false };
+  if (/\bdestination_unavailable\b/.test(text)) return { message: FAILURE.unreachable, needsTunnel: true };
+  if (/\bconnection_(read_)?timeout\b/.test(text)) return { message: FAILURE.connectTimeout, needsTunnel: true };
+  // Documented as the service's own fault, never seen here: they count only with a live tunnel.
+  if (/\bconnection_terminated\b/.test(text)) return { message: FAILURE.closed, needsTunnel: true };
+  if (/\btls_(certificate|protocol)_error\b/.test(text)) return { message: FAILURE.tls, needsTunnel: true };
+  if (/\bhttp_(protocol_error|response_incomplete)\b/.test(text)) return { message: FAILURE.invalidResponse, needsTunnel: true };
+  return null;
+}
+
+/**
+ * Whether the tunnel works, asked through a route to a port on the tunnel's
+ * own machine where nothing listens. Only a refused connection proves it.
+ */
+export async function tunnelAlive(check: FetchLike): Promise<boolean> {
+  try {
+    const response = await check("http://127.0.0.1/", {
+      redirect: "manual",
+      cache: "no-store",
+      signal: AbortSignal.timeout(TUNNEL_CHECK_TIMEOUT_MS),
+    });
+    await discardBody(response);
+    return false;
+  } catch (error) {
+    return REFUSED.test(String(error));
+  }
 }
 
 export const CHECKED_METHODS = new Set(["GET", "HEAD"]);
@@ -82,11 +133,16 @@ function errorText(error: unknown): string {
  * verification; every other hop, including a redirect to another host, goes
  * through `fetch` and is verified. Without `insecureFetch` (Cloudflare) such a
  * monitor is `down` without a request.
+ *
+ * A hop whose exact origin has a home route goes through that route and
+ * nothing else; every other hop follows the public rules. A copied monitor
+ * makes no request to an origin in `goneRoutes`, one that had a route before:
+ * by its name it would pass the public rules.
  */
 export async function runHttpCheck(
   row: MonitorRecord,
   limits: TickLimits,
-  options: { fetch: FetchLike; insecureFetch?: FetchLike; signal?: AbortSignal; now?: () => number },
+  options: { fetch: FetchLike; insecureFetch?: FetchLike; homeRoutes?: HomeRoutes; goneRoutes?: ReadonlySet<string>; signal?: AbortSignal; now?: () => number },
 ): Promise<CheckOutcome> {
   const now = options.now ?? Date.now;
   let subrequests = 0;
@@ -95,9 +151,26 @@ export async function runHttpCheck(
     subrequests,
   });
 
+  const unclear = (reason: string): CheckOutcome => ({ result: null, unclear: reason, subrequests });
+  const routes = options.homeRoutes?.routes;
+  const check = (url: string): TargetCheck => {
+    const any = checkTarget(url, true);
+    return any.ok && routes?.has(any.url.origin) ? any : checkTarget(url, limits.allowPrivateTargets);
+  };
+
+  const routeGone = (url: string): boolean => {
+    const any = checkTarget(url, true);
+    return Boolean(row.copied_from) && any.ok && options.goneRoutes?.has(any.url.origin) === true;
+  };
+
   if (row.url === null) return fail("no URL configured");
-  const target = checkTarget(row.url, limits.allowPrivateTargets);
-  if (!target.ok) return fail(`target refused: ${target.reason}`);
+  if (routeGone(row.url)) return unclear(ROUTE_GONE);
+  const target = check(row.url);
+  if (!target.ok) {
+    // The main Canary copied it here because it had a route; the next copy takes it away.
+    if (row.copied_from && checkTarget(row.url, true).ok) return unclear(ROUTE_GONE);
+    return fail(`target refused: ${target.reason}`);
+  }
   let method = row.method.toUpperCase();
   if (!CHECKED_METHODS.has(method)) return fail(`method ${row.method} is not supported; use GET or HEAD`);
   const ignoreTls = Boolean(row.ignore_tls);
@@ -120,12 +193,19 @@ export async function runHttpCheck(
 
   const started = now();
   let url = target.url;
+  let route: FetchLike | null | undefined;
+  let viaHome = false;
+  // A dead tunnel can also look like a slow answer.
+  const timeout = (): CheckOutcome => ({ ...fail(`timeout after ${timeoutMs} ms`), ...(viaHome ? { needsTunnel: true } : {}) });
   const ownHost = target.url.hostname;
   try {
     for (let hops = 0; ; hops++) {
+      route = routes?.get(url.origin);
+      if (route === null) return unclear(ROUTE_UNCLEAR);
+      viaHome ||= route !== undefined;
       subrequests += 1;
       const unverified = ignoreTls && url.protocol === "https:" && url.hostname === ownHost;
-      const send = unverified && options.insecureFetch !== undefined ? options.insecureFetch : options.fetch;
+      const send = route ?? (unverified && options.insecureFetch !== undefined ? options.insecureFetch : options.fetch);
       const response = await send(
         url.href,
         {
@@ -149,7 +229,8 @@ export async function runHttpCheck(
         } catch {
           return fail(`redirect to an invalid URL`, latencyMs);
         }
-        const checked = checkTarget(next.href, limits.allowPrivateTargets);
+        if (routeGone(next.href)) return unclear(ROUTE_GONE);
+        const checked = check(next.href);
         if (!checked.ok) return fail(`redirect refused: ${checked.reason}`, latencyMs);
         url = checked.url;
         if (response.status === 303) method = "GET";
@@ -163,7 +244,7 @@ export async function runHttpCheck(
         await discardBody(response);
       } else {
         const scan = await scanBodyForKeyword(response.body, keyword, limits.keywordBodyLimitBytes);
-        if (timedOut) return fail(`timeout after ${timeoutMs} ms`);
+        if (timedOut) return timeout();
         if (options.signal?.aborted) return { result: null, subrequests };
         if (!scan.found) {
           const message = scan.reachedLimit
@@ -185,8 +266,13 @@ export async function runHttpCheck(
       return { result: { status: "up", message: `HTTP ${response.status}`, latencyMs }, subrequests };
     }
   } catch (error) {
-    if (timedOut) return fail(`timeout after ${timeoutMs} ms`);
+    if (timedOut) return timeout();
     if (options.signal?.aborted) return { result: null, subrequests };
+    if (route) {
+      const failure = routeFailure(error);
+      if (failure === null) return unclear(ROUTE_UNCLEAR);
+      return { ...fail(failure.message), ...(failure.needsTunnel ? { needsTunnel: true } : {}) };
+    }
     // Where an unverified path exists (Docker/Node), the two paths word the
     // same failure differently, so common failures get a fixed message (see
     // failure.ts). Elsewhere (Cloudflare) there is no path to hide, and the

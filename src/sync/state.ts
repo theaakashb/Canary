@@ -9,6 +9,12 @@ import type { DbAdapter, DbStatement } from "../db/types.ts";
 export const SYNC_OUT_KEY = "sync_out";
 export const SYNC_IN_KEY = "sync_in";
 export const SYNC_LOCK_KEY = "sync_lock";
+/**
+ * On a backup: every origin that had a home route since the last copy was
+ * applied, as a JSON list. Written by the tick when a route is new, and cut
+ * back to the present routes by a copy.
+ */
+export const HOME_ROUTES_SEEN_KEY = "home_routes_seen";
 
 export interface SyncError {
   code: string;
@@ -52,6 +58,8 @@ export interface SyncOutState {
   last_copy: SyncCopySummary | null;
   /** Monitors whose name could not be looked up at the last attempt, with when first seen. */
   unknown: UnknownLookup[];
+  /** Home origins the backup has routes for, from its last answer. Never shown or logged. */
+  home_routes?: string[];
   /** Set while the copy is off or misconfigured, so the first copy after it works again sends all. */
   needs_copy: boolean;
 }
@@ -154,6 +162,18 @@ function parseNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+export function parseHomeOrigins(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+export function parseHomeRoutesSeen(raw: string | null | undefined): string[] {
+  try {
+    return parseHomeOrigins(JSON.parse(raw ?? "[]"));
+  } catch {
+    return [];
+  }
+}
+
 function parseUnknown(value: unknown): UnknownLookup[] {
   if (!Array.isArray(value)) return [];
   const out: UnknownLookup[] = [];
@@ -182,6 +202,7 @@ export function parseSyncOut(raw: string | null | undefined): SyncOutState | nul
       last_error: parseError(value.last_error),
       last_copy: parseCopySummary(value.last_copy),
       unknown: parseUnknown(value.unknown),
+      home_routes: parseHomeOrigins(value.home_routes),
       needs_copy: value.needs_copy === true,
     };
   } catch {

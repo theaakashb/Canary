@@ -12,6 +12,7 @@ import { checkSyncUrl, hasSyncUrl, originOf } from "./url.ts";
 import { buildSnapshot, payloadOf, type BuiltSnapshot, type ResolveHost, type SyncPayload } from "./snapshot.ts";
 import {
   emptySyncOut,
+  parseHomeOrigins,
   parseSyncOut,
   readSyncOut,
   syncOutStatement,
@@ -107,6 +108,7 @@ export async function prepareSync(
   const snapshot = await buildSnapshot(adapter, mainId, {
     resolveHost: options.resolveHost,
     backupOrigins: [url.origin, heartbeatOrigin],
+    homeRoutes: state?.home_routes,
     unknownSince,
     now: options.now,
   });
@@ -191,7 +193,7 @@ export async function runPreparedSync(
   const base = prepared.state ?? emptySyncOut(prepared.mainId);
   const firstAttempt = base.first_attempt_at ?? now;
   const unknown = prepared.snapshot.keep.map((entry) => ({ id: entry.id, name: entry.name, since: entry.since }));
-  const failed = async (error: SyncError): Promise<SyncOutState> => {
+  const failed = async (error: SyncError, homeRoutes = base.home_routes): Promise<SyncOutState> => {
     const secrets = [options.token];
     const safe = { code: error.code.slice(0, 80), message: redactSecrets(error.message, secrets).slice(0, 500) };
     const next: SyncOutState = {
@@ -200,6 +202,7 @@ export async function runPreparedSync(
       first_attempt_at: firstAttempt,
       last_attempt_at: now,
       last_error: safe,
+      home_routes: homeRoutes,
     };
     await syncOutStatement(adapter, next).run();
     options.log?.(`settings copy failed: ${safe.message}`);
@@ -235,7 +238,12 @@ export async function runPreparedSync(
     if (!response.ok) {
       const error = parseSafeError(parsedBody, response.status);
       error.message = redactSecrets(error.message, secrets);
-      return await failed(error);
+      // A backup that refuses what it was sent and lists no routes has none
+      // (any more), also one put back to a version that does not know the
+      // field; any other failure says nothing about them.
+      const answer = (parsedBody ?? {}) as { home_routes?: unknown };
+      const told = answer.home_routes !== undefined || error.code === "invalid_copy" || error.code === "unsupported_field";
+      return await failed(error, told ? parseHomeOrigins(answer.home_routes) : undefined);
     }
     if (typeof parsedBody !== "object" || parsedBody === null || (parsedBody as { ok?: unknown }).ok !== true) {
       return await failed({ code: "bad_response", message: "The backup gave an answer this Canary does not understand." });
@@ -259,6 +267,7 @@ export async function runPreparedSync(
       last_success_fingerprint: prepared.snapshot.fingerprint,
       last_error: null,
       last_copy: copySummaryFrom(record, payload),
+      home_routes: parseHomeOrigins(record.home_routes),
       needs_copy: false,
     };
     await syncOutStatement(adapter, next).run();

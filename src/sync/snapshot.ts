@@ -78,6 +78,12 @@ export interface SyncPayload {
   windows: SyncWindowPayload[];
   keep: KeepPayload[];
   skipped: SkippedPayload[];
+  /**
+   * Origins of monitors sent because the backup said it has home routes for
+   * them. A backup that lost one refuses the copy. Absent when there are none,
+   * so a backup that does not know the field never gets it.
+   */
+  home_routes?: string[];
 }
 
 export type ResolveHost = (hostname: string) => Promise<readonly string[]>;
@@ -91,7 +97,7 @@ const WINDOW_FIELDS = new Set([
   "id", "name", "monitor_ids", "mode", "starts_at", "ends_at", "weekdays", "local_start",
   "duration_seconds", "timezone", "early_end_at",
 ]);
-const TOP_FIELDS = new Set(["version", "main_id", "fingerprint", "monitors", "windows", "keep", "skipped"]);
+const TOP_FIELDS = new Set(["version", "main_id", "fingerprint", "monitors", "windows", "keep", "skipped", "home_routes"]);
 const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 const LOCAL_START = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -122,9 +128,14 @@ export async function classifyPull(
   row: Pick<MonitorRecord, "url" | "ignore_tls">,
   resolveHost?: ResolveHost,
   backupOrigins: readonly (string | null | undefined)[] = [],
+  homeRoutes: readonly string[] = [],
 ): Promise<PullClass> {
   if (row.url === null) return "copy";
   if (isBackupSelf(row.url, backupOrigins)) return "backup";
+  // The backup reaches this origin through its own route, where the VPC
+  // service decides about certificates: `ignore_tls` does not matter there.
+  const any = checkTarget(row.url, true);
+  if (any.ok && homeRoutes.includes(any.url.origin)) return "copy";
   const target = checkTarget(row.url, false);
   if (!target.ok) return "home";
   if (row.ignore_tls !== 0) return "self-signed";
@@ -151,6 +162,7 @@ export interface BuiltSnapshot {
   windows: SyncWindowPayload[];
   keep: KeepPayload[];
   skipped: SkippedPayload[];
+  home_routes?: string[];
   fingerprint: string;
 }
 
@@ -161,6 +173,8 @@ export async function buildSnapshot(
   options: {
     resolveHost?: ResolveHost;
     backupOrigins?: readonly (string | null | undefined)[];
+    /** Origins the backup said it has home routes for. */
+    homeRoutes?: readonly string[];
     unknownSince?: ReadonlyMap<string, number>;
     now?: number;
   } = {},
@@ -170,11 +184,12 @@ export async function buildSnapshot(
   const monitors: SyncMonitorPayload[] = [];
   const keep: KeepPayload[] = [];
   const skipped: SkippedPayload[] = [];
+  const routed = new Set<string>();
   const origins = options.backupOrigins ?? [];
   // Resolve hostnames together, so a slow DNS answer does not add up per monitor.
   const checks = await Promise.all(
     rows.map(async (row): Promise<PullClass> =>
-      row.type === "pull" ? classifyPull(row, options.resolveHost, origins) : "copy",
+      row.type === "pull" ? classifyPull(row, options.resolveHost, origins, options.homeRoutes) : "copy",
     ),
   );
   for (let index = 0; index < rows.length; index += 1) {
@@ -192,6 +207,8 @@ export async function buildSnapshot(
       skipped.push({ name: row.name, reason: check });
       continue;
     }
+    const origin = row.type === "pull" && row.url !== null && URL.canParse(row.url) ? new URL(row.url).origin : null;
+    if (origin !== null && options.homeRoutes?.includes(origin)) routed.add(origin);
     monitors.push({
       id: row.id,
       name: row.name,
@@ -226,9 +243,10 @@ export async function buildSnapshot(
     windows: outWindows,
     keep,
     skipped,
+    ...(routed.size > 0 ? { home_routes: [...routed].sort() } : {}),
   };
   const fingerprint = await fingerprintOf(withoutFingerprint);
-  return { mainId, monitors, windows: outWindows, keep, skipped, fingerprint };
+  return { mainId, monitors, windows: outWindows, keep, skipped, home_routes: withoutFingerprint.home_routes, fingerprint };
 }
 
 function windowPayload(window: MaintenanceWindow): SyncWindowPayload {
@@ -260,6 +278,7 @@ export function payloadOf(snapshot: BuiltSnapshot): SyncPayload {
     windows: snapshot.windows,
     keep: snapshot.keep,
     skipped: snapshot.skipped,
+    ...(snapshot.home_routes ? { home_routes: snapshot.home_routes } : {}),
   };
 }
 
@@ -300,7 +319,7 @@ function validTimeZone(value: unknown): value is string {
   }
 }
 
-function parseMonitor(raw: unknown, index: number, limits: TargetLimits): { ok: true; value: SyncMonitorPayload } | { ok: false; code: string; message: string } {
+function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRoutes: readonly string[]): { ok: true; value: SyncMonitorPayload } | { ok: false; code: string; message: string } {
   const where = `monitor ${index}`;
   if (!isRecord(raw)) return { ok: false, code: "invalid_copy", message: `${where} must be an object` };
   const unknown = unknownField(raw, MONITOR_FIELDS);
@@ -330,8 +349,9 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits): { ok: 
   if (typeof alerts !== "boolean") return bad("alerts");
   if (type === "pull") {
     if (typeof url !== "string" || url.length === 0 || url.length > 2048) return bad("url");
-    const target = checkTarget(url, limits.target === "node");
+    const target = checkTarget(url, true);
     if (!target.ok) return bad("url");
+    if (!homeRoutes.includes(target.url.origin) && !checkTarget(url, limits.target === "node").ok) return bad("url");
     if (push_token !== null) return bad("push_token");
     if (method !== "GET" && method !== "HEAD") return bad("method");
     if (keyword !== null && method === "HEAD") return bad("keyword");
@@ -406,7 +426,7 @@ function parseWindow(raw: unknown, index: number): { ok: true; value: SyncWindow
  * newer format, an extra field, a value out of range) is refused without
  * echoing the body: an error never contains a push token or another secret.
  */
-export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseResult {
+export function parseSyncPayload(raw: unknown, limits: TargetLimits, homeRoutes: readonly string[] = []): SyncParseResult {
   if (!isRecord(raw)) return fail("invalid_copy", "The copy must be a JSON object.");
   const unknown = unknownField(raw, TOP_FIELDS);
   if (unknown !== null) return fail("unsupported_field", `This backup does not understand the field: ${unknown}. Update the backup Canary first.`);
@@ -427,10 +447,14 @@ export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseR
   if (!Array.isArray(raw.windows)) return fail("invalid_copy", "windows must be an array.");
   if (!Array.isArray(raw.keep)) return fail("invalid_copy", "keep must be an array.");
   if (!Array.isArray(raw.skipped)) return fail("invalid_copy", "skipped must be an array.");
+  if (raw.home_routes !== undefined && !Array.isArray(raw.home_routes)) return fail("invalid_copy", "home_routes must be an array.");
+  if (raw.home_routes?.some((origin: unknown) => !homeRoutes.includes(origin as string))) {
+    return fail("invalid_copy", "The copy has a home monitor this backup has no route to any more.");
+  }
   const monitors: SyncMonitorPayload[] = [];
   const monitorIds = new Set<string>();
   for (let index = 0; index < raw.monitors.length; index += 1) {
-    const parsed = parseMonitor(raw.monitors[index], index, limits);
+    const parsed = parseMonitor(raw.monitors[index], index, limits, homeRoutes);
     if (!parsed.ok) return parsed;
     if (monitorIds.has(parsed.value.id)) return fail("invalid_copy", `monitor ${index} has a duplicate id.`);
     monitorIds.add(parsed.value.id);

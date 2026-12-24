@@ -10,7 +10,9 @@
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 export type Target = "production" | "preview";
 
@@ -28,22 +30,102 @@ interface D1Binding {
 
 const log = (message: string) => console.error(message);
 
-/** Runs the project's own `cf` with stdin closed, so it never prompts. */
-function cf(args: string[], options: { capture?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
+/**
+ * What `cf deploy` would print about the home routes of this build (see
+ * src/home-routes.ts): the names of their bindings, the addresses and the
+ * service IDs.
+ */
+function homeValues(env: Record<string, { value?: unknown; id?: string }>): string[] {
+  const home = Object.entries(env).filter(([name]) => name.startsWith("HOME_"));
+  return ["HOME_", ...home.flatMap(([, { value, id }]) => [...Object.keys(value ?? {}), ...(id ? [id] : [])])];
+}
+
+/**
+ * Runs the project's own `cf` with stdin closed, so it never prompts. With
+ * `onLine`, every line it prints goes there instead of to the log.
+ */
+function cf(args: string[], options: { capture?: boolean; env?: NodeJS.ProcessEnv; onLine?: (line: string) => void } = {}): Promise<string> {
+  const { onLine } = options;
   return new Promise((resolve, reject) => {
     const child = spawn(join(ROOT, "node_modules", ".bin", "cf"), args, {
       cwd: ROOT,
       env: options.env ?? process.env,
-      stdio: ["ignore", options.capture ? "pipe" : "inherit", "inherit"],
+      stdio: ["ignore", options.capture || onLine ? "pipe" : "inherit", onLine ? "pipe" : "inherit"],
     });
     let stdout = "";
-    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    if (onLine) {
+      for (const stream of [child.stdout, child.stderr]) createInterface({ input: stream! }).on("line", onLine);
+    } else child.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
     child.on("error", reject);
     child.on("close", (code) => {
       if (code === 0) resolve(stdout);
       else reject(new Error(`cf ${args.join(" ")} failed with exit code ${code}.`));
     });
   });
+}
+
+/**
+ * Reads the comparison `cf deploy` prints when the Worker was last changed in
+ * the dashboard: whether it touches the home routes, and the names of all
+ * other settings the deploy would change or remove. `cf` stops for those.
+ */
+function readComparison(lines: string[]): { home: boolean; others: string[] } {
+  let home = false;
+  const others = new Set<string>();
+  let section = "";
+  let variable = "";
+  for (const line of lines) {
+    // "│  -    NAME: value": a sign, the indent (2 for a setting, 4 for what is in it), a name.
+    const [, sign, indent, key, value] = /^│ {2}([ +~-])( *)(?:([^\s:]+):)?(.*)$/.exec(line) ?? [];
+    if (key !== undefined && indent.length === 2) [section, variable] = [key, ""];
+    if (key !== undefined && indent.length === 4) variable = key;
+    const isHome = section === "vpc_services" || (section === "vars" && variable === "HOME_ROUTES");
+    home ||= isHome;
+    if (sign !== "-") continue;
+    if (section === "vpc_services") {
+      // This config has no VPC services but the home routes: any other one was added by hand.
+      if (key === "binding" && !value.startsWith(' "HOME_')) others.add(value.trim());
+    } else if (!isHome) others.add(section === "vars" && variable !== "" ? variable : section);
+  }
+  return { home, others: [...others] };
+}
+
+/**
+ * Deploys the Build Output to production. The log never shows an address or a
+ * service ID of a home route, neither of this build nor of the Worker that is
+ * live. When the Worker was last changed in the dashboard, `cf deploy` stops
+ * for every setting that differs. The home routes come from the build alone,
+ * so a difference in nothing else is deployed over.
+ */
+async function deployProduction(env: NodeJS.ProcessEnv, hide: string[]): Promise<void> {
+  /** False when `cf` stopped only because the home routes differ. */
+  const run = async (args: string[]): Promise<boolean> => {
+    const comparison: string[] = [];
+    let comparing = false;
+    try {
+      await cf(["deploy", "--prebuilt", ...args], {
+        env,
+        onLine: (raw) => {
+          const line = stripVTControlCharacters(raw);
+          if (line.includes("Uploading the Worker will override")) comparing = false;
+          if (comparing) comparison.push(line);
+          else if (!hide.some((text) => line.includes(text))) log(raw);
+          if (line.includes("differs from the remote configuration")) comparing = true;
+        },
+      });
+      return true;
+    } catch (error) {
+      if (comparison.length === 0) throw error;
+      const { home, others } = readComparison(comparison);
+      if (!home) comparison.forEach(log);
+      else if (others.length > 0) log(`Settings that differ, besides the home routes: ${others.join(", ")}.`);
+      if (!home || others.length > 0 || args.length > 0) throw error;
+      return false;
+    }
+  };
+  if (await run([])) return;
+  log("Only the home routes differ from the Worker that is live. Deploying over them.");
+  await run(["--force"]);
 }
 
 /** A JSON list printed by `cf`, either bare or in an API envelope. */
@@ -144,7 +226,7 @@ export async function deploy(target: Target): Promise<void> {
   writeFileSync(workerConfigPath, JSON.stringify(workerConfig));
 
   if (!isPreview) {
-    await cf(["deploy", "--prebuilt"], { env });
+    await deployProduction(env, homeValues(workerConfig.env));
     return;
   }
   // Without the report file Workers Builds gets no Preview URL to post on the

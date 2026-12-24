@@ -156,7 +156,7 @@ export function isPrivateHost(hostname: string): boolean {
 }
 
 /** Problems with an address, or undefined when it is fine. */
-export function addressProblem(text: string, platform?: ApiInstallation["platform"]): string | undefined {
+export function addressProblem(text: string, platform?: ApiInstallation["platform"], homeRoutes: readonly string[] = []): string | undefined {
   const t = text.trim();
   if (!t) return "Type the address Canary should visit.";
   if (!/^https?:\/\//i.test(t)) return "Start the address with http:// or https://.";
@@ -167,7 +167,7 @@ export function addressProblem(text: string, platform?: ApiInstallation["platfor
     return "This is not a web address. Check it for typing mistakes.";
   }
   if (u.username || u.password) return "Take the user name and password out of the address.";
-  if (platform === "cloudflare" && isPrivateHost(u.hostname)) {
+  if (platform === "cloudflare" && isPrivateHost(u.hostname) && !homeRoutes.includes(u.origin)) {
     return "Cloudflare cannot reach addresses on a private network. Use a public address, or run Canary on Docker.";
   }
   return undefined;
@@ -265,7 +265,7 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
 
   if (v.kind === "pull") {
     if (send("url")) {
-      const problem = addressProblem(v.url, inst?.platform);
+      const problem = addressProblem(v.url, inst?.platform, inst?.home_routes);
       if (problem) p.url = problem;
       else body.url = v.url.trim();
     }

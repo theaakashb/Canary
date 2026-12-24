@@ -18,6 +18,8 @@ export interface ApiBindings {
   SYNC_TOKEN?: string;
   /** The backup's address on the main Canary; set on the main only. */
   SYNC_URL?: string;
+  /** Cloudflare only, written by the build: home origins and their bindings (see home-routes.ts). */
+  HOME_ROUTES?: unknown;
 }
 
 export type AdminAuthVia = "bearer" | "cookie";

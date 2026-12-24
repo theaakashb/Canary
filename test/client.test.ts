@@ -743,6 +743,13 @@ test("private and local hosts are recognised", () => {
   for (const h of ["example.com", "8.8.8.8", "172.32.0.1", "2001:db8::1"]) assert.ok(!isPrivateHost(h), h);
 });
 
+test("a private address is accepted on Cloudflare only when it has a home route", () => {
+  const routes = ["http://10.0.0.5:8080"];
+  assert.equal(addressProblem("http://10.0.0.5:8080/ping", "cloudflare", routes), undefined);
+  assert.match(addressProblem("http://10.0.0.5/ping", "cloudflare", routes) ?? "", /private network/);
+  assert.match(addressProblem("http://10.0.0.5:8080/ping", "cloudflare") ?? "", /private network/);
+});
+
 test("the bird: five different shapes, and only the large healthy one sings", () => {
   const shapes = new Set(["healthy", "degraded", "down", "resting", "nodata"].map((m) => draw(m as "healthy", false).body + draw(m as "healthy", false).wing));
   assert.equal(shapes.size, 5);

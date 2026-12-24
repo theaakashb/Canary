@@ -6,16 +6,19 @@ import {
   contextOutage,
   hourStart,
   isEvaluationDue,
+  isNoResultDue,
   pullCheckKey,
   type EngineContext,
   type MonitorRecord,
   type MutationOutcome,
   type OperationRequest,
 } from "../state/engine.ts";
-import { effectiveTimeoutMs, runHttpCheck, type CheckResult, type FetchLike } from "./http-check.ts";
+import { HOME_UNREACHABLE, effectiveTimeoutMs, runHttpCheck, tunnelAlive, type CheckResult, type FetchLike } from "./http-check.ts";
 import { hasKeyword } from "./keyword.ts";
 import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
+import type { HomeRoutes } from "../home-routes.ts";
+import { HOME_ROUTES_SEEN_KEY, parseHomeRoutesSeen, writeSetting } from "../sync/state.ts";
 import {
   activeMaintenanceByMonitor,
   maintenanceRequests,
@@ -48,6 +51,8 @@ export interface TickOptions {
    * are `down`.
    */
   insecureFetch?: FetchLike;
+  /** Routes to devices at home (Cloudflare only); without them nothing changes. */
+  homeRoutes?: HomeRoutes;
   /** Aborting it stops the tick: no new checks start, running ones are dropped, the rest is written. */
   signal?: AbortSignal;
   /** Wall clock for the deadline and latencies. Defaults to `Date.now`. */
@@ -68,6 +73,8 @@ export interface TickReport {
   checks: number;
   /** Due checks left for a later tick: over the cap, over the subrequest budget, past the deadline, or stopped. */
   deferred: number;
+  /** Checks that gave no result because the home, or its route, could not be reached. */
+  unclear: number;
   /** Results recorded. */
   results: number;
   evaluations: number;
@@ -123,7 +130,18 @@ function keywordDueMinute(row: MonitorRecord): number {
   return Math.round((row.own_at + row.interval_seconds * 1000) / 60_000);
 }
 
+/**
+ * A monitor showing "no data" because its home route gives no results. It
+ * stays due every tick with the oldest result, so it goes last: a dead tunnel
+ * must not take the slots of checks that work.
+ */
+function waitsForHome(row: MonitorRecord): number {
+  return row.own_state === null && row.own_message !== null ? 1 : 0;
+}
+
 function compareKeywordDue(a: MonitorRecord, b: MonitorRecord): number {
+  const waits = waitsForHome(a) - waitsForHome(b);
+  if (waits !== 0) return waits;
   const dueA = keywordDueMinute(a);
   const dueB = keywordDueMinute(b);
   if (dueA !== dueB) return dueA < dueB ? -1 : 1;
@@ -145,7 +163,7 @@ function compareKeywordDue(a: MonitorRecord, b: MonitorRecord): number {
 export function planChecks(rows: readonly MonitorRecord[], now: number, limits: TickLimits): TickPlan {
   const base = rows
     .filter((row) => isCheckDue(row, now, limits))
-    .sort((a, b) => (a.own_at ?? -1) - (b.own_at ?? -1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    .sort((a, b) => waitsForHome(a) - waitsForHome(b) || (a.own_at ?? -1) - (b.own_at ?? -1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   // Put the keyword monitors in due order into the keyword positions of the
   // base order; monitors without a keyword stay exactly where they were.
   const keywordRows = base.filter((row) => hasKeyword(row)).sort(compareKeywordDue);
@@ -286,6 +304,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     due: 0,
     checks: 0,
     deferred: 0,
+    unclear: 0,
     results: 0,
     evaluations: 0,
     evaluationsDeferred: 0,
@@ -300,7 +319,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     syncOut: null,
   };
 
-  const [claim, state, monitors, windowRows, syncOutRow] = await adapter.batch<Record<string, unknown>>([
+  const [claim, state, monitors, windowRows, syncOutRow, routesSeenRow] = await adapter.batch<Record<string, unknown>>([
     adapter
       .prepare(
         `INSERT INTO scheduler_state (id, last_run_at, lease_id, lease_until) VALUES (1, NULL, ?, ?)
@@ -320,6 +339,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     adapter.prepare("SELECT * FROM maintenance_windows"),
     // The main's copy state, in the same read batch: no query when the copy is off.
     adapter.prepare("SELECT value FROM settings WHERE key = 'sync_out'"),
+    adapter.prepare("SELECT value FROM settings WHERE key = ?").bind(HOME_ROUTES_SEEN_KEY),
   ]);
   report.syncOut = (syncOutRow?.results[0] as { value: string } | undefined)?.value ?? null;
   if ((claim?.meta.changes ?? 0) === 0) return report;
@@ -361,7 +381,18 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     report.due = plan.checks.length + plan.deferred.length;
     report.deferred = plan.deferred.length;
 
+    // Remember a new route before its first check, so that a copied monitor
+    // is never sent over the public internet once the route is gone.
+    const routes = options.homeRoutes?.routes;
+    const seen = new Set(parseHomeRoutesSeen((routesSeenRow?.results[0] as { value: string } | undefined)?.value));
+    const added = [...(routes?.keys() ?? [])].filter((origin) => !seen.has(origin));
+    if (added.length > 0) await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify([...seen, ...added]));
+    const goneRoutes = new Set([...seen].filter((origin) => !routes?.has(origin)));
+
     const results = new Map<string, { result: CheckResult; key: string }>();
+    /** Failures that count only if the tunnel works. */
+    const doubted = new Map<string, { result: CheckResult; key: string }>();
+    const unclear = new Map<string, string>();
     await runPool(plan.checks, limits.concurrency, async (row) => {
       const timeoutMs = effectiveTimeoutMs(row, limits);
       if (options.signal?.aborted || clock() - wallStart + timeoutMs > limits.deadlineMs) {
@@ -372,18 +403,36 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       const outcome = await runHttpCheck(row, limits, {
         fetch: doFetch,
         insecureFetch: options.insecureFetch,
+        homeRoutes: options.homeRoutes,
+        goneRoutes,
         signal: options.signal,
         now: clock,
       });
       report.subrequests += outcome.subrequests;
-      if (outcome.result) results.set(row.id, { result: outcome.result, key: pullCheckKey(row) });
+      if (outcome.result) {
+        (outcome.needsTunnel ? doubted : results).set(row.id, { result: outcome.result, key: pullCheckKey(row) });
+      } else if (outcome.unclear !== undefined) unclear.set(row.id, outcome.unclear);
       else report.deferred += 1;
     });
+    if (doubted.size > 0 && options.signal?.aborted) report.deferred += doubted.size;
+    else if (doubted.size > 0) {
+      // Once for all of them, and after the last check: a tunnel that went
+      // down during the checks is then seen as down.
+      const check = options.homeRoutes?.check ?? null;
+      if (check !== null) report.subrequests += 1;
+      const alive = check !== null && (await tunnelAlive(check));
+      for (const [id, checked] of doubted) {
+        if (alive) results.set(id, checked);
+        else unclear.set(id, HOME_UNREACHABLE);
+      }
+    }
+    report.unclear = unclear.size;
 
     const requests: OperationRequest[] = [...maintenanceOps];
     const evaluations: MonitorRecord[] = [];
     for (const row of rows.values()) {
       const checked = results.get(row.id);
+      const reason = unclear.get(row.id);
       if (checked) {
         const { result, key } = checked;
         requests.push({
@@ -392,6 +441,11 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
             kind: "pull",
             input: { status: result.status, message: result.message, at: startedAt, latencyMs: result.latencyMs, checkedKey: key },
           },
+        });
+      } else if (reason !== undefined && isNoResultDue(row, startedAt, reason)) {
+        requests.push({
+          monitorId: row.id,
+          operation: { kind: "no_result", at: startedAt, message: reason, checkedKey: pullCheckKey(row) },
         });
       } else if (isEvaluationDue(row, startedAt, context)) {
         evaluations.push(row);

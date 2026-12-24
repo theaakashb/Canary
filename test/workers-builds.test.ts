@@ -179,6 +179,150 @@ test("preview: builds a Preview, migrates only canary-preview, sends its ID and 
   }
 });
 
+const HOME_LIST = JSON.stringify([
+  { origin: "http://10.0.0.5:8080", service: "service-id-for-photos" },
+  ...[6, 7, 8, 9].map((n) => ({ origin: `https://10.0.0.${n}:844${n}`, service: `service-id-for-device-${n}` })),
+  { check: true, service: "service-id-for-the-check" },
+]);
+/** What a build or deploy log must never show. */
+const HOME_SECRETS = /10\.0\.|844\d|service-id|HOME_ROUTE_/;
+
+function buildWith(homeRoutes: string, extra: Record<string, string> = {}): { status: number | null; output: string } {
+  const build = spawnSync(join(project, "node_modules", ".bin", "cf"), ["build"], {
+    cwd: project,
+    env: cfEnv({ HOME_ROUTES: homeRoutes, ...extra }),
+    encoding: "utf8",
+  });
+  return { status: build.status, output: build.stdout + build.stderr };
+}
+
+test("HOME_ROUTES: a production build binds the services, and neither log shows an address or a service id", TIMEOUT, async () => {
+  await resetProject();
+  const build = buildWith(HOME_LIST);
+  assert.equal(build.status, 0, build.output);
+  assert.doesNotMatch(build.output, HOME_SECRETS);
+  const api = await startFakeApi();
+  try {
+    const run = await runScript("production", api);
+    assert.equal(run.status, 0, run.output);
+    assert.doesNotMatch(run.output, HOME_SECRETS);
+    const { bindings } = uploadedMetadata(api, WORKER_VERSION) as { bindings: Record<string, unknown>[] };
+    const named = (name: string) => bindings.find((binding) => binding.name === name);
+    assert.deepEqual(named("HOME_ROUTE_1"), { name: "HOME_ROUTE_1", type: "vpc_service", service_id: "service-id-for-photos" });
+    assert.deepEqual(named("HOME_CHECK"), { name: "HOME_CHECK", type: "vpc_service", service_id: "service-id-for-the-check" });
+    assert.deepEqual(named("HOME_ROUTES"), { name: "HOME_ROUTES", type: "json", json: {
+      "http://10.0.0.5:8080": "HOME_ROUTE_1",
+      "https://10.0.0.6:8446": "HOME_ROUTE_2",
+      "https://10.0.0.7:8447": "HOME_ROUTE_3",
+      "https://10.0.0.8:8448": "HOME_ROUTE_4",
+      "https://10.0.0.9:8449": "HOME_ROUTE_5",
+    } });
+    // The rest of the log is still there.
+    assert.match(run.output, /env\.DB/);
+    assert.match(run.output, /Deploy complete/);
+  } finally {
+    await api.close();
+  }
+});
+
+type Route = [origin: string, service: string];
+const PHOTOS: Route = ["http://10.0.0.5:8080", "service-id-for-photos"];
+const NAS: Route = ["https://nas.example.test", "service-id-for-nas"];
+const PRINTER: Route = ["https://10.0.0.7:8447", "service-id-for-printer"];
+const ANY_ROUTE = /10\.0\.|nas\.example|service-id|HOME_ROUTE_/;
+
+/** The bindings of a live Worker with these routes, as Cloudflare lists them. */
+const liveBindings = (databaseId: string, routes: Route[]) => [
+  { name: "DB", type: "d1", id: databaseId, database_id: databaseId },
+  { name: "ASSETS", type: "assets" },
+  { name: "ALLOWED_CLIENTS", type: "secret_text" },
+  { name: "ADMIN_TOKEN", type: "secret_text" },
+  // Added in the dashboard, which made that the Worker's last change.
+  { name: "SYNC_TOKEN", type: "secret_text" },
+  ...(routes.length === 0 ? [] : [
+    { name: "HOME_ROUTES", type: "json", json: Object.fromEntries(routes.map(([origin], i) => [origin, `HOME_ROUTE_${i + 1}`])) },
+    ...routes.map(([, service], i) => ({ name: `HOME_ROUTE_${i + 1}`, type: "vpc_service", service_id: service })),
+    { name: "HOME_CHECK", type: "vpc_service", service_id: "service-id-for-the-check" },
+  ]),
+];
+
+/** Builds with `next` and deploys over a Worker with `live`, last changed in the dashboard. */
+async function deployOver(live: Route[], next: Route[], changes: { bindings?: Record<string, unknown>[]; script?: Record<string, unknown> } = {}) {
+  await resetProject();
+  if (next.length > 0) {
+    const list = [...next.map(([origin, service]) => ({ origin, service })), { check: true, service: "service-id-for-the-check" }];
+    const build = buildWith(JSON.stringify(list));
+    assert.equal(build.status, 0, build.output);
+  }
+  const api = await startFakeApi();
+  try {
+    api.dashboardBindings = [...liveBindings(api.addDatabase("canary").uuid, live), ...(changes.bindings ?? [])];
+    api.dashboardScript = { compatibility_date: "2026-12-22", ...changes.script };
+    const run = await runScript("production", api);
+    const uploads = api.requests.filter((request) => request.method === "POST" && WORKER_VERSION.test(request.path)).length;
+    return { run, uploads, metadata: uploadedMetadata(api, WORKER_VERSION) as { bindings: { name: string; service_id?: string }[] } | undefined };
+  } finally {
+    await api.close();
+  }
+}
+
+test("HOME_ROUTES: after a dashboard change, changed or removed routes still deploy, and no log shows an old or new one", TIMEOUT, async () => {
+  const cases: [string, Route[], Route[]][] = [
+    ["the same", [PHOTOS, NAS], [PHOTOS, NAS]],
+    ["the first ones", [], [PHOTOS, NAS]],
+    ["one added in front", [PHOTOS], [NAS, PHOTOS]],
+    ["one removed", [PHOTOS, NAS, PRINTER], [PHOTOS, PRINTER]],
+    ["another service", [PHOTOS, NAS], [PHOTOS, [NAS[0], "service-id-for-new-nas"]]],
+    ["another origin", [PHOTOS, NAS], [PHOTOS, ["https://10.0.0.6", NAS[1]]]],
+    ["HOME_ROUTES removed", [PHOTOS, NAS], []],
+  ];
+  for (const [name, live, next] of cases) {
+    const { run, uploads, metadata } = await deployOver(live, next);
+    assert.equal(run.status, 0, `${name}: ${run.output}`);
+    assert.doesNotMatch(run.output, ANY_ROUTE, name);
+    assert.match(run.output, /Deploy complete/, name);
+    assert.equal(uploads, 1, name);
+    assert.deepEqual(
+      metadata?.bindings.flatMap((binding) => (/^HOME_ROUTE_/.test(binding.name) ? [binding.service_id] : [])),
+      next.map(([, service]) => service),
+      name,
+    );
+  }
+});
+
+test("HOME_ROUTES: any other dashboard change still stops the deploy, and is named without a route", TIMEOUT, async () => {
+  const variable = { name: "EXTRA", type: "plain_text", text: "x" };
+  const cases: [string, Route[], Parameters<typeof deployOver>[2], RegExp][] = [
+    ["a variable", [PHOTOS], { bindings: [variable] }, /besides the home routes: EXTRA\./],
+    ["a JSON variable", [PHOTOS], { bindings: [{ name: "EXTRA", type: "json", json: { a: 1 } }] }, /besides the home routes: EXTRA\./],
+    ["a VPC service", [PHOTOS], { bindings: [{ name: "OTHER", type: "vpc_service", service_id: "service-id-for-other" }] }, /besides the home routes: "OTHER"\./],
+    ["a compatibility date", [], { script: { compatibility_date: "2026-01-01" } }, /besides the home routes: compatibility_date\./],
+    // Without a change of the routes the whole comparison is shown, as before.
+    ["a variable alone", [PHOTOS, NAS], { bindings: [variable] }, /- +EXTRA: "x"/],
+  ];
+  for (const [name, next, changes, message] of cases) {
+    const { run, uploads } = await deployOver([PHOTOS, NAS], next, changes);
+    assert.notEqual(run.status, 0, name);
+    assert.match(run.output, /Aborting the upload operation because of conflicts/, name);
+    assert.match(run.output, message, name);
+    assert.doesNotMatch(run.output, ANY_ROUTE, name);
+    assert.equal(uploads, 0, name);
+  }
+});
+
+test("HOME_ROUTES: a broken list stops the build without quoting it, and a Preview ignores the list", TIMEOUT, async () => {
+  await resetProject();
+  const broken = buildWith(HOME_LIST.slice(0, -1));
+  assert.notEqual(broken.status, 0);
+  assert.match(broken.output, /HOME_ROUTES is not valid JSON/);
+  assert.doesNotMatch(broken.output, HOME_SECRETS);
+
+  const preview = buildWith(HOME_LIST, { CLOUDFLARE_PREVIEW_BUILD: "true" });
+  assert.equal(preview.status, 0, preview.output);
+  const worker = await readFile(join(project, ".cloudflare", "output", "v1", "workers", "default", "worker.config.json"), "utf8");
+  assert.doesNotMatch(worker, /HOME_|10\.0\.0\.5/);
+});
+
 test("a failing migration stops before the deploy and is not recorded", TIMEOUT, async () => {
   await resetProject();
   await writeFile(join(project, "migrations", "9999_broken.sql"), "INSERT INTO table_that_does_not_exist VALUES (1);\n");

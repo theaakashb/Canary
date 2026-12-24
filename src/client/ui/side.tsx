@@ -245,7 +245,9 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </Notice>,
     );
   }
-  if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : "Waiting for the first check."}</Notice>);
+  if (kind === "nodata" && !push && m.own_message) {
+    notices.push(<Notice key="nd" lead={`${m.own_message}.`}>{last ? `Last result: ${when(last.at, now)}.` : "No check has worked yet."}</Notice>);
+  } else if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : "Waiting for the first check."}</Notice>);
   if (m.alert_failure) {
     const f = m.alert_failure;
     notices.push(
