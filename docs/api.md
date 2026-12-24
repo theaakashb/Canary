@@ -62,8 +62,8 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `PATCH` | `/api/v1/maintenance-windows/:id` | Change the fields given; others are kept. |
 | `DELETE` | `/api/v1/maintenance-windows/:id` | Delete a maintenance window. 204, or 404. |
 | `POST` | `/api/v1/maintenance-windows/:id/end` | End the window's current occurrence early. 409 `not_active` when none is active. |
-| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null}`. |
-| `PATCH` | `/api/v1/settings` | Set `visibility`, `standby_for`, or both. |
+| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900}`. |
+| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds` and `standby_for`. |
 | `GET` | `/api/status` | Public, read-only status endpoint. |
 | `GET` | `/api/badge/:id.svg` | Public, read-only status badge for one monitor (see [Status badge](#status-badge)). |
 
@@ -249,7 +249,7 @@ Visibility is one setting for the whole instance, `off` by default:
 | Value | Public response |
 |---|---|
 | `off` | 404 `{"error":"not_found"}`, no monitor data |
-| `status` | `{"visibility":"status","monitors":[{"name","state","uptime":{"up","degraded","down"},"maintenance":null\|{"ends_at"}}]}` |
+| `status` | `{"visibility":"status","refresh_seconds","updated_at","monitors":[{"name","state","uptime":{"up","degraded","down"},"maintenance":null\|{"ends_at"}}]}` |
 | `details` | The same, plus `message` and `checks: [{"name","state","message"}]` per monitor |
 
 - `state` is `up`, `degraded`, `down` or `null` (no data, paused, or under maintenance).
@@ -266,15 +266,45 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
 curl https://canary.example.com/api/status
 ```
 
-The answer comes from one stored snapshot that is rebuilt at most every 30 seconds for the whole deployment, whatever the query string, and `Cache-Control: public, max-age=N` gives the browser what is left of 60 seconds, so an answer is at most 65 seconds old: 60 seconds, plus up to 5 seconds allowed for overlapping requests. Changing visibility through the API, including turning it `off` or from `details` to `status`, applies to the next request on the server instance that handled the change; other instances follow within 5 seconds, and browsers within what is left of their 60 seconds, so the total stays within the same 65 seconds. Other monitor changes through the API behave the same. Uptime figures can lag by up to 10 minutes. While the snapshot is being rebuilt and no copy under 60 seconds old exists, or after a database failure, the endpoint answers 503 with `no-store` and `Retry-After`; nothing is cached then. The network gate's exemption for outsiders follows the same 60-second limit, and a visibility read that fails or takes more than 2 seconds refuses outsiders.
+Each answer also has `refresh_seconds` (see below) and `updated_at`, the time in epoch milliseconds when the answer was built. The page shows that time as "Updated 10:13".
+
+### Refresh
+
+`public_refresh_seconds` sets how often the public page refreshes: `60` (every minute, the default), `300` (every 5 minutes) or `900` (every 15 minutes). Any other value is refused with 400. Settings has the same choice, under the visibility levels.
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"public_refresh_seconds":300}'
+```
+
+Call the setting R. The answer comes from one stored snapshot for the whole deployment, whatever the query string. It is rebuilt once it is R / 2 old (30 seconds at the default), and `Cache-Control: public, max-age=N` gives the browser what is left of R. So an answer is at most R + 5 seconds old (65, 305 or 905 seconds), counting 5 seconds allowed for overlapping requests.
+
+An open page waits for the rest of R after each answer, and at least a minute, so what it shows is at most about R plus a minute old. After a failed load it tries again in a minute. While the page is visible it checks at least once a minute, and whenever it is shown again, whether that wait has passed by either the device's clock or the browser's own steady timer, so a clock that is set back or forward, or a computer that slept, does not hold it on an old answer. A check sends no request. A hidden page asks nothing. It takes a new R from its next answer. If an answer is older than R + 5 seconds when it arrives, or the page could not refresh on time (it slept, its clock jumped, or the next request takes more than 5 seconds), the page says "Out of date" and dims the list. A normal refresh never shows it.
+
+After a change through the API (visibility, including turning it `off` or from `details` to `status`, a new R, or a change to monitors and maintenance windows), the next request rebuilds the snapshot. The server instance that handled the change applies it at once; another instance can still send the answer it holds in memory, with the full R, for up to 5 seconds. After that, until a rebuild made after the change is stored, Canary serves the old answer only as it would at one minute: while it is under 60 seconds old, with `max-age` counted from 60 seconds and `refresh_seconds: 60`, whatever R is. That covers a request that arrives while the rebuild runs, and a rebuild that fails. Badges follow the same rule. A browser that already holds an answer or a badge can keep it for what is left of its `max-age`, and a page someone already has open keeps showing its answer until its next refresh. The public page itself never uses a cached answer.
+
+A check's result is not a change through the API: a monitor that goes down reaches the public answer within R. Uptime figures can lag by up to 10 minutes. While the snapshot is being rebuilt and no copy young enough exists, or after a database failure, the endpoint answers 503 with `no-store` and `Retry-After`; nothing is cached then. The network gate's exemption for outsiders keeps its 60-second limit whatever R is, so turning visibility `off` closes the page to outsiders within a minute, and a visibility read that fails or takes more than 2 seconds refuses outsiders.
+
+What each choice costs at 50 monitors, measured on local D1 (the method and bounds are in the [specification](SPEC.md)):
+
+| A day | Every minute | Every 5 minutes | Every 15 minutes |
+|---|---|---|---|
+| Database rows read by public traffic at 100,000 requests | about 459,000 (at most 760,000) | about 214,000 (at most 530,000) | about 161,000 (at most 467,000) |
+| Database rows written by the snapshot | about 5,800 | about 1,200 | about 400 |
+| Requests from one page open all day | 1,440 | 288 to 576 | 96 to 192 |
+| Pages open all day that use up Cloudflare Free's 100,000 requests | 69 | 173 to 347 | 520 to 1,041 |
+
+A page alone asks every R. When other visitors keep the stored answer fresh, a page can ask up to twice as often, because it waits only for the rest of R. Push senders share the 100,000 requests, so the request count is usually the limit that matters. Checks, alerts and the admin page run at the same pace whatever you choose.
 
 ### Status badge
 
 `GET /api/badge/<id>.svg` returns a small SVG with the monitor's name and state word, for other pages to embed. It follows the public visibility setting like `/api/status`: with visibility `off` it answers the same 404 as an unknown id. Its headers forbid scripts and framing, and the name is escaped. Paused, maintenance and no data have their own words on the badge. The admin page offers "Copy badge" on a monitor's page only while the public status page is on.
 
-The badge is built from the same stored public snapshot as `/api/status`. A fresh answer carries the same cache time (browser `max-age` of what is left of 60 s, at most 65 s with the clock tolerance). Badge answers also send `CDN-Cache-Control: no-store` and `Cloudflare-CDN-Cache-Control: no-store`: SVG files are cached by default by some CDNs, and a shared cache in front of a Docker or Cloudflare installation must not keep a badge past the answer. Only the browser holds it, for the remaining cache time; after public status is switched off, the server answers 404 at once with `Cache-Control: no-store`, and a browser keeps an earlier badge for at most that remaining `max-age`.
+The badge is built from the same stored public snapshot as `/api/status`. A fresh answer carries the same cache time (browser `max-age` of what is left of R, at most R + 5 s with the clock tolerance). Badge answers also send `CDN-Cache-Control: no-store` and `Cloudflare-CDN-Cache-Control: no-store`: SVG files are cached by default by some CDNs, and a shared cache in front of a Docker or Cloudflare installation must not keep a badge past the answer. Only the browser holds it, for the remaining cache time; after public status is switched off, the server answers 404 at once with `Cache-Control: no-store`, and a browser keeps an earlier badge for at most that remaining `max-age`.
 
-A badge never shows a state older than the public page would. A stored snapshot older than the public limit (60 s, 65 s with the clock tolerance) is not used. Instead, or when the stored snapshot cannot be read or rebuilt, or does not say whether public status is on, the badge answers 200 with a small grey badge that says "unknown", carries no monitor name, and is sent with `Cache-Control: no-store` (so a page embedding it shows no broken image, and nothing can be cached). An unknown id and public status switched off stay the same 404 as before; switching off is written into the stored snapshot at once, so a badge still answers 404 from an old stored snapshot that says `off`.
+A badge never shows a state older than the public page would. A stored snapshot older than R (R + 5 s with the clock tolerance) is not used, so a slower refresh lets a badge be as old as the page and no older. Instead, or when the stored snapshot cannot be read or rebuilt, or does not say whether public status is on, the badge answers 200 with a small grey badge that says "unknown", carries no monitor name, and is sent with `Cache-Control: no-store` (so a page embedding it shows no broken image, and nothing can be cached). An unknown id and public status switched off stay the same 404 as before; switching off is written into the stored snapshot at once, so a badge still answers 404 from an old stored snapshot that says `off`.
 
 When the stored snapshot is older than the rebuild interval, one request rebuilds it. The other badge requests read the stored row again at most five times, pausing 50, 100, 150 and 200 ms between reads (about half a second in all). If a stored answer is still within the public limit when they stop, it is served with its remaining cache time, as `/api/status` would serve it while another request rebuilds; otherwise the badge is the grey "unknown" one. Each try reads the clock again, so a claim another request made meanwhile counts as recent rather than as a clock set back. A failed read or rebuild holds off both badges and `/api/status` for 5 seconds without reading the database: `/api/status` answers 503 with `Retry-After`, and a badge answers the grey "unknown" badge. A snapshot that has never been built (a placeholder left by a failed first build, `built_at` 0) is not trusted as `off`, and a badge may claim and start that first build after the same 5-second pause, so badges recover by themselves once the database works again. Unlike `/api/status`, a badge does not answer 503.
 

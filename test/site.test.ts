@@ -285,9 +285,12 @@ test("maintenance windows run, cover their monitors, end and repeat", async () =
 
 test("settings, installation, session and test alerts answer locally", async () => {
   const env = setup();
-  assert.deepEqual((await env.call("GET", "/settings")).data, { visibility: "off" });
-  assert.deepEqual((await env.call("PATCH", "/settings", { visibility: "details" })).data, { visibility: "details" });
+  assert.deepEqual((await env.call("GET", "/settings")).data, { visibility: "off", public_refresh_seconds: 60 });
+  assert.deepEqual((await env.call("PATCH", "/settings", { visibility: "details" })).data, { visibility: "details", public_refresh_seconds: 60 });
+  assert.deepEqual((await env.call("PATCH", "/settings", { public_refresh_seconds: 300 })).data, { visibility: "details", public_refresh_seconds: 300 });
   assert.equal((await env.call("PATCH", "/settings", { visibility: "bogus" })).status, 400);
+  assert.equal((await env.call("PATCH", "/settings", { public_refresh_seconds: 120 })).status, 400);
+  assert.equal((await env.call("PATCH", "/settings", { public_refresh_seconds: "60" })).status, 400);
 
   const inst = (await env.call("GET", "/installation")).data as unknown as ApiInstallation;
   assert.equal(inst.platform, "cloudflare");
@@ -307,19 +310,19 @@ test("state survives a reload in this browser; Start over resets it; blocked sto
   const storage = new MemoryStorage();
   const first = setup(storage);
   await first.call("POST", "/monitors", { name: "Kept", type: "pull", url: "https://kept.example.com/", interval_seconds: 60 });
-  await first.call("PATCH", "/settings", { visibility: "status" });
+  await first.call("PATCH", "/settings", { visibility: "status", public_refresh_seconds: 900 });
   first.standin.setTour({ step: "3", monitorId: "m19" });
 
   const second = setup(storage);
   const monitors = (await second.call("GET", "/monitors")).data.monitors as ApiMonitor[];
   assert.equal(monitors.length, 19);
   assert.equal(monitors.at(-1)!.name, "Kept");
-  assert.deepEqual((await second.call("GET", "/settings")).data, { visibility: "status" });
+  assert.deepEqual((await second.call("GET", "/settings")).data, { visibility: "status", public_refresh_seconds: 900 });
   assert.deepEqual(second.standin.getTour(), { step: "3", monitorId: "m19" });
 
   second.standin.reset();
   assert.equal(((await second.call("GET", "/monitors")).data.monitors as ApiMonitor[]).length, 18);
-  assert.deepEqual((await second.call("GET", "/settings")).data, { visibility: "off" });
+  assert.deepEqual((await second.call("GET", "/settings")).data, { visibility: "off", public_refresh_seconds: 60 });
   assert.deepEqual(second.standin.getTour(), { step: "1" });
 
   // Storage that throws on every call: the page keeps working in memory.
@@ -506,6 +509,16 @@ test("saved state with the wrong version, a missing field or a broken shape star
       s.v = 3;
       return JSON.stringify(s);
     }],
+    ["old format v4", (raw) => {
+      const s = JSON.parse(raw);
+      s.v = 4;
+      return JSON.stringify(s);
+    }],
+    ["invalid refresh", (raw) => {
+      const s = JSON.parse(raw);
+      s.public_refresh_seconds = 120;
+      return JSON.stringify(s);
+    }],
     ["missing keyword field", (raw) => {
       const s = JSON.parse(raw);
       delete s.monitors[0].keyword;
@@ -612,7 +625,7 @@ test("saved state with the wrong version, a missing field or a broken shape star
     assert.deepEqual(fresh.getTour(), { step: "1" }, name);
     if (marked) assert.equal(fresh.listMonitors().some((m) => m.id === "marker"), false, `${name}: altered state was accepted`);
     const saved = JSON.parse(storage.getItem("canary.demo.v1") ?? "{}") as { v?: number; monitors?: unknown[] };
-    assert.equal(saved.v, 4, name);
+    assert.equal(saved.v, 5, name);
     assert.equal(saved.monitors?.length, 18, name);
   }
 });

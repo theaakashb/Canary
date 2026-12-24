@@ -17,9 +17,10 @@ import type {
   Visibility,
 } from "../src/client/lib/types.ts";
 import { KEYWORD_MAX_LENGTH } from "../src/scheduler/keyword.ts";
+import { isPublicRefreshSeconds, type PublicRefreshSeconds } from "../src/public-refresh.ts";
 
 const STORAGE_KEY = "canary.demo.v1";
-const STATE_VERSION = 4;
+const STATE_VERSION = 5;
 
 /** A response shape with every optional field present, as this stand-in always answers. */
 type Complete<T> = { [K in keyof T]-?: Exclude<T[K], undefined> };
@@ -112,6 +113,7 @@ interface DemoState {
   monitors: StoredMonitor[];
   windows: MaintenanceWindow[];
   visibility: Visibility;
+  public_refresh_seconds: PublicRefreshSeconds;
   tour: TourState;
   last_created_id: string | null;
 }
@@ -460,6 +462,7 @@ function seedState(now: number): DemoState {
     monitors,
     windows: [window],
     visibility: "off",
+    public_refresh_seconds: 60,
     tour: { step: "1" },
     last_created_id: null,
   };
@@ -709,6 +712,7 @@ function isDemoState(v: unknown): v is DemoState {
   if (!Array.isArray(v.monitors) || v.monitors.length > MAX_SAVED_MONITORS || !v.monitors.every(isStoredMonitor)) return false;
   if (!Array.isArray(v.windows) || v.windows.length > MAX_SAVED_WINDOWS || !v.windows.every(isWindow)) return false;
   if (v.visibility !== "off" && v.visibility !== "status" && v.visibility !== "details") return false;
+  if (!isPublicRefreshSeconds(v.public_refresh_seconds)) return false;
   if (!isTour(v.tour) || !isStrOrNull(v.last_created_id)) return false;
   return true;
 }
@@ -1375,17 +1379,29 @@ export function createStandin(options: StandinOptions = {}): Standin {
       return json(toApi(created, now), 201);
     }
     if (path === "/settings") {
-      if (method === "GET") return json({ visibility: state.visibility });
+      if (method === "GET") {
+        return json({ visibility: state.visibility, public_refresh_seconds: state.public_refresh_seconds });
+      }
       if (method === "PATCH") {
         const body = parseBody(init);
-        const v = body?.visibility;
-        if (v === "off" || v === "status" || v === "details") {
-          state.visibility = v;
-          save();
-          emit();
-          return json({ visibility: state.visibility });
+        const hasVisibility = body !== null && "visibility" in body;
+        const hasRefresh = body !== null && "public_refresh_seconds" in body;
+        if (!hasVisibility && !hasRefresh) {
+          return fail(400, "invalid_request", "give visibility or public_refresh_seconds");
         }
-        return fail(400, "invalid_settings", "visibility must be off, status or details");
+        const v = body?.visibility;
+        if (hasVisibility && v !== "off" && v !== "status" && v !== "details") {
+          return fail(400, "invalid_request", "visibility must be 'off', 'status' or 'details'");
+        }
+        const r = body?.public_refresh_seconds;
+        if (hasRefresh && !isPublicRefreshSeconds(r)) {
+          return fail(400, "invalid_request", "public_refresh_seconds must be 60, 300 or 900");
+        }
+        if (hasVisibility) state.visibility = v as Visibility;
+        if (hasRefresh) state.public_refresh_seconds = r as PublicRefreshSeconds;
+        save();
+        emit();
+        return json({ visibility: state.visibility, public_refresh_seconds: state.public_refresh_seconds });
       }
     }
     if (path === "/installation" && method === "GET") return json(installation());

@@ -3,8 +3,9 @@
 //
 // A public request reads one row, `public_snapshot` in the `settings` table,
 // and answers from it, projected to the visibility stored with it. Only when
-// the snapshot is older than `PUBLIC_REBUILD_AFTER_MS`, or marked dirty by an
-// admin change, does one request rebuild it: it first wins a guarded UPDATE
+// the snapshot is older than half its refresh setting (`public_refresh_seconds`,
+// 60, 300 or 900 s; 30 s, 150 s or 450 s), or marked dirty by an admin change,
+// does one request rebuild it: it first wins a guarded UPDATE
 // (the claim, compared on the claim time it read), then reads the visibility
 // and the monitor rows, then writes the snapshot. A claim holds for
 // `PUBLIC_CLAIM_MS`, so claims are at least that far apart however many
@@ -14,19 +15,30 @@
 // yesterday and today (one indexed read per monitor) after
 // `PUBLIC_RECENT_MS`. The arithmetic is in docs/SPEC.md.
 //
-// Staleness: a snapshot is served while it is under 60 s old, with
-// `max-age` = what is left of 60 s, so neither states nor the visibility are
-// more than 60 s old in server and browser caches together, plus up to the
-// 5 s clock tolerance below (`PUBLIC_CLOCK_TOLERANCE_MS`): 65 s at most. A
-// visibility change through the API is written into the snapshot at once.
+// Staleness: a snapshot is served while it is under its refresh setting old,
+// with `max-age` = what is left of that setting, so neither states nor the
+// visibility are older than the setting in server and browser caches together,
+// plus up to the 5 s clock tolerance below (`PUBLIC_CLOCK_TOLERANCE_MS`): 65 s
+// at most at 60 s, 305 s at 300 s and 905 s at 900 s. A visibility or refresh
+// change through the API is written into the snapshot at once.
 // Each isolate keeps the row in memory for `PUBLIC_MEMORY_MS`; an admin change
 // through the API forgets that copy and marks the stored snapshot dirty.
+//
+// After an admin change: every change adds one to `change_seq`, and a rebuild
+// stores the `change_seq` it read before its claim as `built_seq`. While
+// `built_seq` is behind, the snapshot predates a change: whatever the refresh
+// setting, it is always due for a rebuild and is served under the 60-second
+// rules (served while under 60 s old, `max-age` counted from 60 s,
+// `refresh_seconds` 60). Claiming clears `dirty` but not this, so a failed
+// rebuild or a request that loses the claim cannot bring the old answer back
+// as fresh. A rebuild is stored only if `change_seq` has not moved since its
+// read, so a change made while it runs is never lost.
 //
 // In-flight work: on Node, concurrent requests share one pending read. On
 // Workers a pending read belongs to the request that started it, so it is
 // never awaited by another request; a read is one row, so each request does
 // its own. A request that loses the claim serves the old snapshot while it is
-// under 60 s old, else answers 503 with Retry-After. After a failed read or
+// under its refresh setting old, else answers 503 with Retry-After. After a failed read or
 // rebuild an isolate answers 503 for `PUBLIC_FAILURE_HOLD_MS` without reading.
 // Every database step has a time limit, so a hung database refuses quickly.
 
@@ -42,12 +54,23 @@ import {
   type PublicStatusResponse,
   type RollupTotals,
 } from "./public.ts";
-import { getVisibility, type Visibility } from "./settings.ts";
+import { getPublicRefreshSeconds, getVisibility, type Visibility } from "./settings.ts";
+import { refreshSecondsOf, type PublicRefreshSeconds } from "../public-refresh.ts";
 
-/** Total staleness allowed: server copy plus browser `max-age`. */
+/** Total staleness allowed at the default 60 s: server copy plus browser `max-age`. */
 export const PUBLIC_MAX_STALENESS_MS = PUBLIC_CACHE_SECONDS * 1000;
-/** The stored snapshot is rebuilt once it is this old. */
+/** The stored snapshot is rebuilt once it is this old at the default 60 s. */
 export const PUBLIC_REBUILD_AFTER_MS = 30_000;
+
+/** Total staleness allowed for a refresh setting: server copy plus browser `max-age`. */
+export function publicMaxStalenessMs(refresh: PublicRefreshSeconds): number {
+  return refresh * 1000;
+}
+
+/** A snapshot with this refresh setting is rebuilt once it is this old. */
+export function publicRebuildAfterMs(refresh: PublicRefreshSeconds): number {
+  return refresh * 500;
+}
 /** A claim to rebuild holds this long; claims are at least this far apart. */
 export const PUBLIC_CLAIM_MS = 15_000;
 /** The daily totals before yesterday are recomputed at least this often. */
@@ -92,9 +115,15 @@ export interface StoredSnapshot {
   built_at: number;
   /** When the last claim to rebuild was made. */
   claimed_at: number;
-  /** 1 after an admin change: rebuild at the next request. */
+  /** 1 after an admin change: the next request may claim at once. Cleared by the claim. */
   dirty: number;
+  /** Counts admin changes; absent on older rows (0). */
+  change_seq?: number;
+  /** The `change_seq` this snapshot's rebuild read before its claim; behind `change_seq` means a change is not in it yet. */
+  built_seq?: number;
   visibility: Visibility;
+  /** The refresh setting this snapshot is served under; absent on rows from before it existed, which read as 60. */
+  refresh_seconds?: PublicRefreshSeconds;
   /** `history` covers days before this one; `recent` this day and later. */
   history_day: number;
   history_built_at: number;
@@ -108,7 +137,7 @@ export interface StoredSnapshot {
 export type BadgeAnswer = PublicAnswer | { kind: "unknown" };
 
 export type PublicAnswer =
-  | { kind: "off"; builtAt: number }
+  | { kind: "off"; builtAt: number; refreshSeconds: PublicRefreshSeconds }
   | {
       kind: "ok";
       payload: PublicStatusResponse;
@@ -163,6 +192,7 @@ const EMPTY_SNAPSHOT: StoredSnapshot = {
   claimed_at: 0,
   dirty: 0,
   visibility: "off",
+  refresh_seconds: 60,
   history_day: 0,
   history_built_at: 0,
   history: {},
@@ -208,10 +238,22 @@ async function rebuild(
 ): Promise<StoredSnapshot> {
   const base = stored ?? EMPTY_SNAPSHOT;
   const visibility = await getVisibility(db);
+  const refreshSeconds = await getPublicRefreshSeconds(db);
+  // Read before the claim, so any change after that read leaves this snapshot behind.
+  const builtSeq = changeSeq(base);
   let next: StoredSnapshot;
   if (visibility === "off") {
     // Nothing is public: keep the totals, read no monitors.
-    next = { ...base, built_at: now, claimed_at: claimedAt, dirty: 0, visibility, monitors: [] };
+    next = {
+      ...base,
+      built_at: now,
+      claimed_at: claimedAt,
+      dirty: 0,
+      built_seq: builtSeq,
+      visibility,
+      refresh_seconds: refreshSeconds,
+      monitors: [],
+    };
   } else {
     // Days from yesterday on are read separately, so an hour closed after
     // midnight for yesterday still counts; older days are kept for hours.
@@ -243,7 +285,10 @@ async function rebuild(
       built_at: now,
       claimed_at: claimedAt,
       dirty: 0,
+      change_seq: builtSeq,
+      built_seq: builtSeq,
       visibility,
+      refresh_seconds: refreshSeconds,
       history_day: fromDay,
       history_built_at: historyFresh ? base.history_built_at : now,
       history,
@@ -253,14 +298,20 @@ async function rebuild(
     };
   }
   // Written only while this request still holds its claim and no admin change
-  // came in since; otherwise the next claim rebuilds again.
-  await db
+  // came in since its read (`change_seq` unchanged, `dirty` still clear);
+  // otherwise the next claim rebuilds again.
+  const written = await db
     .prepare(
       `UPDATE settings SET value = ?
-       WHERE key = ? AND json_extract(value, '$.claimed_at') = ? AND json_extract(value, '$.dirty') = 0`,
+       WHERE key = ? AND json_extract(value, '$.claimed_at') = ? AND json_extract(value, '$.dirty') = 0
+         AND COALESCE(json_extract(value, '$.change_seq'), 0) = ?`,
     )
-    .bind(JSON.stringify(next), SNAPSHOT_KEY, claimedAt)
+    .bind(JSON.stringify(next), SNAPSHOT_KEY, claimedAt, builtSeq)
     .run();
+  // Not stored: an admin change came in while it ran (or the claim was lost). This
+  // request still gets the answer, but under the 60-second rules, and the
+  // isolate's copy stays due for a rebuild.
+  if ((written.meta.changes ?? 0) === 0) return { ...next, change_seq: builtSeq + 1 };
   return next;
 }
 
@@ -317,18 +368,19 @@ export class PublicStatusCache {
 
   /** The answer from a snapshot that needs no rebuild, else null. */
   #fresh(stored: StoredSnapshot | null, now: number): PublicAnswer | null {
-    if (stored === null || stored.built_at <= 0 || stored.dirty) return null;
+    if (stored === null || stored.built_at <= 0 || stored.dirty || changePending(stored)) return null;
     // A snapshot dated far in the future (the clock was set back) is stale.
     const age = elapsedSince(now, stored.built_at);
-    if (age === null || age >= PUBLIC_REBUILD_AFTER_MS) return null;
+    if (age === null || age >= publicRebuildAfterMs(snapshotRefresh(stored))) return null;
     return this.#answer(stored);
   }
 
   #answer(stored: StoredSnapshot): PublicAnswer {
-    if (stored.visibility === "off") return { kind: "off", builtAt: stored.built_at };
+    const refreshSeconds = snapshotRefresh(stored);
+    if (stored.visibility === "off") return { kind: "off", builtAt: stored.built_at, refreshSeconds };
     return {
       kind: "ok",
-      payload: publicStatusPayload(stored.visibility, stored.monitors),
+      payload: publicStatusPayload(stored.visibility, stored.monitors, refreshSeconds, stored.built_at),
       builtAt: stored.built_at,
       visibility: stored.visibility,
       monitors: stored.monitors,
@@ -348,7 +400,7 @@ export class PublicStatusCache {
         // still within the staleness limit.
         const old = read.stored;
         const oldAge = old === null || old.built_at <= 0 ? null : elapsedSince(now, old.built_at);
-        if (old !== null && oldAge !== null && oldAge < PUBLIC_MAX_STALENESS_MS) {
+        if (old !== null && oldAge !== null && oldAge < publicMaxStalenessMs(snapshotRefresh(old))) {
           return this.#answer(old);
         }
         throw new PublicUnavailable("snapshot is being rebuilt", 2);
@@ -372,7 +424,7 @@ export class PublicStatusCache {
    * read the stored row again at most BADGE_READS times, pausing longer each
    * time; if a stored answer is still within the public staleness limit when
    * they stop, it is served as /api/status would serve it, otherwise the badge
-   * is unknown. A stored snapshot older than PUBLIC_MAX_STALENESS_MS is never
+   * is unknown. A stored snapshot older than its refresh setting is never
    * shown. A failed read or rebuild holds off both badges and /api/status for
    * PUBLIC_FAILURE_HOLD_MS and answers the unknown badge. Visibility off is
    * written into the stored snapshot at once, so it answers the off 404 even
@@ -400,12 +452,14 @@ export class PublicStatusCache {
           const stored = read.stored;
           // Visibility off is written into the stored snapshot at once, so it is trusted even when the snapshot is old.
           // A placeholder that was never built (built_at 0) says nothing: the first build may still be needed.
-          if (stored !== null && stored.visibility === "off" && stored.built_at > 0) return { kind: "off", builtAt: stored.built_at };
+          if (stored !== null && stored.visibility === "off" && stored.built_at > 0) {
+            return { kind: "off", builtAt: stored.built_at, refreshSeconds: snapshotRefresh(stored) };
+          }
           const fresh = this.#fresh(stored, now);
           if (fresh !== null) return fresh;
           if (stored !== null && stored.built_at > 0) {
             const age = elapsedSince(now, stored.built_at);
-            if (age !== null && age < PUBLIC_MAX_STALENESS_MS) fallback = this.#answer(stored);
+            if (age !== null && age < publicMaxStalenessMs(snapshotRefresh(stored))) fallback = this.#answer(stored);
           }
           // A claim holds for PUBLIC_CLAIM_MS from its start, even on the first build, which is longer than the
           // rebuild limit: a slow build keeps its claim and is stored, and no build can overwrite a newer one.
@@ -436,10 +490,11 @@ export class PublicStatusCache {
     }
   }
 
-  /** `Cache-Control` for an answer, within the staleness limit. */
+  /** `Cache-Control` for an answer, within the staleness limit of its refresh setting. */
   cacheControl(answer: PublicAnswer): string {
     const age = Math.max(0, this.#now() - answer.builtAt);
-    const seconds = Math.max(0, Math.floor((PUBLIC_MAX_STALENESS_MS - age) / 1000));
+    const refresh = answer.kind === "ok" ? answer.payload.refresh_seconds : answer.refreshSeconds;
+    const seconds = Math.max(0, Math.floor((publicMaxStalenessMs(refresh) - age) / 1000));
     return `public, max-age=${seconds}`;
   }
 
@@ -452,22 +507,58 @@ export class PublicStatusCache {
   }
 }
 
+function changeSeq(stored: StoredSnapshot): number {
+  return typeof stored.change_seq === "number" ? stored.change_seq : 0;
+}
+
+/** An admin change was made that no stored rebuild has started after. */
+function changePending(stored: StoredSnapshot): boolean {
+  const built = typeof stored.built_seq === "number" ? stored.built_seq : 0;
+  return changeSeq(stored) > built;
+}
+
+/**
+ * The refresh setting a stored snapshot is served under: 60 s while an admin
+ * change is not in it yet, otherwise its own; a row from before the setting
+ * existed reads as 60 s.
+ */
+function snapshotRefresh(stored: StoredSnapshot): PublicRefreshSeconds {
+  return changePending(stored) ? 60 : refreshSecondsOf(stored.refresh_seconds);
+}
+
 /**
  * The statement that marks the stored snapshot for a rebuild at the next
- * public request, after an admin change. Pass `visibility` when it changed,
- * so the snapshot stops serving the old level at once.
+ * public request, after an admin change. Pass `visibility` when it changed, so
+ * the snapshot stops serving the old level at once, and `refreshSeconds` when
+ * the refresh setting changed, so it is served under the new timing at once.
  */
-export function markPublicSnapshotDirty(db: DbAdapter, visibility?: Visibility): DbStatement {
-  if (visibility === undefined) {
+export function markPublicSnapshotDirty(
+  db: DbAdapter,
+  visibility?: Visibility,
+  refreshSeconds?: PublicRefreshSeconds,
+): DbStatement {
+  // Already dirty means no claim since the last change, so the next rebuild reads after this one too.
+  const bump = "'$.change_seq', COALESCE(json_extract(value, '$.change_seq'), 0) + 1";
+  if (visibility === undefined && refreshSeconds === undefined) {
     return db
       .prepare(
-        "UPDATE settings SET value = json_set(value, '$.dirty', 1) WHERE key = ? AND json_extract(value, '$.dirty') = 0",
+        `UPDATE settings SET value = json_set(value, '$.dirty', 1, ${bump}) WHERE key = ? AND json_extract(value, '$.dirty') = 0`,
       )
       .bind(SNAPSHOT_KEY);
   }
+  const sets = ["'$.dirty', 1", bump];
+  const binds: unknown[] = [];
+  if (visibility !== undefined) {
+    sets.push("'$.visibility', ?");
+    binds.push(visibility);
+  }
+  if (refreshSeconds !== undefined) {
+    sets.push("'$.refresh_seconds', ?");
+    binds.push(refreshSeconds);
+  }
   return db
-    .prepare("UPDATE settings SET value = json_set(value, '$.dirty', 1, '$.visibility', ?) WHERE key = ?")
-    .bind(visibility, SNAPSHOT_KEY);
+    .prepare(`UPDATE settings SET value = json_set(value, ${sets.join(", ")}) WHERE key = ?`)
+    .bind(...binds, SNAPSHOT_KEY);
 }
 
 /** The cache used by the `/api/status` route in this process or isolate. */

@@ -5,8 +5,9 @@ import type { DbAdapter } from "../db/types.ts";
 import type { MonitorState, SubCheck } from "../state/engine.ts";
 import { activeMaintenanceByMonitor, readMaintenanceWindows } from "../state/maintenance.ts";
 import type { Visibility } from "./settings.ts";
+import type { PublicRefreshSeconds } from "../public-refresh.ts";
 
-/** How stale a public status answer may be, server and browser cache together, in seconds. */
+/** The default public refresh: how stale a public status answer may be, server and browser cache together, in seconds. */
 export const PUBLIC_CACHE_SECONDS = 60;
 
 export interface PublicUptime {
@@ -176,6 +177,10 @@ export async function loadPublicMonitors(
 
 export interface PublicStatusResponse {
   visibility: Exclude<Visibility, "off">;
+  /** How often the page asks again, in seconds: 60, 300 or 900. */
+  refresh_seconds: PublicRefreshSeconds;
+  /** When the stored answer was built (epoch ms), so the page can say when it was last updated. */
+  updated_at: number;
   monitors: unknown[];
 }
 
@@ -183,10 +188,14 @@ export interface PublicStatusResponse {
 export function publicStatusPayload(
   visibility: Exclude<Visibility, "off">,
   monitors: readonly PublicMonitor[],
+  refreshSeconds: PublicRefreshSeconds,
+  updatedAt: number,
 ): PublicStatusResponse {
   if (visibility === "status") {
     return {
       visibility,
+      refresh_seconds: refreshSeconds,
+      updated_at: updatedAt,
       monitors: monitors.map((monitor) => ({
         name: monitor.name,
         state: monitor.state,
@@ -197,6 +206,8 @@ export function publicStatusPayload(
   }
   return {
     visibility,
+    refresh_seconds: refreshSeconds,
+    updated_at: updatedAt,
     monitors: monitors.map((monitor) => ({
       name: monitor.name,
       state: monitor.state,

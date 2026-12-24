@@ -42,7 +42,16 @@ import {
   publicStatusCache,
   resetPublicStatusCache,
 } from "./public-cache.ts";
-import { getStandbyFor, getVisibility, isVisibility, setStandbyForStatement, setVisibilityStatement } from "./settings.ts";
+import {
+  getPublicRefreshSeconds,
+  getStandbyFor,
+  getVisibility,
+  isVisibility,
+  setPublicRefreshSecondsStatement,
+  setStandbyForStatement,
+  setVisibilityStatement,
+} from "./settings.ts";
+import { isPublicRefreshSeconds, type PublicRefreshSeconds } from "../public-refresh.ts";
 import { resetVisibilityCache } from "./visibility.ts";
 import {
   deleteMaintenanceWindow,
@@ -316,8 +325,12 @@ function signOut(c: Context<ApiEnv>): Response {
 async function getSettings(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
-  const [visibility, standbyFor] = await Promise.all([getVisibility(c.env.DB!), getStandbyFor(c.env.DB!)]);
-  return c.json({ visibility, standby_for: standbyFor }, 200, { "Cache-Control": "no-store" });
+  const [visibility, standbyFor, refreshSeconds] = await Promise.all([
+    getVisibility(c.env.DB!),
+    getStandbyFor(c.env.DB!),
+    getPublicRefreshSeconds(c.env.DB!),
+  ]);
+  return c.json({ visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds }, 200, { "Cache-Control": "no-store" });
 }
 
 async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
@@ -330,13 +343,18 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   }
   const fields = body.value as Record<string, unknown>;
   for (const key of Object.keys(fields)) {
-    if (key !== "visibility" && key !== "standby_for") return errorResponse(c, 400, "invalid_request", `unknown field: ${key}`);
+    if (key !== "visibility" && key !== "standby_for" && key !== "public_refresh_seconds") {
+      return errorResponse(c, 400, "invalid_request", `unknown field: ${key}`);
+    }
   }
-  if (!("visibility" in fields) && !("standby_for" in fields)) {
-    return errorResponse(c, 400, "invalid_request", "give visibility or standby_for");
+  if (!("visibility" in fields) && !("standby_for" in fields) && !("public_refresh_seconds" in fields)) {
+    return errorResponse(c, 400, "invalid_request", "give visibility, standby_for or public_refresh_seconds");
   }
   if ("visibility" in fields && !isVisibility(fields.visibility)) {
     return errorResponse(c, 400, "invalid_request", "visibility must be 'off', 'status' or 'details'");
+  }
+  if ("public_refresh_seconds" in fields && !isPublicRefreshSeconds(fields.public_refresh_seconds)) {
+    return errorResponse(c, 400, "invalid_request", "public_refresh_seconds must be 60, 300 or 900");
   }
   const db = c.env.DB!;
   const statements = [];
@@ -352,18 +370,30 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
     }
     statements.push(setStandbyForStatement(db, id as string | null));
   }
-  if (isVisibility(fields.visibility)) {
-    // The visibility and the stored public snapshot's copy change together, so
-    // turning visibility off or down applies to the next public request.
-    statements.push(setVisibilityStatement(db, fields.visibility), markPublicSnapshotDirty(db, fields.visibility));
+  const nextVisibility = isVisibility(fields.visibility) ? fields.visibility : undefined;
+  const nextRefresh: PublicRefreshSeconds | undefined = isPublicRefreshSeconds(fields.public_refresh_seconds)
+    ? fields.public_refresh_seconds
+    : undefined;
+  if (nextVisibility !== undefined) {
+    statements.push(setVisibilityStatement(db, nextVisibility));
+  }
+  if (nextRefresh !== undefined) {
+    statements.push(setPublicRefreshSecondsStatement(db, nextRefresh));
+  }
+  if (nextVisibility !== undefined || nextRefresh !== undefined) {
+    // The visibility and refresh setting and the stored public snapshot's copies
+    // change together, so a new level or timing applies to the next public request.
+    statements.push(markPublicSnapshotDirty(db, nextVisibility, nextRefresh));
   }
   await db.batch(statements);
-  if (isVisibility(fields.visibility)) {
-    resetVisibilityCache();
-    resetPublicStatusCache();
-  }
-  const [visibility, standbyFor] = await Promise.all([getVisibility(db), getStandbyFor(db)]);
-  return c.json({ visibility, standby_for: standbyFor }, 200, { "Cache-Control": "no-store" });
+  if (nextVisibility !== undefined) resetVisibilityCache();
+  if (nextVisibility !== undefined || nextRefresh !== undefined) resetPublicStatusCache();
+  const [visibility, standbyFor, refreshSeconds] = await Promise.all([
+    getVisibility(db),
+    getStandbyFor(db),
+    getPublicRefreshSeconds(db),
+  ]);
+  return c.json({ visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds }, 200, { "Cache-Control": "no-store" });
 }
 
 // ----------------------------------------------------------------- monitors

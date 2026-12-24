@@ -4,9 +4,9 @@
 
 import "../styles/canary.css";
 import { BIRD_LABELS, draw, type Mood } from "../lib/bird.ts";
-import { clock, isAre, pct, sharesLabel, type Shares } from "../lib/format.ts";
+import { clock, every, isAre, pct, sharesLabel, type Shares } from "../lib/format.ts";
 import { applyTheme } from "../lib/prefs.ts";
-import { loadPublicStatus } from "../lib/public-status.ts";
+import { startPublicPage, type PublicPageView } from "../lib/public-status.ts";
 import type { ApiShares, PublicMonitor } from "../lib/types.ts";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -74,15 +74,18 @@ function headline(list: PublicMonitor[]): { mood: Mood; title: string; lead: str
 
 const root = document.getElementById("status")!;
 const brand = document.getElementById("brand")!;
-let last: { monitors: PublicMonitor[]; at: number } | undefined;
 
-function hero(mood: Mood, title: string, lead: string, side: string, label?: string): HTMLElement {
+function sideLine(text: string, warn = false): HTMLElement {
+  return el("p", { class: `cn-data ${warn ? "cn-is-down" : "cn-soft"}` }, text);
+}
+
+function hero(mood: Mood, title: string, lead: string, side: HTMLElement[], label?: string): HTMLElement {
   return el(
     "section",
     { class: "cn-hero" },
     el("div", { class: "cn-hero-bird" }, bird(mood, false, label)),
     el("div", { class: "cn-hero-text" }, el("h1", { class: "cn-headline" }, title), el("p", { class: "cn-lead" }, lead)),
-    el("div", { class: "cn-hero-side" }, el("p", { class: "cn-data cn-soft" }, side)),
+    el("div", { class: "cn-hero-side" }, ...side),
   );
 }
 
@@ -117,39 +120,37 @@ function show(nodes: HTMLElement[]): void {
   root.setAttribute("aria-busy", "false");
 }
 
-let loadSeq = 0;
-
-async function load(): Promise<void> {
-  // A newer load replaces an older one: a slow answer that arrives later is ignored.
-  const mine = ++loadSeq;
-  try {
-    const result = await loadPublicStatus((input, init) => fetch(input, init));
-    if (mine !== loadSeq) return;
-    if (result.kind === "no-status") {
-      last = undefined;
-      show([hero("nodata", "No status", "This Canary does not publish a status page.", "", "Grey outline of a canary: no status")]);
-      return;
-    }
-    const body = result.body;
-    last = { monitors: Array.isArray(body.monitors) ? body.monitors : [], at: Date.now() };
-    const h = headline(last.monitors);
-    show([hero(h.mood, h.title, h.lead, "Updated less than a minute ago"), ...(last.monitors.length ? [table(last.monitors, false)] : [])]);
-  } catch {
-    if (mine !== loadSeq) return;
-    const lead = "The status could not be loaded. This page tries again every minute.";
-    show([hero("nodata", "No status", lead, last ? `Last update ${clock(last.at)}` : "", "Grey outline of a canary: no status"), ...(last?.monitors.length ? [table(last.monitors, true)] : [])]);
+function render(view: PublicPageView): void {
+  if (view.kind === "no-status") {
+    show([hero("nodata", "No status", "This Canary does not publish a status page.", [], "Grey outline of a canary: no status")]);
+    return;
   }
+  if (view.kind === "failed") {
+    const last = view.last;
+    show([
+      hero("nodata", "No status", "The status could not be loaded. This page tries again every minute.", last ? [sideLine(`Last update ${clock(last.updatedAt)}`)] : [], "Grey outline of a canary: no status"),
+      ...(last?.monitors.length ? [table(last.monitors, true)] : []),
+    ]);
+    return;
+  }
+  const { answer, outOfDate } = view;
+  const h = headline(answer.monitors);
+  const side = [
+    sideLine(`Updated ${clock(answer.updatedAt)}`),
+    outOfDate
+      ? sideLine(`Out of date: it should refresh every ${every(answer.refreshSeconds)}`, true)
+      : sideLine(`Refreshes every ${every(answer.refreshSeconds)}`),
+  ];
+  show([hero(h.mood, h.title, h.lead, side), ...(answer.monitors.length ? [table(answer.monitors, outOfDate)] : [])]);
 }
 
 applyTheme();
-void load();
-// About once a minute while the page is visible.
-let timer: ReturnType<typeof setInterval> | undefined = document.hidden ? undefined : setInterval(() => void load(), 60_000);
-document.addEventListener("visibilitychange", () => {
-  clearInterval(timer);
-  timer = undefined;
-  if (!document.hidden) {
-    void load();
-    timer = setInterval(() => void load(), 60_000);
-  }
+startPublicPage({
+  fetch: (input, init) => fetch(input, init),
+  show: render,
+  setTimer: (run, ms) => setTimeout(run, ms),
+  clearTimer: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+  now: () => Date.now(),
+  mono: () => performance.now(),
+  doc: document,
 });
