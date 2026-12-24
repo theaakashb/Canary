@@ -883,10 +883,10 @@ test("home counts as dark only when another sender that was due stopped too", ()
 test("a backup's messages say so on the first line and in the webhook, and others are unchanged", () => {
   const alert = { id: 1, from_state: "up" as const, to_state: "down" as const, created_at: H };
   const plain = alertContent({ id: "x", name: "Watchdog - X" }, [alert]);
-  assert.equal(plain.text, "Watchdog - X\nup to down, 2023-11-15 00:00 UTC");
+  assert.equal(plain.text, "Watchdog - X\ndown (was up), 2023-11-15 00:00 UTC");
   assert.equal("backup" in plain.payload, false);
   const backup = alertContent({ id: "x", name: "Watchdog - X" }, [alert], 0, { note: null });
-  assert.equal(backup.text, "Backup Canary: Watchdog - X\nup to down, 2023-11-15 00:00 UTC");
+  assert.equal(backup.text, "Backup Canary: Watchdog - X\ndown (was up), 2023-11-15 00:00 UTC");
   assert.deepEqual([backup.payload.backup, backup.payload.note], [true, null]);
   const note = alertContent({ id: MAIN, name: "Home Canary - Example" }, [alert], 0, { note: "Silent. This backup is alerting." });
   assert.equal(note.text.split("\n").at(-1), "Silent. This backup is alerting.");

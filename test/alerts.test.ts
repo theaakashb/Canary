@@ -141,7 +141,7 @@ both("a delivered alert is deleted and not sent again", async (adapter) => {
   const alerts = call.alerts as Record<string, unknown>[];
   assert.deepEqual(
     alerts.map((alert) => [alert.from, alert.to, alert.text, alert.at]),
-    [["up", "down", "up to down", new Date(H).toISOString()]],
+    [["up", "down", "down (was up)", new Date(H).toISOString()]],
   );
   assert.equal(await waitingCount(adapter), 0);
   for (const later of [H + 1 * MIN, H + 10 * MIN, H + 60 * MIN]) {
@@ -242,10 +242,10 @@ both("a flapping monitor's alerts go in one request: the newest 10, and a count 
   const [message] = fake.telegram();
   const lines = String(message.text).split("\n");
   assert.equal(lines[0], "Watchdog - Example");
-  assert.equal(lines[1], "(20 earlier changes were dropped unsent)");
+  assert.equal(lines[1], "(20 earlier changes were not sent)");
   assert.equal(lines.length, 12);
-  assert.match(lines[2], /^up to down, /);
-  assert.match(lines[11], /^recovered \(down to up\), 1 s after it went down, 2023-11-15 00:00 UTC$/);
+  assert.match(lines[2], /^down \(was up\), /);
+  assert.match(lines[11], /^recovered \(was down\), 1 s after it went down, 2023-11-15 00:00 UTC$/);
   assert.equal(await waitingCount(adapter), 0);
   // The count was told, so it starts again.
   assert.equal((await state(adapter, "flap"))?.skipped ?? 0, 0);
@@ -332,8 +332,8 @@ both("down to degraded is a partial recovery, never 'recovered'", async (adapter
   await deliver(adapter, H + 3 * MIN);
   const text = String(fake.telegram()[0].text);
   const lines = text.split("\n").slice(1);
-  assert.match(lines[0], /^up to down, /);
-  assert.match(lines[1], /^partially recovered, still degraded \(down to degraded\), /);
+  assert.match(lines[0], /^down \(was up\), /);
+  assert.match(lines[1], /^partially recovered, still degraded \(was down\), /);
   assert.doesNotMatch(lines[1], /^recovered/);
   assert.equal(text.match(/recovered/g)?.length, 1);
 });
@@ -355,8 +355,8 @@ both("a recovery says how long the monitor was down or degraded", async (adapter
     const alert = (call.alerts as { text: string; since_change_seconds: number | null }[]).at(-1);
     return [alert?.text, alert?.since_change_seconds];
   };
-  assert.deepEqual(last("mixed"), ["recovered (degraded to up), 12 min after it went down or degraded", 720]);
-  assert.deepEqual(last("down"), ["recovered (down to up), 1 h 5 min after it went down", 3900]);
+  assert.deepEqual(last("mixed"), ["recovered (was degraded), 12 min after it went down or degraded", 720]);
+  assert.deepEqual(last("down"), ["recovered (was down), 1 h 5 min after it went down", 3900]);
 });
 
 both("a monitor name cannot inject markup, lines or more than the length limits", async (adapter) => {
@@ -372,7 +372,7 @@ both("a monitor name cannot inject markup, lines or more than the length limits"
   assert.equal(Array.from(title).length, 128);
   assert.ok(title.startsWith("<b>evil</b> *bold* [x](https://example.invalid) recovered "));
   assert.ok(title.endsWith("…"));
-  assert.match(line, /^up to down, /);
+  assert.match(line, /^down \(was up\), /);
   assert.equal(String(message.text).split("\n").length, 2);
 });
 

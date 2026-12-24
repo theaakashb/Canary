@@ -225,7 +225,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </Notice>,
     );
   }
-  const stops = "No checks, no alerts, and the time does not count for uptime.";
+  const stops = "No checks, no alerts, and the time does not count toward uptime.";
   if (kind === "maintenance") {
     notices.push(
       <Notice key="mt" lead={d ? `In maintenance ${d}.` : "In maintenance."}>
@@ -250,7 +250,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     const f = m.alert_failure;
     notices.push(
       <Notice key="af" lead="Alert failed." problem action={<a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>Fix alerts</a>}>
-        {`${sentence(f.error)} Given up ${when(f.at, now)}. ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} dropped.`}
+        {`${sentence(f.error)} Canary stopped trying ${when(f.at, now)}. ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} dropped.`}
       </Notice>,
     );
   }
@@ -360,12 +360,12 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       <div class="cn-live" role="status">
         {said?.ok ? <Notice lead={said.text} /> : null}
       </div>
-      {said && !said.ok ? <Notice lead="Not done." problem alert>{said.text}</Notice> : null}
+      {said && !said.ok ? <Notice lead="That did not work." problem alert>{said.text}</Notice> : null}
 
       <section class="cn-section">
         <h3 class="cn-caption">
           <span>Last 60 checks</span>
-          <span>{push ? "newest right" : "taller is slower"}</span>
+          <span>{push ? "newest on the right" : "taller is slower"}</span>
         </h3>
         <div class="cn-bars" role="img" aria-label={barsLabel(m)}>
           {showBars.map((b, i) => (
@@ -470,7 +470,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       ) : null}
 
       <section class="cn-section">
-        <h3 class="cn-caption">Set-up</h3>
+        <h3 class="cn-caption">Setup</h3>
         <dl class="cn-facts">
           {facts.map(([k, v]) => [<dt key={`t-${k}`}>{k}</dt>, <dd key={`d-${k}`}>{v}</dd>])}
         </dl>
@@ -495,7 +495,7 @@ function HistoryBars({ caption, view }: { caption: string; view: ReturnType<type
     <section class="cn-section">
       <h3 class="cn-caption">
         <span>{caption}</span>
-        <span>newest right · scrolls sideways</span>
+        <span>newest on the right · scrolls sideways</span>
       </h3>
       <div
         class="cn-bars cn-bars-history"

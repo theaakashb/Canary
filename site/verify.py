@@ -235,7 +235,7 @@ class Checker:
         self.expect(page.locator(".cn-headline").inner_text() == "1 is down", f"{label}: headline not down")
         self.expect("My site has been down for" in page.locator(".cn-lead").first.inner_text(), f"{label}: down sentence missing")
         self.expect(page.get_by_role("button", name="Pause it for 1 hour").count() == 1, f"{label}: pause button missing")
-        self.expect("My site" in page.locator(".st-msg").inner_text() and "up to down," in page.locator(".st-msg").inner_text(), f"{label}: down message")
+        self.expect("My site" in page.locator(".st-msg").inner_text() and "down (was up)," in page.locator(".st-msg").inner_text(), f"{label}: down message")
         self.check_layout(page, f"{label} step4", phone)
         if shots:
             self.shot(page, f"step4-down-{theme}-{width}")
@@ -245,7 +245,7 @@ class Checker:
         self.wait_guide(page, "is back up", timeout=8000)
         page.wait_for_timeout(400)
         msg = page.locator(".st-msg").inner_text()
-        self.expect("My site" in msg and "recovered (down to up)" in msg and "after it went down" in msg, f"{label}: recovery message")
+        self.expect("My site" in msg and "recovered (was down)" in msg and "after it went down" in msg, f"{label}: recovery message")
         self.expect(page.locator(".cn-headline").inner_text() == "Still singing", f"{label}: headline not back to singing")
         label_days = page.locator("tr:has-text('My site') .cn-days").get_attribute("aria-label") or ""
         self.expect("down earlier today" in label_days, f"{label}: today has no ring: {label_days!r}")
@@ -796,7 +796,7 @@ class Checker:
         self.wait_guide(page, "failed two checks")
         page.wait_for_timeout(400)
         self.expect(page.locator(".cn-headline").inner_text() == "1 is down", f"{label}: down state lost on reload")
-        self.expect("up to down," in page.locator(".st-msg").inner_text(), f"{label}: down message lost on reload")
+        self.expect("down (was up)," in page.locator(".st-msg").inner_text(), f"{label}: down message lost on reload")
 
         # Step 5 recovered
         page.get_by_role("button", name="Bring it back").click()
@@ -805,7 +805,7 @@ class Checker:
         reload()
         self.wait_guide(page, "is back up")
         page.wait_for_timeout(400)
-        self.expect("recovered (down to up)" in page.locator(".st-msg").inner_text(), f"{label}: recovery message lost on reload")
+        self.expect("recovered (was down)" in page.locator(".st-msg").inner_text(), f"{label}: recovery message lost on reload")
         days = page.locator("tr:has-text('My site') .cn-days").get_attribute("aria-label") or ""
         self.expect("down earlier today" in days, f"{label}: today ring lost on reload")
 

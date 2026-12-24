@@ -47,7 +47,7 @@ export function AlertsPage({ data, actions }: { data: Data; actions: Actions }) 
           <h1 class="cn-title" id="main-title" tabIndex={-1}>
             Alerts
           </h1>
-          <p class="cn-lead">Canary sends a message when a monitor changes state. Each monitor has one channel, set on its own page. A backup Canary holds its alerts while the main Canary is alive.</p>
+          <p class="cn-lead">Canary sends a message when a monitor changes state. Each monitor has one alert channel, set on its edit page. A backup Canary holds its alerts while the main Canary is alive.</p>
         </div>
       </div>
       <section class="cn-metrics" aria-label="Alert channels">
@@ -93,7 +93,7 @@ export function AlertsPage({ data, actions }: { data: Data; actions: Actions }) 
                       ) : m.notify_type === null ? (
                         <span class="cn-is-quiet">Nobody is told when this changes state.</span>
                       ) : (
-                        <span class="cn-is-quiet">No failure on record</span>
+                        <span class="cn-is-quiet">No failed alerts</span>
                       )}
                     </td>
                     <td class="cn-num">
@@ -153,7 +153,7 @@ function Meter({ name, m }: { name: string; m: ApiMeter }) {
 }
 
 const LEVELS: [Visibility, string, string][] = [
-  ["off", "Off", "Only you can see anything. The page answers “not found”."],
+  ["off", "Off", "Only you can see anything. The status page shows “not found”."],
   ["status", "State and uptime", "Anyone with the link sees each monitor’s name, state and uptime."],
   ["details", "State, uptime and details", "Also shows messages and the names of sub-checks."],
 ];
@@ -316,7 +316,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                 value={String(refresh)}
                 options={REFRESH.map(([seconds, word]) => [String(seconds), word] as const)}
                 onChange={(v) => setRefresh(refreshSecondsOf(Number(v)))}
-                hint="How often the page and its badges get a new answer. Slower uses fewer requests and database reads. If you switch the page off, a page someone already has open stays until its next refresh."
+                hint="How often the status page and its badges update. Slower uses fewer requests and database reads. If you switch the page off, a page someone already has open stays until its next refresh."
               />
             ) : null}
           </div>
@@ -371,7 +371,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
       <fieldset class="cn-fieldset">
         <legend>Look</legend>
         <Seg<prefs.Theme> id="theme" label="Theme" value={theme} options={[["system", "Same as device"], ["dark", "Dark"], ["light", "Light"]]} onChange={setTheme} />
-        <Seg<prefs.View> id="view" label="Monitors page" value={view} options={[["timeline", "Timeline"], ["tiles", "Tiles"]]} onChange={setView} hint="Timeline is a list with the last 30 days. Tiles are cards, one per monitor. Both are kept in this browser." />
+        <Seg<prefs.View> id="view" label="Monitors page" value={view} options={[["timeline", "Timeline"], ["tiles", "Tiles"]]} onChange={setView} hint="Timeline is a list with the last 30 days. Tiles are cards, one per monitor. Theme and view are saved in this browser." />
       </fieldset>
 
       {syncProblem || (sync && sync.show) ? (
@@ -388,10 +388,10 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             ) : (
               <p class="cn-soft">{`Settings copy is off. ${[sync.url_problem, sync.token_problem].filter(Boolean).join(". ")}`}</p>
             )}
-            <p class="cn-hint">The main Canary sets SYNC_URL and SYNC_TOKEN. The backup sets SYNC_TOKEN only.</p>
+            <p class="cn-hint">On the main Canary, set SYNC_URL and SYNC_TOKEN. On the backup, set SYNC_TOKEN only.</p>
             {sync.stale ? (
               <Notice lead="No successful copy for 2 days." problem>
-                The Home Canary monitor reports degraded, which alerts you.
+                The monitor on the backup that watches this Canary shows degraded, and that alerts you.
               </Notice>
             ) : null}
           </div>
@@ -400,7 +400,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             <p class="cn-soft">
               {sync.role === "main"
                 ? "This Canary sends its settings to the backup at SYNC_URL. It does not accept copies."
-                : "This Canary receives its settings from the main Canary; no SYNC_URL is set here, so it never sends copies. Set standby_for to the monitor that watches the main Canary, and give that monitor alerts. Copied monitors are read-only here: change them on the main Canary."}
+                : "This Canary gets its settings from the main Canary. It has no SYNC_URL, so it never sends copies. Under Backup mode, choose the monitor that watches the main Canary, and give that monitor alerts. Copied monitors are read-only here: change them on the main Canary."}
             </p>
             <dl class="cn-facts">
               <dt>Last copy</dt>
@@ -447,8 +447,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                         : s.reason === "self-signed"
                           ? "unverified certificate"
                           : s.reason === "backup"
-                            ? "This is the backup itself"
-                            : "Couldn't look up its address yet"
+                            ? "this is the backup itself"
+                            : "couldn't look up its address yet"
                     })`,
                   )
                   .join(", ")}
@@ -484,7 +484,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             ) : null}
             {sync.stale ? (
               <Notice lead="No successful copy for 2 days." problem>
-                The Home Canary monitor reports degraded, which alerts you. Check the reason above.
+                The monitor on the backup that watches this Canary shows degraded, and that alerts you. Check the reason above.
               </Notice>
             ) : null}
             {sync.unheard_push.length > 0 ? (

@@ -293,7 +293,7 @@ function Waiting({ data, actions }: { data: Data; actions: Actions }) {
     <Top
       mood="nodata"
       label="Grey outline of a canary: Canary has a problem"
-      title="Not available"
+      title="Canary has a problem"
       lead={`Canary answered ${e.status}: ${e.message}. Try again in a minute. If it stays like this, look at the server's log.`}
       side={again}
     />
