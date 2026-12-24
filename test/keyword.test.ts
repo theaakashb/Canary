@@ -21,7 +21,7 @@ import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { scanBodyForKeyword } from "../src/scheduler/keyword.ts";
-import { runHttpCheck } from "../src/scheduler/http-check.ts";
+import { runHttpCheck, type FetchLike } from "../src/scheduler/http-check.ts";
 import { insecureFetch } from "../src/scheduler/insecure-fetch.ts";
 import {
   CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES,
@@ -435,12 +435,24 @@ eachCase("a keyword that appears is up, case-sensitively, and a missing one is d
 
 eachCase("the keyword is checked only on the expected status and a slow answer with it degrades", async (adapter, path, backend) => {
   await insertMonitor(adapter, seedForPath(pullSeed("status", "/status?code=503", { timeout_ms: 2000 }), path));
-  await insertMonitor(adapter, seedForPath(pullSeed("slow-found", "/slow-body", { latency_threshold_ms: 1 }), path));
-  await insertMonitor(adapter, seedForPath(pullSeed("slow-missing", "/slow-body-missing", { latency_threshold_ms: 1000 }), path));
+  await insertMonitor(adapter, seedForPath(pullSeed("slow-found", "/slow-body", { latency_threshold_ms: 1000 }), path));
+  await insertMonitor(adapter, seedForPath(pullSeed("slow-missing", "/slow-body-missing", { latency_threshold_ms: 10_000 }), path));
+  // The tick's clock moves only when headers arrive, 1.5 s per request: every
+  // answer takes 1.5 to 4.5 s whatever the machine's speed, over 1 s and under 10 s.
+  let clock = H;
+  const slowHeaders =
+    (send: FetchLike): FetchLike =>
+    async (input, init, options) => {
+      const response = await send(input, init, options);
+      clock += 1_500;
+      return response;
+    };
   const report = await runTick(adapter, {
     limits: { ...(backend === "d1" ? CF : NODE), maxTimeoutMs: 2000, deadlineMs: 10_000 },
     now: H,
-    ...pathOptions(path),
+    clock: () => clock,
+    fetch: slowHeaders((input, init) => fetch(input, init)),
+    ...(path === "insecure" ? { insecureFetch: slowHeaders(insecureFetch) } : {}),
   });
   assert.equal(report.results, 3);
   const status = results(await getMonitor(adapter, "status")).at(-1);
@@ -448,7 +460,7 @@ eachCase("the keyword is checked only on the expected status and a slow answer w
   // Found, and the headers were slow: degraded as today.
   const slowFound = results(await getMonitor(adapter, "slow-found")).at(-1);
   assert.equal(slowFound?.status, "degraded");
-  assert.match(slowFound?.message ?? "", /^HTTP 200 in \d+ ms, over 1 ms$/);
+  assert.match(slowFound?.message ?? "", /^HTTP 200 in \d+ ms, over 1000 ms$/);
   // Missing, although the headers were fast: down, with the keyword message.
   const slowMissing = results(await getMonitor(adapter, "slow-missing")).at(-1);
   assert.equal(slowMissing?.status, "down");
