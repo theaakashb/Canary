@@ -464,6 +464,10 @@ dialog.cn-side::backdrop { background: var(--veil); }
 .cn-import-differences > summary { margin-left: 0; }
 .cn-import-differences .cn-more-body { padding-top: 10px; }
 
+html:has(.cn-import-bar) { scroll-padding-bottom: 110px; }
+.cn-import-no-alerts { padding: 0 4px; font-weight: 500; color: var(--text); }
+.cn-import-progress { font-weight: 500; color: var(--text); }
+
 @media (prefers-reduced-motion: no-preference) {
   .cn-chevron { transition: transform 0.15s ease-out; }
   .cn-switch input::before { transition: left 0.15s ease-out; }

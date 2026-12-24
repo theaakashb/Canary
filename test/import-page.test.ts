@@ -28,7 +28,9 @@ import {
   type ImportApi,
 } from "../src/client/lib/import.ts";
 import {
+  DIFFERENCE_KINDS,
   buildMonitorViews,
+  differenceKindText,
   differencesFor,
   fileNotes,
   leftOutMonitors,
@@ -36,7 +38,10 @@ import {
   pushTokenChoiceNote,
   runDifferences,
   senderRows,
+  shellCommand,
+  withoutAlerts,
 } from "../src/client/lib/import-view.ts";
+import { ImportController } from "../src/client/lib/import-page.ts";
 import { checkCheckBudget } from "../src/budget.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import {
@@ -444,8 +449,12 @@ test("installation limits are applied in the preview: interval, timeout, private
   assert.ok(big.warnings.some((w) => w.includes("164 pull checks a minute") && w.includes("budget is 40")));
 });
 
-function backupPreview(monitors: Record<string, unknown>[], overrides: Partial<KumaImportOptions> = {}): KumaPreview {
-  return parseKumaBackupJson(JSON.stringify({ version: "1", monitorList: monitors }), options(overrides));
+function backupPreview(
+  monitors: Record<string, unknown>[],
+  overrides: Partial<KumaImportOptions> = {},
+  notifications: Record<string, unknown>[] = [],
+): KumaPreview {
+  return parseKumaBackupJson(JSON.stringify({ version: "1", monitorList: monitors, notificationList: notifications }), options(overrides));
 }
 
 function httpBackup(id: number, name: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -676,10 +685,11 @@ test("a lost connection, an ended session or a 5xx stops the run, and continuing
   });
   const run5 = createImportRun(plan5.requests, []);
   await runImport(run5, fake5.api);
-  assert.equal(run5.outcomes[1]!.status, "refused");
+  assert.equal(run5.outcomes[1]!.status, "unknown", "a 5xx may have created it: unknown until the list is read");
   assert.equal(run5.outcomes[2]!.status, "pending");
   assert.equal(run5.stop?.kind, "server");
   assert.equal(importPhase(run5, false), "stopped");
+  assert.ok(describeOutcome(run5.outcomes[1]!).startsWith("Unknown: Second Push."));
   serverError = false;
   await runImport(run5, fake5.api);
   assert.equal(importPhase(run5, false), "finished");
@@ -990,7 +1000,7 @@ test("the result's sender to-do list has complete addresses in the right order",
   assert.equal(ordinaryRows[0]!.step, null);
   assert.equal(ordinaryRows[0]!.name, "Nightly backup");
   assert.deepEqual(ordinaryRows[0]!.parts, [
-    { text: "use this address instead", address: "https://canary.example/api/push/nightly-token-1", copyLabel: "Copy address" },
+    { text: "use this command instead", address: shellCommand("https://canary.example/api/push/nightly-token-1"), copyLabel: "Copy command" },
   ]);
 
   // A combined pair: main first, then the Health sender with both full addresses.
@@ -1007,13 +1017,14 @@ test("the result's sender to-do list has complete addresses in the right order",
   assert.equal(pairRows.length, 2);
   assert.equal(pairRows[0]!.step, 1);
   assert.equal(pairRows[0]!.name, "Watchdog - Example");
-  assert.equal(pairRows[0]!.parts[0]!.address, "https://canary.example/api/push/main-token-1");
+  assert.equal(pairRows[0]!.parts[0]!.address, shellCommand("https://canary.example/api/push/main-token-1"));
   assert.equal(pairRows[1]!.step, 2);
   assert.equal(pairRows[1]!.name, "Watchdog - Example Health");
   assert.deepEqual(pairRows[1]!.parts, [
-    { text: "send this when healthy", address: "https://canary.example/api/push/main-token-1?check=health&status=up&ttl=60", copyLabel: "Copy" },
-    { text: "and this when not", address: "https://canary.example/api/push/main-token-1?check=health&status=degraded&ttl=60", copyLabel: "Copy" },
+    { text: "send this command when healthy", address: shellCommand("https://canary.example/api/push/main-token-1?check=health&status=up&ttl=60"), copyLabel: "Copy command" },
+    { text: "and this command when not", address: shellCommand("https://canary.example/api/push/main-token-1?check=health&status=degraded&ttl=60"), copyLabel: "Copy command" },
   ]);
+  assert.ok(pairRows[1]!.parts[0]!.address.includes("'https://canary.example/api/push/main-token-1?check=health&status=up&ttl=60'"), "address is quoted for a shell");
 });
 
 test("differences are said once for all, in plain words, with no monitor prefixes", async () => {
@@ -1152,4 +1163,402 @@ test("no internal words appear in the preview's or the result's text", async () 
   }
   const all = texts.join("\n").toLowerCase();
   for (const word of banned) assert.ok(!all.includes(word), `internal word in page text: ${word}`);
+});
+
+const BANNED_WORDS = [
+  "ignore_tls",
+  "maxretries",
+  "maxredirects",
+  "expiry_notification",
+  "pull monitor",
+  "consecutive failures",
+  "joined monitor",
+  "plan marks",
+  "opted in",
+  "create api",
+  "48000 ms",
+  "scripts",
+];
+
+test("accepted status codes are explained on the row, not only in Details", () => {
+  const preview = backupPreview([httpBackup(1, "Status Site", { accepted_statuscodes: ["200-299", "401"] })]);
+  const view = buildMonitorViews(preview, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views[0]!;
+  assert.equal(view.group, "look", "a changed status code needs a look");
+  assert.equal(view.note, "Accepted 200-299 and 401 before; 2xx now");
+  const details = view.details.map((d) => d.text).join("\n");
+  assert.ok(details.includes("Uptime Kuma accepted 200-299 and 401; Canary will accept any 2xx response and show other answers as down."));
+  const diffs = differencesFor(preview, { target: "cloudflare", includeSecrets: false, keepPushTokens: false });
+  assert.ok(diffs.includes("Uptime Kuma accepted 200-299 and 401; Canary will accept any 2xx response and show other answers as down."));
+
+  const range = backupPreview([httpBackup(1, "Range Site", { accepted_statuscodes: ["300-399"] })]);
+  const rangeView = buildMonitorViews(range, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views[0]!;
+  assert.equal(rangeView.note, "Accepted 300-399 before; 2xx now");
+});
+
+test("a combined pair tells which alert channel is kept or dropped on the row", () => {
+  const notifications = [
+    { id: 1, name: "Main Telegram", config: JSON.stringify({ type: "telegram", telegramBotToken: "100200300:synthetic-bot-token-ok", telegramChatID: "100200300" }), active: 1 },
+    { id: 2, name: "Health Hook", config: JSON.stringify({ type: "webhook", webhookURL: "https://hooks.example.test/health-secret" }), active: 1 },
+  ];
+  const make = (mainHas: boolean, healthHas: boolean) =>
+    backupPreview(
+      [
+        pushBackup(1, "Watchdog - Example", { pushToken: "main-token", ...(mainHas ? { notificationIDList: { "1": true } } : {}) }),
+        pushBackup(2, "Watchdog - Example Health", { interval: 30, pushToken: "health-token", ...(healthHas ? { notificationIDList: { "2": true } } : {}) }),
+      ],
+      { includeSecrets: true, includePushTokens: true },
+      notifications,
+    );
+  const viewsFor = (preview: KumaPreview, joined: boolean) => {
+    const pair = preview.pairSuggestions[0]!;
+    const joinedSet = joined ? new Set([pair.id]) : new Set<string>();
+    return buildMonitorViews(preview, {
+      target: "cloudflare",
+      includeSecrets: true,
+      keepPushTokens: true,
+      existing: [],
+      noRedirect: new Set(),
+      joined: joinedSet,
+      joinable: new Set([pair.id]),
+    }).views;
+  };
+
+  // Both halves have a channel: the Health webhook is dropped, said on its row with a way not to combine.
+  const both = make(true, true);
+  const bothViews = viewsFor(both, true);
+  const mainBoth = bothViews.find((v) => v.monitor.pairRole === "main")!;
+  const healthBoth = bothViews.find((v) => v.monitor.pairRole === "health")!;
+  assert.equal(mainBoth.alert, "Telegram · chat 100200300");
+  assert.equal(healthBoth.alert, "Webhook · hooks.example.test");
+  assert.equal(healthBoth.alertDropped, "Webhook · hooks.example.test");
+  assert.equal(healthBoth.note, "Alert channel Webhook · hooks.example.test won't be used");
+  const healthDetails = healthBoth.details.map((d) => d.text).join("\n");
+  assert.ok(healthDetails.includes("This channel (Webhook · hooks.example.test) is not used if combined; the combined monitor keeps Telegram · chat 100200300."));
+  const bothDiffs = differencesFor(both, { target: "cloudflare", includeSecrets: true, keepPushTokens: true, joined: new Set([both.pairSuggestions[0]!.id]) });
+  assert.ok(bothDiffs.some((d) => d.includes("Alert channel from Watchdog - Example Health (Webhook · hooks.example.test) is not used on the combined monitor.")));
+
+  // Only the Health half has a channel: the combined monitor uses it, and the main row says so.
+  const healthOnly = make(false, true);
+  const healthOnlyViews = viewsFor(healthOnly, true);
+  const mainHealthOnly = healthOnlyViews.find((v) => v.monitor.pairRole === "main")!;
+  assert.equal(mainHealthOnly.alert, "Webhook · hooks.example.test");
+  assert.equal(mainHealthOnly.alertFromHealth, true);
+  assert.ok(mainHealthOnly.what.includes("Webhook · hooks.example.test"));
+  assert.ok(mainHealthOnly.details.some((d) => d.label === "Alerts" && d.text.includes("(from Watchdog - Example Health)")));
+  assert.equal(mainHealthOnly.alertDropped, null);
+  const healthOnlyDiffs = differencesFor(healthOnly, { target: "cloudflare", includeSecrets: true, keepPushTokens: true, joined: new Set([healthOnly.pairSuggestions[0]!.id]) });
+  assert.ok(healthOnlyDiffs.some((d) => d.includes("Alert channel from Watchdog - Example Health (Webhook · hooks.example.test) is used on the combined monitor.")));
+
+  // Only the main half has a channel: nothing is dropped.
+  const mainOnly = make(true, false);
+  const mainOnlyViews = viewsFor(mainOnly, true);
+  assert.ok(mainOnlyViews.every((v) => v.alertDropped === null));
+  assert.ok(mainOnlyViews.find((v) => v.monitor.pairRole === "health")!.details.some((d) => d.label === "Alerts" && d.text === "No alert channel."));
+});
+
+test("the page says how many monitors will have no alerts, and keeps risky ones out of Ready", () => {
+  const preview = backupPreview([
+    pushBackup(1, "Quiet Push"),
+    pushBackup(2, "Discord Push", { notificationIDList: { "1": true } }),
+    httpBackup(3, "Auth Site", { basic_auth_user: "user", basic_auth_pass: "pass" }),
+    httpBackup(4, "Header Site", { headers: JSON.stringify({ Authorization: "Bearer x" }) }),
+  ], {}, [
+    { id: 1, name: "Discord", config: JSON.stringify({ type: "discord", webhookURL: "https://discord.example.test/hook" }), active: 1 },
+  ]);
+  const views = buildMonitorViews(preview, {
+    target: "cloudflare",
+    includeSecrets: true,
+    keepPushTokens: true,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views;
+  const plan = planImport(preview, [], defaultSelection(preview, []), new Set());
+  assert.equal(withoutAlerts(plan), 4, "none of these four has an alert channel Canary can use");
+  const auth = views.find((v) => v.monitor.name === "Auth Site")!;
+  const headers = views.find((v) => v.monitor.name === "Header Site")!;
+  assert.equal(auth.group, "look");
+  assert.equal(auth.note, "Login details not imported");
+  assert.equal(headers.group, "look");
+  assert.equal(headers.note, "Headers not imported");
+  const authDetails = auth.details.map((d) => d.text).join("\n");
+  assert.equal(authDetails.split("Basic auth is not imported.").length - 1, 1, "basic auth is said once");
+});
+
+test("left-out monitors with the same name are both listed, and redirects off is a difference", async () => {
+  const preview = backupPreview([
+    { id: 1, name: "Same Name", type: "dns", interval: 60, url: "a.example.test", maxretries: 0, active: true },
+    { id: 2, name: "Same Name", type: "dns", interval: 60, url: "b.example.test", maxretries: 0, active: true },
+  ]);
+  const left = leftOutMonitors(preview, undefined, undefined);
+  assert.equal(left.length, 2);
+  assert.deepEqual(left.map((l) => l.reason), ["DNS checks aren't supported", "DNS checks aren't supported"]);
+
+  const redirects = backupPreview([httpBackup(1, "Redirect Site")]);
+  const selected = defaultSelection(redirects, []);
+  const sourceId = redirects.monitors[0]!.sourceId;
+  const plan = planImport(redirects, [], selected, new Set(), { noRedirect: new Set([sourceId]) });
+  const run = createImportRun(plan.requests, []);
+  run.outcomes[0]!.status = "created";
+  run.outcomes[0]!.monitor = existingMonitor({ id: "m1", name: "Redirect Site", type: "pull", url: "https://site-1.example.test/", follow_redirects: false });
+  const diffs = runDifferences(run, redirects, { target: "cloudflare", includeSecrets: false, keepPushTokens: false });
+  assert.ok(diffs.includes("Does not follow redirects: an address that redirects will show as down."));
+});
+
+test("a 5xx after the server created a monitor is unknown, then created, paused and given a sender command", async () => {
+  const preview = backupPreview(
+    [pushBackup(1, "Paused Push", { active: false, pushToken: "paused-token" }), pushBackup(2, "Second Push", { pushToken: "second-token" })],
+    { includePushTokens: true },
+  );
+  const plan = planImport(preview, [], defaultSelection(preview, []), new Set());
+  const server: ApiMonitor[] = [];
+  let createCalls = 0;
+  let pauseCalls = 0;
+  const api: ImportApi = {
+    async create(body) {
+      createCalls += 1;
+      const monitor = existingMonitor({ id: `c-${createCalls}`, name: body.name, type: "push", push_token: body.push_token ?? null });
+      server.push(monitor);
+      if (body.name === "Paused Push") throw new ApiError(502, "bad_gateway", "Bad gateway");
+      return monitor;
+    },
+    async pause(id) {
+      pauseCalls += 1;
+      const monitor = server.find((m) => m.id === id)!;
+      return { ...monitor, paused: true };
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const run = createImportRun(plan.requests, []);
+  await runImport(run, api);
+  assert.equal(run.outcomes[0]!.status, "unknown");
+  assert.equal(run.stop?.kind, "server");
+  await runImport(run, api);
+  assert.equal(run.outcomes[0]!.status, "created");
+  assert.equal(run.outcomes[0]!.recovered, true);
+  assert.equal(run.outcomes[0]!.paused, true);
+  assert.equal(run.outcomes[1]!.status, "created");
+  assert.equal(createCalls, 2, "the monitor created before the 502 was not created again");
+  assert.equal(pauseCalls, 1, "the recovered paused monitor was paused");
+  assert.equal(server.filter((m) => m.name === "Paused Push").length, 1);
+  const rows = senderRows(run, "https://canary.example");
+  assert.deepEqual(rows.map((r) => r.name), ["Paused Push", "Second Push"]);
+});
+
+test("every kind of importer difference has words on the page", async () => {
+  const source = await readFile("src/import/kuma-preview.ts", "utf8");
+  const fields = new Set([...source.matchAll(/field: "([a-z_]+)"/g)].map((m) => m[1]!));
+  const changeKinds = DIFFERENCE_KINDS.filter((k) => k.type === "change");
+  for (const field of fields) {
+    assert.ok(changeKinds.some((k) => k.match === field), `change kind without words: ${field}`);
+  }
+  const literals = new Set<string>();
+  const re = /(?:gaps|warnings)\.push\(\s*(?:`([^`$]*)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/g;
+  for (const m of source.matchAll(re)) {
+    const text = (m[1] ?? m[2] ?? m[3] ?? "").replace(/\\"/g, '"').replace(/\\'/g, "'").trim();
+    if (text) literals.add(text);
+  }
+  for (const literal of literals) {
+    const matched = DIFFERENCE_KINDS.filter((k) => k.type !== "change").some(
+      (k) => literal.startsWith(k.match) || k.match.startsWith(literal),
+    );
+    assert.ok(matched, `importer message kind without words on the page: ${literal.slice(0, 80)}`);
+  }
+  for (const kind of DIFFERENCE_KINDS) {
+    assert.ok(kind.where.length > 0, kind.id);
+    const words = differenceKindText(kind);
+    assert.ok(words.length > 0, `no words for ${kind.id}`);
+    assert.ok(words.toLowerCase().includes(kind.expect.toLowerCase()), `${kind.id}: expected ${kind.expect}, got ${words}`);
+    for (const banned of BANNED_WORDS) assert.ok(!words.toLowerCase().includes(banned), `${kind.id} contains internal word ${banned}`);
+  }
+});
+
+test("the page freezes its preview and budget once Import is pressed", async () => {
+  const monitors = Array.from({ length: 10 }, (_, i) => httpBackup(i + 1, `Site ${i + 1}`));
+  const snapshot = await readKumaSnapshot(JSON.stringify({ version: "1", monitorList: monitors }), options());
+  const server: ApiMonitor[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  let wait = true;
+  const api: ImportApi = {
+    async create(body) {
+      calls += 1;
+      if (wait) {
+        wait = false;
+        await held;
+      }
+      const monitor = existingMonitor({
+        id: `c-${calls}`,
+        name: body.name,
+        type: body.type,
+        url: body.url ?? null,
+        interval_seconds: body.interval_seconds,
+        follow_redirects: body.follow_redirects ?? false,
+      });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const controller = new ImportController({
+    api,
+    target: "cloudflare",
+    origin: "https://canary.example",
+    existing: [],
+    onCreated: (monitor) => controller.setExisting([...server, monitor]),
+  });
+  controller.setSnapshot(snapshot);
+  const before = controller.current()!;
+  assert.equal(before.plan.budget.ok, true);
+  assert.equal(before.plan.budget.pullAfter, 40, "ten redirecting web monitors are exactly 40");
+  assert.ok(before.views.every((v) => v.group === "ready"));
+  const running = controller.start();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(controller.busy, true);
+  // A created monitor lands in the page's live list while the run is still going.
+  const first = existingMonitor({ id: "c-1", name: "Site 1", type: "pull", url: "https://site-1.example.test/", interval_seconds: 60, follow_redirects: true });
+  controller.setExisting([first]);
+  const during = controller.current()!;
+  assert.equal(during, controller.frozen, "the same frozen preview is shown during the run");
+  assert.equal(during.plan.budget.ok, true, "no false over-budget alert during the run");
+  assert.equal(during.plan.budget.pullAfter, 40);
+  assert.equal(during.plan.requests.length, 10);
+  assert.ok(during.views.every((v) => v.group === "ready" && v.duplicate === null), "rows do not move to Needs a look");
+  assert.equal(controller.progressFor(during.views[0]!.monitor.sourceId), "Importing…");
+  release();
+  await running;
+  assert.equal(controller.phase(), "finished");
+  assert.equal(calls, 10);
+});
+
+test("the page resumes after signing in again without losing the run", async () => {
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({ version: "1", monitorList: [pushBackup(1, "First Push"), pushBackup(2, "Second Push")] }),
+    options(),
+  );
+  const server: ApiMonitor[] = [];
+  let calls = 0;
+  let expired = 0;
+  let fail401 = true;
+  const api: ImportApi = {
+    async create(body) {
+      calls += 1;
+      if (fail401) {
+        fail401 = false;
+        throw new ApiError(401, "unauthorized", "sign in");
+      }
+      const monitor = existingMonitor({ id: `c-${calls}`, name: body.name, type: "push" });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const controller = new ImportController({
+    api,
+    target: "cloudflare",
+    origin: "https://canary.example",
+    existing: [],
+    onSessionExpired: () => {
+      expired += 1;
+    },
+  });
+  controller.setSnapshot(snapshot);
+  await controller.start();
+  assert.equal(controller.phase(), "stopped");
+  assert.equal(controller.run?.stop?.kind, "session");
+  assert.equal(expired, 1);
+  assert.equal(controller.run?.outcomes.every((o) => o.status === "pending"), true);
+  assert.equal(await controller.onSignIn(), true);
+  assert.equal(controller.phase(), "finished");
+  assert.equal(server.length, 2);
+  assert.equal(calls, 3, "the first refusal was retried once, the rest created");
+});
+
+test("Check the list and continue finishes a monitor created before a 5xx and pauses it", async () => {
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({
+      version: "1",
+      monitorList: [pushBackup(1, "Paused Push", { active: false, pushToken: "paused-token" }), pushBackup(2, "Second Push", { pushToken: "second-token" })],
+    }),
+    options({ includePushTokens: true }),
+  );
+  const server: ApiMonitor[] = [];
+  let calls = 0;
+  let pauseCalls = 0;
+  let failOnce = true;
+  const api: ImportApi = {
+    async create(body) {
+      calls += 1;
+      const monitor = existingMonitor({ id: `c-${calls}`, name: body.name, type: "push", push_token: body.push_token ?? null });
+      server.push(monitor);
+      if (failOnce) {
+        failOnce = false;
+        throw new ApiError(502, "bad_gateway", "Bad gateway");
+      }
+      return monitor;
+    },
+    async pause(id) {
+      pauseCalls += 1;
+      const monitor = server.find((m) => m.id === id)!;
+      return { ...monitor, paused: true };
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const controller = new ImportController({
+    api,
+    target: "cloudflare",
+    origin: "https://canary.example",
+    existing: [],
+  });
+  controller.setSnapshot(snapshot);
+  // Keep push tokens on for the run, as the person would.
+  controller.setKeepPushTokens(true);
+  await controller.start();
+  assert.equal(controller.phase(), "stopped");
+  assert.equal(controller.run?.outcomes[0]!.status, "unknown");
+  assert.equal(controller.run?.outcomes[0]!.name, "Paused Push");
+  assert.equal(controller.progressFor(controller.run!.outcomes[0]!.sourceIds[0]!), "Unknown");
+  assert.equal(await controller.continueRun(), true);
+  assert.equal(controller.phase(), "finished");
+  assert.equal(controller.run?.outcomes[0]!.status, "created");
+  assert.equal(controller.run?.outcomes[0]!.paused, true);
+  assert.equal(pauseCalls, 1);
+  assert.equal(server.filter((m) => m.name === "Paused Push").length, 1, "no duplicate");
+  const rows = controller.resultSenderRows();
+  assert.deepEqual(rows.map((r) => r.name), ["Paused Push", "Second Push"]);
+  assert.ok(rows[0]!.parts[0]!.address.startsWith("curl -sS -X POST 'https://canary.example/api/push/"));
 });

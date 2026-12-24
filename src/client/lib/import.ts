@@ -505,15 +505,21 @@ export async function runImport(run: ImportRun, api: ImportApi, options: RunOpti
         options.onUpdate?.(run);
         return run;
       }
-      outcome.status = "refused";
-      outcome.error = message;
-      outcome.errorCode = errorCode(error);
-      outcome.errorStatus = status;
       if (status >= 500) {
+        // A 5xx may have been sent after the server created the monitor: like
+        // a lost answer, it is unknown until the list is read again.
+        outcome.status = "unknown";
+        outcome.error = message;
+        outcome.errorCode = errorCode(error);
+        outcome.errorStatus = status;
         run.stop = stopFor(error);
         options.onUpdate?.(run);
         return run;
       }
+      outcome.status = "refused";
+      outcome.error = message;
+      outcome.errorCode = errorCode(error);
+      outcome.errorStatus = status;
       // A definite refusal (4xx): record it and carry on with the rest.
       options.onUpdate?.(run);
       continue;

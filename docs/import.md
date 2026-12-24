@@ -51,16 +51,18 @@ URL credentials are never imported. Query values count as secrets: they are left
 
 `Watchdog - X` and `Watchdog - X Health` (matching ignores case) can become one monitor with a `health` sub-check. The main row asks **Combine with “X Health”?** and nothing is merged unless you tick it. When joined, only the main monitor is created. The Health sender must push to the main token with `check=health` on every push: `check=health&status=up&ttl=<seconds>` when healthy, and `check=health&status=degraded&ttl=<seconds>` instead of `status=down`. A push without `check=health` reports the main monitor itself, so `status=degraded` alone is cleared by the main sender's next push. The TTL is the longer of twice the Health monitor's interval and its interval plus its retries.
 
-The result lists each joined pair and its sender change. Switch the main sender before the Health sender. Otherwise a Health failure that arrives before the first main push shows as degraded and never sends an alert.
+The result lists each joined pair and its sender change. Change the main sender before the Health sender. Otherwise a Health failure that arrives before the first main push shows as degraded and never sends an alert. If both halves had an alert channel, the combined monitor keeps the main monitor's channel; the Health channel is not used, and the preview says so on its row, with a button not to combine them. If only the Health half had a channel, the combined monitor uses it.
 
 ## What senders must change
 
-After an import, the result gives each push sender the complete new address to use, with a copy button. You do not need to build the address yourself.
+After an import, the result gives each push sender a complete shell command to copy, with the address already quoted. You do not need to build the address yourself.
 
-- **An ordinary push monitor** gets one address, `https://<your-canary>/api/push/<token>`. The sender posts or gets that address instead of the old Uptime Kuma address.
-- **A combined pair** gets two rows. First, the main sender uses `https://<your-canary>/api/push/<main-token>`. Second, the Health sender always sends to that same address with `check=health`:
-  - when healthy: `https://<your-canary>/api/push/<main-token>?check=health&status=up&ttl=<seconds>`
-  - when not healthy: `https://<your-canary>/api/push/<main-token>?check=health&status=degraded&ttl=<seconds>`
+- **An ordinary push monitor** gets one row: use the copied command instead of the old Uptime Kuma address. The command is `curl -sS -X POST 'https://<your-canary>/api/push/<token>'`.
+- **A combined pair** gets two rows. First, the main sender uses `curl -sS -X POST 'https://<your-canary>/api/push/<main-token>'`. Second, the Health sender always sends to that same address with `check=health`:
+  - when healthy: `curl -sS -X POST 'https://<your-canary>/api/push/<main-token>?check=health&status=up&ttl=<seconds>'`
+  - when not healthy: `curl -sS -X POST 'https://<your-canary>/api/push/<main-token>?check=health&status=degraded&ttl=<seconds>'`
+
+Keep the quotes around the Health addresses. Pasted into a shell without quotes, everything from the first `&` is cut off, so `status=up` is sent with no `ttl` and a failing sender would look healthy for good.
 
 The Health sender must include `check=health` on every push. A push without it reports the main monitor itself, so `status=degraded` alone is cleared by the main sender's next push, and an `up` push alone can hide a dead main sender. A push without `status` counts as up. The `ttl` is required because a sub-check without one never expires; the result fills in the suggested number, which is the longer of twice the Health monitor's interval and its interval plus its retries.
 
@@ -76,7 +78,7 @@ If your choices would go over, the page says so before importing. You can untick
 
 Monitors are created one at a time through the normal API. Paused monitors are created and paused first. Canary reads the monitor list again right before the import starts and before every retry, so a monitor another tab created is skipped instead of created twice.
 
-If Canary refuses a monitor (for example because a push token is already in use, a Telegram token is invalid, a webhook is on a private address, or the budget is full), the refusal is recorded and the other monitors still run. A lost connection, an ended session or a server error stops the run.
+If Canary refuses a monitor (for example because a push token is already in use, a Telegram token is invalid, a webhook is on a private address, or the budget is full), the refusal is recorded and the other monitors still run. A lost connection, an ended session or a server error stops the run. A server error, like a lost answer, is treated as unknown until the monitor list has been read again.
 
 At the end, a refused monitor stays in the list with three choices: **Change** and try again (for example, use a new push token, turn off redirects, or drop the alert channel), **Retry** it unchanged, or **Skip** it. Already created monitors are never created again.
 

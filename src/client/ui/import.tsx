@@ -1,62 +1,41 @@
 // The Uptime Kuma import page: choose a file, check the compact list grouped
 // by what the person must do, import one monitor at a time, and see what to
-// change next.
+// change next. The page's rules live in ImportController.
 
 import { Fragment } from "preact";
-import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
 import wasmUrl from "sql.js/dist/sql-wasm.wasm?url";
 import { api, problemText } from "../lib/api.ts";
 import { copyText } from "../lib/copy.ts";
+import { ImportController } from "../lib/import-page.ts";
 import {
   HEADER_BYTES,
   PHASE_TEXT,
-  applyCorrection,
-  cloneRun,
-  createImportRun,
-  defaultSelection,
   fileSizeProblem,
-  importPhase,
-  joinablePairs,
-  planImport,
-  runImport,
-  skipOutcome,
   startsWithSqliteHeader,
   type Correction,
   type ImportOutcome,
-  type ImportPlanView,
   type ImportRun,
 } from "../lib/import.ts";
 import {
   GROUP_ORDER,
   GROUP_TITLE,
-  buildMonitorViews,
-  differencesFor,
-  leftOutMonitors,
   monitorTypeLabel,
   pushTokenChoiceNote,
-  runDifferences,
-  senderRows,
   type DetailLine,
+  type LeftOutMonitor,
   type MonitorView,
   type SenderRow,
 } from "../lib/import-view.ts";
 import type { Actions, Data } from "./app.tsx";
 import { Switch } from "./fields.tsx";
 import { Chip, Notice } from "./parts.tsx";
-import {
-  KumaImportError,
-  buildPreview,
-  readKumaSnapshot,
-  type CreateMonitorRequest,
-  type ImportTarget,
-  type KumaPreview,
-  type RawSnapshot,
-} from "../../import/kuma.ts";
+import { KumaImportError, readKumaSnapshot, type ImportTarget, type KumaPreview } from "../../import/kuma.ts";
 
 interface Loaded {
   fileName: string;
   size: number;
-  snapshot: RawSnapshot;
+  snapshot: Parameters<ImportController["setSnapshot"]>[0];
 }
 
 const GUIDE_URL = "https://github.com/theaakashb/Canary/blob/main/docs/import.md";
@@ -92,76 +71,73 @@ function refusalText(outcome: ImportOutcome): string {
 }
 
 export function ImportPage({ data, actions }: { data: Data; actions: Actions }) {
-  const existing = data.monitors ?? [];
   const target: ImportTarget = data.installation?.platform ?? "cloudflare";
+  const [, setTick] = useState(0);
   const [loaded, setLoaded] = useState<Loaded>();
   const [reading, setReading] = useState<string>();
   const [fileProblem, setFileProblem] = useState<string>();
-  const [includeSecrets, setIncludeSecrets] = useState(false);
-  const [keepPushTokens, setKeepPushTokens] = useState(false);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [joined, setJoined] = useState<Set<string>>(new Set());
-  const [noRedirect, setNoRedirect] = useState<Set<string>>(new Set());
   const [openDetails, setOpenDetails] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<number | null>(null);
   const [draftCorrections, setDraftCorrections] = useState<Record<number, Correction>>({});
-  const [run, setRun] = useState<ImportRun>();
-  const [runPreview, setRunPreview] = useState<KumaPreview>();
-  const [runPlan, setRunPlan] = useState<ImportPlanView>();
-  const [busy, setBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const stoppedRef = useRef<HTMLDivElement>(null);
   const signInTick = useRef(data.signInTick);
+  const controllerRef = useRef<ImportController | null>(null);
+  if (controllerRef.current === null) {
+    controllerRef.current = new ImportController({
+      api: {
+        create: (body) => api.create(body as unknown as Record<string, unknown>),
+        pause: (id) => api.pause(id),
+        list: () => api.monitors(),
+      },
+      target,
+      origin: location.origin,
+      existing: data.monitors ?? [],
+      onUpdate: () => setTick((t) => t + 1),
+      onCreated: (monitor) => actions.put(monitor),
+      onSessionExpired: () => actions.sessionExpired(),
+      onRefresh: () => void actions.refresh(),
+      onInstallation: () => actions.loadInstallation(),
+    });
+  }
+  const c = controllerRef.current;
 
-  const preview = useMemo(
-    () => (loaded ? buildPreview(loaded.snapshot, { target, includeSecrets, includePushTokens: keepPushTokens }) : undefined),
-    [loaded, target, includeSecrets, keepPushTokens],
-  );
-  const joinable = useMemo(() => (preview ? joinablePairs(preview, selected) : new Set<string>()), [preview, selected]);
-  const usedPull = data.installation?.web_checks_per_minute?.used;
-  const usedTotal = data.installation?.results_per_minute?.used;
-  const plan = useMemo(
-    () =>
-      preview
-        ? planImport(preview, existing, selected, joined, {
-            noRedirect,
-            currentUsage: usedPull !== undefined || usedTotal !== undefined ? { pull: usedPull, total: usedTotal } : undefined,
-          })
-        : undefined,
-    [preview, existing, selected, joined, noRedirect, usedPull, usedTotal],
-  );
-  const viewContext = useMemo(
-    () => ({ target, includeSecrets, keepPushTokens, existing, noRedirect, joined, joinable }),
-    [target, includeSecrets, keepPushTokens, existing, noRedirect, joined, joinable],
-  );
-  const built = useMemo(
-    () => (preview ? buildMonitorViews(preview, viewContext) : { views: [] as MonitorView[], commonNotes: [] as string[] }),
-    [preview, viewContext],
-  );
-  const differences = useMemo(
-    () => (preview ? differencesFor(preview, { target, includeSecrets, keepPushTokens }) : []),
-    [preview, target, includeSecrets, keepPushTokens],
-  );
+  useEffect(() => {
+    c.setExisting(data.monitors ?? []);
+  }, [data.monitors]);
 
-  const phase = importPhase(run, busy);
-  const showResult = run !== undefined && (phase === "finished" || phase === "finished-refused");
-  const frozen = busy || run !== undefined;
+  useEffect(() => {
+    c.setTarget(target);
+  }, [target]);
+
+  // After the session ends, signing in again carries on with the same run.
+  useEffect(() => {
+    if (data.signInTick === signInTick.current) return;
+    signInTick.current = data.signInTick;
+    void c.onSignIn();
+  }, [data.signInTick]);
+
+  const phase = c.phase();
+  const showResult = c.showResult();
+  const stop = c.run?.stop;
+
+  // A stop in a long list comes into view and takes focus, so it is not missed.
+  useEffect(() => {
+    if (phase !== "stopped") return;
+    const el = stoppedRef.current;
+    if (!el) return;
+    el.scrollIntoView({ block: "start" });
+    el.focus({ preventScroll: true });
+  }, [phase, stop?.kind]);
 
   function resetAll() {
+    c.reset();
     setLoaded(undefined);
     setReading(undefined);
     setFileProblem(undefined);
-    setIncludeSecrets(false);
-    setKeepPushTokens(false);
-    setSelected(new Set());
-    setJoined(new Set());
-    setNoRedirect(new Set());
     setOpenDetails(new Set());
     setEditing(null);
     setDraftCorrections({});
-    setRun(undefined);
-    setRunPreview(undefined);
-    setRunPlan(undefined);
-    setBusy(false);
     if (fileInput.current) fileInput.current.value = "";
   }
 
@@ -169,9 +145,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
     if (!file) return;
     setFileProblem(undefined);
     setLoaded(undefined);
-    setRun(undefined);
-    setRunPreview(undefined);
-    setRunPlan(undefined);
     setReading(file.name);
     try {
       const head = new Uint8Array(await file.slice(0, HEADER_BYTES).arrayBuffer());
@@ -189,15 +162,10 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
         includePushTokens: false,
         sqlJsConfig: { locateFile: () => wasmUrl },
       });
-      const base = buildPreview(snapshot, { target, includeSecrets: false, includePushTokens: false });
-      setIncludeSecrets(false);
-      setKeepPushTokens(false);
-      setJoined(new Set());
-      setNoRedirect(new Set());
       setOpenDetails(new Set());
       setEditing(null);
       setDraftCorrections({});
-      setSelected(defaultSelection(base, existing));
+      c.setSnapshot(snapshot);
       setLoaded({ fileName: file.name, size: file.size, snapshot });
     } catch (error) {
       if (error instanceof KumaImportError) setFileProblem(error.message);
@@ -206,56 +174,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
       setReading(undefined);
       if (fileInput.current) fileInput.current.value = "";
     }
-  }
-
-  function toggleMonitor(sourceId: string) {
-    setSelected((old) => {
-      const next = new Set(old);
-      if (next.has(sourceId)) next.delete(sourceId);
-      else next.add(sourceId);
-      if (preview) {
-        setJoined((oldJoined) => {
-          const nextJoined = new Set(oldJoined);
-          for (const pair of preview.pairSuggestions) {
-            if (!next.has(pair.mainSourceId) || !next.has(pair.healthSourceId)) nextJoined.delete(pair.id);
-          }
-          return nextJoined;
-        });
-      }
-      return next;
-    });
-  }
-
-  function togglePair(id: string) {
-    setJoined((old) => {
-      const next = new Set(old);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }
-
-  function toggleRedirects(sourceId: string) {
-    setNoRedirect((old) => {
-      const next = new Set(old);
-      if (next.has(sourceId)) next.delete(sourceId);
-      else next.add(sourceId);
-      return next;
-    });
-  }
-
-  function stopAllRedirects() {
-    if (!preview) return;
-    setNoRedirect((old) => {
-      const next = new Set(old);
-      for (const request of plan?.requests ?? []) {
-        if (request.body.type === "pull" && request.body.follow_redirects === true) {
-          const sourceId = request.sourceIds.find((id) => preview.monitors.find((m) => m.sourceId === id)?.draft?.type === "pull");
-          if (sourceId) next.add(sourceId);
-        }
-      }
-      return next;
-    });
   }
 
   function toggleDetails(id: string) {
@@ -267,90 +185,49 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
     });
   }
 
-  const apiAdapter = {
-    create: (body: CreateMonitorRequest) => api.create(body as unknown as Record<string, unknown>),
-    pause: (id: string) => api.pause(id),
-    list: () => api.monitors(),
-  };
-
-  async function execute(working: ImportRun, only?: number[]) {
-    setBusy(true);
-    setRun(cloneRun(working));
-    const putCreated = (current: ImportRun) => {
-      for (const outcome of current.outcomes) {
-        if (outcome.status === "created" && outcome.monitor !== undefined) actions.put(outcome.monitor);
-      }
-    };
-    try {
-      const finished = await runImport(working, apiAdapter, {
-        only,
-        onUpdate: (current) => {
-          setRun(cloneRun(current));
-          putCreated(current);
-        },
-      });
-      setRun(cloneRun(finished));
-      putCreated(finished);
-      if (finished.stop?.kind === "session") actions.sessionExpired();
-      else void actions.refresh();
-    } finally {
-      setBusy(false);
-    }
-  }
-
   function startImport() {
-    if (!plan || !preview || plan.requests.length === 0 || busy || run !== undefined) return;
-    setRunPreview(preview);
-    setRunPlan(plan);
     setEditing(null);
-    void execute(createImportRun(plan.requests, existing));
+    void c.start();
   }
 
   function continueImport() {
-    if (!run || busy) return;
-    void execute(cloneRun(run));
+    void c.continueRun();
   }
 
-  // After the session ends, signing in again carries on with the same run.
-  useEffect(() => {
-    if (data.signInTick === signInTick.current) return;
-    signInTick.current = data.signInTick;
-    if (run !== undefined && run.stop?.kind === "session" && !busy) {
-      void execute(cloneRun(run));
-    }
-  }, [data.signInTick, run, busy]);
-
-  if (showResult && run && runPreview) {
+  if (showResult && c.run && c.runPreview) {
     return (
       <ImportResult
-        run={run}
-        preview={runPreview}
-        plan={runPlan}
-        target={target}
-        includeSecrets={includeSecrets}
-        keepPushTokens={keepPushTokens}
-        phase={phase}
-        busy={busy}
+        run={c.run}
+        preview={c.runPreview}
+        phase={phase === "finished-refused" ? "finished-refused" : "finished"}
+        busy={c.busy}
         editing={editing}
         corrections={draftCorrections}
+        senderRows={c.resultSenderRows()}
+        leftOut={c.resultLeftOut()}
+        differences={c.resultDifferences()}
         onEditing={(index) => {
           setEditing(index);
           if (index !== null && draftCorrections[index] === undefined) setDraftCorrections((old) => ({ ...old, [index]: {} }));
         }}
         onCorrection={(index, patch) => setDraftCorrections((old) => ({ ...old, [index]: { ...(old[index] ?? {}), ...patch } }))}
         onRetry={(index, corrected) => {
-          const working = cloneRun(run);
-          if (corrected !== undefined) working.requests[index]!.body = applyCorrection(working.requests[index]!.body, corrected);
-          setRun(cloneRun(working));
           setEditing(null);
-          void execute(working, [index]);
+          void c.retryOutcome(index, corrected);
         }}
-        onSkip={(index) => setRun(skipOutcome(run, index))}
+        onSkip={(index) => c.skipOutcome(index)}
         onRestart={resetAll}
       />
     );
   }
 
+  const preview = c.preview;
+  const current = c.current();
+  const plan = current?.plan;
+  const views = current?.views ?? [];
+  const differences = current?.differences ?? [];
+  const joinable = c.joinable();
+  const frozen = c.busy || c.run !== undefined;
   const createMonitors = preview?.monitors.filter((m) => m.action === "create") ?? [];
   const telegramCount = createMonitors.filter((m) => m.secrets.telegramBotToken).length;
   const webhookCount = createMonitors.filter((m) => m.secrets.webhookUrl).length;
@@ -358,9 +235,8 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
   const pushTokenCount = createMonitors.filter((m) => m.secrets.pushToken).length;
   const hasAlertChoice = telegramCount + webhookCount + queryCount > 0;
   const hasPushChoice = pushTokenCount > 0;
-  const stop = run?.stop;
-  const createdOutcomes = run?.outcomes.filter((o) => o.status === "created") ?? [];
-  const currentOutcome = busy && run ? run.outcomes.find((o) => o.status === "pending") : undefined;
+  const currentOutcome = c.busy && c.run ? c.run.outcomes.find((o) => o.status === "pending") : undefined;
+  const noAlerts = c.withoutAlerts();
 
   return (
     <div class="cn-stack">
@@ -430,22 +306,22 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                 <Switch
                   label="Include alert channels"
                   note={
-                    includeSecrets
+                    c.includeSecrets
                       ? "Telegram and webhook alerts from the file are added to the monitors."
                       : "Telegram and webhook alerts from the file are left out."
                   }
-                  checked={includeSecrets}
+                  checked={c.includeSecrets}
                   disabled={frozen}
-                  onChange={setIncludeSecrets}
+                  onChange={(v) => c.setIncludeSecrets(v)}
                 />
               ) : null}
               {hasPushChoice ? (
                 <Switch
                   label="Keep push tokens"
-                  note={pushTokenChoiceNote(keepPushTokens)}
-                  checked={keepPushTokens}
+                  note={pushTokenChoiceNote(c.keepPushTokens)}
+                  checked={c.keepPushTokens}
                   disabled={frozen}
-                  onChange={setKeepPushTokens}
+                  onChange={(v) => c.setKeepPushTokens(v)}
                 />
               ) : null}
             </section>
@@ -470,18 +346,18 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
               </span>
               {plan.budget.redirecting > 0 ? (
                 <div class="cn-row-actions">
-                  <button type="button" class="cn-btn cn-btn-outline" disabled={frozen} onClick={stopAllRedirects}>
+                  <button type="button" class="cn-btn cn-btn-outline" disabled={frozen} onClick={() => c.stopAllRedirects()}>
                     Stop following redirects on {countText(plan.budget.redirecting, "monitor")}
                   </button>
-                  {noRedirect.size > 0 ? (
-                    <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => setNoRedirect(new Set())}>
+                  {c.noRedirect.size > 0 ? (
+                    <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => c.clearRedirects()}>
                       Follow redirects again
                     </button>
                   ) : null}
                 </div>
-              ) : noRedirect.size > 0 ? (
+              ) : c.noRedirect.size > 0 ? (
                 <div class="cn-row-actions">
-                  <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => setNoRedirect(new Set())}>
+                  <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => c.clearRedirects()}>
                     Follow redirects again
                   </button>
                 </div>
@@ -489,20 +365,22 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
             </Notice>
           ) : null}
 
-          {plan.budget.ok && noRedirect.size > 0 ? (
+          {plan.budget.ok && c.noRedirect.size > 0 ? (
             <div class="cn-row-actions">
               <span class="cn-hint">
-                Not following redirects on {countText(noRedirect.size, "web monitor")}. An address that redirects will show as down.
+                Not following redirects on {countText(c.noRedirect.size, "web monitor")}. An address that redirects will show as down.
               </span>
-              <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => setNoRedirect(new Set())}>
+              <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => c.clearRedirects()}>
                 Follow redirects again
               </button>
             </div>
           ) : null}
 
+          {noAlerts > 0 ? <p class="cn-hint cn-import-no-alerts">{countText(noAlerts, "monitor")} will have no alerts.</p> : null}
+
           <section class="cn-table-card cn-import-card" aria-label="Monitors in this file">
             {GROUP_ORDER.map((group) => {
-              const list = built.views.filter((view) => view.group === group);
+              const list = views.filter((view) => view.group === group);
               if (list.length === 0) return null;
               return (
                 <div class="cn-import-group" key={group}>
@@ -515,13 +393,14 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                         key={view.monitor.sourceId}
                         view={view}
                         frozen={frozen}
-                        selected={selected.has(view.monitor.sourceId)}
-                        noRedirect={noRedirect.has(view.monitor.sourceId)}
+                        selected={c.selected.has(view.monitor.sourceId)}
+                        noRedirect={c.noRedirect.has(view.monitor.sourceId)}
                         joinable={view.pair !== null && joinable.has(view.pair.id)}
                         detailsOpen={openDetails.has(view.monitor.sourceId)}
-                        onToggle={() => toggleMonitor(view.monitor.sourceId)}
-                        onPair={() => view.pair && togglePair(view.pair.id)}
-                        onRedirects={() => toggleRedirects(view.monitor.sourceId)}
+                        progress={c.progressFor(view.monitor.sourceId)}
+                        onToggle={() => c.toggleMonitor(view.monitor.sourceId)}
+                        onPair={() => view.pair && c.togglePair(view.pair.id)}
+                        onRedirects={() => c.toggleRedirects(view.monitor.sourceId)}
                         onDetails={() => toggleDetails(view.monitor.sourceId)}
                       />
                     ))}
@@ -548,73 +427,77 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
             </div>
           </details>
 
-          {run && phase === "stopped" ? (
-            <section class="cn-stack" aria-label="Import stopped">
-              <Notice lead={`${PHASE_TEXT.stopped}.`} problem alert>
-                {stop?.message ?? "The import stopped before every monitor was tried."} Created {createdOutcomes.length}, refused{" "}
-                {run.outcomes.filter((o) => o.status === "refused").length}, unknown{" "}
-                {run.outcomes.filter((o) => o.status === "unknown").length}, not tried{" "}
-                {run.outcomes.filter((o) => o.status === "pending").length}.
+          {c.run && phase === "stopped" ? (
+            <section class="cn-stack" aria-label="Import stopped" ref={stoppedRef} tabIndex={-1}>
+              <Notice lead={`${PHASE_TEXT[phase]}.`} problem alert>
+                {stop?.message ?? "The import stopped before every monitor was tried."} Created {createdOutcomesCount(c.run)}, refused{" "}
+                {c.run.outcomes.filter((o) => o.status === "refused").length}, unknown{" "}
+                {c.run.outcomes.filter((o) => o.status === "unknown").length}, not tried{" "}
+                {c.run.outcomes.filter((o) => o.status === "pending").length}.
               </Notice>
               <div class="cn-card-list">
-                {run.outcomes.map((outcome, i) => (
+                {c.run.outcomes.map((outcome, i) => (
                   <OutcomeLine key={i} outcome={outcome} />
                 ))}
               </div>
               {stop?.kind === "session" ? (
                 <div class="cn-row-actions">
-                  <button type="button" class="cn-btn cn-btn-primary" disabled={busy} onClick={() => actions.sessionExpired()}>
+                  <button type="button" class="cn-btn cn-btn-primary" disabled={c.busy} onClick={() => actions.sessionExpired()}>
                     Sign in again
                   </button>
                 </div>
               ) : (
                 <div class="cn-row-actions">
-                  <button type="button" class="cn-btn cn-btn-primary" disabled={busy} onClick={continueImport}>
-                    {busy ? "Importing…" : "Check the list and continue"}
+                  <button type="button" class="cn-btn cn-btn-primary" disabled={c.busy} onClick={continueImport}>
+                    {c.busy ? "Importing…" : "Check the list and continue"}
                   </button>
                   <span class="cn-hint">The monitor list is read again first, so nothing is created twice.</span>
                 </div>
               )}
-              <SenderTodo rows={senderRows(run, location.origin)} />
+              <SenderTodo rows={c.resultSenderRows()} />
             </section>
           ) : null}
 
-          {!run || busy ? (
-          <div class="cn-import-bar">
-            {busy ? (
-              <div class="cn-row-actions cn-import-bar-row">
-                <span class="cn-btn cn-btn-primary" aria-disabled="true">
-                  Importing…
-                </span>
-                <span class="cn-hint" role="status">
-                  {currentOutcome
-                    ? `Importing ${run ? run.outcomes.indexOf(currentOutcome) + 1 : 1} of ${run?.outcomes.length ?? 0}: ${currentOutcome.name}…`
-                    : "Checking the monitor list…"}
-                </span>
-              </div>
-            ) : (
-              <div class="cn-row-actions cn-import-bar-row">
-                <button
-                  type="button"
-                  class="cn-btn cn-btn-primary"
-                  disabled={frozen || plan.requests.length === 0}
-                  onClick={startImport}
-                >
-                  Import {countText(plan.requests.length, "monitor")}
-                </button>
-                <span class="cn-hint" role="status">
-                  {plan.requests.length === 0
-                    ? "Tick at least one monitor to import."
-                    : "Monitors are created one at a time. A refused one does not stop the rest."}
-                </span>
-              </div>
-            )}
-          </div>
+          {!c.run || c.busy ? (
+            <div class="cn-import-bar">
+              {c.busy ? (
+                <div class="cn-row-actions cn-import-bar-row">
+                  <span class="cn-btn cn-btn-primary" aria-disabled="true">
+                    Importing…
+                  </span>
+                  <span class="cn-hint" role="status">
+                    {currentOutcome
+                      ? `Importing ${c.run ? c.run.outcomes.indexOf(currentOutcome) + 1 : 1} of ${c.run?.outcomes.length ?? 0}: ${currentOutcome.name}…`
+                      : "Checking the monitor list…"}
+                  </span>
+                </div>
+              ) : (
+                <div class="cn-row-actions cn-import-bar-row">
+                  <button
+                    type="button"
+                    class="cn-btn cn-btn-primary"
+                    disabled={frozen || plan.requests.length === 0}
+                    onClick={startImport}
+                  >
+                    Import {countText(plan.requests.length, "monitor")}
+                  </button>
+                  <span class="cn-hint" role="status">
+                    {plan.requests.length === 0
+                      ? "Tick at least one monitor to import."
+                      : "Monitors are created one at a time. A refused one does not stop the rest."}
+                  </span>
+                </div>
+              )}
+            </div>
           ) : null}
         </>
       ) : null}
     </div>
   );
+}
+
+function createdOutcomesCount(run: ImportRun): number {
+  return run.outcomes.filter((o) => o.status === "created").length;
 }
 
 function MonitorRow({
@@ -624,6 +507,7 @@ function MonitorRow({
   noRedirect,
   joinable,
   detailsOpen,
+  progress,
   onToggle,
   onPair,
   onRedirects,
@@ -635,6 +519,7 @@ function MonitorRow({
   noRedirect: boolean;
   joinable: boolean;
   detailsOpen: boolean;
+  progress: string | null;
   onToggle(): void;
   onPair(): void;
   onRedirects(): void;
@@ -664,13 +549,24 @@ function MonitorRow({
           {view.what ? <span class="cn-import-what">{view.what}</span> : null}
         </div>
         <div class="cn-import-side">
-          {view.pair !== null && m.pairRole === "main" ? (
-            <label class="cn-import-pair">
-              <input type="checkbox" checked={view.pairJoined} disabled={!joinable || frozen} onChange={onPair} />
-              <span>Combine with “{view.pair.healthName}”?</span>
-            </label>
-          ) : null}
-          {view.note ? <span class="cn-import-note">{view.note}</span> : null}
+          {progress !== null ? (
+            <span class="cn-import-note cn-import-progress">{progress}</span>
+          ) : (
+            <>
+              {view.pair !== null && m.pairRole === "main" ? (
+                <label class="cn-import-pair">
+                  <input type="checkbox" checked={view.pairJoined} disabled={!joinable || frozen} onChange={onPair} />
+                  <span>Combine with “{view.pair.healthName}”?</span>
+                </label>
+              ) : null}
+              {view.note ? <span class="cn-import-note">{view.note}</span> : null}
+              {view.pairJoined && view.alertDropped !== null && view.pair !== null && m.pairRole === "health" ? (
+                <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={onPair}>
+                  Don't combine
+                </button>
+              ) : null}
+            </>
+          )}
           <button type="button" class="cn-btn cn-btn-text cn-import-more" aria-expanded={detailsOpen} onClick={onDetails}>
             {detailsOpen ? "Hide details" : "Details"}
             <span class="cn-sr"> for {m.name}</span>
@@ -721,7 +617,7 @@ function OutcomeLine({ outcome }: { outcome: ImportOutcome }) {
   if (outcome.status === "unknown") {
     return (
       <p>
-        <strong>Unknown:</strong> {outcome.name}. Canary did not answer, so it is not known yet whether it was created. Checking the list will tell.
+        <strong>Unknown:</strong> {outcome.name}. Canary did not answer clearly, so it is not known yet whether it was created. Checking the list will tell.
       </p>
     );
   }
@@ -785,11 +681,11 @@ function CopyField({ label, address, name }: { label: string; address: string; n
             class="cn-input cn-mono"
             readOnly
             value={address}
-            aria-label={`Address for ${name}`}
+            aria-label={`Command for ${name}`}
             onFocus={(e) => e.currentTarget.select()}
             onClick={(e) => e.currentTarget.select()}
           />
-          <span class="cn-hint">This browser did not let the page copy. Select the address and copy it by hand.</span>
+          <span class="cn-hint">This browser did not let the page copy. Select the command and copy it by hand.</span>
         </span>
       ) : null}
     </span>
@@ -804,7 +700,7 @@ function SenderTodo({ rows }: { rows: SenderRow[] }) {
       <legend>What senders must change</legend>
       {hasPair ? (
         <p class="cn-hint">
-          Send the first address first: until the main monitor has heard from its sender, a health problem shows as degraded and sends no alert.{" "}
+          Change the main sender first: until the main monitor has heard from its sender, a health problem shows as degraded and sends no alert.{" "}
           <a href={`${GUIDE_URL}#what-senders-must-change`} target="_blank" rel="noreferrer">
             How these push addresses work
           </a>
@@ -834,14 +730,13 @@ function SenderTodo({ rows }: { rows: SenderRow[] }) {
 function ImportResult({
   run,
   preview,
-  plan,
-  target,
-  includeSecrets,
-  keepPushTokens,
   phase,
   busy,
   editing,
   corrections,
+  senderRows,
+  leftOut,
+  differences,
   onEditing,
   onCorrection,
   onRetry,
@@ -850,35 +745,39 @@ function ImportResult({
 }: {
   run: ImportRun;
   preview: KumaPreview;
-  plan: ImportPlanView | undefined;
-  target: ImportTarget;
-  includeSecrets: boolean;
-  keepPushTokens: boolean;
   phase: "finished" | "finished-refused";
   busy: boolean;
   editing: number | null;
   corrections: Record<number, Correction>;
+  senderRows: SenderRow[];
+  leftOut: LeftOutMonitor[];
+  differences: string[];
   onEditing(index: number | null): void;
   onCorrection(index: number, patch: Partial<Correction>): void;
   onRetry(index: number, corrected?: Correction): void;
   onSkip(index: number): void;
   onRestart(): void;
 }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    const el = heading.current;
+    if (!el) return;
+    el.scrollIntoView({ block: "start" });
+    el.focus({ preventScroll: true });
+  }, []);
+
   const created = run.outcomes
     .map((outcome, i) => ({ outcome, request: run.requests[i]! }))
     .filter((x) => x.outcome.status === "created" && x.outcome.monitor !== undefined);
   const refused = run.outcomes
     .map((outcome, i) => ({ outcome, request: run.requests[i]!, i }))
     .filter((x) => x.outcome.status === "refused");
-  const senders = senderRows(run, location.origin);
-  const leftOut = leftOutMonitors(preview, plan, run);
-  const differences = runDifferences(run, preview, { target, includeSecrets, keepPushTokens });
 
   return (
     <div class="cn-stack">
       <div class="cn-pagehead">
         <div>
-          <h1 class="cn-title" id="main-title" tabIndex={-1}>
+          <h1 class="cn-title" id="main-title" ref={heading} tabIndex={-1}>
             {PHASE_TEXT[phase]}
           </h1>
           <p class="cn-lead">
@@ -1026,7 +925,7 @@ function ImportResult({
         </fieldset>
       ) : null}
 
-      <SenderTodo rows={senders} />
+      <SenderTodo rows={senderRows} />
 
       <fieldset class="cn-fieldset">
         <legend>Created</legend>
