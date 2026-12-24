@@ -81,12 +81,27 @@ interface Sender {
   grace: number;
   phase: number;
   failure: Failure | null;
+  extraFailures?: Failure[];
 }
 
 interface Site {
   id: string;
   interval: number;
   failure: Failure | null;
+  extraFailures?: Failure[];
+}
+
+interface Scenarios {
+  /** Point 5: a sender fails, recovers while the main is away, then fails again as it returns. */
+  flap: { id: string; first: Failure; second: Failure; outage: Window };
+  /** Point 4: the main is replaced and the owner confirms; its first copy is delayed. */
+  replace: { id: string; at: number; confirmAt: number; cut: Window; fail: Failure };
+  /** Point 3: main alerts off, backup copy off, then copy and alerts back on. */
+  toggle: { id: string; offAt: number; copyOff: Window; onAt: number; fail: Failure };
+  /** Point 5 bound: after a recovery the backup told, short failures with the main back. */
+  shortFlaps: { id: string; outage: Window; flaps: Failure[] };
+  /** Point 5 end: after a told recovery, a sender already flapping as the main returns, for 90 minutes. */
+  returnFlap: { id: string; outage: Window; until: number };
 }
 
 interface World {
@@ -97,6 +112,7 @@ interface World {
   backupOutages: Window[];
   syncCuts: Window[];
   edits: { rename: number; interval: number; spareAdd: number; sparePause: number; spareDelete: number; windowAdd: number; windowRename: number };
+  scenarios: Scenarios;
   runEnd: number;
   totalMinutes: number;
 }
@@ -190,13 +206,92 @@ function buildWorld(seed: number): World {
   edits.sparePause = freeMinute(edits.spareAdd + 1, Math.min(RUN_MINUTES - 8, edits.spareAdd + 6));
   edits.spareDelete = freeMinute(edits.sparePause + 1, Math.min(RUN_MINUTES - 4, edits.sparePause + 8));
   edits.windowRename = freeMinute(edits.windowAdd + 1, Math.min(RUN_MINUTES - 4, edits.windowAdd + 8));
+  const existingEnd = Math.max(RUN_MINUTES, ...[...mainOutages, ...backupOutages, ...syncCuts].map((w) => w.to));
+  const base = existingEnd + 2;
+  // Point 5: a sender fails, recovers while the main is away, then fails again
+  // as the main returns. The main stays down from the first failure, so only
+  // the backup can tell the second one.
+  const flapSender = senders[0];
+  truncateBefore(flapSender, base - 5);
+  const flapOutage: Window = { from: base + 5, to: base + 12 };
+  const flapStep = flapSender.interval / 60;
+  let recoverAt = flapOutage.from + 1;
+  while (recoverAt % flapStep !== flapSender.phase % flapStep) recoverAt += 1;
+  const flapFirst: Failure = { from: base, until: recoverAt };
+  const flapSecond: Failure = { from: flapOutage.to, until: null };
+  flapSender.extraFailures = [...(flapSender.extraFailures ?? []), flapFirst, flapSecond];
+  mainOutages.push(flapOutage);
+
+  // Point 4: the main is replaced at base4; the owner confirms two minutes
+  // later, and a sync cut keeps the new main's first copy from arriving for
+  // six more minutes. A web check fails during that window.
+  const replaceAt = base + 25;
+  const replaceSite = sites[0];
+  truncateBefore(replaceSite, replaceAt - 5);
+  const replaceCut: Window = { from: replaceAt + 2, to: replaceAt + 8 };
+  const replaceFail: Failure = { from: replaceAt + 2, until: replaceAt + 12 };
+  replaceSite.extraFailures = [...(replaceSite.extraFailures ?? []), replaceFail];
+  syncCuts.push(replaceCut);
+
+  // Point 3: main alerts are off for one web check; the backup copy is off
+  // while it fails and alerts on its own channel; the copy comes back on with
+  // alerts still off; it recovers; then the main turns its alerts on.
+  const toggleAt = base + 50;
+  const toggleSite = sites[sites.length - 1];
+  truncateBefore(toggleSite, toggleAt - 5);
+  const toggleCopyOff: Window = { from: toggleAt + 1, to: toggleAt + 7 };
+  const toggleFail: Failure = { from: toggleAt + 1, until: toggleAt + 25 };
+  toggleSite.extraFailures = [...(toggleSite.extraFailures ?? []), toggleFail];
+
+  // Point 5 bound: a sender fails and recovers while the main is away (the
+  // backup tells both), then fails for 5 minutes three times with the main
+  // back. Each of those recovers inside H, and the main tells it.
+  const shortAt = toggleAt + 30;
+  const shortSender = senders[1];
+  truncateBefore(shortSender, shortAt - 5);
+  const shortOutage: Window = { from: shortAt + 2, to: shortAt + 14 };
+  mainOutages.push(shortOutage);
+  const shortFlaps: Failure[] = [30, 45, 60].map((offset) => ({ from: shortAt + offset, until: shortAt + offset + 5 }));
+  shortSender.extraFailures = [...(shortSender.extraFailures ?? []), { from: shortAt + 3, until: shortAt + 9 }, ...shortFlaps];
+
+  // Point 5 end: the same sender fails and recovers while the main is away
+  // again (the backup tells both), then is down 5 minutes and up 2 from just
+  // before the main returns, for 90 minutes. Every repeat ends 4 x H after
+  // the return.
+  const flapAt = shortAt + 75;
+  const returnOutage: Window = { from: flapAt + 2, to: flapAt + 14 };
+  mainOutages.push(returnOutage);
+  const returnFlaps: Failure[] = [{ from: flapAt + 3, until: flapAt + 9 }];
+  for (let from = flapAt + 12; from < flapAt + 102; from += 7) returnFlaps.push({ from, until: from + 5 });
+  shortSender.extraFailures = [...(shortSender.extraFailures ?? []), ...returnFlaps];
+
+  const scenarios: Scenarios = {
+    flap: { id: flapSender.id, first: flapFirst, second: flapSecond, outage: flapOutage },
+    replace: { id: replaceSite.id, at: replaceAt, confirmAt: replaceAt + 2, cut: replaceCut, fail: replaceFail },
+    toggle: { id: toggleSite.id, offAt: toggleAt, copyOff: toggleCopyOff, onAt: toggleAt + 20, fail: toggleFail },
+    shortFlaps: { id: shortSender.id, outage: shortOutage, flaps: shortFlaps },
+    returnFlap: { id: shortSender.id, outage: returnOutage, until: flapAt + 102 },
+  };
   const all = [...mainOutages, ...backupOutages, ...syncCuts];
-  const runEnd = Math.max(RUN_MINUTES, ...all.map((w) => w.to));
-  return { seed, senders, sites, mainOutages, backupOutages, syncCuts, edits, runEnd, totalMinutes: runEnd + SETTLE_MINUTES };
+  const scenarioEnd = flapAt + 110;
+  const runEnd = Math.max(RUN_MINUTES, ...all.map((w) => w.to), scenarioEnd);
+  return { seed, senders, sites, mainOutages, backupOutages, syncCuts, edits, scenarios, runEnd, totalMinutes: runEnd + SETTLE_MINUTES };
 }
 
 function deadAt(failure: Failure | null, minute: number): boolean {
   return failure !== null && minute >= failure.from && (failure.until === null || minute < failure.until);
+}
+
+function deadAtEntity(entity: { failure: Failure | null; extraFailures?: Failure[] }, minute: number): boolean {
+  return deadAt(entity.failure, minute) || (entity.extraFailures ?? []).some((failure) => deadAt(failure, minute));
+}
+
+/** Keep a monitor alive before a scenario, ending any failure that would still be running then. */
+function truncateBefore(entity: { failure: Failure | null }, before: number): void {
+  if (entity.failure === null) return;
+  if (entity.failure.until === null || entity.failure.until > before) {
+    entity.failure = { from: entity.failure.from, until: before };
+  }
 }
 
 interface Delivered {
@@ -223,7 +318,14 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
   targets.reset();
   const clock = { now: H };
   const mainEnv: ApiBindings = { DB: mainDb, ADMIN_TOKEN, TARGET: "node", SYNC_TOKEN };
-  const backupEnv: ApiBindings = { DB: backupDb, TARGET: "cloudflare", SYNC_TOKEN };
+  const copyOffAt = (minute: number): boolean =>
+    minute >= world.scenarios.toggle.copyOff.from && minute < world.scenarios.toggle.copyOff.to;
+  const backupEnvAt = (minute: number): ApiBindings => ({
+    DB: backupDb,
+    ADMIN_TOKEN,
+    TARGET: "cloudflare",
+    ...(copyOffAt(minute) ? {} : { SYNC_TOKEN }),
+  });
   const simApp = createApp({ now: () => clock.now });
   const hook = (path: string): Partial<MonitorRecordSeed> => ({
     notify_type: "webhook",
@@ -312,13 +414,13 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       const minute = Math.round((clock.now - H) / MIN);
       if (inWindow(world.backupOutages, minute)) throw new Error("backup unreachable");
       if (url.pathname === "/api/v1/sync" && inWindow(world.syncCuts, minute)) throw new Error("sync cut");
-      return simApp.fetch(new Request(url, init), backupEnv);
+      return simApp.fetch(new Request(url, init), backupEnvAt(minute));
     }
     if (url.hostname === "site.example") {
       const id = url.pathname.slice(1);
       const minute = Math.round((clock.now - H) / MIN);
       const site = world.sites.find((s) => s.id === id);
-      const dead = deadAt(site?.failure ?? null, minute);
+      const dead = site !== undefined && deadAtEntity(site, minute);
       const target = new URL(targets.url(dead ? `/status?code=503&m=${id}` : `/ok?m=${id}`));
       return fetch(target, init);
     }
@@ -330,7 +432,7 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       const id = url.pathname.slice(1);
       const minute = Math.round((clock.now - H) / MIN);
       const site = world.sites.find((s) => s.id === id);
-      const dead = deadAt(site?.failure ?? null, minute);
+      const dead = site !== undefined && deadAtEntity(site, minute);
       const target = new URL(targets.url(dead ? `/status?code=503&m=${id}` : `/ok?m=${id}`));
       return fetch(target, init);
     }
@@ -339,7 +441,7 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
 
   const push = async (side: "main" | "backup", tokenValue: string): Promise<void> => {
     const host = side === "main" ? "main.example" : "backup.example";
-    const env = side === "main" ? mainEnv : backupEnv;
+    const env = side === "main" ? mainEnv : backupEnvAt(Math.round((clock.now - H) / MIN));
     await simApp.fetch(
       new Request(`http://${host}/api/push`, {
         method: "POST",
@@ -378,6 +480,7 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       limits: NODE_TICK,
       alertLimits: NODE_ALERTS,
       subrequestLimit: Number.POSITIVE_INFINITY,
+      ...(copyOffAt(Math.round((at - H) / MIN)) ? {} : { syncToken: SYNC_TOKEN }),
       fetch: backupFetch,
       now: at,
       log: () => undefined,
@@ -414,6 +517,8 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
   let spareId: string | null = null;
   let windowId: string | null = null;
   const violations: string[] = [];
+  const previousAlerts = new Map<string, number>();
+  let replaceMainId: string | null = null;
   for (let minute = 0; minute < world.totalMinutes; minute += 1) {
     const at = H + minute * MIN;
     clock.now = at;
@@ -463,18 +568,100 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       if (minute === 22) await apiMain("POST", "/api/v1/monitors/sched-site/pause");
       if (minute === 30) await apiMain("POST", "/api/v1/monitors/sched-site/resume");
     }
+    const sc = world.scenarios;
+    if (minute === sc.replace.at) {
+      await mainDb.prepare("DELETE FROM settings WHERE key = 'sync_out'").run();
+    }
+    if (minute === sc.toggle.offAt) {
+      await mainDb.prepare("UPDATE monitors SET notify_type = NULL, notify_webhook_url = NULL WHERE id = ?").bind(sc.toggle.id).run();
+    }
+    if (minute === sc.toggle.onAt) {
+      await mainDb
+        .prepare("UPDATE monitors SET notify_type = 'webhook', notify_webhook_url = ? WHERE id = ?")
+        .bind(fake.url(`/hook/main-${sc.toggle.id}`), sc.toggle.id)
+        .run();
+    }
+    if (minute === sc.toggle.copyOff.from) {
+      // While the backup copy is off, the copied monitor gets its own channel.
+      await backupDb
+        .prepare("UPDATE monitors SET notify_type = 'webhook', notify_webhook_url = ? WHERE copied_from = ?")
+        .bind(fake.url("/hook/backup-home"), sc.toggle.id)
+        .run();
+    }
     // Main tick first, so the first copy is on the backup before the first
     // sender push reaches it.
     if (!mainDown) await mainTick(at);
+    // Point 3: a copy turning alerts from off to on must clear what the
+    // backup last told, or the next failure is sent twice.
+    {
+      const rows = (
+        await backupDb
+          .prepare(
+            `SELECT m.id AS id, m.sync_alerts AS sync_alerts, s.sent_state AS sent_state
+             FROM monitors m LEFT JOIN alert_status s ON s.monitor_id = m.id
+             WHERE m.copied_from IS NOT NULL`,
+          )
+          .all<{ id: string; sync_alerts: number; sent_state: string | null }>()
+      ).results;
+      for (const row of rows) {
+        const before = previousAlerts.get(row.id);
+        if (before === 0 && row.sync_alerts === 1 && row.sent_state !== null) {
+          violations.push(`seed ${world.seed}: copy turning alerts on kept sent_state at minute ${minute}`);
+        }
+        previousAlerts.set(row.id, row.sync_alerts);
+      }
+    }
+    if (minute === sc.replace.confirmAt) {
+      const pending = (await readSyncIn(backupDb)).pending_confirm;
+      if (pending === null) {
+        violations.push(`seed ${world.seed}: no copy waited for confirmation at minute ${minute}`);
+      } else {
+        const response = await simApp.fetch(
+          new Request("http://backup.example/api/v1/sync/confirm", {
+            method: "POST",
+            headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json" },
+            body: JSON.stringify({ main_id: pending.main_id, allow_empty: false }),
+          }),
+          backupEnvAt(minute),
+        );
+        if (response.status !== 200) violations.push(`seed ${world.seed}: confirmation answered ${response.status}`);
+        replaceMainId = pending.main_id;
+        const state = await readSyncIn(backupDb);
+        if (state.confirmed_awaiting_copy !== pending.main_id) {
+          violations.push(`seed ${world.seed}: the confirmation did not record its wait at minute ${minute}`);
+        }
+      }
+    }
+    if (minute === sc.replace.cut.to) {
+      const state = await readSyncIn(backupDb);
+      if (state.confirmed_awaiting_copy !== null) {
+        violations.push(`seed ${world.seed}: confirmed state stayed after the first copy at minute ${minute}`);
+      }
+      if (state.main_id !== replaceMainId) {
+        violations.push(`seed ${world.seed}: the new main's first copy did not become the accepted main`);
+      }
+    }
     // Senders report to both Canaries with the same token.
     for (const sender of world.senders) {
       const step = sender.interval / 60;
       if (minute % step !== sender.phase % step) continue;
-      if (deadAt(sender.failure, minute)) continue;
+      if (deadAtEntity(sender, minute)) continue;
       if (!mainDown) await push("main", token(sender.id));
       if (!backupDown) await push("backup", token(sender.id));
     }
-    if (!backupDown) await backupTick(at);
+    let backupReport: Awaited<ReturnType<typeof backupTick>> | null = null;
+    if (!backupDown) backupReport = await backupTick(at);
+    // Point 4: after a confirmation and before the new main's first successful
+    // copy, backup mode holds nothing.
+    if (minute >= sc.replace.confirmAt && minute < sc.replace.cut.to) {
+      const state = await readSyncIn(backupDb);
+      if (state.confirmed_awaiting_copy === null) {
+        violations.push(`seed ${world.seed}: confirmed state lost before the first copy at minute ${minute}`);
+      }
+      if (backupReport?.alerts != null && (backupReport.alerts.held > 0 || backupReport.alerts.heldDropped > 0)) {
+        violations.push(`seed ${world.seed}: backup held alerts after confirmation at minute ${minute}`);
+      }
+    }
     collect(minute);
   }
 
@@ -557,9 +744,9 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       .flatMap((d) => d.alerts.map((a) => ({ minute: d.minute, to: a.to, at: a.at })))
       .sort((a, b) => a.minute - b.minute || a.at - b.at);
   const failures = [
-    ...world.senders.map((s) => ({ id: s.id, failure: s.failure })),
-    ...world.sites.map((s) => ({ id: s.id, failure: s.failure })),
-  ].filter((f): f is { id: string; failure: Failure } => f.failure !== null);
+    ...world.senders.flatMap((s) => [s.failure, ...(s.extraFailures ?? [])].filter((f): f is Failure => f !== null).map((failure) => ({ id: s.id, failure }))),
+    ...world.sites.flatMap((s) => [s.failure, ...(s.extraFailures ?? [])].filter((f): f is Failure => f !== null).map((failure) => ({ id: s.id, failure }))),
+  ];
   for (const { id, failure } of failures) {
     const alerts = told(id);
     const last = alerts[alerts.length - 1];
@@ -581,6 +768,45 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
     const recoveryTime = H + failure.until! * MIN;
     const toldRecovery = alerts.some((a) => a.to === "up" && a.at >= recoveryTime - MIN && a.minute >= failure.until!);
     if (!toldRecovery) violations.push(`seed ${world.seed}: recovery of ${id} at ${failure.until} was never told`);
+  }
+  // Repeats: a failure the backup sends although the main Canary had been
+  // there for long before it and until the message. The main tells those
+  // itself. Windows where doubles are accepted are left out: a copy waiting
+  // for or just after confirmation, and the copy switched off on the backup.
+  // Longer than 4 x H for any monitor here (a web check every 2 minutes: 30 minutes).
+  const QUIET_MIN = 31;
+  const mainThere = (from: number, to: number): boolean => {
+    if (from < 0) return false;
+    for (let m = from; m <= to; m += 1) if (inWindow(world.mainOutages, m)) return false;
+    return true;
+  };
+  const sc = world.scenarios;
+  const accepted = (minute: number): boolean =>
+    (minute >= sc.replace.at && minute <= sc.replace.cut.to + QUIET_MIN) ||
+    (minute >= sc.toggle.copyOff.from && minute <= sc.toggle.copyOff.to + QUIET_MIN);
+  for (const d of translated) {
+    if (d.side !== "backup" || d.monitor === "home") continue;
+    for (const alert of d.alerts) {
+      if (alert.to === "up") continue;
+      const changed = Math.floor((alert.at - H) / MIN);
+      if (accepted(changed) || accepted(d.minute)) continue;
+      if (mainThere(changed - QUIET_MIN, d.minute)) {
+        violations.push(`seed ${world.seed}: backup repeated a failure of ${d.monitor} at minute ${d.minute} with the main there`);
+      }
+    }
+  }
+  // A sender flapping as the main returns: the backup may repeat its
+  // failures only until 4 x H after the return (22 minutes for a push
+  // monitor here), and never after.
+  const returnEnd = sc.returnFlap.outage.to + 22 + 1;
+  for (const d of translated) {
+    if (d.side !== "backup" || d.monitor !== sc.returnFlap.id) continue;
+    for (const alert of d.alerts) {
+      const changed = Math.floor((alert.at - H) / MIN);
+      if (alert.to !== "up" && changed >= returnEnd && changed <= sc.returnFlap.until) {
+        violations.push(`seed ${world.seed}: backup repeated a failure of ${d.monitor} at minute ${d.minute}, ${changed - sc.returnFlap.outage.to} minutes after the main returned`);
+      }
+    }
   }
   return { delivered: translated, violations };
 }

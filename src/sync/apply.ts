@@ -617,7 +617,10 @@ export async function applySync(
       if (configChanged) {
         const nextRev = crypto.randomUUID();
         statements.push(configUpdateStatement(adapter, target, current, now, nextRev));
-        if (current.notify_type !== null && target.channel.notify_type === null) {
+        if (
+          (current.notify_type !== null && target.channel.notify_type === null) ||
+          (current.sync_alerts === 0 && m.alerts)
+        ) {
           statements.push(clearSentStateStatement(adapter, current.id));
         }
         const resetFailures = checkConfigChanged(current, m) ? 0 : current.fail_count;
@@ -779,6 +782,7 @@ export async function applySync(
         })),
       },
       pending_confirm: null,
+      confirmed_awaiting_copy: null,
     };
     statements.push(syncInStatement(adapter, next));
     if (changed) statements.push(markPublicSnapshotDirty(adapter));

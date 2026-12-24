@@ -31,6 +31,19 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
  *   main one stops being alive during the hold, they go out at once.
  * - A monitor whose last delivered state is not `up` is never held: a
  *   failure this backup reported is always followed by its recovery.
+ * - A waiting failure is never deleted when this backup's last message about
+ *   the monitor was a recovery (`sent_state` `up`), the monitor is still
+ *   failing, and the failure came less than H after the later of
+ *   `aliveSince` and the monitor's last change to `up` before that failure:
+ *   the main one may not have seen that recovery, so it may say nothing. It
+ *   is sent instead. One double is accepted; silence is not. The last `up`
+ *   is the one before it in the queue, otherwise `up_since` if not later
+ *   than the failure, otherwise the newest `up` in `events` at or before it
+ *   (one read, only in that case). When held alerts are deleted because the
+ *   main one was there, a `sent_state` of `up` is cleared only if a deleted
+ *   alert is an `up` with nothing newer waiting, or a failure at or after
+ *   the same moment (`toldUpSeenAt`). That moment is never later than
+ *   4 x H after `aliveSince`, so every repeat ends by then.
  * - The main-watching monitor's own alerts are never held.
  *
  * RULE 2, dark. Home is dark when the main one missed its deadline, no other
@@ -170,8 +183,10 @@ export function darkAnnounced(
 /**
  * What backup mode holds on this Canary, decided in one place. First match wins:
  * - `none`: `standby_for` is unset or `SYNC_URL` is set; or a copy waits for
- *   confirmation (`sync_in.pending_confirm`); or the copy was received before
- *   and is off now. Nothing is held: alerts go out at once.
+ *   confirmation (`sync_in.pending_confirm`); or the owner confirmed a new or
+ *   empty main and no copy from it has succeeded yet
+ *   (`sync_in.confirmed_awaiting_copy`); or the copy was received before and
+ *   is off now. Nothing is held: alerts go out at once.
  * - `main`: the copy is not on here and no copy was ever received
  *   (`sync_in.last_success_at` is empty). Backup mode holds, drops and sends
  *   monitors made by hand exactly as it did before the copy existed.
@@ -183,13 +198,15 @@ export interface BackupHoldInput {
   standbyFor: string | null;
   syncUrlSet: boolean;
   pendingConfirm: boolean;
+  /** The owner confirmed a new or empty main; its first successful copy has not arrived yet. */
+  confirmedAwaitingCopy: boolean;
   copyOn: boolean;
   receivedCopy: boolean;
 }
 
 export function backupHold(input: BackupHoldInput): BackupHold {
   if (input.standbyFor === null || input.syncUrlSet) return "none";
-  if (input.pendingConfirm) return "none";
+  if (input.pendingConfirm || input.confirmedAwaitingCopy) return "none";
   if (!input.copyOn && !input.receivedCopy) return "main";
   if (input.copyOn) return "copy";
   return "none";
@@ -201,7 +218,7 @@ export interface HoldInput {
   hold: BackupHold;
   monitor: StandbyMonitor;
   /** The waiting alerts carried by one message, oldest first. */
-  rows: readonly { id: number; created_at: number }[];
+  rows: readonly { id: number; created_at: number; to_state: MonitorState }[];
   /** A batch is already being sent for this monitor: it is finished as usual. */
   open: boolean;
   /** The last state this Canary delivered for the monitor. */
@@ -211,6 +228,11 @@ export interface HoldInput {
   now: number;
   /** Rule 2: the owner was told that missed pushes wait. */
   darkAnnounced: boolean;
+  /**
+   * The newest `up` in `events` at or before each failure, by alert id, for
+   * the failures that asked for it in `lookups`. Read only when needed.
+   */
+  eventUps?: ReadonlyMap<number, number | null>;
 }
 
 export interface HoldDecision {
@@ -220,9 +242,30 @@ export interface HoldDecision {
   dropIds: number[];
   /** The queue waits because home is dark (rule 2). */
   dark: boolean;
+  /** Clear a `sent_state` of `up` with the deletes: the main one has seen that recovery. */
+  clearToldUp?: boolean;
+  /**
+   * Failures whose last `up` is neither in the queue nor `up_since`: read
+   * the newest `up` in `events` at or before each, and decide again with
+   * `eventUps`. Nothing is decided while this is not empty.
+   */
+  lookups?: { id: number; created_at: number }[];
 }
 
 const SEND: HoldDecision = { send: true, dropIds: [], dark: false };
+
+/** How many H after `aliveSince` a told recovery stops counting. */
+export const TOLD_UP_LIMIT = 4;
+
+/**
+ * When the main one has seen the recovery this backup told, for a failure
+ * whose last `up` before it was at `upBefore` (null when none is known): H
+ * after the later of that `up` and `aliveSince`, and never later than
+ * 4 x H after `aliveSince`, so every repeat ends.
+ */
+export function toldUpSeenAt(upBefore: number | null, aliveSince: number, hold: number): number {
+  return Math.min(Math.max(upBefore ?? Number.NEGATIVE_INFINITY, aliveSince) + hold, aliveSince + TOLD_UP_LIMIT * hold);
+}
 
 /**
  * Whether one monitor's waiting alerts are held, and which are deleted now.
@@ -245,9 +288,38 @@ export function holdDecision(input: HoldInput): HoldDecision {
     const aliveSince = input.aliveSince ?? Number.NEGATIVE_INFINITY;
     const hold = monitor.type === "push" ? view.holdMs : monitor.interval_seconds * 1000 + view.holdMs;
     const failing = monitor.state !== "up";
+    // This backup's last message about the monitor said it recovered. The
+    // main one has seen that recovery only once it was alive, with the
+    // monitor up, for H. A failure before that (for example as the main one
+    // returns) that is still going on may go untold by it, so it is sent,
+    // never deleted. The `up` that counts is the last one before the failure:
+    // the `up` before it in this queue; otherwise `up_since` if not later
+    // than it; otherwise the newest `up` in `events` at or before it.
+    const toldUp = sentState === "up";
+    const upSince = monitor.up_since ?? null;
+    let queuedUp: number | null = null;
     const dropIds: number[] = [];
-    for (const row of rows) {
+    const lookups: { id: number; created_at: number }[] = [];
+    let clearToldUp = false;
+    for (const [index, row] of rows.entries()) {
+      const before = queuedUp;
+      if (row.to_state === "up") queuedUp = row.created_at;
       if (now < Math.max(row.created_at, aliveSince) + hold) continue; // still held
+      const failure = row.to_state !== "up";
+      let seenAt = Number.NEGATIVE_INFINITY; // when the main one has seen the last `up` before this failure
+      if (toldUp && failure) {
+        let upBefore: number | null = before ?? (upSince !== null && upSince <= row.created_at ? upSince : null);
+        // From 4 x H after `aliveSince` the last `up` no longer matters: no read.
+        if (upBefore === null && row.created_at < aliveSince + TOLD_UP_LIMIT * hold) {
+          if (input.eventUps === undefined || !input.eventUps.has(row.id)) {
+            lookups.push({ id: row.id, created_at: row.created_at });
+            continue;
+          }
+          upBefore = input.eventUps.get(row.id) ?? null;
+        }
+        seenAt = toldUpSeenAt(upBefore, aliveSince, hold);
+        if (failing && row.created_at < seenAt) return SEND;
+      }
       if (row.created_at >= aliveSince) {
         // The main one was alive the whole time and had its chance to report it.
         dropIds.push(row.id);
@@ -258,8 +330,15 @@ export function holdDecision(input: HoldInput): HoldDecision {
         // Recovered, and nothing about that failure was sent.
         dropIds.push(row.id);
       }
+      // The main one has seen the recovery this backup told once it deletes
+      // an `up` with nothing newer waiting, or a failure at or after
+      // `toldUpSeenAt`.
+      if (toldUp && dropIds[dropIds.length - 1] === row.id) {
+        if (failure ? row.created_at >= seenAt : index === rows.length - 1) clearToldUp = true;
+      }
     }
-    return { send: false, dropIds, dark: false };
+    if (lookups.length > 0) return { send: false, dropIds: [], dark: false, lookups };
+    return { send: false, dropIds, dark: false, ...(clearToldUp ? { clearToldUp: true } : {}) };
   }
   if (view.dark && input.darkAnnounced && monitor.type === "push" && missed(monitor)) {
     return { send: false, dropIds: [], dark: true };
@@ -297,9 +376,20 @@ export function mainNote(
   latest: MonitorState,
   darkWaiting: number,
   unwatched: { home: number; selfSigned: number } = { home: 0, selfSigned: 0 },
+  hold: BackupHold = "main",
+  pendingConfirm = false,
 ): MainNote {
   if (latest === "up") {
-    return { kind: "back", text: "The main Canary reports again. This backup holds its alerts again." };
+    if (hold !== "none") {
+      return { kind: "back", text: "The main Canary reports again. This backup holds its alerts again." };
+    }
+    if (pendingConfirm) {
+      return {
+        kind: "back",
+        text: "The main Canary reports again. A copy waits for confirmation in Settings; this backup keeps alerting.",
+      };
+    }
+    return { kind: "back", text: "The main Canary reports again. This backup is alerting." };
   }
   if (latest === "degraded") {
     return { kind: "degraded", text: "The main Canary reports degraded: it may not be able to deliver its alerts or copy its settings. This backup is alerting." };

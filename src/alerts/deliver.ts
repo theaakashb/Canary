@@ -17,6 +17,7 @@ import {
   darkAnnounced,
   holdDecision,
   mainNote,
+  type HoldDecision,
   standbyView,
   type NoteKind,
   type StandbyMonitor,
@@ -391,10 +392,12 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const aliveSince = view?.alive ? (monitors.get(view.mainId)?.up_since ?? null) : null;
   const mainMonitor = view === null ? undefined : monitors.get(view.mainId);
   const syncState = parseSyncIn((syncRows?.results[0] as { value: string } | undefined)?.value ?? null);
+  const pendingConfirm = syncState.pending_confirm !== null;
   const hold = backupHold({
     standbyFor,
     syncUrlSet: options.syncUrlSet === true,
-    pendingConfirm: syncState.pending_confirm !== null,
+    pendingConfirm,
+    confirmedAwaitingCopy: syncState.confirmed_awaiting_copy !== null,
     copyOn,
     receivedCopy: syncState.last_success_at !== null,
   });
@@ -520,6 +523,49 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const heldDrops: DbStatement[] = [];
   const heldQueues = new Set<Queue>();
   let darkWaiting = 0;
+  // Backup mode decides every queue first. A told recovery whose last `up`
+  // before a failure is neither waiting nor `up_since` needs one read of
+  // `events`: all of them go in one batch for the whole tick, through each
+  // monitor's events index, and those queues are decided again.
+  const decisions = new Map<Queue, HoldDecision>();
+  if (view !== null) {
+    const inputOf = (queue: Queue) => ({
+      view,
+      hold,
+      monitor: queue.monitor,
+      rows: queue.rows,
+      open: queue.open,
+      sentState: queue.state?.sent_state ?? null,
+      aliveSince,
+      now,
+      darkAnnounced: darkOK,
+    });
+    const lookups: { queue: Queue; id: number; created_at: number }[] = [];
+    for (const queue of queues) {
+      if (queue.destination === null) continue;
+      const decision = holdDecision(inputOf(queue));
+      decisions.set(queue, decision);
+      for (const lookup of decision.lookups ?? []) lookups.push({ queue, ...lookup });
+    }
+    if (lookups.length > 0) {
+      const found = await adapter.batch<{ at: number }>(
+        lookups.map((lookup) =>
+          adapter
+            .prepare(
+              "SELECT created_at AS at FROM events WHERE monitor_id = ? AND created_at <= ? AND to_state = 'up' ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(lookup.queue.monitor.id, lookup.created_at),
+        ),
+      );
+      const byQueue = new Map<Queue, Map<number, number | null>>();
+      lookups.forEach((lookup, index) => {
+        const map = byQueue.get(lookup.queue) ?? new Map<number, number | null>();
+        map.set(lookup.id, found[index]?.results[0]?.at ?? null);
+        byQueue.set(lookup.queue, map);
+      });
+      for (const [queue, eventUps] of byQueue) decisions.set(queue, holdDecision({ ...inputOf(queue), eventUps }));
+    }
+  }
   for (const queue of queues) {
     if (queue.older > 0) {
       finishOf(queue).dropTo = queue.trimTo;
@@ -531,20 +577,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       report.disabled += queue.rows.length + queue.older;
       continue;
     }
-    const decision =
-      view === null
-        ? { send: true, dropIds: [], dark: false }
-        : holdDecision({
-            view,
-            hold,
-            monitor: queue.monitor,
-            rows: queue.rows,
-            open: queue.open,
-            sentState: queue.state?.sent_state ?? null,
-            aliveSince,
-            now,
-            darkAnnounced: darkOK,
-          });
+    const decision = decisions.get(queue) ?? { send: true, dropIds: [], dark: false };
     if (!decision.send) {
       if (decision.dropIds.length > 0) {
         report.heldDropped += decision.dropIds.length;
@@ -555,6 +588,13 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
             )
             .bind(queue.monitor.id, ...decision.dropIds),
         );
+        // The main one was there and told these: what this backup last told
+        // (a recovery) no longer stands for the monitor.
+        if (decision.clearToldUp === true && queue.state?.sent_state === "up") {
+          heldDrops.push(
+            adapter.prepare("UPDATE alert_status SET sent_state = NULL WHERE monitor_id = ? AND sent_state = 'up'").bind(queue.monitor.id),
+          );
+        }
       }
       if (decision.dropIds.length < queue.rows.length) {
         heldQueues.add(queue);
@@ -659,7 +699,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     const skipped = (queue.state?.skipped ?? 0) + queue.older;
     const note =
       view !== null && queue.monitor.id === view.mainId
-        ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting, unwatched)
+        ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting, unwatched, hold, pendingConfirm)
         : null;
     notes.set(queue, note?.kind ?? null);
     const standby = view === null ? null : { note: note?.text ?? null };

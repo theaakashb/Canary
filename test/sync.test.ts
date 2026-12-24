@@ -24,7 +24,7 @@ import { checkSyncToken, SYNC_TOKEN_MIN_LENGTH } from "../src/sync/token.ts";
 import { checkSyncUrl } from "../src/sync/url.ts";
 import { prepareSync, runPreparedSync, SYNC_DAILY_MS, SYNC_STALE_MS } from "../src/sync/client.ts";
 import { SYNC_STALE_MESSAGE } from "../src/alerts/heartbeat.ts";
-import { mainNote, standbyView, type StandbyMonitor } from "../src/alerts/standby.ts";
+import { holdDecision, mainNote, standbyView, type StandbyMonitor } from "../src/alerts/standby.ts";
 import {
   createD1Backend,
   createSqliteBackend,
@@ -2832,6 +2832,293 @@ test("the Home Canary silent message gives the number of home checks not watched
   assert.doesNotMatch(none.text, /watched/);
 });
 
+test("the told-recovery rule: still failing, the up in the queue, and an up_since later than the failure", () => {
+  const HOLD = 5 * MIN + 30_000;
+  const main: StandbyMonitor = {
+    id: "home", type: "push", paused: 0, state: "up", own_state: "up", own_message: null,
+    own_at: H + 60 * MIN - 20_000, interval_seconds: 60, grace_seconds: 240, notify_type: "webhook", up_since: H + 10 * MIN, copied_from: null,
+  };
+  const now = H + 60 * MIN;
+  const view = standbyView("home", new Map([["home", main]]), now)!;
+  const job = (state: "up" | "down", upSince: number): StandbyMonitor => ({
+    id: "job", type: "push", paused: 0, state, own_state: state, own_message: null,
+    own_at: now - 30_000, interval_seconds: 60, grace_seconds: 60, notify_type: "webhook", up_since: upSince, copied_from: "main-job",
+  });
+  const decide = (monitor: StandbyMonitor, rows: { id: number; created_at: number; to_state: "up" | "down" }[], eventUps?: Map<number, number | null>) =>
+    holdDecision({ view, hold: "copy", monitor, rows, open: false, sentState: "up", aliveSince: main.up_since, now, darkAnnounced: false, eventUps });
+
+  // Still failing: a failure inside the window from a monitor that is up again is deleted, not sent.
+  const recovered = decide(job("up", H + 30 * MIN), [{ id: 1, created_at: H + 12 * MIN, to_state: "down" }], new Map([[1, H + 9 * MIN]]));
+  assert.equal(recovered.send, false);
+  assert.deepEqual(recovered.dropIds, [1]);
+  // The same failure from a monitor still down is sent.
+  assert.equal(decide(job("down", H + 9 * MIN), [{ id: 1, created_at: H + 12 * MIN, to_state: "down" }]).send, true);
+
+  // The up in the queue counts, with no read: up 20, down 22, then up 57
+  // and down 59, both still held. up_since (57) is later than the failure at 22.
+  const queued = decide(job("down", now - 3 * MIN), [
+    { id: 1, created_at: H + 20 * MIN, to_state: "up" },
+    { id: 2, created_at: H + 22 * MIN, to_state: "down" },
+    { id: 3, created_at: now - 3 * MIN, to_state: "up" },
+    { id: 4, created_at: now - MIN, to_state: "down" },
+  ]);
+  assert.equal(queued.lookups, undefined, "no read of events");
+  assert.equal(queued.send, true, "22 is less than H after the queued up at 20");
+
+  // An up_since later than the failure is not used: events give the last up.
+  const rows = [
+    { id: 1, created_at: H + 25 * MIN, to_state: "down" as const },
+    { id: 2, created_at: now - MIN, to_state: "up" as const },
+  ];
+  const first = decide(job("up", now - MIN), rows);
+  assert.deepEqual(first.lookups, [{ id: 1, created_at: H + 25 * MIN }], "up_since (59:00) is later than the failure (25:00)");
+  assert.deepEqual(first.dropIds, []);
+  // The last up was at 15:00, so the failure at 25:00 came H or more after it: deleted, and the told recovery is cleared.
+  const second = decide(job("up", now - MIN), rows, new Map([[1, H + 15 * MIN]]));
+  assert.deepEqual(second.dropIds, [1]);
+  assert.equal(second.clearToldUp, true);
+  // A last up at 22:00 is less than H before the failure: deleted, but the told recovery stands.
+  const third = decide(job("up", now - MIN), rows, new Map([[1, H + 22 * MIN]]));
+  assert.deepEqual(third.dropIds, [1]);
+  assert.equal(third.clearToldUp, undefined);
+  assert.ok(H + 25 * MIN < H + 22 * MIN + HOLD);
+  // 4 x H after the main's return (10:00 + 22:00) the last up no longer counts: no read, and the told recovery is cleared.
+  const late = decide(job("up", now - MIN), [
+    { id: 1, created_at: H + 10 * MIN + 4 * HOLD, to_state: "down" },
+    { id: 2, created_at: now - MIN, to_state: "up" },
+  ]);
+  assert.equal(late.lookups, undefined);
+  assert.deepEqual(late.dropIds, [1]);
+  assert.equal(late.clearToldUp, true);
+  // An up with nothing newer waiting clears the told recovery even inside the window.
+  const lastUp = decide(job("up", H + 20 * MIN), [
+    { id: 1, created_at: H + 18 * MIN, to_state: "down" },
+    { id: 2, created_at: H + 20 * MIN, to_state: "up" },
+  ], new Map([[1, H + 9 * MIN]]));
+  assert.deepEqual(lastUp.dropIds, [1, 2]);
+  assert.equal(lastUp.clearToldUp, true);
+});
+
+test("a failure after a recovery the backup told is sent, whichever side of the main's return it falls", () => {
+  const HOLD = 5 * MIN + 30_000;
+  const main: StandbyMonitor = {
+    id: "home", type: "push", paused: 0, state: "up", own_state: "up", own_message: null,
+    own_at: H + 30 * MIN - 20_000, interval_seconds: 60, grace_seconds: 240, notify_type: "webhook", up_since: H + 10 * MIN, copied_from: null,
+  };
+  const now = H + 30 * MIN;
+  const view = standbyView("home", new Map([["home", main]]), now)!;
+  assert.equal(view.alive, true);
+  // Job recovered at 9:00 while the main one was away; the backup told that recovery.
+  const job: StandbyMonitor = {
+    id: "job", type: "push", paused: 0, state: "down", own_state: "down", own_message: "missed push",
+    own_at: H + 9 * MIN, interval_seconds: 60, grace_seconds: 60, notify_type: "webhook", up_since: H + 9 * MIN, copied_from: "main-job",
+  };
+  const decide = (createdAt: number, sentState: "up" | null, monitor: StandbyMonitor = job) =>
+    holdDecision({
+      view, hold: "copy", monitor, rows: [{ id: 1, created_at: createdAt, to_state: "down" }], open: false,
+      sentState, aliveSince: main.up_since, now, darkAnnounced: false,
+    });
+  // Just before the main one returns (9:30, main up since 10:00): sent.
+  assert.equal(decide(H + 9 * MIN + 30_000, "up").send, true);
+  // Just after it returns (10:30): sent, where it used to be deleted.
+  assert.equal(decide(H + 10 * MIN + 30_000, "up").send, true);
+  assert.deepEqual(decide(H + 10 * MIN + 30_000, null), { send: false, dropIds: [1], dark: false }, "nothing told before: deleted as before");
+  // Long after the main one returned, it saw the recovery: a failure H after
+  // the monitor's last up follows the usual rule, so this does not repeat for ever.
+  const later = { ...job, up_since: H + 12 * MIN };
+  assert.deepEqual(decide(H + 12 * MIN + HOLD + 1, "up", later), { send: false, dropIds: [1], dark: false, clearToldUp: true });
+  // A recovery long before the main one returned: still sent until main has been alive H.
+  assert.equal(decide(H + 10 * MIN + HOLD - 1, "up").send, true);
+});
+
+/**
+ * A backup with the copy on, one tick a minute: `home` hears the main
+ * Canary (60 s + 240 s, so H is 5 min 30 s for a push monitor), and `job` is
+ * a copied push monitor (60 s + 60 s). Pushes of minute m arrive 20 s (main)
+ * and 15 s (job) before its tick.
+ */
+async function toldRecoveryBackup(backend: TestBackend) {
+  const db = backend.adapter;
+  await insertMonitor(db, {
+    id: "home", name: "Home Canary - Example", type: "push", interval_seconds: 60, grace_seconds: 240,
+    push_token: "home-token-00000001", notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+  });
+  await setStandbyForStatement(db, "home").run();
+  await insertMonitor(db, {
+    id: "job", name: "Copied job - Example", type: "push", interval_seconds: 60, grace_seconds: 60,
+    push_token: "push-token-main-0020", copied_from: "main-job", sync_alerts: 1,
+    notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+  });
+  await syncInStatement(db, {
+    main_id: "main-1", allow_empty: false, last_attempt_at: H, last_success_at: H, last_success_fingerprint: "fp",
+    last_error: null, last_copy: { monitors: 1, windows: 0, skipped: [], unheard_push: [], keep: [] },
+    pending_confirm: null, confirmed_awaiting_copy: null,
+  }).run();
+  const minute = async (m: number, live: { main: boolean; job: "up" | "down" | null }) => {
+    const at = H + m * MIN;
+    const context = await readSchedulerContext(db);
+    if (live.main) await applyPush(db, "home", { status: "up", at: at - 20_000 }, context);
+    if (live.job !== null) await applyPush(db, "job", { status: live.job, at: at - 15_000 }, context);
+    await runScheduledTick(db, {
+      limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+      alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      syncToken: SYNC_TOKEN,
+      now: at,
+      log: () => undefined,
+    });
+  };
+  /** What the backup told about `job`, with the minute of each message. */
+  const told = () =>
+    fake.requests
+      .filter((request) => request.path === "/hook/home" && (request.json?.monitor as { id?: string } | undefined)?.id === "job")
+      .map((request) => (request.json!.alerts as { to: string; at: string }[]).map((alert) => [Math.round((Date.parse(alert.at) - H) / MIN), alert.to]));
+  // Main alive at 0 to 3 (missed at 8); job pushes up until 9 (missed at 11,
+  // told down: main not alive) and is back at 15, told up. Main back at 20.
+  for (let m = 0; m < 20; m++) await minute(m, { main: m <= 3, job: m <= 9 || m >= 15 ? "up" : null });
+  assert.deepEqual(told().flat().map(([, to]) => to), ["down", "up"], "the backup told the failure and its recovery");
+  return { db, minute, told };
+}
+
+both("after a told recovery, short failures with the main Canary back are never sent by the backup", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20 for good. From 40, job fails for 2 minutes every 15
+  // minutes: each failure recovers inside H, and the main one tells it.
+  const down = (m: number) => m >= 40 && (m - 40) % 15 < 2;
+  for (let m = 20; m <= 110; m++) await minute(m, { main: true, job: down(m) ? "down" : "up" });
+  assert.equal(told().length, 2, `nothing more from the backup: ${JSON.stringify(told())}`);
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string | null }>();
+  assert.equal(state?.sent_state, null, "deleting what the main one told clears the told recovery");
+});
+
+both("after a told recovery, a short failure as the main Canary returns keeps the next failure told", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20. job fails at 20:45 and is up again at 26:45, too
+  // briefly for the main one to see; the failure is deleted at 27, but the
+  // told recovery stands. job fails for good at 27:45: sent at 34.
+  for (let m = 20; m <= 40; m++) await minute(m, { main: true, job: m <= 20 || m === 27 ? "up" : "down" });
+  assert.deepEqual(told().slice(2), [[[28, "down"]]], JSON.stringify(told()));
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string }>();
+  assert.equal(state?.sent_state, "down");
+});
+
+both("after a told recovery, the last up before a failure is found in events once it was sent", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20. job fails at 20:45 (sent at 27) and recovers at 27:45
+  // (sent at 28). Then down at 28:45, up at 30:45, and down for good at
+  // 31:45. At 35 the queue is down, up, down: the up before the first
+  // failure is the one sent at 28, only in events.
+  const job = (m: number): "up" | "down" => (m <= 20 || m === 28 || m === 31 ? "up" : "down");
+  for (let m = 20; m <= 45; m++) await minute(m, { main: true, job: job(m) });
+  const after = told().slice(2);
+  assert.deepEqual(after.slice(0, 2), [[[21, "down"]], [[28, "up"]]], JSON.stringify(told()));
+  assert.equal(after.at(-1)?.at(-1)?.[1], "down", `the last word is down: ${JSON.stringify(told())}`);
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string }>();
+  assert.equal(state?.sent_state, "down");
+});
+
+both("after a told recovery, a monitor flapping as the main Canary returns stops repeating 4 x H after the return", async (backend) => {
+  const { minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20 (alive since 19:40; 4 x H is 22 minutes, so 41:40).
+  // From 21, job is down 4 minutes and up 2, for 330 minutes.
+  const down = (m: number) => m >= 21 && (m - 21) % 6 < 4;
+  for (let m = 20; m <= 350; m++) await minute(m, { main: true, job: down(m) ? "down" : "up" });
+  const after = told().slice(2).flat();
+  assert.ok(after.length > 0, "failures near the return are still sent");
+  const lastFailure = Math.max(...after.filter(([, to]) => to === "down").map(([at]) => Number(at)));
+  assert.ok(lastFailure < 42, `no failure from 4 x H after the return: ${JSON.stringify(after)}`);
+  assert.ok(Math.max(...after.map(([at]) => Number(at))) < 52, `nothing more than one round later: ${JSON.stringify(after)}`);
+});
+
+both("after a told recovery, a long failure with short recoveries stops repeating too", async (backend) => {
+  const { minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20; from 21, job is down 8 minutes (longer than H) and up 2.
+  const down = (m: number) => m >= 21 && (m - 21) % 10 < 8;
+  for (let m = 20; m <= 140; m++) await minute(m, { main: true, job: down(m) ? "down" : "up" });
+  const after = told().slice(2).flat();
+  assert.ok(after.some(([, to]) => to === "down"), "the failure as the main returns is sent");
+  const lastFailure = Math.max(...after.filter(([, to]) => to === "down").map(([at]) => Number(at)));
+  assert.ok(lastFailure < 42, `no failure from 4 x H after the return: ${JSON.stringify(after)}`);
+  assert.ok(Math.max(...after.map(([at]) => Number(at))) < 60, `ends with the recovery of the last one: ${JSON.stringify(after)}`);
+});
+
+both("after a told recovery, the events read takes only an up at or before the failure", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20; job up until 29:45 is down, up at 32:45, down again
+  // at 34:45. At 36 the queue is down 29:45, up 32:45 and a down still held.
+  // The last up before 29:45 is 14:45 in events: the main one saw job up
+  // for H, so the failure is deleted and the told recovery cleared. An up
+  // after the failure, or the failure's own event, must not count.
+  const job = (m: number): "up" | "down" => (m <= 29 || m === 33 || m === 34 ? "up" : "down");
+  for (let m = 20; m <= 36; m++) await minute(m, { main: true, job: job(m) });
+  assert.equal(told().length, 2, JSON.stringify(told()));
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string | null }>();
+  assert.equal(state?.sent_state, null);
+});
+
+both("after a told recovery, an up with nothing newer waiting clears it once deleted", async (backend) => {
+  const { db, minute } = await toldRecoveryBackup(backend);
+  // Main back from 20; job down at 20:45, up at 22:45 and up since. The
+  // failure is deleted at 27 with the told recovery standing; the up is
+  // deleted at 29, nothing newer waiting, and clears it.
+  for (let m = 20; m <= 27; m++) await minute(m, { main: true, job: m === 21 || m === 22 ? "down" : "up" });
+  const state = () => db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string | null }>();
+  assert.equal((await state())?.sent_state, "up");
+  for (let m = 28; m <= 30; m++) await minute(m, { main: true, job: "up" });
+  assert.equal((await state())?.sent_state, null);
+});
+
+both("the events reads for many monitors go in one batch", async (backend) => {
+  const db = backend.adapter;
+  await insertMonitor(db, {
+    id: "home", name: "Home Canary - Example", type: "push", interval_seconds: 60, grace_seconds: 240,
+    push_token: "home-token-00000001", notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+    state: "up", last_state: "up", own_state: "up", own_at: H - 20_000, deadline_at: H + 280_000, up_since: H - 10 * MIN,
+  });
+  await setStandbyForStatement(db, "home").run();
+  await syncInStatement(db, {
+    main_id: "main-1", allow_empty: false, last_attempt_at: H, last_success_at: H, last_success_fingerprint: "fp",
+    last_error: null, last_copy: { monitors: 50, windows: 0, skipped: [], unheard_push: [], keep: [] },
+    pending_confirm: null, confirmed_awaiting_copy: null,
+  }).run();
+  // 50 copied monitors, each with a told recovery and a matured failure
+  // whose last up is only in events: up again since after the failure.
+  for (let i = 0; i < 50; i++) {
+    const id = `job-${i}`;
+    await insertMonitor(db, {
+      id, name: `Copied job ${i} - Example`, type: "push", interval_seconds: 60, grace_seconds: 60,
+      push_token: `push-token-many-${String(i).padStart(4, "0")}`, copied_from: `main-${i}`, sync_alerts: 1,
+      notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+      state: "up", last_state: "up", own_state: "up", own_at: H - 30_000, deadline_at: H + 90_000, up_since: H - MIN,
+    });
+    await db.batch([
+      db.prepare("INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'down', 'up', NULL, ?)").bind(id, H - 20 * MIN),
+      db.prepare("INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'up', 'down', NULL, ?)").bind(id, H - 7 * MIN),
+      db.prepare("INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'down', 'up', NULL, ?)").bind(id, H - MIN),
+      db.prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, sent_at, attempts, next_attempt_at) VALUES (?, 'up', 'down', 'msg', ?, NULL, 0, ?)").bind(id, H - 7 * MIN, H - 7 * MIN),
+      db.prepare("INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state) VALUES (?, 0, 0, NULL, NULL, NULL, 0, 'up')").bind(id),
+    ]);
+  }
+  const recorder = recordingAdapter(db);
+  const report = await deliverAlerts(recorder.adapter, {
+    limits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    now: H,
+    copyOn: true,
+    log: () => undefined,
+  });
+  assert.equal(report.heldDropped, 50, "every failure deleted: the main one saw each up for H");
+  assert.ok(recorder.batchCount() + recorder.readCount() <= 6, `queries: ${recorder.batchCount()} batches, ${recorder.readCount()} reads`);
+});
+
+both("after a told recovery, a failure as the main Canary returns is still sent", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20; job dies at 21 and stays down.
+  for (let m = 20; m <= 35; m++) await minute(m, { main: true, job: m <= 20 ? "up" : "down" });
+  assert.deepEqual(told().slice(2).flat().map(([, to]) => to), ["down"]);
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string }>();
+  assert.equal(state?.sent_state, "down");
+});
+
 // ---------------------------------------------------------------- delivery on the backup
 
 both("the backup holds only copied monitors, and a silent home message counts skipped checks", async (backend) => {
@@ -2879,6 +3166,7 @@ both("the backup holds only copied monitors, and a silent home message counts sk
     last_error: null,
     last_copy: { monitors: 1, windows: 0, skipped: [{ name: "A", reason: "home" }, { name: "B", reason: "home" }], unheard_push: [], keep: [] },
     pending_confirm: null,
+    confirmed_awaiting_copy: null,
   }).run();
   // Main is alive and up, and both a copied and a hand-made push fail.
   const context = await readSchedulerContext(db);
@@ -2948,6 +3236,7 @@ both("backup mode without the copy holds hand-made monitors as main did", async 
     last_error: null,
     last_copy: null,
     pending_confirm: null,
+    confirmed_awaiting_copy: null,
   }).run();
   const tick = (at: number) =>
     runScheduledTick(backup, {
@@ -3064,6 +3353,7 @@ both("with a received copy and the copy off, backup mode holds nothing", async (
     last_error: null,
     last_copy: { monitors: 0, windows: 0, skipped: [], unheard_push: [], keep: [] },
     pending_confirm: null,
+    confirmed_awaiting_copy: null,
   }).run();
   const context = await readSchedulerContext(backup);
   await applyPush(backup, "job", { status: "up", at: H - 15_000 }, context);
@@ -3122,6 +3412,7 @@ both("a copy waiting for confirmation holds nothing and copied monitors alert at
     last_error: null,
     last_copy: { monitors: 1, windows: 0, skipped: [], unheard_push: [], keep: [] },
     pending_confirm: { main_id: "main-2", empty: false, at: H },
+    confirmed_awaiting_copy: null,
   }).run();
   const context = await readSchedulerContext(backup);
   await applyPush(backup, "copy-1", { status: "up", at: H - 15_000 }, context);
@@ -3138,6 +3429,190 @@ both("a copy waiting for confirmation holds nothing and copied monitors alert at
     (m.monitor as { id: string }).id === "copy-1" &&
     (m.alerts as { to: string }[]).some((a) => a.to === "down"),
   ), "the copied monitor alerts at once while confirmation waits");
+});
+
+both("the back message says a copy waits for confirmation and the backup keeps alerting", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 240,
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/home"),
+    state: "down",
+    last_state: "down",
+    own_state: "down",
+    own_message: "missed push",
+    own_at: H - 400_000,
+    deadline_at: H - 100_000,
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await syncInStatement(backup, {
+    main_id: "main-1",
+    allow_empty: false,
+    last_attempt_at: H,
+    last_success_at: H,
+    last_success_fingerprint: "fp",
+    last_error: null,
+    last_copy: { monitors: 0, windows: 0, skipped: [], unheard_push: [], keep: [] },
+    pending_confirm: { main_id: "main-2", empty: false, at: H },
+    confirmed_awaiting_copy: null,
+  }).run();
+  const context = await readSchedulerContext(backup);
+  await applyPush(backup, "home", { status: "up", at: H - 20_000 }, context);
+  await runScheduledTick(backup, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: SYNC_TOKEN,
+    now: H,
+    log: () => undefined,
+  });
+  const [message] = fake.hooks("/hook/home");
+  assert.deepEqual((message.alerts as { to: string }[]).map((alert) => alert.to), ["up"]);
+  assert.match(String(message.note), /A copy waits for confirmation in Settings; this backup keeps alerting\./);
+  assert.doesNotMatch(String(message.note), /holds its alerts again/);
+});
+
+both("the back message says the backup is alerting when a confirmation waits for its first copy", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 240,
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/home"),
+    state: "down",
+    last_state: "down",
+    own_state: "down",
+    own_message: "missed push",
+    own_at: H - 400_000,
+    deadline_at: H - 100_000,
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await syncInStatement(backup, {
+    main_id: "main-2",
+    allow_empty: false,
+    last_attempt_at: H,
+    last_success_at: H - 60_000,
+    last_success_fingerprint: "fp",
+    last_error: null,
+    last_copy: { monitors: 0, windows: 0, skipped: [], unheard_push: [], keep: [] },
+    pending_confirm: null,
+    confirmed_awaiting_copy: "main-2",
+  }).run();
+  const context = await readSchedulerContext(backup);
+  await applyPush(backup, "home", { status: "up", at: H - 20_000 }, context);
+  await runScheduledTick(backup, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: SYNC_TOKEN,
+    now: H,
+    log: () => undefined,
+  });
+  const [message] = fake.hooks("/hook/home");
+  assert.deepEqual((message.alerts as { to: string }[]).map((alert) => alert.to), ["up"]);
+  assert.equal(message.note, "The main Canary reports again. This backup is alerting.");
+});
+
+both("after a confirmation backup mode holds nothing until the first copy from that main succeeds", async (backend) => {
+  const { main, backup } = sides(backend);
+  await insertMonitor(main, {
+    id: "m1",
+    name: "Job - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 60,
+    push_token: "push-token-main-0001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/main-job"),
+  });
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 240,
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/home"),
+    state: "up",
+    last_state: "up",
+    own_state: "up",
+    own_at: H,
+    deadline_at: H + 280_000,
+    up_since: H,
+  });
+  await setStandbyForStatement(backup, "home").run();
+  assert.equal((await applySync(backup, payloadOf(await buildSnapshot(main, "main-1")), { target: "cloudflare", now: H })).status, 200);
+  const copiedId = (await backup.prepare("SELECT id FROM monitors WHERE copied_from = 'm1'").first<{ id: string }>())!.id;
+
+  // A new main asks to copy; the owner confirms.
+  const snapshot2 = await buildSnapshot(main, "main-2");
+  assert.equal((await applySync(backup, payloadOf(snapshot2), { target: "cloudflare", now: H + MIN })).status, 409);
+  const confirmed = await call(envFor(backend), "POST", "/api/v1/sync/confirm", ADMIN_TOKEN, { main_id: "main-2", allow_empty: false });
+  assert.equal(confirmed.status, 200, await confirmed.clone().text());
+  assert.equal((await readSyncIn(backup)).confirmed_awaiting_copy, "main-2");
+
+  // Before the new main's first successful copy, the copied monitor alerts at once.
+  const tick = (at: number) =>
+    runScheduledTick(backup, {
+      limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+      alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+      subrequestLimit: Number.POSITIVE_INFINITY,
+      syncToken: SYNC_TOKEN,
+      now: at,
+      log: () => undefined,
+    });
+  let context = await readSchedulerContext(backup);
+  await applyPush(backup, "home", { status: "up", at: H + 2 * MIN - 20_000 }, context);
+  await applyPush(backup, copiedId, { status: "up", at: H + 2 * MIN - 15_000 }, context);
+  await applyPush(backup, copiedId, { status: "down", at: H + 2 * MIN - 5_000 }, context);
+  await tick(H + 2 * MIN);
+  const sent = () => fake.hooks("/hook/home").filter((message) => (message.monitor as { id: string }).id === copiedId);
+  assert.equal(sent().length, 1, "the copied monitor alerts at once after confirmation");
+  assert.equal((sent()[0].alerts as { to: string }[]).at(-1)?.to, "down");
+
+  // A copy from the new main refused for another reason does not end the wait.
+  const bad = await applySync(backup, { ...payloadOf(snapshot2), version: 2 }, { target: "cloudflare", now: H + 2 * MIN + 30_000 });
+  assert.equal(bad.status, 400);
+  assert.equal((await readSyncIn(backup)).confirmed_awaiting_copy, "main-2");
+  context = await readSchedulerContext(backup);
+  await applyPush(backup, "home", { status: "up", at: H + 3 * MIN - 20_000 }, context);
+  await applyPush(backup, copiedId, { status: "up", at: H + 3 * MIN - 15_000 }, context);
+  await applyPush(backup, copiedId, { status: "down", at: H + 3 * MIN - 5_000 }, context);
+  await tick(H + 3 * MIN);
+  assert.equal(sent().length, 2, "still alerting at once after a refused copy");
+  assert.equal((sent()[1].alerts as { to: string }[]).at(-1)?.to, "down");
+
+  // The first successful copy from that main ends it: copied monitors are held again.
+  assert.equal((await applySync(backup, payloadOf(snapshot2), { target: "cloudflare", now: H + 4 * MIN })).status, 200);
+  const after = await readSyncIn(backup);
+  assert.equal(after.confirmed_awaiting_copy, null);
+  assert.equal(after.main_id, "main-2");
+  // The recovery of the failure the backup told is sent, ending that batch.
+  context = await readSchedulerContext(backup);
+  await applyPush(backup, "home", { status: "up", at: H + 5 * MIN - 20_000 }, context);
+  await applyPush(backup, copiedId, { status: "up", at: H + 5 * MIN - 15_000 }, context);
+  await tick(H + 5 * MIN);
+  assert.equal(sent().length, 3, "the told failure's recovery is still sent");
+  assert.equal((sent()[2].alerts as { to: string }[]).at(-1)?.to, "up");
+
+  // A new failure is held again now that the new main's copy has succeeded.
+  context = await readSchedulerContext(backup);
+  await applyPush(backup, "home", { status: "up", at: H + 6 * MIN - 20_000 }, context);
+  await applyPush(backup, copiedId, { status: "down", at: H + 6 * MIN - 5_000 }, context);
+  await tick(H + 6 * MIN);
+  assert.equal(sent().length, 3, "held again after the first copy from the new main");
+  const waiting = await backup.prepare("SELECT COUNT(*) AS n FROM alerts WHERE monitor_id = ?").bind(copiedId).first<{ n: number }>();
+  assert.equal(waiting?.n, 1);
 });
 
 both("a copied monitor set to alert raises its alert without a stored channel while the copy is on", async (backend) => {
@@ -3267,6 +3742,43 @@ both("a copy that turns alerts off clears sent_state", async (backend) => {
   assert.equal(status?.sent_state, null);
   assert.equal(status?.sent_note, null);
   assert.equal((await getMonitor(backup, copied.id)).notify_type, null);
+});
+
+both("a copy that turns alerts back on clears sent_state", async (backend) => {
+  const { main, backup } = sides(backend);
+  await insertMonitor(main, {
+    id: "m1",
+    name: "Job - Example",
+    type: "push",
+    push_token: "push-token-main-0012",
+  });
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/home"),
+  });
+  await setStandbyForStatement(backup, "home").run();
+  const off = payloadOf(await buildSnapshot(main, "main-1"));
+  assert.equal((await applySync(backup, off, { target: "cloudflare", now: H })).status, 200);
+  const copied = (await backup.prepare("SELECT * FROM monitors WHERE copied_from = 'm1'").first<MonitorRecord>())!;
+  assert.equal(copied.sync_alerts, 0);
+  await backup
+    .prepare("INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, sent_note) VALUES (?, 2, ?, ?, 'digest', ?, 0, 'down', 'alerting')")
+    .bind(copied.id, H + MIN, 10, H)
+    .run();
+  await main.prepare("UPDATE monitors SET notify_type = 'webhook', notify_webhook_url = ? WHERE id = 'm1'").bind(fake.url("/hook/main-job")).run();
+  const on = payloadOf(await buildSnapshot(main, "main-1"));
+  assert.equal((await applySync(backup, on, { target: "cloudflare", now: H + MIN })).status, 200);
+  assert.equal((await getMonitor(backup, copied.id)).sync_alerts, 1);
+  const status = await backup
+    .prepare("SELECT sent_state, sent_note FROM alert_status WHERE monitor_id = ?")
+    .bind(copied.id)
+    .first<{ sent_state: string | null; sent_note: string | null }>();
+  assert.equal(status?.sent_state, null);
+  assert.equal(status?.sent_note, null);
 });
 
 both("removing a monitor's channel by hand clears sent_state", async (backend) => {

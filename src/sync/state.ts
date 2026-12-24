@@ -71,6 +71,11 @@ export interface SyncInState {
   last_error: SyncError | null;
   last_copy: SyncCopySummary | null;
   pending_confirm: PendingConfirm | null;
+  /**
+   * The main id the owner confirmed after a new or empty copy, until the
+   * first copy from it succeeds. Backup mode holds nothing meanwhile.
+   */
+  confirmed_awaiting_copy: string | null;
 }
 
 export function emptySyncOut(mainId: string): SyncOutState {
@@ -97,6 +102,7 @@ export function emptySyncIn(): SyncInState {
     last_error: null,
     last_copy: null,
     pending_confirm: null,
+    confirmed_awaiting_copy: null,
   };
 }
 
@@ -205,6 +211,7 @@ export function parseSyncIn(raw: string | null | undefined): SyncInState {
       last_error: parseError(value.last_error),
       last_copy: parseCopySummary(value.last_copy),
       pending_confirm: pending,
+      confirmed_awaiting_copy: typeof value.confirmed_awaiting_copy === "string" ? value.confirmed_awaiting_copy : null,
     };
   } catch {
     return emptySyncIn();
