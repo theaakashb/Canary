@@ -33,8 +33,10 @@ import {
   lengthPhrase,
 } from "../src/client/lib/maintenance.ts";
 import { AppController } from "../src/client/lib/app-state.ts";
-import { badgeUrl, historyBarHeight, historyBars, historySummary, historyView, showsBadge } from "../src/client/lib/history.ts";
-import { ApiError, api, serverNow, serverSkew } from "../src/client/lib/api.ts";
+import { badgeUrl, historyBarHeight, historyBars, historyKeyScroll, historySummary, historyView, showsBadge } from "../src/client/lib/history.ts";
+import { ApiError, api, saveFailure, serverNow, serverSkew } from "../src/client/lib/api.ts";
+import { loadPublicStatus } from "../src/client/lib/public-status.ts";
+import { wellFormed } from "../src/client/lib/form.ts";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -1498,6 +1500,12 @@ test("the API call's 20-second limit and cancel cover the whole answer, body inc
         { status: 200 },
       );
     await assert.rejects(api.monitors(), (error: unknown) => error instanceof ApiError && error.code === "offline");
+    // 3b. A refusal whose reason body stops halfway is still a refusal (its status), never an uncertain save.
+    (globalThis as unknown as { fetch: unknown }).fetch = async () => new Response(new ReadableStream({ start() {} }), { status: 400 });
+    const p3b = api.monitors();
+    await Promise.resolve(); await Promise.resolve();
+    t.mock.timers.tick(20_000);
+    await assert.rejects(p3b, (error: unknown) => error instanceof ApiError && error.status === 400 && error.code === "http_error");
     // 4. Cancelling aborts at once, without waiting for the limit, even while the body is being read.
     (globalThis as unknown as { fetch: unknown }).fetch = async () => hanging();
     const cancel = new AbortController();
@@ -1713,4 +1721,124 @@ test("history bars: failures and time in words, no data said as such, never No f
   assert.equal(historyView("hours", { hours: [], days: [] }, T0, "UTC").label, "No history yet.");
   // The badge address.
   assert.equal(badgeUrl("https://canary.example", "abc-123"), "https://canary.example/api/badge/abc-123.svg");
+});
+
+
+test("history words for short failures, new monitors and gaps; keyboard paging across a strip", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  // Under a second of failure: no "0 s down in all".
+  const blip = { up_ms: 86_399_600, degraded_ms: 0, down_ms: 400 };
+  assert.equal(historySummary("days", [...Array(364).fill(up), blip]), "1 day with a failure.");
+  assert.equal(historySummary("hours", [...Array(167).fill(up), blip]), "1 hour with a failure.");
+  // A monitor added today: empty days before it was added are named as such, and it is not "No failures in the last year".
+  const newDays = [...Array(364).fill(null), up];
+  assert.equal(historySummary("days", newDays), "No failures since it was added. 364 days without data before it was added.");
+  const newHours = [...Array(167).fill(null), up];
+  assert.equal(historySummary("hours", newHours), "No failures since it was added. 167 hours without data before it was added.");
+  // Empty time before it was added plus a failure after.
+  const brief = { up_ms: 86_358_000, degraded_ms: 0, down_ms: 42_000 };
+  assert.equal(
+    historySummary("days", [...Array(100).fill(null), ...Array(264).fill(up), brief]),
+    "1 day with a failure, 42\u00a0s down in all and 100 days without data before it was added.",
+  );
+  // Gaps inside the recorded time are "without data", not "before it was added".
+  assert.equal(
+    historySummary("days", [...Array(362).fill(up), brief, null, null]),
+    "1 day with a failure, 42\u00a0s down in all and 2 days without data.",
+  );
+  // Keyboard: Right and Left move by most of the visible width, Home and End go to the ends.
+  const view = { scrollLeft: 0, clientWidth: 326, scrollWidth: 2190 };
+  const page = Math.round(326 * 0.8);
+  assert.equal(historyKeyScroll("ArrowRight", view), page);
+  assert.equal(historyKeyScroll("ArrowLeft", { ...view, scrollLeft: page }), 0);
+  let at = 0;
+  let presses = 0;
+  while (at < view.scrollWidth - view.clientWidth) {
+    const next = historyKeyScroll("ArrowRight", { ...view, scrollLeft: at });
+    assert.ok(next !== null && next > at);
+    at = next;
+    presses++;
+  }
+  assert.ok(presses <= 10, `the year is crossed in ${presses} presses, not 46`);
+  assert.equal(historyKeyScroll("End", view), 2190 - 326);
+  assert.equal(historyKeyScroll("Home", { ...view, scrollLeft: 1200 }), 0);
+  assert.equal(historyKeyScroll("ArrowUp", view), null);
+  assert.equal(historyKeyScroll("a", view), null);
+});
+
+test("the public page's 20-second limit covers the whole answer, body included", async (t) => {
+  const hanging = () => new Response(new ReadableStream({ start() {} }), { status: 200, headers: { "content-type": "application/json" } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    // 1. Headers arrive, body never ends: an error at 20 s, not an empty answer.
+    const p1 = loadPublicStatus(async () => hanging());
+    let settled = false;
+    p1.then(() => { settled = true; }, () => { settled = true; });
+    await Promise.resolve(); await Promise.resolve();
+    t.mock.timers.tick(19_999);
+    await Promise.resolve();
+    assert.equal(settled, false, "not settled before 20 s");
+    t.mock.timers.tick(1);
+    await assert.rejects(p1);
+    // 2. A fetch that never answers: an error at 20 s.
+    const p2 = loadPublicStatus(() => new Promise(() => {}));
+    t.mock.timers.tick(20_000);
+    await assert.rejects(p2);
+    // 3. A body cut off by the network: an error, never ok.
+    const p3 = loadPublicStatus(async () =>
+      new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{")); c.error(new Error("network")); } }), { status: 200 }),
+    );
+    await assert.rejects(p3);
+    // 4. A good answer and a 404.
+    const good = await loadPublicStatus(async () => new Response(JSON.stringify({ monitors: [{ name: "Example" }] }), { status: 200 }));
+    assert.equal(good.kind, "ok");
+    const gone = await loadPublicStatus(async () => new Response("Not Found", { status: 404 }));
+    assert.equal(gone.kind, "no-status");
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("a save that got no answer says it could not be told, never Not saved; a real refusal keeps Not saved", () => {
+  const offline = saveFailure(new ApiError(0, "offline", "Canary could not be reached."));
+  assert.deepEqual(offline, { lead: "We couldn't tell if this was saved.", text: "Check the list before you try again." });
+  const refused = saveFailure(new ApiError(400, "invalid_request", "name is required"));
+  assert.equal(refused.lead, "Not saved.");
+  assert.ok(refused.text.includes("name is required"));
+  const notFound = saveFailure(new ApiError(404, "not_found", "monitor not found"));
+  assert.equal(notFound.lead, "Not saved.");
+  const other = saveFailure(new Error("boom"));
+  assert.equal(other.lead, "Not saved.");
+  // Cancelled by signing out is not an uncertain save.
+  const aborted = saveFailure(new ApiError(0, "aborted", "The request was cancelled."));
+  assert.equal(aborted.lead, "Not saved.");
+});
+
+test("wellFormed rejects lone high and low surrogates and accepts valid pairs", () => {
+  assert.equal(wellFormed("plain text"), true);
+  assert.equal(wellFormed(""), true);
+  assert.equal(wellFormed("emoji 😀 ok"), true);
+  assert.equal(wellFormed("\uD83D\uDE00"), true);
+  assert.equal(wellFormed("a\uD800"), false, "lone high surrogate");
+  assert.equal(wellFormed("\uD800b"), false, "lone high surrogate first");
+  assert.equal(wellFormed("\uDC00"), false, "lone low surrogate");
+  assert.equal(wellFormed("a\uDC00b"), false, "lone low surrogate inside");
+  assert.equal(wellFormed("\uDE00\uD83D"), false, "low before high");
+  assert.equal(wellFormed("\uD800\uD800\uDC00"), false, "lone high before a valid pair");
+});
+
+test("the side page and public page wire the tested helpers in place", () => {
+  const ui = join(import.meta.dirname, "..", "src", "client", "ui");
+  const side = readFileSync(join(ui, "side.tsx"), "utf8");
+  assert.ok(side.includes("el.scrollLeft = el.scrollWidth"), "the strips open at the newest end");
+  assert.ok(side.includes("historyKeyScroll(e.key,"), "the strips page with the keyboard");
+  const status = readFileSync(join(import.meta.dirname, "..", "src", "client", "status", "main.ts"), "utf8");
+  assert.ok(status.includes("loadPublicStatus("), "the public page uses the tested 20-second load");
+  assert.ok(status.includes("if (mine !== loadSeq) return;"), "a slow old answer is ignored");
+  const routes = readFileSync(join(import.meta.dirname, "..", "src", "api", "routes.ts"), "utf8");
+  assert.ok(routes.includes("publicStatusCache.badge(c.env.DB!, { waitUntil: workersWaitUntil(c) })"), "a badge rebuild is kept alive with waitUntil");
+  const edit = readFileSync(join(ui, "edit.tsx"), "utf8");
+  const maint = readFileSync(join(ui, "maintenance.tsx"), "utf8");
+  const pages = readFileSync(join(ui, "pages.tsx"), "utf8");
+  assert.ok(edit.includes("saveFailure(error)") && maint.includes("saveFailure(error)") && pages.includes("saveFailure(error)"), "saves that got no answer use the uncertain wording");
 });

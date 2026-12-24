@@ -77,7 +77,13 @@ async function callMeta<T>(method: string, path: string, body?: unknown, signal?
     serverDate = Number.isFinite(parsedDate) ? parsedDate : null;
     if (response.status !== 204) {
       // A body that stops halfway or cannot be read is a lost connection, never an empty answer.
-      data = await Promise.race([response.json(), aborted]);
+      // A refusal (4xx/5xx) still came as an answer, though: its status is reported even if its reason body was lost.
+      try {
+        data = await Promise.race([response.json(), aborted]);
+      } catch (error) {
+        if (response.ok) throw error;
+        data = undefined;
+      }
     }
   } catch {
     if (signal?.aborted) throw new ApiError(0, "aborted", "The request was cancelled.");
@@ -139,6 +145,18 @@ export const api = {
 };
 
 /** A failed call in the page's words: what went wrong, then what to do. */
+/**
+ * What a failed save says. When no answer came at all (the request timed out, the connection was lost, or the
+ * body stopped halfway), the save may still have reached Canary: say so, and ask the person to check the list.
+ * A real refusal from Canary is "Not saved." with its reason.
+ */
+export function saveFailure(error: unknown): { lead: string; text: string } {
+  if (error instanceof ApiError && error.status === 0 && error.code === "offline") {
+    return { lead: "We couldn't tell if this was saved.", text: "Check the list before you try again." };
+  }
+  return { lead: "Not saved.", text: problemText(error) };
+}
+
 export function problemText(error: unknown): string {
   if (!(error instanceof ApiError)) return "Something went wrong in this page. Reload it and try again.";
   if (error.status === 0) return "Canary could not be reached. Check the connection and try again.";

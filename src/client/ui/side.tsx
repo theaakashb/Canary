@@ -23,7 +23,7 @@ import {
   tone,
   where,
 } from "../lib/monitor.ts";
-import { badgeUrl, historyBarHeight, historyView, showsBadge } from "../lib/history.ts";
+import { badgeUrl, historyBarHeight, historyKeyScroll, historyView, showsBadge } from "../lib/history.ts";
 import { deviceTimeZone } from "../lib/maintenance.ts";
 import type { ApiHistory, ApiMonitor, ApiUptime, Visibility } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
@@ -450,7 +450,22 @@ function HistoryBars({ caption, view }: { caption: string; view: ReturnType<type
         <span>{caption}</span>
         <span>newest right · scrolls sideways</span>
       </h3>
-      <div class="cn-bars cn-bars-history" ref={strip} role="img" aria-label={view.label} title={view.summary} tabIndex={0}>
+      <div
+        class="cn-bars cn-bars-history"
+        ref={strip}
+        role="img"
+        aria-label={view.label}
+        title={view.summary}
+        tabIndex={0}
+        onKeyDown={(e) => {
+          const el = strip.current;
+          if (!el) return;
+          const next = historyKeyScroll(e.key, { scrollLeft: el.scrollLeft, clientWidth: el.clientWidth, scrollWidth: el.scrollWidth });
+          if (next === null) return;
+          e.preventDefault();
+          el.scrollLeft = next;
+        }}
+      >
         {view.bars.map((b, i) => (
           <i key={i} class={b === "up" ? undefined : `cn-bar-${b}`} style={b === "up" || b === "degraded" ? { height: historyBarHeight(b) } : undefined} />
         ))}

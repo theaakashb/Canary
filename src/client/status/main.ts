@@ -6,6 +6,7 @@ import "../styles/canary.css";
 import { BIRD_LABELS, draw, type Mood } from "../lib/bird.ts";
 import { clock, isAre, pct, sharesLabel, type Shares } from "../lib/format.ts";
 import { applyTheme } from "../lib/prefs.ts";
+import { loadPublicStatus } from "../lib/public-status.ts";
 import type { ApiShares, PublicMonitor } from "../lib/types.ts";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -116,31 +117,27 @@ function show(nodes: HTMLElement[]): void {
   root.setAttribute("aria-busy", "false");
 }
 
+let loadSeq = 0;
+
 async function load(): Promise<void> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20_000);
-  // The limit and cancel cover the whole answer, body included: a body that stops halfway is an error.
-  const aborted = new Promise<never>((_, reject) => {
-    controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-  });
-  aborted.catch(() => undefined);
+  // A newer load replaces an older one: a slow answer that arrives later is ignored.
+  const mine = ++loadSeq;
   try {
-    const response = await Promise.race([fetch("/api/status", { cache: "no-store", signal: controller.signal }), aborted]);
-    if (response.status === 404) {
+    const result = await loadPublicStatus((input, init) => fetch(input, init));
+    if (mine !== loadSeq) return;
+    if (result.kind === "no-status") {
       last = undefined;
       show([hero("nodata", "No status", "This Canary does not publish a status page.", "", "Grey outline of a canary: no status")]);
       return;
     }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const body = (await Promise.race([response.json(), aborted])) as { monitors?: PublicMonitor[] };
+    const body = result.body;
     last = { monitors: Array.isArray(body.monitors) ? body.monitors : [], at: Date.now() };
     const h = headline(last.monitors);
     show([hero(h.mood, h.title, h.lead, "Updated less than a minute ago"), ...(last.monitors.length ? [table(last.monitors, false)] : [])]);
   } catch {
+    if (mine !== loadSeq) return;
     const lead = "The status could not be loaded. This page tries again every minute.";
     show([hero("nodata", "No status", lead, last ? `Last update ${clock(last.at)}` : "", "Grey outline of a canary: no status"), ...(last?.monitors.length ? [table(last.monitors, true)] : [])]);
-  } finally {
-    clearTimeout(timer);
   }
 }
 

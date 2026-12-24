@@ -2,7 +2,7 @@
 // and the form for a new or changed window.
 
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, ApiError, problemText, serverNow } from "../lib/api.ts";
+import { api, ApiError, problemText, saveFailure, serverNow } from "../lib/api.ts";
 import {
   LENGTH_UNITS,
   WINDOW_FIELD_ORDER,
@@ -211,6 +211,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
   const [v, setV] = useState<WindowForm | null>(initial);
   const [problems, setProblems] = useState<WindowProblems>({});
   const [formProblem, setFormProblem] = useState<string>();
+  const [formLead, setFormLead] = useState("Not saved.");
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteProblem, setDeleteProblem] = useState<string>();
@@ -309,11 +310,15 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
           setFormProblem(undefined);
           focusField(found.field);
         } else {
+          setFormLead("Not saved.");
           setFormProblem(found.text);
           requestAnimationFrame(() => notice.current?.focus());
         }
       } else {
-        setFormProblem(problemText(error));
+        // No answer came: the window may already be stored (or changed), so do not say "Not saved.".
+        const failed = saveFailure(error);
+        setFormLead(failed.lead);
+        setFormProblem(failed.text);
         requestAnimationFrame(() => notice.current?.focus());
       }
     } finally {
@@ -351,7 +356,7 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
         </div>
         {formProblem ? (
           <div ref={notice} tabIndex={-1}>
-            <Notice lead="Not saved." problem alert>
+            <Notice lead={formLead} problem alert>
               {formProblem}
             </Notice>
           </div>

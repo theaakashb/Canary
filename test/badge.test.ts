@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import { badgeName, badgeSvg, escapeXml } from "../src/api/badge.ts";
-import { resetPublicStatusCache } from "../src/api/public-cache.ts";
+import { BADGE_READS, PublicStatusCache, resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { setVisibility } from "../src/api/settings.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
@@ -208,7 +208,9 @@ both("the badge reads only the stored public snapshot, at most one row", async (
   assert.equal(meter.queries(), 1, "the public answer costs the same one read");
 });
 
-both("a badge answers 503 with Retry-After, never cached, when the snapshot cannot be read", async (backend) => {
+both("a badge answers 200 with the grey unknown badge, never cached and without a name, when the snapshot cannot be read", async (backend) => {
+  const m = await insertMonitor(backend.adapter, { id: "mon-hidden", name: "Secret Name Example", state: "up" });
+  await setVisibility(backend.adapter, "status");
   const failing: DbAdapter = {
     prepare(): DbStatement {
       const statement: DbStatement = {
@@ -227,10 +229,20 @@ both("a badge answers 503 with Retry-After, never cached, when the snapshot cann
     },
     batch: (statements) => backend.adapter.batch(statements),
   };
-  const response = await badge(envFor(backend, failing), "mon-any");
-  assert.equal(response.status, 503);
+  const response = await badge(envFor(backend, failing), m.id);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "image/svg+xml; charset=utf-8");
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.ok(Number(response.headers.get("retry-after")) >= 1);
+  assert.equal(response.headers.get("cdn-cache-control"), "no-store");
+  assert.match(response.headers.get("content-security-policy") ?? "", /script-src 'none'/);
+  const body = await response.text();
+  assert.ok(body.includes(">unknown</text>"), "says unknown");
+  assert.ok(!body.includes("Secret Name Example"), "carries no monitor name");
+  assert.ok(!body.includes(">Up</text>") && !body.includes(">Down</text>"), "shows no state");
+  // An unknown id is still a 404 when the snapshot can be read; only a state that cannot be known is grey.
+  resetPublicStatusCache();
+  const unknownId = await badge(envFor(backend), "no-such-monitor");
+  assert.equal(unknownId.status, 404);
 });
 
 test("badge SVG helpers: escaping, truncation and state words", () => {
@@ -355,7 +367,7 @@ both("5 and 20 badges at once with an old snapshot all load: one rebuilds, the r
   }
 });
 
-both("when a rebuild cannot finish, a badge answers from the last stored snapshot without caching, and only no snapshot at all is a 503", async (backend) => {
+both("a snapshot older than the public limit is never shown: a failed rebuild gives the grey unknown badge, and /api/status says 503", async (backend) => {
   const env = envFor(backend);
   const m = await insertMonitor(backend.adapter, { id: "mon-stale", name: "Stale one", state: "up" });
   await setVisibility(backend.adapter, "status");
@@ -363,42 +375,176 @@ both("when a rebuild cannot finish, a badge answers from the last stored snapsho
   resetVisibilityCache();
   const primed = await app.fetch(new Request("https://canary.example/api/status"), env);
   assert.equal(primed.status, 200);
-  // Old snapshot, monitor now down, and the monitor read fails during the rebuild.
+  // The snapshot is three days old, the monitor is now down, and the monitor read fails during the rebuild.
   await backend.adapter.prepare("UPDATE monitors SET state = 'down' WHERE id = ?").bind(m.id).run();
+  const threeDaysAgo = Date.now() - 3 * 86_400_000;
   await backend.adapter
     .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', 0) WHERE key = 'public_snapshot'")
-    .bind(Date.now() - 120_000)
+    .bind(threeDaysAgo)
     .run();
   resetPublicStatusCache();
   const failing = slowAdapter(backend.adapter, 1, true);
-  const stale = await badge(envFor(backend, failing), m.id);
-  assert.equal(stale.status, 200, "last stored snapshot answers");
-  assert.equal(stale.headers.get("cache-control"), "no-store", "a stale badge is never cached");
-  assert.ok((await stale.text()).includes(">Up</text>"), "it is the last stored state");
-  // With no snapshot to answer from at all (nothing stored and the database cannot be read), it is a 503.
-  await backend.adapter.prepare("DELETE FROM settings").run();
+  const grey = await badge(envFor(backend, failing), m.id);
+  assert.equal(grey.status, 200, "200 so a page shows no broken image");
+  assert.equal(grey.headers.get("cache-control"), "no-store");
+  const body = await grey.text();
+  assert.ok(body.includes(">unknown</text>"), "grey unknown badge");
+  assert.ok(!body.includes(">Up</text>"), "never the old Up state");
+  assert.ok(!body.includes("Stale one"), "no monitor name");
+  // At the same moment the public endpoint answers 503, not the old state either.
   resetPublicStatusCache();
-  const broken: DbAdapter = {
-    prepare(): DbStatement {
+  const status = await app.fetch(new Request("https://canary.example/api/status"), envFor(backend, failing));
+  assert.equal(status.status, 503);
+});
+
+both("while someone else rebuilds, a badge reads the stored row at most 5 times with a growing pause, then uses a snapshot within the limit or goes grey", async (backend) => {
+  const env = envFor(backend);
+  const m = await insertMonitor(backend.adapter, { id: "mon-wait", name: "Wait one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const primed = await app.fetch(new Request("https://canary.example/api/status"), env);
+  assert.equal(primed.status, 200);
+  // Another request holds the claim just now; the snapshot is older than the rebuild interval (45 s) but within the 60 s limit.
+  const age45 = Date.now() - 45_000;
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', ?) WHERE key = 'public_snapshot'")
+    .bind(age45, Date.now())
+    .run();
+  resetPublicStatusCache();
+  const meter = metered(backend.adapter);
+  const started = Date.now();
+  const within = await badge(envFor(backend, meter.adapter), m.id);
+  const elapsed = Date.now() - started;
+  assert.equal(within.status, 200);
+  assert.ok((await within.text()).includes(">Up</text>"), "a snapshot within the public limit is served as /api/status would serve it");
+  assert.match(within.headers.get("cache-control") ?? "", /^public, max-age=(\d+)$/);
+  assert.equal(meter.queries(), 5, "at most five reads of the stored row");
+  assert.ok(elapsed >= 450, `pauses grew between the reads (${elapsed} ms)`);
+  // Now older than the limit: after the same five reads the badge is grey unknown, never the old state.
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', ?) WHERE key = 'public_snapshot'")
+    .bind(Date.now() - 3 * 86_400_000, Date.now())
+    .run();
+  resetPublicStatusCache();
+  const meter2 = metered(backend.adapter);
+  const old = await badge(envFor(backend, meter2.adapter), m.id);
+  assert.equal(old.status, 200);
+  assert.equal(old.headers.get("cache-control"), "no-store");
+  const oldBody = await old.text();
+  assert.ok(oldBody.includes(">unknown</text>") && !oldBody.includes(">Up</text>") && !oldBody.includes("Wait one"));
+  assert.equal(meter2.queries(), 5, "five reads, then the grey badge");
+});
+
+both("a failed read or rebuild holds off both badges and /api/status for a few seconds, the same rule for both", async (backend) => {
+  const m = await insertMonitor(backend.adapter, { id: "mon-hold", name: "Hold one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  // A failed badge rebuild sets the hold.
+  const failing = slowAdapter(backend.adapter, 1, true);
+  const grey = await badge(envFor(backend, failing), m.id);
+  assert.equal(grey.status, 200);
+  // The next badge request does not read the database at all and is grey.
+  const meter = metered(backend.adapter);
+  const again = await badge(envFor(backend, meter.adapter), m.id);
+  assert.equal(again.status, 200);
+  assert.ok((await again.text()).includes(">unknown</text>"));
+  assert.equal(meter.queries(), 0, "no reads while the failure hold lasts");
+  // /api/status obeys the same hold: 503 without reading.
+  const status = await app.fetch(new Request("https://canary.example/api/status"), envFor(backend, meter.adapter));
+  assert.equal(status.status, 503);
+  assert.equal(meter.queries(), 0, "/api/status makes no reads during the hold");
+  // The other way round: a failed /api/status rebuild holds off badges too.
+  // (Start from no stored snapshot, so the public request rebuilds and fails rather than waiting for a claim.)
+  await backend.adapter.prepare("DELETE FROM settings WHERE key = 'public_snapshot'").run();
+  resetPublicStatusCache();
+  const statusFail = await app.fetch(new Request("https://canary.example/api/status"), envFor(backend, failing));
+  assert.equal(statusFail.status, 503);
+  const meter2 = metered(backend.adapter);
+  const held = await badge(envFor(backend, meter2.adapter), m.id);
+  assert.equal(held.status, 200);
+  assert.ok((await held.text()).includes(">unknown</text>"));
+  assert.equal(meter2.queries(), 0, "badge makes no reads during the public failure hold");
+});
+
+both("a waiting badge reads the clock again on every try, so a newer claim by another request is not taken over", async (backend) => {
+  await insertMonitor(backend.adapter, { id: "mon-claim", name: "Claim one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const primed = await app.fetch(new Request("https://canary.example/api/status"), envFor(backend));
+  assert.equal(primed.status, 200);
+  const stored = JSON.parse(
+    (await backend.adapter.prepare("SELECT value FROM settings WHERE key = 'public_snapshot'").first<{ value: string }>())!.value,
+  );
+  const t0 = Date.now();
+  stored.built_at = t0 - 3 * 86_400_000;
+  stored.claimed_at = t0;
+  let reads = 0;
+  let updates = 0;
+  // The cache clock reads t0 at the start and on the first try; from the second try on it is six seconds later,
+  // as it would be after a slow database round trip. Another request claimed the rebuild at that later time.
+  let clockCalls = 0;
+  const cache = new PublicStatusCache({
+    now: () => {
+      clockCalls++;
+      return clockCalls <= 2 ? t0 : t0 + 6_000;
+    },
+  });
+  const adapter: DbAdapter = {
+    prepare(sql: string): DbStatement {
       const statement: DbStatement = {
         bind: () => statement,
-        first: async () => {
-          throw new Error("database unavailable");
-        },
+        first: async () => null,
         all: async () => {
-          throw new Error("database unavailable");
+          if (/SELECT value FROM settings/.test(sql)) {
+            reads++;
+            if (reads >= 2) stored.claimed_at = t0 + 6_000;
+            return { results: [{ value: JSON.stringify(stored) }], meta: {} } as never;
+          }
+          return { results: [], meta: {} } as never;
         },
         run: async () => {
-          throw new Error("database unavailable");
+          if (/UPDATE settings/.test(sql)) updates++;
+          return { meta: { changes: 1 }, results: [] } as never;
         },
       };
       return statement;
     },
     batch: (statements) => backend.adapter.batch(statements),
   };
-  const none = await badge(envFor(backend, broken), m.id);
-  assert.equal(none.status, 503);
-  assert.equal(none.headers.get("cache-control"), "no-store");
+  const answer = await cache.badge(adapter);
+  assert.equal(updates, 0, "the newer claim was not taken over");
+  assert.equal(reads, BADGE_READS, "it read at most five times");
+  assert.equal(answer.kind, "unknown", "the old snapshot is not shown, so the badge is grey");
+});
+
+both("a badge rebuild runs under the Worker's waitUntil()", async (backend) => {
+  const env = envFor(backend);
+  const m = await insertMonitor(backend.adapter, { id: "mon-keep", name: "Keep one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const primed = await app.fetch(new Request("https://canary.example/api/status"), env);
+  assert.equal(primed.status, 200);
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', 0) WHERE key = 'public_snapshot'")
+    .bind(Date.now() - 120_000)
+    .run();
+  resetPublicStatusCache();
+  let kept: Promise<unknown> | undefined;
+  const ctx = {
+    waitUntil(promise: Promise<unknown>) {
+      kept = promise;
+    },
+    passThroughOnException() {},
+  };
+  const response = await app.fetch(new Request(`https://canary.example/api/badge/${m.id}.svg`), env, ctx as never);
+  assert.equal(response.status, 200);
+  assert.ok((await response.text()).includes(">Up</text>"));
+  assert.ok(kept instanceof Promise, "waitUntil was given the rebuild");
+  await kept;
 });
 
 both("switching public status off is written into the stored snapshot at once, so an old snapshot cannot keep a badge visible", async (backend) => {

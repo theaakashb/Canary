@@ -53,11 +53,15 @@ function listWords(parts: string[]): string {
 /**
  * The counts in words. A bar with a failure is "a day with a failure", not a
  * day that was down all day, and the time down is added up when the data has
- * it. A history with nothing recorded says so, and never "No failures".
+ * at least a second of it. Empty bars before the first data are days or hours
+ * before the monitor was added. A history with nothing recorded says so, and
+ * never "No failures".
  */
 export function historySummary(kind: HistoryKind, figures: readonly (ApiFigure | null)[]): string {
   const bars = historyBars(figures);
   if (bars.every((b) => b === "none")) return "Nothing recorded yet.";
+  const firstData = bars.findIndex((b) => b !== "none");
+  const leading = firstData < 0 ? 0 : firstData;
   const count = (k: HistoryBarKind) => bars.filter((b) => b === k).length;
   const down = count("down");
   const degraded = count("degraded");
@@ -66,11 +70,12 @@ export function historySummary(kind: HistoryKind, figures: readonly (ApiFigure |
   const unit = (n: number) => (kind === "hours" ? (n === 1 ? "hour" : "hours") : n === 1 ? "day" : "days");
   const span = kind === "hours" ? "the last 7 days" : "the last year";
   const parts: string[] = [];
-  if (down) parts.push(`${down} ${unit(down)} with a failure${downMs > 0 ? `, ${duration(downMs)} down in all` : ""}`);
+  if (down) parts.push(`${down} ${unit(down)} with a failure${downMs >= 1000 ? `, ${duration(downMs)} down in all` : ""}`);
   if (degraded) parts.push(`${degraded} ${unit(degraded)} degraded`);
-  if (nodata) parts.push(`${nodata} ${unit(nodata)} without data`);
+  if (nodata) parts.push(`${nodata} ${unit(nodata)} without data${leading > 0 && nodata === leading ? " before it was added" : ""}`);
   if (!down && !degraded) {
-    return nodata ? `No failures in ${span}. ${listWords(parts)}.` : `No failures in ${span}.`;
+    const since = leading > 0 ? "since it was added" : `in ${span}`;
+    return nodata ? `No failures ${since}. ${listWords(parts)}.` : `No failures ${since}.`;
   }
   return `${listWords(parts)}.`;
 }
@@ -116,6 +121,26 @@ export function historyView(kind: HistoryKind, data: HistoryData, now: number, z
 /** The badge's address for a monitor, on this Canary. */
 export function badgeUrl(origin: string, id: string): string {
   return `${origin}/api/badge/${encodeURIComponent(id)}.svg`;
+}
+
+export interface StripView {
+  scrollLeft: number;
+  clientWidth: number;
+  scrollWidth: number;
+}
+
+/**
+ * Where a key moves a history strip: Left and Right by most of the visible width (about 7 presses
+ * across the year at 390 px, not 46), Home to the oldest, End to the newest. Null for other keys.
+ */
+export function historyKeyScroll(key: string, view: StripView): number | null {
+  const page = Math.max(40, Math.round(view.clientWidth * 0.8));
+  const max = Math.max(0, view.scrollWidth - view.clientWidth);
+  if (key === "ArrowLeft") return Math.max(0, view.scrollLeft - page);
+  if (key === "ArrowRight") return Math.min(max, view.scrollLeft + page);
+  if (key === "Home") return 0;
+  if (key === "End") return max;
+  return null;
 }
 
 /** Whether the monitor's page offers Copy badge: only while the public status page is on. */

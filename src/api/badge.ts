@@ -103,6 +103,21 @@ export function badgeSvg(monitor: Pick<PublicMonitor, "name" | "state" | "paused
   );
 }
 
+/**
+ * The grey badge shown when the state cannot be known (the snapshot is too old,
+ * cannot be read or rebuilt, or does not tell whether public status is on):
+ * 200 so a page embedding it shows no broken image, with no monitor name.
+ */
+export function badgeUnknownSvg(): string {
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="220" height="48" viewBox="0 0 220 48" role="img" aria-label="Status unknown">` +
+    `<title>Status unknown</title>` +
+    `<rect x="0.5" y="0.5" width="219" height="47" rx="10" fill="#141414" stroke="#2b2b2b"/>` +
+    `<text x="14" y="29" fill="#a3a39f" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">unknown</text>` +
+    `</svg>`
+  );
+}
+
 /** Headers for a badge answer: no script, no external load, no framing, and the snapshot's own cache time. */
 export function badgeHeaders(cacheControl: string): Record<string, string> {
   return {
