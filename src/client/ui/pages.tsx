@@ -181,6 +181,15 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const marked = useRef(new Set<keyof SavedSettings>());
   const problemBox = useRef<HTMLDivElement>(null);
   useEffect(() => problemBox.current?.focus(), [problem]);
+  // A save disables the controls, which drops keyboard focus; this is where it goes back.
+  const refocus = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const el = refocus.current;
+    if (busy || !el) return;
+    refocus.current = null;
+    // Not if the person has moved on to something else meanwhile.
+    if (document.activeElement === document.body || document.activeElement === el) el.focus();
+  }, [busy]);
   const [sync, setSync] = useState<ApiSyncStatus>();
   const [syncProblem, setSyncProblem] = useState<string>();
   const [confirming, setConfirming] = useState(false);
@@ -260,6 +269,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     actions.say("");
     prefs.setTheme(theme);
     prefs.setView(view);
+    const had = document.activeElement as HTMLElement | null;
     setBusy(true);
     try {
       const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, standby_for: backup }, marked.current);
@@ -267,6 +277,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
       if (marked.current.has("standby_for")) void actions.refresh();
       marked.current.clear();
       show(next);
+      refocus.current = had;
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else {

@@ -94,6 +94,15 @@ test("a lost answer is not called Not saved, a refusal is", () => {
   assert.deepEqual(refused, { lead: "Not saved.", text: "That monitor no longer exists. Choose another, or Off." });
 });
 
+test("a server error is unclear unless it is Canary's own refusal", () => {
+  for (const [status, code] of [[500, "http_error"], [502, "http_error"], [504, "http_error"]] as const) {
+    assert.equal(saveFailure(new ApiError(status, code, "")).lead, "We couldn't tell if this was saved.", String(status));
+  }
+  for (const code of ["admin_disabled", "database_unavailable"]) {
+    assert.equal(saveFailure(new ApiError(503, code, "why")).lead, "Not saved.", code);
+  }
+});
+
 test("warnings: a paused monitor, and a settings copy switched off after it worked", () => {
   assert.match(backupWarnings([monitor("zulu", { paused: true })], "zulu", "backup").join(), /is paused, so this Canary holds no alerts/);
   assert.match(backupWarnings(list, "zulu", "backup", true).join(), /copy is off after it has worked/);
