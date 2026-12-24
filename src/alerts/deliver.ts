@@ -21,6 +21,7 @@ import {
   type StandbyMonitor,
 } from "./standby.ts";
 import { parseSyncIn } from "../sync/state.ts";
+import { copiedAlertsEnabled } from "../sync/active.ts";
 
 /*
  * Alert delivery, after a tick's write batch has succeeded.
@@ -330,7 +331,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const log = options.log ?? ((message: string) => console.warn(message));
   const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const maxSends = Math.max(0, Math.min(limits.maxSends, options.maxSends ?? limits.maxSends));
-  const copyActive = options.copyActive !== false;
+  const copyActive = options.copyActive === true;
   const report: DeliveryReport = {
     waiting: 0,
     subrequests: 0,
@@ -386,17 +387,29 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const view = standbyView(standbyFor, monitors, now);
   const aliveSince = view?.alive ? (monitors.get(view.mainId)?.up_since ?? null) : null;
   const mainMonitor = view === null ? undefined : monitors.get(view.mainId);
-  // A copied monitor uses this backup's own channel, stored on its row at the
-  // copy from the backup's Home Canary monitor. When the main monitor has no
-  // alerts, the copy has none either.
+  // While the copy is on, a copied monitor alerts only when sync_alerts is 1,
+  // through the standby_for monitor's channel from these rows when it has one.
+  // With the copy off (or this is the main), its stored channel is used and
+  // sync_alerts is ignored.
   for (const monitor of monitors.values()) {
-    if (monitor.copied_from === null || monitor.sync_alerts === 1) continue;
-    monitor.notify_type = null;
-    monitor.notify_webhook_url = null;
-    monitor.notify_telegram_bot_token = null;
-    monitor.notify_telegram_chat_id = null;
-    monitor.notify_telegram_thread_id = null;
-    monitor.notify_telegram_silent = 0;
+    if (monitor.copied_from === null) continue;
+    if (!copiedAlertsEnabled(monitor, copyActive)) {
+      monitor.notify_type = null;
+      monitor.notify_webhook_url = null;
+      monitor.notify_telegram_bot_token = null;
+      monitor.notify_telegram_chat_id = null;
+      monitor.notify_telegram_thread_id = null;
+      monitor.notify_telegram_silent = 0;
+      continue;
+    }
+    if (copyActive && mainMonitor !== undefined && mainMonitor.notify_type !== null) {
+      monitor.notify_type = mainMonitor.notify_type;
+      monitor.notify_webhook_url = mainMonitor.notify_webhook_url;
+      monitor.notify_telegram_bot_token = mainMonitor.notify_telegram_bot_token;
+      monitor.notify_telegram_chat_id = mainMonitor.notify_telegram_chat_id;
+      monitor.notify_telegram_thread_id = mainMonitor.notify_telegram_thread_id;
+      monitor.notify_telegram_silent = mainMonitor.notify_telegram_silent;
+    }
   }
   const syncState = parseSyncIn((syncRows?.results[0] as { value: string } | undefined)?.value ?? null);
   const unwatched = {

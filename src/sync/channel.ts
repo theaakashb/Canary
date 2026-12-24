@@ -1,10 +1,12 @@
 // Keeping copied monitors on the backup's own alert channel: the one set on
-// its Home Canary monitor (standby_for). The tick does this before alerts are
-// queued or sent, so a channel change reaches copies while the copy is on
-// even if no copy arrives; it writes nothing when every copy already matches.
+// its Home Canary monitor (standby_for). The tick does this after the checks
+// and right before alerts are sent, so a channel change reaches copies and
+// that tick's alerts while the copy is on; it writes nothing when every copy
+// already matches, and nothing at all when the copy is off or this is a main.
 
 import type { DbAdapter } from "../db/types.ts";
 import { getStandbyFor } from "../api/settings.ts";
+import { copiedAlertsEnabled } from "./active.ts";
 
 interface ChannelRow {
   notify_type: string | null;
@@ -23,7 +25,8 @@ const CHANNEL_COLUMNS =
  * monitor, when its own differs. If standby_for is unset, its monitor is
  * gone or it has no channel, nothing changes. Only differing rows are written.
  */
-export async function syncCopiedChannels(adapter: DbAdapter): Promise<void> {
+export async function syncCopiedChannels(adapter: DbAdapter, copyOn = true): Promise<void> {
+  if (!copyOn) return;
   const standbyFor = await getStandbyFor(adapter);
   if (standbyFor === null) return;
   const standby = await adapter
@@ -44,13 +47,14 @@ export async function syncCopiedChannels(adapter: DbAdapter): Promise<void> {
     "OR notify_telegram_chat_id IS NOT ? OR notify_telegram_thread_id IS NOT ? OR notify_telegram_silent IS NOT ?";
   const rows = await adapter
     .prepare(
-      `SELECT id FROM monitors WHERE copied_from IS NOT NULL AND sync_alerts = 1 AND (${differs})`,
+      `SELECT id, copied_from, sync_alerts FROM monitors WHERE copied_from IS NOT NULL AND (${differs})`,
     )
     .bind(...values)
-    .all<{ id: string }>();
-  if (rows.results.length === 0) return;
+    .all<{ id: string; copied_from: string | null; sync_alerts: number }>();
+  const changing = rows.results.filter((row) => copiedAlertsEnabled(row, copyOn));
+  if (changing.length === 0) return;
   await adapter.batch(
-    rows.results.map((row) =>
+    changing.map((row) =>
       adapter
         .prepare(
           `UPDATE monitors SET

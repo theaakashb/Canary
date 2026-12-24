@@ -76,8 +76,7 @@ import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts"
 import { badgeHeaders, badgeNotFound, badgeSvg, badgeUnknownSvg } from "./badge.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
 import { confirmSyncHandler, getSyncStatusHandler, syncCopyHandler } from "./sync.ts";
-import { checkSyncToken } from "../sync/token.ts";
-import { hasSyncUrl } from "../sync/url.ts";
+import { copiedAlertsEnabled, copyIsOn } from "../sync/active.ts";
 
 function errorResponse(
   c: Context<ApiEnv>,
@@ -92,7 +91,7 @@ function errorResponse(
 const READ_ONLY_MESSAGE = "Copied from the main Canary. Change it there.";
 
 function copyReadOnly(c: Context<ApiEnv>): boolean {
-  return !hasSyncUrl(c.env.SYNC_URL) && checkSyncToken(c.env.SYNC_TOKEN).ok;
+  return copyIsOn(c.env.SYNC_TOKEN, c.env.SYNC_URL);
 }
 
 function readOnly(c: Context<ApiEnv>): Response {
@@ -134,8 +133,19 @@ async function present(
   );
   return rows.map((row) => {
     const window = active.get(row.id);
+    const monitor = adminMonitor(row);
+    // While the copy is on, a copied monitor with sync_alerts 0 has no channel,
+    // as delivery treats it; with the copy off its stored channel is used.
+    if (!copiedAlertsEnabled(row, readOnlyCopies)) {
+      monitor.notify_type = null;
+      monitor.notify_webhook_url_set = false;
+      monitor.notify_telegram_bot_token_set = false;
+      monitor.notify_telegram_chat_id = null;
+      monitor.notify_telegram_thread_id = null;
+      monitor.notify_telegram_silent = false;
+    }
     return {
-      ...adminMonitor(row),
+      ...monitor,
       read_only: row.copied_from !== null && readOnlyCopies,
       ...(days.get(row.id) ?? { days_start: 0, days: [], uptime_30d: null }),
       alert_failure: failures.get(row.id) ?? null,

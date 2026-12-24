@@ -2293,7 +2293,7 @@ both("the tick queries alert channels only on a backup with the copy on", async 
   });
   const channelQuery = (query: string) =>
     query.includes("SELECT notify_type, notify_webhook_url") ||
-    query.includes("SELECT id FROM monitors WHERE copied_from IS NOT NULL AND sync_alerts = 1");
+    query.includes("SELECT id, copied_from, sync_alerts FROM monitors WHERE copied_from IS NOT NULL");
   const runWithSpy = async (syncToken: string, syncUrl: string | undefined): Promise<string[]> => {
     const queries: string[] = [];
     const spy: DbAdapter = {
@@ -2320,6 +2320,345 @@ both("the tick queries alert channels only on a backup with the copy on", async 
   // A main (SYNC_URL set): no channel query.
   assert.deepEqual(await runWithSpy(SYNC_TOKEN, "https://backup.example"), []);
   assert.equal((await getMonitor(backup, "copy-1")).notify_webhook_url, fake.url("/hook/old-channel"));
+});
+
+both("copy off on the backup: a copied monitor set not to alert keeps its channel and alerts", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 240,
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/home-channel"),
+    state: "up",
+    own_state: "up",
+    own_at: H - 20_000,
+    deadline_at: H + 280_000,
+    up_since: H,
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await insertMonitor(backup, {
+    id: "copy-off",
+    name: "Copied - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 60,
+    push_token: "push-token-main-0001",
+    copied_from: "main-copy-off",
+    sync_alerts: 0,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/copy-custom"),
+  });
+  // The admin screen and API show the channel the monitor has while the copy is off.
+  const off = envFor(backend, { SYNC_TOKEN: undefined });
+  const listed = (await (await call(off, "GET", "/api/v1/monitors")).json()) as {
+    monitors: { id: string; notify_type: string | null; notify_webhook_url_set: boolean }[];
+  };
+  const shown = listed.monitors.find((m) => m.id === "copy-off")!;
+  assert.equal(shown.notify_type, "webhook");
+  assert.equal(shown.notify_webhook_url_set, true);
+  // A failed job alerts at once on its own channel; the alert is not deleted unsent.
+  const context = await readSchedulerContext(backup);
+  await applyPush(backup, "copy-off", { status: "up", at: H - 15_000 }, context);
+  await applyPush(backup, "copy-off", { status: "down", at: H - 5_000 }, context);
+  await runScheduledTick(backup, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: "",
+    now: H,
+    log: () => undefined,
+  });
+  assert.ok(fake.hooks("/hook/copy-custom").some((m) =>
+    (m.monitor as { id: string }).id === "copy-off" &&
+    (m.alerts as { to: string }[]).some((a) => a.to === "down"),
+  ), "the copied monitor alerts on its stored channel while the copy is off");
+});
+
+both("a backup made the main: a copied monitor set not to alert keeps its channel and alerts", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 240,
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/home-channel"),
+    state: "up",
+    own_state: "up",
+    own_at: H - 20_000,
+    deadline_at: H + 280_000,
+    up_since: H,
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await insertMonitor(backup, {
+    id: "copy-main",
+    name: "Copied - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 60,
+    push_token: "push-token-main-0002",
+    copied_from: "main-copy-main",
+    sync_alerts: 0,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/copy-custom"),
+  });
+  const newMain = envFor(backend, { SYNC_URL: "https://backup.example", TARGET: "node" });
+  const listed = (await (await call(newMain, "GET", "/api/v1/monitors")).json()) as {
+    monitors: { id: string; notify_type: string | null; notify_webhook_url_set: boolean }[];
+  };
+  const shown = listed.monitors.find((m) => m.id === "copy-main")!;
+  assert.equal(shown.notify_type, "webhook");
+  assert.equal(shown.notify_webhook_url_set, true);
+  const context = await readSchedulerContext(backup);
+  await applyPush(backup, "copy-main", { status: "up", at: H - 15_000 }, context);
+  await applyPush(backup, "copy-main", { status: "down", at: H - 5_000 }, context);
+  await runScheduledTick(backup, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: SYNC_TOKEN,
+    syncUrl: "https://backup.example",
+    fetch: (async (input, init) => {
+      const url = new URL(input);
+      if (url.hostname === "backup.example") return new Response("{}", { status: 500 });
+      return fetch(input, init);
+    }) as FetchLike,
+    now: H,
+    log: () => undefined,
+  });
+  assert.ok(fake.hooks("/hook/copy-custom").some((m) =>
+    (m.monitor as { id: string }).id === "copy-main" &&
+    (m.alerts as { to: string }[]).some((a) => a.to === "down"),
+  ), "a backup made the main alerts on the copied monitor's stored channel");
+});
+
+both("the channel rule leaves the backup's own monitors alone and gives no channel to copies set not to alert", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/home-channel"),
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await insertMonitor(backup, {
+    id: "own",
+    name: "Hand made - Example",
+    type: "push",
+    push_token: "hand-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/own-channel"),
+  });
+  await insertMonitor(backup, {
+    id: "copy-on",
+    name: "Copied on - Example",
+    type: "push",
+    push_token: "push-token-main-0003",
+    copied_from: "main-3",
+    sync_alerts: 1,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/old-channel"),
+  });
+  await insertMonitor(backup, {
+    id: "copy-quiet",
+    name: "Copied quiet - Example",
+    type: "push",
+    push_token: "push-token-main-0004",
+    copied_from: "main-4",
+    sync_alerts: 0,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/old-channel"),
+  });
+  await runScheduledTick(backup, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: SYNC_TOKEN,
+    now: H,
+    log: () => undefined,
+  });
+  assert.equal((await getMonitor(backup, "own")).notify_webhook_url, fake.url("/hook/own-channel"));
+  assert.equal((await getMonitor(backup, "copy-on")).notify_webhook_url, fake.url("/hook/home-channel"));
+  assert.equal((await getMonitor(backup, "copy-quiet")).notify_webhook_url, fake.url("/hook/old-channel"));
+  // The screen and API show no channel for the quiet copy while the copy is on.
+  const listed = (await (await call(envFor(backend), "GET", "/api/v1/monitors")).json()) as {
+    monitors: { id: string; notify_type: string | null; notify_webhook_url_set: boolean }[];
+  };
+  const quiet = listed.monitors.find((m) => m.id === "copy-quiet")!;
+  assert.equal(quiet.notify_type, null);
+  assert.equal(quiet.notify_webhook_url_set, false);
+});
+
+both("a silent-only channel change still reaches copied monitors", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000001",
+    notify_type: "telegram",
+    notify_telegram_bot_token: BACKUP_TOKEN_SECRET,
+    notify_telegram_chat_id: "42",
+    notify_telegram_silent: 0,
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await insertMonitor(backup, {
+    id: "copy-silent",
+    name: "Copied - Example",
+    type: "push",
+    push_token: "push-token-main-0005",
+    copied_from: "main-5",
+    sync_alerts: 1,
+    notify_type: "telegram",
+    notify_telegram_bot_token: BACKUP_TOKEN_SECRET,
+    notify_telegram_chat_id: "42",
+    notify_telegram_silent: 1,
+  });
+  await runScheduledTick(backup, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: SYNC_TOKEN,
+    now: H,
+    log: () => undefined,
+  });
+  assert.equal((await getMonitor(backup, "copy-silent")).notify_telegram_silent, 0);
+});
+
+both("a channel changed while a tick runs its checks is applied before that tick sends", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 240,
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/old-channel"),
+    state: "down",
+    last_state: "down",
+    own_state: "down",
+    own_at: H - 300_000,
+    deadline_at: H - 1,
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await insertMonitor(backup, {
+    id: "copy-fail",
+    name: "Copied job - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 60,
+    push_token: "push-token-main-0006",
+    copied_from: "main-6",
+    sync_alerts: 1,
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/old-channel"),
+  });
+  await insertMonitor(backup, {
+    id: "site",
+    name: "Site - Example",
+    type: "pull",
+    url: "https://site.example.test/",
+    interval_seconds: 60,
+    timeout_ms: 500,
+    state: "up",
+    last_state: "up",
+    own_state: "up",
+    own_at: H - 90_000,
+    evaluated_at: H - 90_000,
+    up_since: H - 120_000,
+  });
+  const context = await readSchedulerContext(backup);
+  await applyPush(backup, "copy-fail", { status: "up", at: H - 15_000 }, context);
+  await applyPush(backup, "copy-fail", { status: "down", at: H - 5_000 }, context);
+  let changed = false;
+  const routedFetch: FetchLike = async (input, init) => {
+    const url = new URL(input);
+    if (url.hostname === "site.example.test") {
+      changed = true;
+      await backup
+        .prepare("UPDATE monitors SET notify_webhook_url = ? WHERE id = 'home'")
+        .bind(fake.url("/hook/new-channel"))
+        .run();
+      return new Response("ok", { status: 200 });
+    }
+    return fetch(input, init);
+  };
+  await runScheduledTick(backup, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: SYNC_TOKEN,
+    fetch: routedFetch,
+    now: H,
+    log: () => undefined,
+  });
+  assert.equal(changed, true);
+  assert.equal((await getMonitor(backup, "copy-fail")).notify_webhook_url, fake.url("/hook/new-channel"));
+  assert.ok(fake.hooks("/hook/new-channel").some((m) =>
+    (m.monitor as { id: string }).id === "copy-fail" &&
+    (m.alerts as { to: string }[]).some((a) => a.to === "down"),
+  ), "the alert from the same tick goes to the new channel");
+  assert.equal(fake.hooks("/hook/old-channel").length, 0);
+});
+
+both("an error in the channel rule does not stop the tick or its alerts", async (backend) => {
+  const { backup } = sides(backend);
+  await insertMonitor(backup, {
+    id: "home",
+    name: "Home Canary - Example",
+    type: "push",
+    push_token: "home-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/home-channel"),
+  });
+  await setStandbyForStatement(backup, "home").run();
+  await insertMonitor(backup, {
+    id: "hand",
+    name: "Hand made - Example",
+    type: "push",
+    interval_seconds: 60,
+    grace_seconds: 60,
+    push_token: "hand-token-00000001",
+    notify_type: "webhook",
+    notify_webhook_url: fake.url("/hook/hand-channel"),
+  });
+  const context = await readSchedulerContext(backup);
+  await applyPush(backup, "hand", { status: "up", at: H - 15_000 }, context);
+  await applyPush(backup, "hand", { status: "down", at: H - 5_000 }, context);
+  const logs: string[] = [];
+  const spy: DbAdapter = {
+    prepare: (query: string) => {
+      if (query.includes("SELECT id, copied_from, sync_alerts FROM monitors WHERE copied_from IS NOT NULL")) {
+        throw new Error("channel query failed");
+      }
+      return backup.prepare(query);
+    },
+    batch: (statements) => backup.batch(statements),
+  };
+  const report = await runScheduledTick(spy, {
+    limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
+    alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    subrequestLimit: Number.POSITIVE_INFINITY,
+    syncToken: SYNC_TOKEN,
+    now: H,
+    log: (message) => logs.push(message),
+  });
+  assert.equal(report.tick.ran, true);
+  assert.ok(logs.some((message) => message.includes("copied alert channels could not be updated")));
+  assert.ok(fake.hooks("/hook/hand-channel").some((m) =>
+    (m.monitor as { id: string }).id === "hand" &&
+    (m.alerts as { to: string }[]).some((a) => a.to === "down"),
+  ), "the alert still went out after the rule failed");
 });
 
 // ---------------------------------------------------------------- main side, heartbeat, messages
@@ -2552,6 +2891,7 @@ both("the backup holds only copied monitors, and a silent home message counts sk
       limits: { ...NODE_LIMITS, maxTimeoutMs: 500 },
       alertLimits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
       subrequestLimit: Number.POSITIVE_INFINITY,
+      syncToken: SYNC_TOKEN,
       now: at,
       log: () => undefined,
     });

@@ -17,8 +17,7 @@ import type { AlertLimits } from "./limits.ts";
 import { prepareSync, runPreparedSync, syncStale, type PreparedSync } from "../sync/client.ts";
 import type { ResolveHost } from "../sync/snapshot.ts";
 import type { SyncOutState } from "../sync/state.ts";
-import { checkSyncToken } from "../sync/token.ts";
-import { hasSyncUrl } from "../sync/url.ts";
+import { copyIsOn } from "../sync/active.ts";
 import { syncCopiedChannels } from "../sync/channel.ts";
 
 export interface ScheduledTickOptions extends TickOptions {
@@ -60,25 +59,23 @@ export interface ScheduledTickReport {
  * that gets through, and is kept in the database so a restart keeps it.
  */
 export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTickOptions): Promise<ScheduledTickReport> {
+  const tick = await runTick(adapter, options);
+  const report: ScheduledTickReport = { tick, alerts: null, heartbeat: null, subrequests: tick.subrequests };
+  if (!tick.ran || options.signal?.aborted) return report;
+
   const log = options.log ?? ((message: string) => console.warn(message));
   const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
-  // A backup with the copy on keeps copied monitors on its own alert channel
-  // before anything is queued or sent. Copy off or main: no query at all.
-  if (
-    options.syncToken !== undefined &&
-    checkSyncToken(options.syncToken).ok &&
-    !hasSyncUrl(options.syncUrl) &&
-    !options.signal?.aborted
-  ) {
+  const copyActive = copyIsOn(options.syncToken, options.syncUrl);
+  // After the checks and right before sending: a backup with the copy on
+  // moves copied monitors to the standby_for channel. Copy off or main: no
+  // query at all.
+  if (copyActive && !options.signal?.aborted) {
     try {
-      await syncCopiedChannels(adapter);
+      await syncCopiedChannels(adapter, true);
     } catch (error) {
       log(`copied alert channels could not be updated: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  const tick = await runTick(adapter, options);
-  const report: ScheduledTickReport = { tick, alerts: null, heartbeat: null, subrequests: tick.subrequests };
-  if (!tick.ran || options.signal?.aborted) return report;
   const heartbeatUrl = options.heartbeatUrl?.trim() ?? "";
   const now = options.now ?? Date.now();
   let prepared: PreparedSync | null = null;
@@ -99,10 +96,6 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
   }
   const syncDue = prepared !== null && prepared.configured && prepared.due;
   const left = options.subrequestLimit - tick.subrequests - (heartbeatUrl === "" ? 0 : 1) - (syncDue ? 1 : 0);
-  // Tests that do not configure the copy leave both options undefined and
-  // keep the old backup behaviour; the entrypoints pass "" when unset.
-  const copyTokenOn = options.syncToken === undefined ? true : checkSyncToken(options.syncToken).ok;
-  const copyActive = copyTokenOn && !hasSyncUrl(options.syncUrl);
   let trouble: boolean;
   try {
     report.alerts = await deliverAlerts(adapter, {

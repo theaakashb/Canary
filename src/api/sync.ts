@@ -10,6 +10,7 @@ import { applySync } from "../sync/apply.ts";
 import { syncStale } from "../sync/client.ts";
 import { authorizeSyncRequest, checkSyncToken, syncTokenProblemMessage } from "../sync/token.ts";
 import { checkSyncUrl, hasSyncUrl, syncUrlProblemMessage } from "../sync/url.ts";
+import { copyIsOn } from "../sync/active.ts";
 import {
   acquireSyncLock,
   readSyncIn,
@@ -105,14 +106,17 @@ export async function buildSyncStatus(
   ]);
   const show = hasSettings || (copied?.n ?? 0) > 0;
   if (role === "backup") {
-    const [alerting, standbyChannel] = await Promise.all([
-      db.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from IS NOT NULL AND sync_alerts = 1").first<{ n: number }>(),
-      standbyFor === null ? Promise.resolve(null) : db.prepare("SELECT notify_type FROM monitors WHERE id = ?").bind(standbyFor).first<{ notify_type: string | null }>(),
-    ]);
-    const channelProblem =
-      (alerting?.n ?? 0) > 0 && (standbyChannel === null || standbyChannel.notify_type === null)
-        ? "Choose the monitor that watches your main Canary, and give it alerts, first."
-        : null;
+    const copyOn = copyIsOn(env.SYNC_TOKEN, env.SYNC_URL);
+    let channelProblem: string | null = null;
+    if (copyOn) {
+      const [alerting, standbyChannel] = await Promise.all([
+        db.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from IS NOT NULL AND sync_alerts = 1").first<{ n: number }>(),
+        standbyFor === null ? Promise.resolve(null) : db.prepare("SELECT notify_type FROM monitors WHERE id = ?").bind(standbyFor).first<{ notify_type: string | null }>(),
+      ]);
+      if ((alerting?.n ?? 0) > 0 && (standbyChannel === null || standbyChannel.notify_type === null)) {
+        channelProblem = "Choose the monitor that watches your main Canary, and give it alerts, first.";
+      }
+    }
     return {
       configured,
       token_problem: tokenProblem,
