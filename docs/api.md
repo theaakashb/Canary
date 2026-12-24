@@ -1,16 +1,21 @@
 # API and public status
 
-Canary's admin API lives under `/api/v1`. It is protected by one admin token and can create, read, change, pause and delete monitors, and set the public visibility setting. A read-only public endpoint, `GET /api/status`, exposes what the visibility setting allows.
+Canary's admin API lives under `/api/v1`. One admin token protects it. With it
+you create, read, change, pause and delete monitors, and set the public
+visibility. A read-only public endpoint, `GET /api/status`, shows what the
+visibility setting allows.
 
-The design reference is [SPEC.md](SPEC.md). The network gate runs in front of the API: see [Access](access.md). By default only listed clients can reach the admin API.
+The network gate runs in front of the API, so by default only listed clients
+can reach it: see [Access](access.md). The design reference is
+[SPEC.md](SPEC.md).
 
 ## Admin token
 
 Set `ADMIN_TOKEN` as a Worker secret on Cloudflare or an environment variable on Node and Docker. It must be **at least 32 characters** with no whitespace.
 
-- When the token is unset, shorter than 32 characters, or contains whitespace, every `/api/v1` route answers 503 with `admin_disabled` and the Node server logs why. `/api/health` still answers: 200 `{"status":"ok"}` while the scheduler's last tick is at most 4 minutes old and no more than 5 minutes in the future (on Node, also in the first 60 seconds after start, unless a tick has failed since then), otherwise 503 `{"status":"unavailable"}`. It needs no token and says nothing else.
+- When the token is unset, shorter than 32 characters, or contains whitespace, every `/api/v1` route answers 503 with `admin_disabled`, and the Node server logs why. `/api/health` still answers; it needs no token (see [Health check](configuration.md#health-check)).
 - Send it as `Authorization: Bearer <token>`. Comparison is constant-time.
-- The token is never returned by any endpoint. Rotating it invalidates all session cookies.
+- No endpoint ever returns the token. Rotating it invalidates all session cookies.
 
 Example (use your own token):
 
@@ -80,13 +85,13 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `interval_seconds` | required | At least 60 on Cloudflare, 10 on Docker/Node; at most 31,536,000. |
 | `grace_seconds` | `0` | 0 to 31,536,000. |
 | `url` | pull only | `http` or `https` URL. Required for pull; refused for push. |
-| `method` | `GET` | Pull only: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. |
+| `method` | `GET` | Pull only: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. Only `GET` and `HEAD` are ever sent; a check with another method fails. |
 | `expected_status` | `null` | Pull only: HTTP status 100 to 599, or `null`. |
 | `timeout_ms` | `8000` | 1 to 8000 on Cloudflare, 1 to 30000 on Docker/Node: the scheduler's limit on each target. |
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
 | `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Changing `url` keeps it: switch it off when the new host has a valid certificate. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
-| `keyword` | `null` | Pull only. Exact, case-sensitive text that must appear in the response body; empty or `null` is no keyword. At most 200 Unicode characters; control characters and text that is not valid Unicode are refused. Not trimmed: spaces are part of the text. Refused on push monitors, and refused with `method: "HEAD"` when `method` or `keyword` is part of the request (a `HEAD` answer has no body). The body read limit is 64 KB on Cloudflare and 1 MB on Docker/Node. On Cloudflare Canary allows at most 4 keyword checks a minute across all monitors (a 5-minute monitor counts one fifth); a create, change or resume that raises the use over it is refused with 400 `over_budget`. The admin API returns it; the public status endpoint never does, and messages never quote the body or the keyword. See [HTTP checks](http-checks.md#keyword-checks). |
+| `keyword` | `null` | Pull only. Exact, case-sensitive text that must appear in the response body; empty or `null` is no keyword. At most 200 Unicode characters; control characters and text that is not valid Unicode are refused. Not trimmed: spaces are part of the text. Refused on push monitors, and refused with `method: "HEAD"` when `method` or `keyword` is part of the request (a `HEAD` answer has no body). Counts towards the keyword limit on Cloudflare. The public status endpoint never returns it. See [HTTP checks](http-checks.md#keyword-checks). |
 | `push_limit_per_hour` | `120` | 1 to 120 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. A supplied token must be random (the push endpoint has no other protection), not a guessable value such as `aaaaaaaaaa` or `1234567890`, which Canary does not detect and accepts. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
@@ -96,11 +101,19 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `notify_telegram_thread_id` | `null` | Optional. |
 | `notify_telegram_silent` | `false` | Boolean. |
 | `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
-| `group` | `null` | Optional group name for the admin list; `null` or empty is no group. White space is trimmed and each run of it becomes one space; at most 64 characters; control and format characters are refused, except the zero-width joiner that emoji use; text that is not valid Unicode, or has no visible character, is refused too. If another monitor's group matches ignoring case, its spelling is used (`"web"` joins `"Web"`), so the answer shows the stored spelling. Omitted on `PATCH` keeps it. Never public. |
+| `group` | `null` | Optional group name for the admin list; `null` or empty is no group. Never public. See [Groups](#groups). |
 
 Monitor answers also include `pause_reason`: `"manual"`, `"maintenance"` or `null` (unpaused), and `maintenance`: `null`, or `{"id", "name", "ends_at"}` for the active maintenance window covering the monitor.
 
-Unknown fields are refused with 400. A created push monitor gets a random `push_token` unless you supply one (which must be random too), returned in the admin API so you can configure the sender; it is never public and never logged. A `push_token` already in use is refused with 409 `push_token_in_use`, without naming the monitor that has it. `push_token` cannot be changed on `PATCH`. Pull monitors have `push_token: null`.
+Unknown fields are refused with 400.
+
+### Push tokens
+
+A created push monitor gets a random `push_token` unless you supply one, which must be random too. The admin API returns it so you can configure the sender; it is never public and never logged. A `push_token` already in use is refused with 409 `push_token_in_use`, without naming the monitor that has it. `push_token` cannot be changed on `PATCH`. Pull monitors have `push_token: null`.
+
+### Groups
+
+White space in a `group` is trimmed and each run of it becomes one space. At most 64 characters. Control and format characters are refused, except the zero-width joiner that emoji use; text that is not valid Unicode, or has no visible character, is refused too. If another monitor's group matches ignoring case, its spelling is used (`"web"` joins `"Web"`), so the answer shows the stored spelling. Omitted on `PATCH`, the group is kept.
 
 ### Secrets
 
@@ -110,7 +123,11 @@ Unknown fields are refused with 400. A created push monitor gets a random `push_
 
 - **Intervals:** under 60 s is refused on Cloudflare and under 10 s on Docker/Node, with a message naming the target.
 - **Push limit:** `push_limit_per_hour` above 120 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
-- **Pull budget (Cloudflare only):** at most 40 pull checks per minute, 50 results per minute in total (pull and push), and Canary's own limit of 4 keyword checks per minute. A create, change, resume or resume-all that would exceed a limit is refused with 400 `over_budget` and the reason, unless it does not raise the use of a limit already over its limit (for example a rename, a slower interval, removing a keyword, or a monitor without a keyword), so an over-budget installation can be edited back down. Paused monitors are left out, except timed pauses, which resume by themselves and still count. Docker has no such budget. The figures are rounded to 6 decimals, so a full budget shows as its limit.
+- **Pull budget (Cloudflare only):** at most 40 pull checks per minute, 50 results per minute in total (pull and push), and Canary's own limit of 4 keyword checks per minute. Docker has no such budget.
+  - A create, change, resume or resume-all that would exceed a limit is refused with 400 `over_budget` and the reason.
+  - A change that does not raise the use of a limit already over its limit is allowed (for example a rename, a slower interval, removing a keyword, or a monitor without a keyword), so an over-budget installation can be edited back down.
+  - Paused monitors are left out, except timed pauses, which resume by themselves and still count.
+  - The figures are rounded to 6 decimals, so a full budget shows as its limit.
 
 Example: create a pull monitor:
 
@@ -127,7 +144,7 @@ counts towards 4 keyword checks a minute, and at most 4 run in one tick.
 
 ## Test alerts
 
-`POST /api/v1/monitors/:id/test-alert` sends one test message through the monitor's stored channel: a Telegram message, or a webhook call with `"event": "test"`. It needs the admin token or a session cookie (with a matching `Origin`), like every other admin route. No body.
+`POST /api/v1/monitors/:id/test-alert` sends one test message through the monitor's stored channel: a Telegram message, or a webhook call with `"event": "test"`. Like every other admin route, it needs the admin token or a session cookie (with a matching `Origin`). No body.
 
 | Status | Body | When |
 |---|---|---|
@@ -145,7 +162,10 @@ Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch 
 
 ## Uptime figures
 
-Days are UTC days and hours are clock hours, as Canary stores them. A **figure** is `{"up_ms", "degraded_ms", "down_ms"}`: the time credited to each state in that day or hour. A day or hour without data is `null`, never a figure of zeros. **Shares** are `{"up", "degraded", "down"}`, fractions of the time with data that add up to 1, or `null` when there is none: paused time, time before the first result, time Canary was not running and pull time past its deadline are not uptime.
+Days are UTC days and hours are clock hours, as Canary stores them.
+
+- A **figure** is `{"up_ms", "degraded_ms", "down_ms"}`: the time credited to each state in that day or hour. A day or hour without data is `null`, never a figure of zeros.
+- **Shares** are `{"up", "degraded", "down"}`: fractions of the time with data that add up to 1, or `null` when there is none. Paused time, time before the first result, time Canary was not running and pull time past its deadline are not uptime.
 
 Every admin monitor answer (list, one monitor, and the answers of create, update, pause and resume) also has:
 
@@ -155,7 +175,7 @@ Every admin monitor answer (list, one monitor, and the answers of create, update
 | `days` | 30 figures or `null`, oldest first; the last is today so far, the open hour included. |
 | `uptime_30d` | Shares over those 30 days. |
 
-The list is cheap to poll: the settled days of every monitor come from one stored copy, rebuilt when the day changes, when a late write changes a day it holds, and at least every 6 hours, and only today (and yesterday, in the hour after midnight) is read live. See *Admin page reads* in [SPEC.md](SPEC.md).
+The list is cheap to poll: the settled days of every monitor come from one stored copy, and only today (and yesterday, in the hour after midnight) is read live. The copy is rebuilt when the day changes, when a late write changes a day it holds, and at least every 6 hours. See *Admin page reads* in [SPEC.md](SPEC.md).
 
 `GET /api/v1/monitors/:id/uptime`:
 
@@ -166,7 +186,9 @@ The list is cheap to poll: the settled days of every monitor come from one store
 }
 ```
 
-`24h` covers the current hour plus the 23 before it, so 23 to 24 hours, and `7d` the current hour plus the 167 before it; `30d` the same 30 days as `uptime_30d`. `changes` holds the 20 newest state changes, newest first, from the 90 days Canary keeps; `from` is `null` for a monitor's first known state, and `message` is the check's message at the change. Pausing, resuming and "no data" are not state changes and are not listed. On a change to `up`, `since_change_ms` is the time on the clock since the monitor stopped being up, as in the recovery alert, or `null` when that change is no longer stored or is more than 40 changes back.
+- `24h` covers the current hour plus the 23 before it, so 23 to 24 hours. `7d` is the current hour plus the 167 before it, and `30d` the same 30 days as `uptime_30d`.
+- `changes` holds the 20 newest state changes, newest first, from the 90 days Canary keeps. `from` is `null` for a monitor's first known state, and `message` is the check's message at the change. Pausing, resuming and "no data" are not state changes and are not listed.
+- On a change to `up`, `since_change_ms` is the time on the clock since the monitor stopped being up, as in the recovery alert, or `null` when that change is no longer stored or is more than 40 changes back.
 
 `GET /api/v1/monitors/:id/history`:
 
@@ -174,7 +196,7 @@ The list is cheap to poll: the settled days of every monitor come from one store
 {"hours_start": 1765800000000, "hours": [null, {"up_ms": 3600000, "degraded_ms": 0, "down_ms": 0}], "days_start": 1734912000000, "days": [null]}
 ```
 
-`hours` has 168 entries (Canary keeps hourly figures 7 days), `days` 365 (daily figures are kept a year), oldest first, the last being the current hour and today. Use it for the bars older than the last 60 results; it reads about one row per entry, so fetch it when the bars are shown, not on every refresh.
+`hours` has 168 entries (Canary keeps hourly figures 7 days) and `days` 365 (daily figures are kept a year), oldest first, the last being the current hour and today. Use it for the bars older than the last 60 results. It reads about one row per entry, so fetch it when the bars are shown, not on every refresh.
 
 ## Installation
 
@@ -195,19 +217,31 @@ The list is cheap to poll: the settled days of every monitor come from one store
 }
 ```
 
-On Docker/Node `platform` is `"node"`, the limits are 10, 30000 and 86400, `allowed` is `null` (no budget) and `unverified_certificates` is `true`; `keyword_body_limit_bytes` is 1048576. `used` is the checks a minute the budget counts now (a pull monitor that follows redirects counts 4, an open-ended pause nothing, a timed pause its rate) and may be fractional. `heartbeat_configured` says whether `HEARTBEAT_URL` is set; the URL is never returned, and Canary does not store when it last sent one.
+- On Docker/Node `platform` is `"node"`, the limits are 10, 30000 and 86400, `allowed` is `null` (no budget), `unverified_certificates` is `true` and `keyword_body_limit_bytes` is 1048576.
+- `used` is the checks a minute the budget counts now, and may be fractional: a pull monitor that follows redirects counts 4, an open-ended pause nothing, a timed pause its rate.
+- `heartbeat_configured` says whether `HEARTBEAT_URL` is set. The URL is never returned, and Canary does not store when it last sent one.
 
 ## Pausing
 
-`POST /api/v1/monitors/:id/pause` with no body pauses until resumed. With `{"duration_seconds": 3600}` it sets `paused_until` (epoch milliseconds in responses) and the monitor resumes by itself on the first scheduler tick at or after that time. Pause-all and resume-all work the same way over every monitor, except that pause-all with a duration leaves a monitor that is already paused open-ended as it is. Turning one monitor's open-ended pause into a timed pause puts it back into the Cloudflare budget, so it is checked first and may be refused with `over_budget`. A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed. Pausing credits the time up to the pause to the state the monitor was in; a monitor already `down` after a missed push, or with a sub-check already expired, is credited up to the pause, less any time Canary was not running.
+`POST /api/v1/monitors/:id/pause` with no body pauses until resumed. With `{"duration_seconds": 3600}` it sets `paused_until` (epoch milliseconds in responses), and the monitor resumes by itself on the first scheduler tick at or after that time.
+
+- Pause-all and resume-all work the same way over every monitor, except that pause-all with a duration leaves a monitor that is already paused open-ended as it is.
+- Turning one monitor's open-ended pause into a timed pause puts it back into the Cloudflare budget, so it is checked first and may be refused with `over_budget`.
+- A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed.
+- Pausing credits the time up to the pause to the state the monitor was in. A monitor already `down` after a missed push, or with a sub-check already expired, is credited up to the pause, less any time Canary was not running.
 
 Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`, `keyword`) resets its failure count, so a failure of the old target does not count against the new one. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
 
-Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied), then moves a pending deadline to one full new interval plus grace from the change, so the change itself never causes a missed push and a shorter interval takes effect at once.
+Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied). Then it moves a pending deadline to one full new interval plus grace from the change. So the change itself never causes a missed push, and a shorter interval takes effect at once.
 
 ## Maintenance windows
 
-A maintenance window is a planned pause for all monitors (`monitor_ids: null`) or chosen ones. A monitor under an active window is paused like a timed pause: it is not checked, no alert is raised, and the time shows "no data" without counting against uptime. The window stops the clock: afterwards a push monitor, or a sub-check with a `ttl`, has the time it had left when the window began, so a dead sender is still reported, later by the windows' length. What a sender pushes during the window is remembered (the push answers `state: null`) and takes effect at the window's end: the monitor's state is what it last said, with a full interval + grace (or `ttl`) from the end, and a recovery or a `down` alert is raised then, once, if that differs from the state before the window. This also holds for a monitor first pushed inside a window. If Canary was off when a window began or ended, the next tick does the right thing. Overlapping windows count as one until the last one ends.
+A maintenance window is a planned pause for all monitors (`monitor_ids: null`) or chosen ones. A monitor under an active window is paused like a timed pause: it is not checked, no alert is raised, and the time shows "no data" without counting against uptime.
+
+- **The window stops the clock.** Afterwards a push monitor, or a sub-check with a `ttl`, has the time it had left when the window began. So a dead sender is still reported, later by the windows' length.
+- **What a sender pushes during the window is remembered** (the push answers `state: null`) and takes effect at the window's end. The monitor's state is then what it last said, with a full interval + grace (or `ttl`) from the end. If that differs from the state before the window, a recovery or a `down` alert is raised then, once. This also holds for a monitor first pushed inside a window.
+- If Canary was off when a window began or ended, the next tick does the right thing.
+- Overlapping windows count as one until the last one ends.
 
 A window is `mode: "once"` or `"repeating"`:
 
@@ -234,13 +268,23 @@ curl -X POST https://canary.example.com/api/v1/maintenance-windows \
 | `duration_seconds` | Repeating only: 60 to 604,800 (one week). |
 | `timezone` | Repeating only: an IANA time zone name such as `Europe/Berlin` or `UTC`. |
 
-At most **20** windows that have not ended can be stored, and 40 in all; a once window is deleted a day after it ended. A create, or an edit that would make more than 20 windows not ended, answers 400. Unknown fields, wrong mode fields and unknown monitor ids sent in a request answer 400; ids of monitors deleted later are ignored and do not block an edit. `timezone` is stored as given.
+- At most **20** windows that have not ended can be stored, and 40 in all; a once window is deleted a day after it ended. A create, or an edit that would make more than 20 windows not ended, answers 400.
+- Unknown fields, wrong mode fields and unknown monitor ids sent in a request answer 400. Ids of monitors deleted later are ignored and do not block an edit.
+- `timezone` is stored as given.
+- Daylight-saving changes: a local start time that occurs twice (fall back) uses the first, earlier instant; one that does not occur (spring forward) moves forward by the gap (for example 02:30 becomes 03:30). The duration is real elapsed time, so a window can cross a daylight-saving change.
 
-Daylight-saving changes: a local start time that occurs twice (fall back) uses the first, earlier instant; one that does not occur (spring forward) moves forward by the gap (for example 02:30 becomes 03:30). The duration is real elapsed time, so a window can cross a daylight-saving change.
+A window answer has the stored fields plus `current`: `{"starts_at", "ends_at"}` of the occurrence active now, or `null`. For a once window `ends_at` is also the stored end.
 
-A window answer has the stored fields plus `current`: `{"starts_at", "ends_at"}` of the occurrence active now, or `null`. For a once window `ends_at` is also the stored end. `POST /api/v1/maintenance-windows/:id/end` ends the occurrence active now early: for a once window `ends_at` becomes now; for a repeating window every occurrence that has already started ends now, and future occurrences are unchanged. The early end stays in force after any edit; after a change of schedule, an occurrence that starts later than the early end is active. Ending when no occurrence is active answers 409 `not_active`.
+`POST /api/v1/maintenance-windows/:id/end` ends the occurrence active now early. For a once window, `ends_at` becomes now. For a repeating window, every occurrence that has already started ends now, and future occurrences are unchanged. The early end stays in force after any edit; after a change of schedule, an occurrence that starts later than the early end is active. Ending when no occurrence is active answers 409 `not_active`.
 
-**Manual pause and resume.** A manual pause always wins: a manual open-ended or timed pause is never changed by a window starting or ending, and a manual pause made during a window survives the window's end. A manual timed pause that ends during a window becomes a maintenance pause until the window ends. A manual resume during a window clears a manual pause but the monitor stays paused for maintenance until the window ends, and it is checked against the pull budget like any resume. `PATCH {"paused": true}` and `{"paused": false}` behave exactly like the pause and resume routes. Pausing, resuming, changing or deleting a window takes effect on the covered monitors at once.
+**Manual pause and resume.** A manual pause always wins:
+
+- A manual open-ended or timed pause is never changed by a window starting or ending, and a manual pause made during a window survives the window's end.
+- A manual timed pause that ends during a window becomes a maintenance pause until the window ends.
+- A manual resume during a window clears a manual pause, but the monitor stays paused for maintenance until the window ends. It is checked against the pull budget like any resume.
+- `PATCH {"paused": true}` and `{"paused": false}` behave exactly like the pause and resume routes.
+
+Pausing, resuming, changing or deleting a window takes effect on the covered monitors at once.
 
 ## Public visibility
 
@@ -255,7 +299,10 @@ Visibility is one setting for the whole instance, `off` by default:
 - `state` is `up`, `degraded`, `down` or `null` (no data, paused, or under maintenance).
 - `maintenance` is `null`, or `{"ends_at": <epoch ms>}` while an active maintenance window covers the monitor. The window's name is never public, at either visibility level.
 - `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters, each between 0 and 1; all are 0 when there is no data.
-- Target URLs, push tokens, notification settings, keywords and the last 60 results are never public. The public endpoint does not return `ignore_tls`, and stored messages never name it, and the common failure messages read the same whether a check verified the certificate or not; someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`. A keyword check's failure message says only that the keyword was not found (and whether the first 64 KB, or 1 MB on Docker/Node, were read); it never quotes the body or the keyword. At `status` level, messages and check names are not public either.
+- `refresh_seconds` is the refresh setting (see [Refresh](#refresh)), and `updated_at` the time in epoch milliseconds when the answer was built. The page shows that time as "Updated 10:13".
+- Target URLs, push tokens, notification settings, keywords and the last 60 results are never public. At `status` level, messages and check names are not public either.
+- The public endpoint does not return `ignore_tls`, stored messages never name it, and the common failure messages read the same whether a check verified the certificate or not. Someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`.
+- A keyword check's failure message says only that the keyword was not found (and whether the first 64 KB, or 1 MB on Docker/Node, were read). It never quotes the body or the keyword.
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/settings \
@@ -266,7 +313,8 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
 curl https://canary.example.com/api/status
 ```
 
-Each answer also has `refresh_seconds` (see below) and `updated_at`, the time in epoch milliseconds when the answer was built. The page shows that time as "Updated 10:13".
+Which paths the network gate opens to outsiders is in
+[Public status page](access.md#public-status-page).
 
 ### Refresh
 
@@ -279,11 +327,21 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
   -d '{"public_refresh_seconds":300}'
 ```
 
-Call the setting R. The answer comes from one stored snapshot for the whole deployment, whatever the query string. It is rebuilt once it is R / 2 old (30 seconds at the default), and `Cache-Control: public, max-age=N` gives the browser what is left of R. So an answer is at most R + 5 seconds old (65, 305 or 905 seconds), counting 5 seconds allowed for overlapping requests.
+Call the setting R. The answer comes from one stored snapshot for the whole deployment, whatever the query string. It is rebuilt once it is R / 2 old (30 seconds at the default), and `Cache-Control: public, max-age=N` gives the browser what is left of R. So an answer is at most R + 5 seconds old (65, 305 or 905 seconds), counting the stored snapshot and the browser's cache together, and 5 seconds allowed for overlapping requests.
 
-An open page waits for the rest of R after each answer, and at least a minute, so what it shows is at most about R plus a minute old. After a failed load it tries again in a minute. While the page is visible it checks at least once a minute, and whenever it is shown again, whether that wait has passed by either the device's clock or the browser's own steady timer, so a clock that is set back or forward, or a computer that slept, does not hold it on an old answer. A check sends no request. A hidden page asks nothing. It takes a new R from its next answer. If an answer is older than R + 5 seconds when it arrives, or the page could not refresh on time (it slept, its clock jumped, or the next request takes more than 5 seconds), the page says "Out of date" and dims the list. A normal refresh never shows it.
+**An open page:**
 
-After a change through the API (visibility, including turning it `off` or from `details` to `status`, a new R, or a change to monitors and maintenance windows), the next request rebuilds the snapshot. The server instance that handled the change applies it at once; another instance can still send the answer it holds in memory, with the full R, for up to 5 seconds. After that, until a rebuild made after the change is stored, Canary serves the old answer only as it would at one minute: while it is under 60 seconds old, with `max-age` counted from 60 seconds and `refresh_seconds: 60`, whatever R is. That covers a request that arrives while the rebuild runs, and a rebuild that fails. Badges follow the same rule. A browser that already holds an answer or a badge can keep it for what is left of its `max-age`, and a page someone already has open keeps showing its answer until its next refresh. The public page itself never uses a cached answer.
+- waits for the rest of R after each answer, and at least a minute, so what it shows is at most about R plus a minute old. After a failed load it tries again in a minute;
+- while visible, checks at least once a minute, and when you return to it, whether it is time to refresh. A changed clock or a sleeping computer does not leave it on an old answer. The check itself sends no request;
+- loads once even in a background tab; after that, a hidden page asks nothing;
+- takes a new R from its next answer;
+- says "Out of date" and dims the list if an answer is older than R + 5 seconds when it arrives, or if the page could not refresh on time (it slept, its clock jumped, or the next request takes more than 5 seconds). A normal refresh never shows it.
+
+**After a change through the API** (visibility, including turning it `off` or from `details` to `status`, a new R, or a change to monitors and maintenance windows), the next request rebuilds the snapshot.
+
+- The server instance that handled the change applies it at once. Another instance can still send the answer it holds in memory, with the full R, for up to 5 seconds.
+- After that, until the rebuild is stored, Canary serves the old answer only while it is under 60 seconds old, whatever R is, and tells the browser the same. Badges follow the same rule.
+- A browser that already holds an answer or a badge can keep it for what is left of its `max-age`, and a page someone already has open keeps showing its answer until its next refresh. The public page itself never uses a cached answer.
 
 A check's result is not a change through the API: a monitor that goes down reaches the public answer within R. Uptime figures can lag by up to 10 minutes. While the snapshot is being rebuilt and no copy young enough exists, or after a database failure, the endpoint answers 503 with `no-store` and `Retry-After`; nothing is cached then. The network gate's exemption for outsiders keeps its 60-second limit whatever R is, so turning visibility `off` closes the page to outsiders within a minute, and a visibility read that fails or takes more than 2 seconds refuses outsiders.
 
@@ -300,15 +358,16 @@ A page alone asks every R. When other visitors keep the stored answer fresh, a p
 
 ### Status badge
 
-`GET /api/badge/<id>.svg` returns a small SVG with the monitor's name and state word, for other pages to embed. It follows the public visibility setting like `/api/status`: with visibility `off` it answers the same 404 as an unknown id. Its headers forbid scripts and framing, and the name is escaped. Paused, maintenance and no data have their own words on the badge. The admin page offers "Copy badge" on a monitor's page only while the public status page is on.
+`GET /api/badge/<id>.svg` returns a small SVG with the monitor's name and state word, for other pages to embed. Paused, maintenance and no data have their own words on the badge. The admin page offers "Copy badge" on a monitor's page only while the public status page is on.
 
-The badge is built from the same stored public snapshot as `/api/status`. A fresh answer carries the same cache time (browser `max-age` of what is left of R, at most R + 5 s with the clock tolerance). Badge answers also send `CDN-Cache-Control: no-store` and `Cloudflare-CDN-Cache-Control: no-store`: SVG files are cached by default by some CDNs, and a shared cache in front of a Docker or Cloudflare installation must not keep a badge past the answer. Only the browser holds it, for the remaining cache time; after public status is switched off, the server answers 404 at once with `Cache-Control: no-store`, and a browser keeps an earlier badge for at most that remaining `max-age`.
+- It follows the public visibility setting like `/api/status`: with visibility `off` it answers the same 404 as an unknown id.
+- Its headers forbid scripts and framing, and the name is escaped.
+- It is built from the same stored snapshot as `/api/status`, with the same cache time, so a badge is never older than the public page would be.
+- Only the browser keeps it: a shared cache or CDN in front of Canary must not. After public status is switched off, the server answers 404 at once, and a browser keeps an earlier badge for at most what was left of its `max-age`.
+- When no answer young enough is available, or the snapshot cannot be read or rebuilt, the badge answers 200 with a small grey badge that says "unknown", carries no monitor name, and is never cached. A page embedding it then shows no broken image. Unlike `/api/status`, a badge does not answer 503.
+- Badges recover by themselves once the database works again.
 
-A badge never shows a state older than the public page would. A stored snapshot older than R (R + 5 s with the clock tolerance) is not used, so a slower refresh lets a badge be as old as the page and no older. Instead, or when the stored snapshot cannot be read or rebuilt, or does not say whether public status is on, the badge answers 200 with a small grey badge that says "unknown", carries no monitor name, and is sent with `Cache-Control: no-store` (so a page embedding it shows no broken image, and nothing can be cached). An unknown id and public status switched off stay the same 404 as before; switching off is written into the stored snapshot at once, so a badge still answers 404 from an old stored snapshot that says `off`.
-
-When the stored snapshot is older than the rebuild interval, one request rebuilds it. The other badge requests read the stored row again at most five times, pausing 50, 100, 150 and 200 ms between reads (about half a second in all). If a stored answer is still within the public limit when they stop, it is served with its remaining cache time, as `/api/status` would serve it while another request rebuilds; otherwise the badge is the grey "unknown" one. Each try reads the clock again, so a claim another request made meanwhile counts as recent rather than as a clock set back. A failed read or rebuild holds off both badges and `/api/status` for 5 seconds without reading the database: `/api/status` answers 503 with `Retry-After`, and a badge answers the grey "unknown" badge. A snapshot that has never been built (a placeholder left by a failed first build, `built_at` 0) is not trusted as `off`, and a badge may claim and start that first build after the same 5-second pause, so badges recover by themselves once the database works again. Unlike `/api/status`, a badge does not answer 503.
-
-When visibility is `status` or `details`, the network gate lets anyone read the public status page `/status`, its own files (`/status/app.js`, `/status/shared.js`, `/status/app.css` and its three fonts under `/status/fonts/`), the endpoint `/api/status` and a badge at `/api/badge/<id>.svg`, as exact `GET` paths only. Everything else, including the admin UI, sign-in and every other `/api/v1` route, stays behind the gate. While visibility is `off`, the gate applies as usual and outsiders cannot tell the page exists. See [Access](access.md).
+The exact rules are in *Public status snapshot* in [SPEC.md](SPEC.md).
 
 ## Backup mode
 
@@ -321,4 +380,4 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
   -d '{"standby_for":"<monitor id>"}'
 ```
 
-Anything but the id of an existing push monitor, or `null`, is refused with 400 `invalid_request`. While that monitor is `up` and within its deadline, other monitors' alerts are held; if it is later deleted, paused or changed, this Canary sends everything. The guide [Two Canaries](two-canaries.md) explains what is held, when, and what it does not cover.
+Anything but the id of an existing push monitor, or `null`, is refused with 400 `invalid_request`. While that monitor is `up` and within its deadline, the alerts of copied monitors are held (if the settings copy was never used, those of every other monitor); if it is later deleted, paused or changed, this Canary sends everything. [Two Canaries](two-canaries.md) explains what is held, when, and what it does not cover.

@@ -1,11 +1,10 @@
 # Running Canary with Docker
 
 This guide runs Canary in one container on a machine you control, with its data
-in a local folder. You need Docker with Compose. You do not need Node on the
-host.
+in a local folder. You need Docker with Compose, and no Node on the host.
 
 Canary does not manage HTTPS certificates. To reach it from outside your
-network, put a reverse proxy in front; see [HTTPS](#https) below.
+network, put a reverse proxy in front; see [HTTPS](#https).
 
 **Not tested with Docker yet.** The Docker and Compose commands on this page
 come from the `Dockerfile` and from the checks that build and start the image;
@@ -32,43 +31,46 @@ images exist for 64-bit Intel/AMD (`amd64`) and 64-bit ARM (`arm64`), such as
 a Raspberry Pi 4 or 5 running a 64-bit system; 32-bit ARM is not supported.
 Only `amd64` has been built and run so far: `arm64` is untested.
 
-On the machine that builds, get the code:
+1. On the machine that builds, get the code:
 
-```sh
-git clone https://github.com/theaakashb/Canary.git
-cd Canary
-```
+   ```sh
+   git clone https://github.com/theaakashb/Canary.git
+   cd Canary
+   ```
 
-Then run the one block that matches the machine that will run Canary. For a
-64-bit ARM board:
+2. Run the one block that matches the machine that will run Canary. For a
+   64-bit ARM board:
 
-```sh
-docker buildx build --platform linux/arm64 -t canary --load .
-docker save canary | gzip > canary-image.tar.gz
-```
+   ```sh
+   docker buildx build --platform linux/arm64 -t canary --load .
+   docker save canary | gzip > canary-image.tar.gz
+   ```
 
-For an Intel/AMD machine:
+   For an Intel/AMD machine:
 
-```sh
-docker buildx build --platform linux/amd64 -t canary --load .
-docker save canary | gzip > canary-image.tar.gz
-```
+   ```sh
+   docker buildx build --platform linux/amd64 -t canary --load .
+   docker save canary | gzip > canary-image.tar.gz
+   ```
 
-Building for another CPU type runs under emulation and is slower. If the build
-says the platform is not supported, set up emulation as described in Docker's
-[multi-platform build](https://docs.docker.com/build/building/multi-platform/)
-documentation.
+   Building for another CPU type runs under emulation and is slower. If the
+   build says the platform is not supported, set up emulation as described in
+   Docker's
+   [multi-platform build](https://docs.docker.com/build/building/multi-platform/)
+   documentation.
 
-Make a new folder on the machine that will run Canary and copy
-`canary-image.tar.gz` and `compose.example.yml` into it. Then, in that folder:
+3. Make a new folder on the machine that will run Canary and copy
+   `canary-image.tar.gz` and `compose.example.yml` into it. Then, in that
+   folder:
 
-```sh
-gunzip -c canary-image.tar.gz | docker load
-```
+   ```sh
+   gunzip -c canary-image.tar.gz | docker load
+   ```
 
-Then follow section 2 in that folder. Do not run `docker compose build` or
-`docker compose up --build` there: Compose uses the loaded `canary` image. How
-much memory Canary needs at run time is not measured.
+4. Follow section 2 in that folder. Do not run `docker compose build` or
+   `docker compose up --build` there: Compose uses the loaded `canary` image.
+
+How much memory Canary needs at run time is not measured.
 
 ## 2. Start Canary
 
@@ -84,11 +86,10 @@ chmod 600 .env
 grep -q '^ADMIN_TOKEN=.' .env || printf 'ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env
 ```
 
-Running these lines again keeps the token you have.
-
-The token is never shown on screen or saved in your shell history. It is the
-admin API password: never put it in a URL, never commit `.env`, and keep a copy
-in your password manager.
+Running these lines again keeps the token you have. The token is never shown
+on screen or saved in your shell history. It is the admin API password: never
+put it in a URL, never commit `.env`, and keep a copy in your password
+manager.
 
 On Linux, give the data folder to the container's `node` user (uid 1000), and
 close it to everyone else: the database holds your alert secrets.
@@ -110,11 +111,12 @@ The health answer is `{"status":"ok"}`. It turns to 503
 `{"status":"unavailable"}`, and the container to `unhealthy`, when the
 scheduler has not completed a tick for over 4 minutes, for example because the
 database no longer accepts writes. A board without a clock battery can also
-show as unhealthy for a while after a power cut, until its clock catches up
-with the last stored tick; an automatic restarter may restart the container
-until then. Open http://127.0.0.1:3000 in a browser and sign in with the admin
-token to use the dashboard; the API does the same, and
-[First steps with the API](first-steps.md) walks through it.
+show as unhealthy for a while after a power cut; see
+[Health check](configuration.md#health-check).
+
+Open http://127.0.0.1:3000 in a browser and sign in with the admin token to
+use the dashboard. To use the API instead, follow
+[First steps with the API](first-steps.md).
 
 ## Who can reach Canary
 
@@ -165,22 +167,20 @@ API from another device. Use the API from the host itself, or set up
 - **Admin token** (`ADMIN_TOKEN`): at least 32 characters with no whitespace.
   Send it in the `Authorization: Bearer` header only, never in a URL. See
   [API and public status](api.md).
-- **Sync token and address** (`SYNC_TOKEN`, `SYNC_URL`): optional.
-  `SYNC_TOKEN` is at least 32 characters with no whitespace, the same on both
-  Canaries; `SYNC_URL` is the backup's address on the main Canary only. In
-  Compose they must be named under `environment:` in `compose.yaml`; with
-  `docker run`, pass `-e SYNC_TOKEN=...` and, on the main, `-e SYNC_URL=...`.
-  See [Two Canaries](two-canaries.md).
-- **Push tokens**: each push monitor's token is a secret. Anyone with it can
+- **Sync token and address** (`SYNC_TOKEN`, `SYNC_URL`): optional, for
+  [Two Canaries](two-canaries.md). In Compose they must be named under
+  `environment:` in `compose.yaml`; with `docker run`, pass
+  `-e SYNC_TOKEN=...` and, on the main, `-e SYNC_URL=...`.
+- **Push tokens:** each push monitor's token is a secret. Anyone with it can
   mark the monitor up, degraded or down, from anywhere: push URLs are outside
   the access list. Prefer sending it in a Bearer header; see
   [Push checks](push.md).
-- **Alert secrets**: the Telegram bot token and the webhook URL are
+- **Alert secrets:** the Telegram bot token and the webhook URL are
   write-only. The API never returns them, only whether each is set.
 - **`.env`, `canary-data` and backups** hold these secrets. `.env` is readable
   only by you (mode 600), and `canary-data` and its backups only by the
-  container's user (mode 700). All three are excluded from the image build by
-  `.dockerignore`.
+  container's user (mode 700). `.dockerignore` keeps all three out of the
+  image build.
 
 ## Data folder and backup
 
@@ -207,29 +207,37 @@ example to a USB disk mounted at `/media/usb`:
 sudo cp -a canary-data/backups/. /media/usb/canary-backups/
 ```
 
-To restore, stop Canary and list your backups:
+### Restore
 
-```sh
-docker compose stop canary
-docker compose run --rm canary node dist-node/backup.js restore
-```
+1. Stop Canary and list your backups:
 
-Then restore the one you want and start Canary again:
+   ```sh
+   docker compose stop canary
+   docker compose run --rm canary node dist-node/backup.js restore
+   ```
 
-```sh
-docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db \
-  && docker compose up -d
-```
+2. Restore the one you want and start Canary again. Replace
+   `canary-20260101-120000.db` with a name from the list:
 
-Replace `canary-20260101-120000.db` with a name from the list. The tool first
-checks the backup and copies it next to the live database; only then does it
-move the live database aside into `canary-data/before-restore-<time>/` and put
-the copy in place. It refuses while Canary is running, and changes nothing if
-the backup is damaged, empty or not a Canary database. A damaged live database,
-for example one that stops Canary from starting after a power cut, is set
-aside like any other. Nothing is deleted. If
-a restore is interrupted, run the same command again. Delete a
-`before-restore-...` folder only once your monitors are there again.
+   ```sh
+   docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db \
+     && docker compose up -d
+   ```
+
+3. Once your monitors are there again, you may delete the
+   `before-restore-...` folder.
+
+What the tool does:
+
+- It first checks the backup and copies it next to the live database. Only
+  then does it move the live database aside into
+  `canary-data/before-restore-<time>/` and put the copy in place. Nothing is
+  deleted.
+- It refuses while Canary is running, and changes nothing if the backup is
+  damaged, empty or not a Canary database.
+- A damaged live database, for example one that stops Canary from starting
+  after a power cut, is set aside like any other.
+- If a restore is interrupted, run the same command again.
 
 If the tool says `Could not check whether Canary is running`, it could not
 read the live database, for example because of its permissions or because the
@@ -245,14 +253,16 @@ docker compose run --rm canary node dist-node/backup.js restore canary-20260101-
   && docker compose up -d
 ```
 
-`mv` may name a `-wal` or `-shm` file that is not there, and say so; that is
-fine. If `mkdir` says `File exists`, a folder of that name is left from an
-earlier time: use another name, such as `moved-by-hand-2`, in all three places.
-If the restore fails, for example because of a wrong name, check that
-`canary.db` is in `canary-data/moved-by-hand/`; if it is, your database is safe
-there and you only need to run the last command again. Read
-errors usually mean the card or disk is failing: copy `canary-data/backups/`
-elsewhere at once, and move Canary to a new one soon.
+- `mv` may name a `-wal` or `-shm` file that is not there, and say so; that is
+  fine.
+- If `mkdir` says `File exists`, a folder of that name is left from an earlier
+  time: use another name, such as `moved-by-hand-2`, in all three places.
+- If the restore fails, for example because of a wrong name, check that
+  `canary.db` is in `canary-data/moved-by-hand/`. If it is, your database is
+  safe there and you only need to run the last command again.
+
+Read errors usually mean the card or disk is failing: copy
+`canary-data/backups/` elsewhere at once, and move Canary to a new one soon.
 
 ## Update
 
@@ -278,6 +288,11 @@ docker compose stop canary \
   && docker tag canary:before-update canary \
   && docker compose up -d --force-recreate
 ```
+
+On a machine that loads the image from elsewhere, tag the current image the
+same way, load the new image, and run `docker compose up -d` without `build`.
+
+### An image older than the backup tool
 
 If the first command of the update says `Cannot find module`, your image is
 older than the backup tool, and nothing else ran. Copy the data folder while
@@ -316,9 +331,6 @@ folders are intact: the data from after the update is in
 `canary-data-after-update`, and the copy from before it is in
 `canary-data-before-update`, or already in `canary-data` if the second `mv`
 ran. Run the remaining steps one at a time, from the one that failed.
-
-On a machine that loads the image from elsewhere, tag the current image the
-same way, load the new image, and run `docker compose up -d` without `build`.
 
 ## HTTPS
 
@@ -382,12 +394,10 @@ trust. Read the risks in
 
 ## Next to Uptime Kuma
 
-Canary does not import `kuma.db` yet: there is no import page. Run Canary as
-its own container with its own data folder and its own port. Uptime Kuma
-listens on 3001 by default and Canary on 3000, so they do not clash. Never
-point Canary at the Uptime Kuma data folder.
+Run Canary as its own container with its own data folder and its own port.
+Uptime Kuma listens on 3001 by default and Canary on 3000, so they do not
+clash. Never point Canary at the Uptime Kuma data folder.
 
-To move monitors, create them again through the API; see
-[First steps with the API](first-steps.md). For a push monitor, pass the
-existing Uptime Kuma push token as `push_token` when you create it, so your
-senders only change the host. See [Push checks](push.md).
+To move your monitors, use the import page: see
+[Importing from Uptime Kuma](import.md). It can keep each push monitor's
+Uptime Kuma token, so your senders only change the host.

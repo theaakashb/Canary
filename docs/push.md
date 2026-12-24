@@ -1,8 +1,8 @@
 # Push checks
 
-A push monitor waits for your job, cron script or device to send a heartbeat. If no heartbeat arrives within the monitor's interval plus grace, the monitor becomes `down` once the scheduler runs. The scheduler ticks every minute on Cloudflare and every 10 seconds on Docker/Node, so the change is recorded at the first tick after the deadline. If Canary was not running when the deadline passed, the monitor shows "no data" when it returns and gets one fresh interval plus grace before a missed push is reported; see [Counting time](SPEC.md#counting-time).
+A push monitor waits for your job, cron script or device to send a heartbeat. If no heartbeat arrives within the monitor's interval plus grace, the monitor becomes `down` at the first scheduler tick after the deadline. The scheduler ticks every minute on Cloudflare and every 10 seconds on Docker/Node. If Canary was not running when the deadline passed, the monitor shows "no data" when Canary returns and gets one fresh interval plus grace before a missed push is reported; see [Counting time](SPEC.md#counting-time).
 
-A push monitor that has never received a push has no deadline: it stays "no data" and raises no alert, however long its sender stays silent. Its first push starts the clock. After an import, a sender that was never switched over to Canary therefore goes unnoticed until it pushes once; check that every imported push monitor shows a state.
+**A push monitor that has never received a push has no deadline.** It stays "no data" and raises no alert, however long its sender stays silent; its first push starts the clock. After an import, a sender that was never switched over to Canary therefore goes unnoticed until it pushes once, so check that every imported push monitor shows a state.
 
 The push endpoint is outside the network gate, because senders can be anywhere. A push is authorised by its monitor's push token alone. Treat the token as a password: anyone with it can mark the monitor up, degraded or down. See [Access](access.md) for how the gate treats push paths.
 
@@ -52,7 +52,7 @@ curl "https://canary.example.com/api/push/<token>?status=up&msg=OK&ping=42"
 curl "https://canary.example.com/api/push/<token>?check=backup&status=up&msg=ok&ttl=300"
 ```
 
-Before the monitor itself has been pushed for the first time, it shows "no data" whatever its sub-checks say. A sub-check pushed before then raises no event or alert, and the push response includes `"awaitingMainPush": true`. After an outage, a monitor can also show "no data" while it waits for its next push; the response then says `"awaitingMainPush": false`.
+Until the monitor itself has been pushed for the first time, it shows "no data" whatever its sub-checks say. A sub-check pushed before then raises no event or alert, and the push response includes `"awaitingMainPush": true`. After an outage, a monitor can also show "no data" while it waits for its next push; the response then says `"awaitingMainPush": false`.
 
 ## Token in a header
 
@@ -64,11 +64,16 @@ curl -X POST \
   "https://canary.example.com/api/push?status=up&msg=OK&ping=42"
 ```
 
-The token-in-URL form stays for compatibility, including Uptime Kuma, but the URL ends up in proxy logs with `POST` as well as `GET`. Prefer the header where your sender supports it.
+Prefer the header where your sender supports it: with the token in the URL, the URL ends up in proxy logs, with `POST` as well as `GET`. The token-in-URL form stays for compatibility, including with Uptime Kuma.
 
 ## Paused monitors
 
-While a monitor is paused, pushes to it are still accepted with 200, but nothing is written: the response has `ok: true`, `written: false`, `changed: false` and `state: null`. No result, state, sub-check, deadline, event or alert changes, and a paused monitor stays "no data". Resuming, by hand or when a timed pause ends, starts a fresh interval plus grace from the resume time; pushes sent while paused are not replayed. A monitor that has never received a push gets no deadline from resuming either: it waits for its first push, as above. A paused monitor raises no missed-push or sub-check expiry alert.
+While a monitor is paused, pushes to it are still accepted with 200, but nothing is written: the response has `ok: true`, `written: false`, `changed: false` and `state: null`. No result, state, sub-check, deadline, event or alert changes, and a paused monitor stays "no data". A paused monitor raises no missed-push or sub-check expiry alert.
+
+During a maintenance window, pushes are remembered instead; see
+[Maintenance windows](api.md#maintenance-windows).
+
+Resuming, by hand or when a timed pause ends, starts a fresh interval plus grace from the resume time; pushes sent while paused are not replayed. A monitor that has never received a push gets no deadline from resuming either: it waits for its first push.
 
 ## Responses
 
@@ -82,7 +87,10 @@ While a monitor is paused, pushes to it are still accepted with 200, but nothing
 
 ## Duplicates and limits
 
-- A push identical to the last written one returns 200 and writes nothing, if it would change neither the stored state nor a TTL. For a push to the monitor itself, "identical" means the same `status` and `msg` within the smaller of 30 s and the monitor's grace. A sub-check push without `ttl` is dropped when it repeats that sub-check's `status` and `msg` within 30 s. A sub-check push with `ttl` is never dropped as a duplicate.
+- A push identical to the last written one returns 200 and writes nothing, if it would change neither the stored state nor a TTL.
+  - For a push to the monitor itself, "identical" means the same `status` and `msg` within the smaller of 30 s and the monitor's grace.
+  - A sub-check push without `ttl` is dropped when it repeats that sub-check's `status` and `msg` within 30 s.
+  - A sub-check push with `ttl` is never dropped as a duplicate.
 - A dropped duplicate does not move the monitor's deadline. A sender that keeps to its interval never misses because of a dropped push.
 - The monitor's own pushes have an hourly allowance of `max(120, 2 × ⌈3600 / interval⌉)` written pushes, where 120 is the monitor's `push_limit_per_hour` setting. Above it, a push is still written once half an interval has passed since the last written one, so a steady sender is never marked down. Over the limit, Canary returns 429 with `Retry-After`.
 - All sub-checks of one monitor share an hourly budget of `max(1500, 25 × ⌈3600 / interval⌉)` database rows written, counting state changes and TTL expiries too. A push that would go over the budget gets 429 with `Retry-After` until the end of the clock hour. The monitor's own pushes have a separate limit, so sub-checks can never cause the monitor's own push to be refused.

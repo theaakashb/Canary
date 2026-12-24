@@ -1,9 +1,9 @@
 # Running Canary on Cloudflare
 
 Canary runs on a Cloudflare Free account as one Worker with a D1 database and a
-cron trigger. Cloudflare keeps it running; you do not need a machine that stays
-on. HTTPS is included. Canary cannot reach private addresses on Cloudflare, and
-always verifies certificates.
+cron trigger. Cloudflare keeps it running, so you need no machine that stays
+on, and HTTPS is included. On Cloudflare, Canary cannot reach private
+addresses and always verifies certificates.
 
 You need a Cloudflare account (the Free plan is enough) and a GitHub account
 with a fork of this repository.
@@ -29,10 +29,10 @@ it again.
 Follow [Connect your fork](deploy.md#connect-your-fork). In short: create a
 Hello World Worker named `canary`, add the secrets `ALLOWED_CLIENTS` and
 `ADMIN_TOKEN`, connect your fork under **Settings** > **Builds**, and give the
-build token D1 Edit. The order matters: the first deploy of Canary stops unless
+build token D1 Edit. Keep this order: the first deploy of Canary stops unless
 both secrets already exist on the Worker.
 
-`ALLOWED_CLIENTS` decides who may reach Canary at all. On Cloudflare, unset
+`ALLOWED_CLIENTS` decides who may reach Canary at all; on Cloudflare, unset
 means nobody. Use your home dynamic-DNS name, such as `home.example.com`, or
 `*` together with Cloudflare Access. See [Access](access.md).
 
@@ -55,7 +55,8 @@ every-minute cron trigger. If a migration fails, nothing is deployed. See
 ## 4. Check it works
 
 The Worker answers on `https://canary.<your-subdomain>.workers.dev` (unless you
-turn `workers.dev` off) and on any custom domain you add to it. From a device
+turn `workers.dev` off, which needs
+[a line in the config](deploy.md#what-the-commands-do) to last) and on any custom domain you add to it. From a device
 that is in `ALLOWED_CLIENTS`, run:
 
 ```sh
@@ -64,11 +65,13 @@ curl https://canary.example.com/api/health
 
 Replace `canary.example.com` with your Worker's address. The answer is
 `{"status":"ok"}` once the cron trigger has run, within a minute of the
-deploy; before that, and whenever the last tick is over 4 minutes old, it is
-503 `{"status":"unavailable"}`. If it still says "Hello World", the Canary build has not
-deployed yet: check the build log under **Settings** > **Builds**. If you see
-Canary's 403 page, it shows the address Canary saw: add that address or name to
-`ALLOWED_CLIENTS`, or connect from a network you listed.
+deploy. Before that, and whenever the last tick is over 4 minutes old, it is
+503 `{"status":"unavailable"}`.
+
+- If it still says "Hello World", the Canary build has not deployed yet:
+  check the build log under **Settings** > **Builds**.
+- If you see Canary's 403 page, it shows the address Canary saw. Add that
+  address or name to `ALLOWED_CLIENTS`, or connect from a network you listed.
 
 Open the Worker's address in a browser and sign in with the admin token: the
 page is Canary's dashboard for monitors, maintenance windows, alerts and
@@ -87,22 +90,26 @@ public, as described in [Access](access.md#for-the-worker).
 
 ## Optional: self-heartbeat and settings copy
 
-`HEARTBEAT_URL` is optional. Set it as a Worker secret after the first deploy,
-and do not declare it in `cloudflare.config.ts`. Canary then sends one `GET`
-to it after each tick whose database write succeeded. See
-[Configuration](configuration.md). To have another Canary watch this one, and
-take over its alerts, see [Two Canaries](two-canaries.md).
+`HEARTBEAT_URL`, `SYNC_TOKEN` and `SYNC_URL` are optional. Set them as Worker
+secrets (`HEARTBEAT_URL` after the first deploy), and do not declare them in
+`cloudflare.config.ts`.
 
-`SYNC_TOKEN` and `SYNC_URL` are optional too. Set the same 32+ character
-`SYNC_TOKEN` on both Canaries, and set `SYNC_URL` to this backup's address on
-the main Canary only. A Canary with `SYNC_URL` set never accepts copies. The
-main's address must be in `ALLOWED_CLIENTS`. See
+- With `HEARTBEAT_URL`, Canary sends one `GET` to it after each tick whose
+  database write succeeded. See
+  [Self-heartbeat](configuration.md#self-heartbeat).
+- `SYNC_TOKEN` and `SYNC_URL` let a main Canary copy its settings to this one,
+  as a backup. Set the same 32+ character `SYNC_TOKEN` on both Canaries, and
+  `SYNC_URL` to this backup's address on the main Canary only. A Canary with
+  `SYNC_URL` set never accepts copies. The main's address must be in
+  `ALLOWED_CLIENTS`.
+
+To have another Canary watch this one and take over its alerts, see
 [Two Canaries](two-canaries.md).
 
 ## Next steps
 
-Create your first monitors through the API: see
-[First steps with the API](first-steps.md). On Cloudflare, intervals are at
-least 60 seconds, at most 40 pull checks and 50 results run a minute, and D1
-has daily row limits; see [API and public status](api.md#limits) and the
+Create your first monitors: see [First steps with the API](first-steps.md).
+On Cloudflare, intervals are at least 60 seconds, at most 40 pull checks and
+50 results run a minute, and D1 has daily row limits; see
+[API and public status](api.md#limits) and the
 [Cloudflare Free budget](SPEC.md#cloudflare-free-budget).

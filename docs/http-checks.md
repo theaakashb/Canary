@@ -1,8 +1,8 @@
 # HTTP checks
 
-How Canary checks HTTP(S) endpoints ("pull" monitors) and when. Create
-monitors through the API, as shown in [First steps with the API](first-steps.md);
-this guide describes how a monitor's settings are used.
+How and when Canary checks HTTP(S) endpoints ("pull" monitors). Create
+monitors as shown in [First steps with the API](first-steps.md); this guide
+describes how a monitor's settings are used.
 
 ## What a check does
 
@@ -31,23 +31,29 @@ Each check sends one request to the monitor's URL and records a result:
   follows at most 3 redirects; a fourth is a failure.
 - The timeout covers the whole check, redirects included, and starts when the
   check itself starts, not when it was queued.
-- A request that fails without a response stores "network error" and the
-  cause. On **Docker / Node** the common causes use a short fixed message,
-  such as "connection refused", "connection closed", "TLS error",
-  "certificate error", "invalid HTTP response" or "could not resolve the
-  name", the same whether or not the monitor verifies certificates; a rarer
-  cause shows as "network error" with its error code, such as
-  `network error (ERR_SOMETHING)`, without addresses. A certificate failure
-  names which one, as `certificate error (CERT_HAS_EXPIRED)`,
-  `certificate error (DEPTH_ZERO_SELF_SIGNED_CERT)` or
-  `certificate error (ERR_TLS_CERT_ALTNAME_INVALID)` (a wrong name); a key or
-  signature that is too weak reads `certificate error (UNSPECIFIED)`. On
-  **Docker / Node**, a `407` answer stores "HTTP 407" and is always a failure,
-  even when 407 is the expected status. On **Cloudflare** the runtime's own
-  error text is stored, cut to 200 characters.
 - Certificates are verified. A self-signed, expired or wrongly named
   certificate is a failure, unless the monitor sets `ignore_tls` (Docker /
   Node only, see below).
+
+### Failure messages
+
+A request that fails without a response stores "network error" and the cause.
+
+- On **Docker / Node** the common causes use a short fixed message, such as
+  "connection refused", "connection closed", "TLS error", "certificate
+  error", "invalid HTTP response" or "could not resolve the name". It reads
+  the same whether or not the monitor verifies certificates.
+- A rarer cause shows as "network error" with its error code, such as
+  `network error (ERR_SOMETHING)`, without addresses.
+- A certificate failure names which one, as
+  `certificate error (CERT_HAS_EXPIRED)`,
+  `certificate error (DEPTH_ZERO_SELF_SIGNED_CERT)` or
+  `certificate error (ERR_TLS_CERT_ALTNAME_INVALID)` (a wrong name). A key or
+  signature that is too weak reads `certificate error (UNSPECIFIED)`.
+- On **Docker / Node**, a `407` answer stores "HTTP 407" and is always a
+  failure, even when 407 is the expected status.
+- On **Cloudflare** the runtime's own error text is stored, cut to 200
+  characters.
 
 ## Keyword checks
 
@@ -55,36 +61,59 @@ A pull monitor may set an optional `keyword`: a text that must appear in the
 response body. The match is exact and case-sensitive, as in Uptime Kuma: no
 patterns or regular expressions, no "must not appear" and no JSON paths.
 Canary looks at the page's source, not at the page as a browser draws it, so
-text that scripts add later is not seen. Empty or null means no keyword; at
-most 200 characters; control characters are refused. A `HEAD` monitor cannot
-have a keyword: a `HEAD` answer has no body, so the API refuses the
-combination with 400.
+text that scripts add later is not seen.
 
-- The answer's status is judged as today. Only when the response would be `up`
-  or `degraded` is the body read; an unexpected status is reported as before
-  and its body is not read.
+- Empty or null means no keyword. At most 200 characters; control characters
+  are refused.
+- A `HEAD` monitor cannot have a keyword, because a `HEAD` answer has no body:
+  the API refuses the combination with 400.
+- The status is judged first. The body is read only when the response would
+  be `up` or `degraded`; an unexpected status is reported as usual and its
+  body is not read.
 - If the text is missing, the result is `down` with the message
   `HTTP 200, keyword not found` (with the response's own status).
-- The body is read as a stream and reading stops at the first match. Cloudflare
-  reads at most **64 KB** of decoded body; Docker / Node reads at most **1 MB**.
-  If the limit is reached without a match, the result is `down` with the
-  message `HTTP 200, keyword not found in the first 64 KB` (or `first 1 MB` on
-  Docker / Node): Canary reports only what it verified and says how much it
-  read, so it does not call a monitor `up` on text it did not see. Match a
-  text that appears early in the page, or check an API that answers less.
-- On Cloudflare, Canary allows at most **4 keyword checks a minute** for the
-  whole installation, counted like web checks a minute: a monitor checked
-  every 5 minutes counts one fifth, and each keyword monitor counts one
-  keyword check per run (following redirects does not multiply it). This is
-  Canary's own limit, not a Cloudflare quota. The API refuses a create, change
-  or resume that raises the use over it with 400 `over_budget`, and the form
-  shows the reason at the keyword field; a change that does not raise the use
-  (a rename, a slower interval, removing a keyword) is still allowed when an
-  installation is already over a limit. The scheduler starts at most 4
-  keyword checks in one tick, after a gap too; it picks them by when they were
-  due, shorter interval first on a tie, and the rest wait for the next tick
-  without delaying monitors that have no keyword. Docker / Node has no
-  keyword budget.
+- The body is read as a stream and reading stops at the first match.
+  Cloudflare reads at most **64 KB** of decoded body; Docker / Node reads at
+  most **1 MB**. If the limit is reached without a match, the result is `down`
+  with the message `HTTP 200, keyword not found in the first 64 KB` (or
+  `first 1 MB` on Docker / Node): Canary reports only what it verified and
+  says how much it read. Match a text that appears early in the page, or check
+  an API that answers less.
+- Only the final response's body is read; the bodies of redirect hops are
+  discarded.
+- The timeout covers the whole check, the body read included. A server that
+  sends slowly or never ends its body is cut off at the timeout. Checks still
+  run in the same pool and within the tick's deadline, so it does not hold up
+  other monitors.
+- The body is never stored, logged or shown, and the message never quotes it
+  or the keyword. The admin API shows the keyword; the public status endpoint
+  never returns it. Without a keyword, the body is not read.
+
+### Keyword limit on Cloudflare
+
+On Cloudflare, Canary allows at most **4 keyword checks a minute** for the
+whole installation. This is Canary's own limit, not a Cloudflare quota.
+Docker / Node has no keyword budget.
+
+- It is counted like web checks a minute: a monitor checked every 5 minutes
+  counts one fifth, and each keyword monitor counts one keyword check per run
+  (following redirects does not multiply it).
+- The API refuses a create, change or resume that raises the use over it with
+  400 `over_budget`, and the form shows the reason at the keyword field. A
+  change that does not raise the use (a rename, a slower interval, removing a
+  keyword) is still allowed when an installation is already over a limit.
+- The scheduler starts at most 4 keyword checks in one tick, after a gap too.
+  It picks them by when they were due, shorter interval first on a tie. The
+  rest wait for the next tick, without delaying monitors that have no keyword.
+- So near a full budget, keyword checks can run late: when more than 4 fall
+  due in the same minute, some wait a tick or more.
+
+The 64 KB read and these limits keep the CPU time of keyword checks small.
+Real CPU time on Cloudflare is not measured; the local measurements are in
+[SPEC.md](SPEC.md).
+
+### How the body is decoded
+
 - The body is decoded as UTF-8, as a browser's `fetch` does. A match works
   across chunk borders and inside multi-byte characters; invalid bytes become
   `U+FFFD`. Only UTF-8 pages match letters beyond plain English ones (Workers
@@ -93,29 +122,9 @@ combination with 400.
 - `gzip` and `brotli` answers are decoded on both request paths, including
   `ignore_tls` monitors. Node's `fetch` also decodes `deflate`; local workerd
   did not decode `deflate`, so a `deflate` answer may not match on Cloudflare.
-  On the `ignore_tls` path, `deflate` must be zlib-wrapped. An empty body, a
-  `204`, `205` or `304` answer, or a `HEAD` answer contains no keyword.
-- Redirects behave as today: only the final response's body is read; the
-  bodies of redirect hops are discarded.
-- The timeout covers the whole check, the body read included. A server that
-  sends slowly or never ends its body is cut off at the timeout, and checks
-  still run in the same pool and within the tick's deadline, so it does not
-  hold up other monitors.
-- The body is never stored, logged or shown, and the message never quotes it
-  or the keyword. The admin API shows the keyword; the public status endpoint
-  never returns it. Monitors without a keyword send the same requests as
-  before and their bodies are not read.
-
-**CPU cost.** Real CPU time on Cloudflare is not measured. In local workerd
-(miniflare; workerd process CPU from `/proc/<pid>/schedstat`, 40 checks of
-64 KB with 6 at once, median of 5 runs), reading and scanning the bodies added
-about 11 to 18 ms over the same 40 checks without a keyword on a quiet
-machine; the independent review measured 25 to 68 ms on a busy machine. The
-scanner alone took about 56 µs per check; reading the body through `fetch` is
-most of the cost. That is why Cloudflare reads 64 KB and allows 4 keyword
-checks a minute and 4 a tick. On Docker / Node, 40 checks of 1 MB took about
-85 to 95 ms CPU in total in a local measurement. See [SPEC.md](SPEC.md) for
-the full method.
+  On the `ignore_tls` path, `deflate` must be zlib-wrapped.
+- An empty body, a `204`, `205` or `304` answer, or a `HEAD` answer contains
+  no keyword.
 
 ## Self-signed certificates (Docker / Node only)
 

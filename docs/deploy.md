@@ -53,12 +53,14 @@ the Worker first, set the secrets, and only then connect the repository:
 
 ## What the commands do
 
-- `npm run deploy:production` runs after the build command. It checks that the
-  build is a production build, finds the D1 database the build binds
-  (`canary`), creates it if it does not exist yet, applies the files in
-  `migrations/` that it has not applied before, checks that all of them are
-  recorded as applied, writes the database's ID into the build and deploys
-  it with `cf deploy --prebuilt`.
+- `npm run deploy:production` runs after the build command. It:
+  1. checks that the build is a production build;
+  2. finds the D1 database the build binds (`canary`), and creates it if it
+     does not exist yet;
+  3. applies the files in `migrations/` that it has not applied before, and
+     checks that all of them are recorded as applied;
+  4. writes the database's ID into the build and deploys it with
+     `cf deploy --prebuilt`.
 - `npm run deploy:preview` builds a Preview itself, then does the same with
   the Preview database, `canary-preview`, and deploys with
   `cf previews deploy --prebuilt`. It refuses to go on if that database turns
@@ -84,6 +86,23 @@ If two production builds overlap, the slower one can fail with
 the newer commit is the one that fails, production stays on the older version
 until you retry that build.
 
+**A setting changed in the dashboard can stop the next deploy, or be undone by
+it.** Adding a secret there is fine. For a change that `cloudflare.config.ts`
+does not have, such as a plain variable, a different cron or `workers.dev`
+turned off, it depends on what Cloudflare reports as the Worker's last deploy:
+
+- If that came from the dashboard, `cf deploy` stops with "Aborting the upload
+  operation because of conflicts", and the version already deployed keeps
+  running.
+- Otherwise `cf deploy` does not compare the settings. It sets the cron and
+  `workers.dev` back to what the config says, without a warning, so an address
+  you turned off can come back.
+
+To keep such a change, make it in `cloudflare.config.ts` too and push it to
+`main`; for `workers.dev` that is `workersDev: false` in `worker`, and
+`previewUrls: false` if you turned Preview URLs off as well. To drop it, undo it
+in the dashboard, then retry the build if it stopped.
+
 All Previews share `canary-preview`, and Previews get no Cron Trigger, so
 nothing runs on a schedule there. A migration from a branch stays in the
 Preview database even if the branch is never merged. To start the Preview
@@ -93,8 +112,8 @@ quota as production.
 
 ## Build token permissions
 
-The token that Cloudflare creates for Workers Builds by default has, according
-to Cloudflare's documentation, Account Settings Read, Workers Scripts Edit,
+According to Cloudflare's documentation, the token that Cloudflare creates for
+Workers Builds by default has Account Settings Read, Workers Scripts Edit,
 Workers KV Storage Edit, Workers R2 Storage Edit, Workers Routes Edit (zone),
 User Details Read and Memberships Read. It has no D1 permission, so the
 commands above fail at the migration step until you add:
@@ -108,32 +127,31 @@ permissions and select it in the build settings.
 
 ## Who can run code with the build token
 
-A Preview build runs the branch's own code: its package scripts, build
-configuration and dependencies, with the build token. That token can change
-every Worker and every D1 database in the account, including Canary's
-production Worker and data. With Preview builds on, anyone who can push a
-branch to the connected repository can use the token, so treat push access as
-production access. Keep push access to people you trust with the account, or
-leave Preview builds off.
+A Preview build runs the branch's own code with the build token: its package
+scripts, build configuration and dependencies. That token can change every
+Worker and every D1 database in the account, including Canary's production
+Worker and data. With Preview builds on, anyone who can push a branch to the
+connected repository can use the token, so treat push access as production
+access. Keep push access to people you trust with the account, or leave
+Preview builds off.
 
 ## Preview URLs
 
-A Preview is public by default. When a pull request's branch builds, Workers
-Builds posts a comment on the pull request with the build's status, and
-Cloudflare's bot can post the Preview URL there too. The URL does not reliably
-stay off the pull request: treat it as public.
+A Preview is public by default, and its URL does not reliably stay off the
+pull request: treat it as public.
 
-`npm run deploy:preview` does not hand the Preview URL to Workers Builds (it
-removes the report file that `cf` writes it to), and runs
-`cf previews deploy --quiet`, which leaves the result with the URL out of the
-build log. That keeps the URL out of the build log and the report file, but not
-off the pull request. Find the URL under your Worker's **Previews** in the
-dashboard.
-
-Cloudflare's documentation describes no way to turn the comment off while
-Preview builds are on. On `workers.dev` a Preview URL is
-`<branch>-canary.<your-subdomain>.workers.dev`, which anyone who knows your
-production URL can guess. `ALLOWED_CLIENTS` is what keeps visitors out.
+- When a pull request's branch builds, Workers Builds posts a comment on the
+  pull request with the build's status, and Cloudflare's bot can post the
+  Preview URL there too. Cloudflare's documentation describes no way to turn
+  that comment off while Preview builds are on.
+- `npm run deploy:preview` keeps the URL out of the build log and the report
+  file: it removes the report file that `cf` writes the URL to, so the URL is
+  not handed to Workers Builds, and runs `cf previews deploy --quiet`, which
+  leaves the result with the URL out of the build log. Find the URL under
+  your Worker's **Previews** in the dashboard.
+- On `workers.dev` a Preview URL is
+  `<branch>-canary.<your-subdomain>.workers.dev`, which anyone who knows your
+  production URL can guess. `ALLOWED_CLIENTS` is what keeps visitors out.
 
 ## Deploy by hand
 
