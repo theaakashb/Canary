@@ -304,7 +304,7 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
     }
     if (send("keyword")) {
       if (v.keyword === "") body.keyword = null;
-      else if (!v.keyword.isWellFormed()) p.keyword = "This text is not valid Unicode. Type the keyword again.";
+      else if (!wellFormed(v.keyword)) p.keyword = "This text is not valid Unicode. Type the keyword again.";
       else if (/\p{Cc}/u.test(v.keyword)) p.keyword = "Remove control characters from the keyword.";
       else if (Array.from(v.keyword).length > 200) p.keyword = "Use 200 characters or fewer.";
       else body.keyword = v.keyword;
@@ -543,3 +543,16 @@ export function pauseSeconds(choice: PauseChoice, now: number, custom: Amount): 
 
 /** The first field with a problem, in the order the form shows them. */
 export const FIELD_ORDER: Field[] = ["name", "group", "url", "every", "slow", "expected", "timeout", "keyword", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook"];
+
+/** Whether text is valid Unicode: no lone surrogate code units (String.prototype.isWellFormed is newer than Safari 16.4). */
+export function wellFormed(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      i++;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) return false;
+  }
+  return true;
+}

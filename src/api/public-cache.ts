@@ -60,7 +60,7 @@ export const PUBLIC_MEMORY_MS = 5_000;
 export const PUBLIC_FAILURE_HOLD_MS = 5_000;
 /** A badge that loses the rebuild claim waits this long and reads the stored row again, a limited number of times. */
 export const BADGE_RETRY_MS = 50;
-export const BADGE_RETRIES = 24;
+export const BADGE_RETRIES = 40;
 /** Time limit for reading the snapshot row and for a claim. */
 export const PUBLIC_DB_TIMEOUT_MS = 3_000;
 /** Time limit for a rebuild; it must end inside its claim to be written. */
