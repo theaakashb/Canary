@@ -36,9 +36,13 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
  *   failing, and the failure came less than H after the later of
  *   `aliveSince` and the monitor's last change to `up` before that failure:
  *   the main one may not have seen that recovery, so it may say nothing. It
- *   is sent instead. One double is accepted; silence is not. When held
- *   alerts are deleted because the main one was there, a `sent_state` of
- *   `up` is cleared, so later failures follow the usual rule.
+ *   is sent instead. One double is accepted; silence is not. The last `up`
+ *   is the one before it in the queue, otherwise `up_since` if not later
+ *   than the failure, otherwise the newest `up` in `events` at or before it
+ *   (one read, only in that case). When held alerts are deleted because the
+ *   main one was there, a `sent_state` of `up` is cleared only if a deleted
+ *   alert is an `up` with nothing newer waiting, or a failure H or more
+ *   after the later of `aliveSince` and the last `up` before it.
  * - The main-watching monitor's own alerts are never held.
  *
  * RULE 2, dark. Home is dark when the main one missed its deadline, no other
@@ -223,6 +227,11 @@ export interface HoldInput {
   now: number;
   /** Rule 2: the owner was told that missed pushes wait. */
   darkAnnounced: boolean;
+  /**
+   * The newest `up` in `events` at or before each failure, by alert id, for
+   * the failures that asked for it in `lookups`. Read only when needed.
+   */
+  eventUps?: ReadonlyMap<number, number | null>;
 }
 
 export interface HoldDecision {
@@ -232,6 +241,14 @@ export interface HoldDecision {
   dropIds: number[];
   /** The queue waits because home is dark (rule 2). */
   dark: boolean;
+  /** Clear a `sent_state` of `up` with the deletes: the main one has seen that recovery. */
+  clearToldUp?: boolean;
+  /**
+   * Failures whose last `up` is neither in the queue nor `up_since`: read
+   * the newest `up` in `events` at or before each, and decide again with
+   * `eventUps`. Nothing is decided while this is not empty.
+   */
+  lookups?: { id: number; created_at: number }[];
 }
 
 const SEND: HoldDecision = { send: true, dropIds: [], dark: false };
@@ -262,16 +279,32 @@ export function holdDecision(input: HoldInput): HoldDecision {
     // monitor up, for H. A failure before that (for example as the main one
     // returns) that is still going on may go untold by it, so it is sent,
     // never deleted. The `up` that counts is the last one before the failure:
-    // the `up` before it in this queue, or `up_since` if not later than it.
+    // the `up` before it in this queue; otherwise `up_since` if not later
+    // than it; otherwise the newest `up` in `events` at or before it.
     const toldUp = sentState === "up";
     const upSince = monitor.up_since ?? null;
     let queuedUp: number | null = null;
     const dropIds: number[] = [];
-    for (const row of rows) {
-      const upBefore = queuedUp ?? (upSince !== null && upSince <= row.created_at ? upSince : Number.NEGATIVE_INFINITY);
+    const lookups: { id: number; created_at: number }[] = [];
+    let clearToldUp = false;
+    for (const [index, row] of rows.entries()) {
+      const before = queuedUp;
       if (row.to_state === "up") queuedUp = row.created_at;
       if (now < Math.max(row.created_at, aliveSince) + hold) continue; // still held
-      if (toldUp && failing && row.to_state !== "up" && row.created_at < Math.max(upBefore, aliveSince) + hold) return SEND;
+      const failure = row.to_state !== "up";
+      let seenAt = Number.NEGATIVE_INFINITY; // when the main one has seen the last `up` before this failure
+      if (toldUp && failure) {
+        let upBefore: number | null = before ?? (upSince !== null && upSince <= row.created_at ? upSince : null);
+        if (upBefore === null) {
+          if (input.eventUps === undefined || !input.eventUps.has(row.id)) {
+            lookups.push({ id: row.id, created_at: row.created_at });
+            continue;
+          }
+          upBefore = input.eventUps.get(row.id) ?? null;
+        }
+        seenAt = Math.max(upBefore ?? Number.NEGATIVE_INFINITY, aliveSince) + hold;
+        if (failing && row.created_at < seenAt) return SEND;
+      }
       if (row.created_at >= aliveSince) {
         // The main one was alive the whole time and had its chance to report it.
         dropIds.push(row.id);
@@ -282,8 +315,15 @@ export function holdDecision(input: HoldInput): HoldDecision {
         // Recovered, and nothing about that failure was sent.
         dropIds.push(row.id);
       }
+      // The main one has seen the recovery this backup told once it deletes
+      // an `up` with nothing newer waiting, or a failure H or more after
+      // the later of `aliveSince` and the last `up` before it.
+      if (toldUp && dropIds[dropIds.length - 1] === row.id) {
+        if (failure ? row.created_at >= seenAt : index === rows.length - 1) clearToldUp = true;
+      }
     }
-    return { send: false, dropIds, dark: false };
+    if (lookups.length > 0) return { send: false, dropIds: [], dark: false, lookups };
+    return { send: false, dropIds, dark: false, ...(clearToldUp ? { clearToldUp: true } : {}) };
   }
   if (view.dark && input.darkAnnounced && monitor.type === "push" && missed(monitor)) {
     return { send: false, dropIds: [], dark: true };

@@ -17,6 +17,7 @@ import {
   darkAnnounced,
   holdDecision,
   mainNote,
+  type HoldDecision,
   standbyView,
   type NoteKind,
   type StandbyMonitor,
@@ -533,20 +534,37 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       report.disabled += queue.rows.length + queue.older;
       continue;
     }
-    const decision =
-      view === null
-        ? { send: true, dropIds: [], dark: false }
-        : holdDecision({
-            view,
-            hold,
-            monitor: queue.monitor,
-            rows: queue.rows,
-            open: queue.open,
-            sentState: queue.state?.sent_state ?? null,
-            aliveSince,
-            now,
-            darkAnnounced: darkOK,
-          });
+    const holdInput = view === null
+      ? null
+      : {
+          view,
+          hold,
+          monitor: queue.monitor,
+          rows: queue.rows,
+          open: queue.open,
+          sentState: queue.state?.sent_state ?? null,
+          aliveSince,
+          now,
+          darkAnnounced: darkOK,
+        };
+    let decision: HoldDecision = holdInput === null ? { send: true, dropIds: [], dark: false } : holdDecision(holdInput);
+    if (holdInput !== null && decision.lookups !== undefined && decision.lookups.length > 0) {
+      // Rare: the backup told a recovery, and the last `up` before a failure
+      // is neither waiting nor `up_since`. One read through the monitor's
+      // events index for each such failure, in one batch.
+      const found = await adapter.batch<{ at: number }>(
+        decision.lookups.map((lookup) =>
+          adapter
+            .prepare(
+              "SELECT created_at AS at FROM events WHERE monitor_id = ? AND created_at <= ? AND to_state = 'up' ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(queue.monitor.id, lookup.created_at),
+        ),
+      );
+      const eventUps = new Map<number, number | null>();
+      decision.lookups.forEach((lookup, index) => eventUps.set(lookup.id, found[index]?.results[0]?.at ?? null));
+      decision = holdDecision({ ...holdInput, eventUps });
+    }
     if (!decision.send) {
       if (decision.dropIds.length > 0) {
         report.heldDropped += decision.dropIds.length;
@@ -559,7 +577,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
         );
         // The main one was there and told these: what this backup last told
         // (a recovery) no longer stands for the monitor.
-        if (queue.state?.sent_state === "up") {
+        if (decision.clearToldUp === true && queue.state?.sent_state === "up") {
           heldDrops.push(
             adapter.prepare("UPDATE alert_status SET sent_state = NULL WHERE monitor_id = ? AND sent_state = 'up'").bind(queue.monitor.id),
           );

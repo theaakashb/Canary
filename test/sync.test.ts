@@ -2832,6 +2832,58 @@ test("the Home Canary silent message gives the number of home checks not watched
   assert.doesNotMatch(none.text, /watched/);
 });
 
+test("the told-recovery rule: still failing, the up in the queue, and an up_since later than the failure", () => {
+  const HOLD = 5 * MIN + 30_000;
+  const main: StandbyMonitor = {
+    id: "home", type: "push", paused: 0, state: "up", own_state: "up", own_message: null,
+    own_at: H + 60 * MIN - 20_000, interval_seconds: 60, grace_seconds: 240, notify_type: "webhook", up_since: H + 10 * MIN, copied_from: null,
+  };
+  const now = H + 60 * MIN;
+  const view = standbyView("home", new Map([["home", main]]), now)!;
+  const job = (state: "up" | "down", upSince: number): StandbyMonitor => ({
+    id: "job", type: "push", paused: 0, state, own_state: state, own_message: null,
+    own_at: now - 30_000, interval_seconds: 60, grace_seconds: 60, notify_type: "webhook", up_since: upSince, copied_from: "main-job",
+  });
+  const decide = (monitor: StandbyMonitor, rows: { id: number; created_at: number; to_state: "up" | "down" }[], eventUps?: Map<number, number | null>) =>
+    holdDecision({ view, hold: "copy", monitor, rows, open: false, sentState: "up", aliveSince: main.up_since, now, darkAnnounced: false, eventUps });
+
+  // Still failing: a failure inside the window from a monitor that is up again is deleted, not sent.
+  const recovered = decide(job("up", H + 30 * MIN), [{ id: 1, created_at: H + 12 * MIN, to_state: "down" }], new Map([[1, H + 9 * MIN]]));
+  assert.equal(recovered.send, false);
+  assert.deepEqual(recovered.dropIds, [1]);
+  // The same failure from a monitor still down is sent.
+  assert.equal(decide(job("down", H + 9 * MIN), [{ id: 1, created_at: H + 12 * MIN, to_state: "down" }]).send, true);
+
+  // The up in the queue counts, with no read: up 20, down 22, then up 57
+  // and down 59, both still held. up_since (57) is later than the failure at 22.
+  const queued = decide(job("down", now - 3 * MIN), [
+    { id: 1, created_at: H + 20 * MIN, to_state: "up" },
+    { id: 2, created_at: H + 22 * MIN, to_state: "down" },
+    { id: 3, created_at: now - 3 * MIN, to_state: "up" },
+    { id: 4, created_at: now - MIN, to_state: "down" },
+  ]);
+  assert.equal(queued.lookups, undefined, "no read of events");
+  assert.equal(queued.send, true, "22 is less than H after the queued up at 20");
+
+  // An up_since later than the failure is not used: events give the last up.
+  const rows = [
+    { id: 1, created_at: H + 40 * MIN, to_state: "down" as const },
+    { id: 2, created_at: now - MIN, to_state: "up" as const },
+  ];
+  const first = decide(job("up", now - MIN), rows);
+  assert.deepEqual(first.lookups, [{ id: 1, created_at: H + 40 * MIN }], "up_since (59:00) is later than the failure (40:00)");
+  assert.deepEqual(first.dropIds, []);
+  // The last up was at 20:00, so the failure at 40:00 came H or more after it: deleted, and the told recovery is cleared.
+  const second = decide(job("up", now - MIN), rows, new Map([[1, H + 20 * MIN]]));
+  assert.deepEqual(second.dropIds, [1]);
+  assert.equal(second.clearToldUp, true);
+  // A last up at 38:00 is less than H before the failure: deleted, but the told recovery stands.
+  const third = decide(job("up", now - MIN), rows, new Map([[1, H + 38 * MIN]]));
+  assert.deepEqual(third.dropIds, [1]);
+  assert.equal(third.clearToldUp, undefined);
+  assert.ok(H + 40 * MIN < H + 38 * MIN + HOLD);
+});
+
 test("a failure after a recovery the backup told is sent, whichever side of the main's return it falls", () => {
   const HOLD = 5 * MIN + 30_000;
   const main: StandbyMonitor = {
@@ -2859,7 +2911,7 @@ test("a failure after a recovery the backup told is sent, whichever side of the 
   // Long after the main one returned, it saw the recovery: a failure H after
   // the monitor's last up follows the usual rule, so this does not repeat for ever.
   const later = { ...job, up_since: H + 12 * MIN };
-  assert.deepEqual(decide(H + 12 * MIN + HOLD + 1, "up", later), { send: false, dropIds: [1], dark: false });
+  assert.deepEqual(decide(H + 12 * MIN + HOLD + 1, "up", later), { send: false, dropIds: [1], dark: false, clearToldUp: true });
   // A recovery long before the main one returned: still sent until main has been alive H.
   assert.equal(decide(H + 10 * MIN + HOLD - 1, "up").send, true);
 });
@@ -2922,6 +2974,32 @@ both("after a told recovery, short failures with the main Canary back are never 
   assert.equal(told().length, 2, `nothing more from the backup: ${JSON.stringify(told())}`);
   const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string | null }>();
   assert.equal(state?.sent_state, null, "deleting what the main one told clears the told recovery");
+});
+
+both("after a told recovery, a short failure as the main Canary returns keeps the next failure told", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20. job fails at 20:45 and is up again at 26:45, too
+  // briefly for the main one to see; the failure is deleted at 27, but the
+  // told recovery stands. job fails for good at 27:45: sent at 34.
+  for (let m = 20; m <= 40; m++) await minute(m, { main: true, job: m <= 20 || m === 27 ? "up" : "down" });
+  assert.deepEqual(told().slice(2), [[[28, "down"]]], JSON.stringify(told()));
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string }>();
+  assert.equal(state?.sent_state, "down");
+});
+
+both("after a told recovery, the last up before a failure is found in events once it was sent", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20. job fails at 20:45 (sent at 27) and recovers at 27:45
+  // (sent at 28). Then down at 28:45, up at 30:45, and down for good at
+  // 31:45. At 35 the queue is down, up, down: the up before the first
+  // failure is the one sent at 28, only in events.
+  const job = (m: number): "up" | "down" => (m <= 20 || m === 28 || m === 31 ? "up" : "down");
+  for (let m = 20; m <= 45; m++) await minute(m, { main: true, job: job(m) });
+  const after = told().slice(2);
+  assert.deepEqual(after.slice(0, 2), [[[21, "down"]], [[28, "up"]]], JSON.stringify(told()));
+  assert.equal(after.at(-1)?.at(-1)?.[1], "down", `the last word is down: ${JSON.stringify(told())}`);
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string }>();
+  assert.equal(state?.sent_state, "down");
 });
 
 both("after a told recovery, a failure as the main Canary returns is still sent", async (backend) => {
