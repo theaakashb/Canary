@@ -38,6 +38,8 @@ export interface RawMonitor {
   /** False when the monitor or any group it sits in was paused. */
   effectiveActive: boolean;
   interval: unknown;
+  keyword: unknown;
+  invertKeyword: unknown;
   url: unknown;
   type: unknown;
   maxretries: unknown;
@@ -103,6 +105,8 @@ const REQUIRED_MONITOR_COLUMNS = [
   "name",
   "active",
   "interval",
+  "keyword",
+  "invert_keyword",
   "url",
   "type",
   "maxretries",
@@ -366,6 +370,8 @@ function dbMonitorRow(
     active: row.active ?? null,
     effectiveActive: true,
     interval: row.interval ?? null,
+    keyword: row.keyword ?? null,
+    invertKeyword: row.invertKeyword ?? row.invert_keyword ?? null,
     url: row.url ?? null,
     type: row.type ?? null,
     maxretries: row.maxretries ?? null,
@@ -564,6 +570,8 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
       active: null,
       effectiveActive: true,
       interval: null,
+      keyword: null,
+      invertKeyword: null,
       url: null,
       type: null,
       maxretries: null,
@@ -624,6 +632,8 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
     active,
     effectiveActive,
     interval: row.interval ?? null,
+    keyword: row.keyword ?? null,
+    invertKeyword: row.invertKeyword ?? row.invert_keyword ?? null,
     url: row.url ?? null,
     type: row.type ?? null,
     maxretries: row.maxretries ?? row.maxRetries ?? null,

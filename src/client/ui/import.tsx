@@ -40,6 +40,13 @@ interface Loaded {
 
 const GUIDE_URL = "https://github.com/theaakashb/Canary/blob/main/docs/import.md";
 
+// The controller and the chosen file's name stay alive while the person visits
+// another page, so a running import is not lost or repeated on the way back.
+let sharedController: ImportController | null = null;
+let sharedNotify: (() => void) | null = null;
+let sharedActions: Actions | null = null;
+let sharedLoaded: Loaded | null = null;
+
 function bytesText(size: number): string {
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KiB`;
   return `${(size / (1024 * 1024)).toFixed(1)} MiB`;
@@ -73,7 +80,7 @@ function refusalText(outcome: ImportOutcome): string {
 export function ImportPage({ data, actions }: { data: Data; actions: Actions }) {
   const target: ImportTarget = data.installation?.platform ?? "cloudflare";
   const [, setTick] = useState(0);
-  const [loaded, setLoaded] = useState<Loaded>();
+  const [loaded, setLoaded] = useState<Loaded | undefined>(() => sharedLoaded ?? undefined);
   const [reading, setReading] = useState<string>();
   const [fileProblem, setFileProblem] = useState<string>();
   const [openDetails, setOpenDetails] = useState<Set<string>>(new Set());
@@ -82,9 +89,10 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
   const fileInput = useRef<HTMLInputElement>(null);
   const stoppedRef = useRef<HTMLDivElement>(null);
   const signInTick = useRef(data.signInTick);
-  const controllerRef = useRef<ImportController | null>(null);
-  if (controllerRef.current === null) {
-    controllerRef.current = new ImportController({
+  sharedActions = actions;
+  sharedNotify = () => setTick((t) => t + 1);
+  if (sharedController === null) {
+    sharedController = new ImportController({
       api: {
         create: (body) => api.create(body as unknown as Record<string, unknown>),
         pause: (id) => api.pause(id),
@@ -93,14 +101,20 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
       target,
       origin: location.origin,
       existing: data.monitors ?? [],
-      onUpdate: () => setTick((t) => t + 1),
-      onCreated: (monitor) => actions.put(monitor),
-      onSessionExpired: () => actions.sessionExpired(),
-      onRefresh: () => void actions.refresh(),
-      onInstallation: () => actions.loadInstallation(),
+      onUpdate: () => sharedNotify?.(),
+      onCreated: (monitor) => sharedActions?.put(monitor),
+      onSessionExpired: () => sharedActions?.sessionExpired(),
+      onRefresh: () => void sharedActions?.refresh(),
+      onInstallation: () => sharedActions?.loadInstallation(),
     });
   }
-  const c = controllerRef.current;
+  const c = sharedController;
+  useEffect(
+    () => () => {
+      sharedNotify = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     c.setExisting(data.monitors ?? []);
@@ -132,6 +146,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
 
   function resetAll() {
     c.reset();
+    sharedLoaded = null;
     setLoaded(undefined);
     setReading(undefined);
     setFileProblem(undefined);
@@ -143,8 +158,12 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
 
   async function choose(file: File | undefined) {
     if (!file) return;
+    c.reset();
+    sharedLoaded = null;
     setFileProblem(undefined);
     setLoaded(undefined);
+    setEditing(null);
+    setDraftCorrections({});
     setReading(file.name);
     try {
       const head = new Uint8Array(await file.slice(0, HEADER_BYTES).arrayBuffer());
@@ -166,7 +185,9 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
       setEditing(null);
       setDraftCorrections({});
       c.setSnapshot(snapshot);
-      setLoaded({ fileName: file.name, size: file.size, snapshot });
+      const info = { fileName: file.name, size: file.size, snapshot };
+      sharedLoaded = info;
+      setLoaded(info);
     } catch (error) {
       if (error instanceof KumaImportError) setFileProblem(error.message);
       else setFileProblem(problemText(error));
@@ -194,6 +215,12 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
     void c.continueRun();
   }
 
+  function changeChoice() {
+    c.changeChoice();
+    setEditing(null);
+    setDraftCorrections({});
+  }
+
   if (showResult && c.run && c.runPreview) {
     return (
       <ImportResult
@@ -217,6 +244,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
         }}
         onSkip={(index) => c.skipOutcome(index)}
         onRestart={resetAll}
+        onChangeChoice={changeChoice}
       />
     );
   }
@@ -329,22 +357,24 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
 
           {!plan.budget.ok && plan.budget.over !== null ? (
             <Notice
-              lead={`Over the Cloudflare limit: ${plan.budget.overRateText ?? ""} ${plan.budget.over === "pull" ? "web checks" : "results"} a minute.`}
+              lead={`Over the Cloudflare limit: ${plan.budget.overRateText ?? ""} ${
+                plan.budget.over === "pull" ? "web checks" : plan.budget.over === "total" ? "results" : "keyword checks"
+              } a minute.`}
               problem
               alert
             >
               <span>
-                Cloudflare allows {plan.budget.over === "pull" ? plan.budget.pullLimit : plan.budget.totalLimit}{" "}
-                {plan.budget.over === "pull" ? "web checks" : "results"} a minute.{" "}
-                {plan.budget.over === "pull"
-                  ? `${usageText(plan.budget.pullUsed)} are in use now and this import would take it to ${plan.budget.overRateText} a minute.`
-                  : `${usageText(plan.budget.totalUsed)} are in use now and this import would take it to ${plan.budget.overRateText} a minute.`}{" "}
-                Untick some monitors below
-                {plan.budget.redirecting > 0
-                  ? `, or stop following redirects on ${countText(plan.budget.redirecting, "web monitor")}: an address that redirects will then show as down, and each check counts as 1 instead of 4.`
-                  : "."}
+                {plan.budget.over === "keyword"
+                  ? `Canary allows ${plan.budget.keywordLimit} keyword checks a minute. ${usageText(plan.budget.keywordUsed)} are in use now and this import would take it to ${plan.budget.overRateText} a minute. Untick some keyword monitors below.`
+                  : `Cloudflare allows ${plan.budget.over === "pull" ? plan.budget.pullLimit : plan.budget.totalLimit} ${
+                      plan.budget.over === "pull" ? "web checks" : "results"
+                    } a minute. ${usageText(plan.budget.over === "pull" ? plan.budget.pullUsed : plan.budget.totalUsed)} are in use now and this import would take it to ${plan.budget.overRateText} a minute. Untick some monitors below${
+                      plan.budget.redirecting > 0
+                        ? `, or stop following redirects on ${countText(plan.budget.redirecting, "web monitor")}: an address that redirects will then show as down, and each check counts as 1 instead of 4.`
+                        : "."
+                    }`}
               </span>
-              {plan.budget.redirecting > 0 ? (
+              {plan.budget.over !== "keyword" && plan.budget.redirecting > 0 ? (
                 <div class="cn-row-actions">
                   <button type="button" class="cn-btn cn-btn-outline" disabled={frozen} onClick={() => c.stopAllRedirects()}>
                     Stop following redirects on {countText(plan.budget.redirecting, "monitor")}
@@ -435,25 +465,31 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                 {c.run.outcomes.filter((o) => o.status === "unknown").length}, not tried{" "}
                 {c.run.outcomes.filter((o) => o.status === "pending").length}.
               </Notice>
+              <div class="cn-row-actions">
+                {stop?.kind === "session" ? (
+                  <button type="button" class="cn-btn cn-btn-primary" disabled={c.busy} onClick={() => actions.sessionExpired()}>
+                    Sign in again
+                  </button>
+                ) : (
+                  <button type="button" class="cn-btn cn-btn-primary" disabled={c.busy} onClick={continueImport}>
+                    {c.busy ? "Importing…" : "Check the list and continue"}
+                  </button>
+                )}
+                {c.run.outcomes.some((o) => o.status === "unknown" || o.status === "refused") ? (
+                  <button type="button" class="cn-btn cn-btn-outline" disabled={c.busy} onClick={() => void c.skipStopped()}>
+                    Skip this monitor and continue
+                  </button>
+                ) : null}
+                <button type="button" class="cn-btn cn-btn-text" disabled={c.busy} onClick={changeChoice}>
+                  Change my choice
+                </button>
+              </div>
+              <p class="cn-hint">The monitor list is read again first, so nothing is created twice.</p>
               <div class="cn-card-list">
                 {c.run.outcomes.map((outcome, i) => (
                   <OutcomeLine key={i} outcome={outcome} />
                 ))}
               </div>
-              {stop?.kind === "session" ? (
-                <div class="cn-row-actions">
-                  <button type="button" class="cn-btn cn-btn-primary" disabled={c.busy} onClick={() => actions.sessionExpired()}>
-                    Sign in again
-                  </button>
-                </div>
-              ) : (
-                <div class="cn-row-actions">
-                  <button type="button" class="cn-btn cn-btn-primary" disabled={c.busy} onClick={continueImport}>
-                    {c.busy ? "Importing…" : "Check the list and continue"}
-                  </button>
-                  <span class="cn-hint">The monitor list is read again first, so nothing is created twice.</span>
-                </div>
-              )}
               <SenderTodo rows={c.resultSenderRows()} />
             </section>
           ) : null}
@@ -535,7 +571,7 @@ function MonitorRow({
         <label class="cn-import-tick">
           <input
             type="checkbox"
-            checked={isCreate && selected}
+            checked={isCreate && selected && progress !== "Already in Canary"}
             disabled={!isCreate || frozen}
             aria-label={`Import ${m.name}`}
             onChange={onToggle}
@@ -706,6 +742,7 @@ function SenderTodo({ rows }: { rows: SenderRow[] }) {
           </a>
         </p>
       ) : null}
+      <p class="cn-hint">If your script also reports failures, keep its status and msg and change only the address.</p>
       <ul class="cn-list cn-import-todo">
         {rows.map((row) => (
           <li key={row.key}>
@@ -742,6 +779,7 @@ function ImportResult({
   onRetry,
   onSkip,
   onRestart,
+  onChangeChoice,
 }: {
   run: ImportRun;
   preview: KumaPreview;
@@ -757,6 +795,7 @@ function ImportResult({
   onRetry(index: number, corrected?: Correction): void;
   onSkip(index: number): void;
   onRestart(): void;
+  onChangeChoice(): void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -981,6 +1020,9 @@ function ImportResult({
       <div class="cn-row-actions">
         <button type="button" class="cn-btn cn-btn-outline" onClick={onRestart}>
           Import another file
+        </button>
+        <button type="button" class="cn-btn cn-btn-text" onClick={onChangeChoice}>
+          Change my choice
         </button>
         <a class="cn-btn cn-btn-text" href="/">
           Back to monitors

@@ -8,6 +8,7 @@ Open **Import from Uptime Kuma** from Settings, or from the empty monitors page.
 
 - `kuma.db` from Uptime Kuma 1.x or 2.x (SQLite). Uptime Kuma 2 can also use MariaDB; that has no `kuma.db`, so use the JSON backup if your version still offers it.
 - A v1 JSON backup (`monitorList` and `notificationList`). Uptime Kuma 2 removed this export.
+- Keyword monitors (type `keyword`, and web monitors with a keyword) import as web monitors with the same exact, case-sensitive keyword. Inverted keyword monitors are left out. A keyword over Canary's 200-character limit, with control characters, or used with HEAD is left out with the reason. On Cloudflare, keyword checks share Canary's limit of 4 a minute, counted in the preview like the web-check limit.
 - A database up to 192 MiB, or a JSON backup up to 32 MiB. A larger file is refused before it is read. To shrink a database copy, see below.
 
 ## Copying `kuma.db` safely
@@ -43,6 +44,7 @@ Each row shows the address or push rhythm, and at most one short note about a ch
 The page offers two choices, and only when the file has something for them:
 
 - **Include alert channels** copies Telegram and webhook alerts from the file. The preview shows each destination that will be imported: the Telegram chat ID (and topic, if set), or the webhook host. It never shows the bot token or the webhook address itself.
+- Canary has one alert channel per monitor. When Uptime Kuma has several on one monitor, the first supported one is imported and the row sits under Needs a look with a short note such as "1 of 2 alert channels imported"; the details say which channel was left out. An unsupported service (for example Discord), an inactive channel, an incomplete channel, a Telegram template or a changed webhook format also puts the row under Needs a look with its own short sentence, and stays in Details and in What's different.
 - **Keep push tokens** keeps each push monitor's Uptime Kuma token, so senders only change the host to Canary. Without it, Canary issues new tokens and every sender must be updated.
 
 URL credentials are never imported. Query values count as secrets: they are left out unless alert channels are included, and they are never shown in the preview. Basic auth, custom request headers, OAuth secrets and client certificates are not imported either.
@@ -55,7 +57,9 @@ The result lists each joined pair and its sender change. Change the main sender 
 
 ## What senders must change
 
-After an import, the result gives each push sender a complete shell command to copy, with the address already quoted. You do not need to build the address yourself.
+After an import, the result gives each push sender a complete shell command to copy, with the address already quoted, and the bare address as a second copy button. You do not need to build the address yourself.
+
+If your script also reports failures, keep its status and msg and change only the address. The copied command without a status counts as up; a script that sends `status=down` or its own `msg` must keep sending them to the new address.
 
 - **An ordinary push monitor** gets one row: use the copied command instead of the old Uptime Kuma address. The command is `curl -sS -X POST 'https://<your-canary>/api/push/<token>'`.
 - **A combined pair** gets two rows. First, the main sender uses `curl -sS -X POST 'https://<your-canary>/api/push/<main-token>'`. Second, the Health sender always sends to that same address with `check=health`:
@@ -76,7 +80,9 @@ If your choices would go over, the page says so before importing. You can untick
 
 ## Importing, refusals and retries
 
-Monitors are created one at a time through the normal API. Paused monitors are created and paused first. Canary reads the monitor list again right before the import starts and before every retry, so a monitor another tab created is skipped instead of created twice.
+Monitors are created one at a time through the normal API. Paused monitors are created and paused first. Canary reads the monitor list again right before the import starts, before every retry and continue, and before each create, and skips a monitor that already exists. A row that turns out to exist is unticked and shown as Already in Canary; it is created only if you ticked that row after seeing the mark. Two tabs or devices running at the same moment can still both create the same monitor in the short gap between that check and the create; Canary uses no locks. The next check or retry sees it and skips it.
+
+The preview and budget line stay frozen from the first press of Import until you choose another file or press Change my choice. A retry, signing in again, a stop or a lost connection does not change them. While the run goes on, each row shows only its own progress.
 
 If Canary refuses a monitor (for example because a push token is already in use, a Telegram token is invalid, a webhook is on a private address, or the budget is full), the refusal is recorded and the other monitors still run. A lost connection, an ended session or a server error stops the run. A server error, like a lost answer, is treated as unknown until the monitor list has been read again.
 

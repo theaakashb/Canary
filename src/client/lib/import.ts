@@ -103,13 +103,16 @@ export interface NotImported {
 export interface BudgetSummary {
   ok: boolean;
   /** Which limit was exceeded, when it is over. */
-  over: "pull" | "total" | null;
+  over: "pull" | "total" | "keyword" | null;
   pullUsed: number;
   totalUsed: number;
+  keywordUsed: number;
   pullAfter: number;
   totalAfter: number;
+  keywordAfter: number;
   pullLimit: number | null;
   totalLimit: number | null;
+  keywordLimit: number | null;
   /** Active web monitors in this import that follow redirects. */
   redirecting: number;
   /** The exact rate that went over, formatted for the page. */
@@ -130,7 +133,7 @@ export interface PlanOptions {
   /** Ticked web monitors whose redirects should not be followed, to save budget. */
   noRedirect?: ReadonlySet<string>;
   /** Current use from /installation, when the page has it. */
-  currentUsage?: { pull?: number; total?: number };
+  currentUsage?: { pull?: number; total?: number; keyword?: number };
 }
 
 function toBudgetMonitor(monitor: ApiMonitor): BudgetMonitor {
@@ -140,6 +143,7 @@ function toBudgetMonitor(monitor: ApiMonitor): BudgetMonitor {
     paused: monitor.paused,
     paused_until: monitor.paused_until,
     follow_redirects: monitor.follow_redirects,
+    keyword: monitor.keyword ?? null,
   };
 }
 
@@ -194,18 +198,24 @@ export function planImport(
       interval_seconds: request.body.interval_seconds,
       paused: false,
       follow_redirects: request.body.follow_redirects,
+      keyword: request.body.keyword ?? null,
     }));
   const combined = [...existingBudget, ...candidateBudget];
   const check = checkCheckBudget(combined, limits);
   const exactPull = budgetRate(combined, "pull");
   const exactTotal = budgetRate(combined, "total");
+  const exactKeyword = budgetRate(combined, "keyword");
   const used = budgetUsage(existingBudget);
   const over: BudgetSummary["over"] =
     check.ok || limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null
       ? null
       : exactPull.numerator > BigInt(limits.maxPullPerMinute) * exactPull.denominator
         ? "pull"
-        : "total";
+        : exactTotal.numerator > BigInt(limits.maxTotalPerMinute) * exactTotal.denominator
+          ? "total"
+          : limits.maxKeywordPerMinute !== null && exactKeyword.numerator > BigInt(limits.maxKeywordPerMinute) * exactKeyword.denominator
+            ? "keyword"
+            : null;
   const redirecting = requests.filter(
     (request) => !request.paused && request.body.type === "pull" && request.body.follow_redirects === true,
   ).length;
@@ -214,15 +224,18 @@ export function planImport(
     over,
     pullUsed: options.currentUsage?.pull ?? used.pull,
     totalUsed: options.currentUsage?.total ?? used.total,
+    keywordUsed: options.currentUsage?.keyword ?? used.keyword,
     pullAfter: Number(exactPull.numerator) / Number(exactPull.denominator),
     totalAfter: Number(exactTotal.numerator) / Number(exactTotal.denominator),
+    keywordAfter: Number(exactKeyword.numerator) / Number(exactKeyword.denominator),
     pullLimit: limits.maxPullPerMinute,
     totalLimit: limits.maxTotalPerMinute,
+    keywordLimit: limits.maxKeywordPerMinute,
     redirecting,
   };
   // Keep the exact rate text for the page's one top warning.
   if (!check.ok) {
-    const rate = over === "pull" ? exactPull : exactTotal;
+    const rate = over === "pull" ? exactPull : over === "keyword" ? exactKeyword : exactTotal;
     budget.overRateText = formatBudgetRate(rate.numerator, rate.denominator);
   }
   return { requests, joinedPairs: includedPairs, skipped: plan.skipped, notSelected, budget };
@@ -257,6 +270,8 @@ export interface ImportRun {
   requests: PlannedRequest[];
   outcomes: ImportOutcome[];
   baselineIds: Set<string>;
+  /** Rows the person ticked after seeing "Already in Canary": these may be created. */
+  allowExisting: Set<string>;
   stop?: ImportStop;
 }
 
@@ -271,7 +286,11 @@ function outcomeName(request: PlannedRequest): string {
   return request.body.name;
 }
 
-export function createImportRun(requests: readonly PlannedRequest[], baseline: readonly ApiMonitor[]): ImportRun {
+export function createImportRun(
+  requests: readonly PlannedRequest[],
+  baseline: readonly ApiMonitor[],
+  allowExisting: ReadonlySet<string> = new Set(),
+): ImportRun {
   return {
     requests: requests.map((request) => ({ ...request, body: { ...request.body }, sourceIds: [...request.sourceIds] })),
     outcomes: requests.map((request) => ({
@@ -282,6 +301,7 @@ export function createImportRun(requests: readonly PlannedRequest[], baseline: r
       paused: false,
     })),
     baselineIds: new Set(baseline.map((m) => m.id)),
+    allowExisting: new Set(allowExisting),
   };
 }
 
@@ -290,6 +310,7 @@ export function cloneRun(run: ImportRun): ImportRun {
     requests: run.requests.map((request) => ({ ...request, body: { ...request.body }, sourceIds: [...request.sourceIds] })),
     outcomes: run.outcomes.map((outcome) => ({ ...outcome, sourceIds: [...outcome.sourceIds] })),
     baselineIds: new Set(run.baselineIds),
+    allowExisting: new Set(run.allowExisting),
     stop: run.stop ? { ...run.stop } : undefined,
   };
 }
@@ -376,8 +397,9 @@ async function prepareRun(run: ImportRun, api: ImportApi): Promise<boolean> {
     const outcome = run.outcomes[i]!;
     const request = run.requests[i]!;
     if (outcome.status !== "unknown" && outcome.status !== "pending" && outcome.status !== "refused") continue;
-    const match = current.find((m) => !run.baselineIds.has(m.id) && !ownIds.has(m.id) && sameCreatedMonitor(request.body, m));
+    const allowed = run.allowExisting.has(request.sourceIds[0] ?? "");
     if (outcome.status === "unknown") {
+      const match = current.find((m) => !run.baselineIds.has(m.id) && !ownIds.has(m.id) && sameCreatedMonitor(request.body, m));
       if (match !== undefined) {
         outcome.status = "created";
         outcome.monitor = match;
@@ -395,7 +417,8 @@ async function prepareRun(run: ImportRun, api: ImportApi): Promise<boolean> {
       }
       continue;
     }
-    if (match !== undefined) {
+    const match = current.find((m) => sameCreatedMonitor(request.body, m));
+    if (match !== undefined && !allowed) {
       outcome.status = "skipped";
       outcome.skipReason = "Already in Canary: another tab or import created it.";
       outcome.error = undefined;
@@ -404,6 +427,12 @@ async function prepareRun(run: ImportRun, api: ImportApi): Promise<boolean> {
     }
   }
   return true;
+}
+
+/** Skip a monitor already in Canary, unless the person ticked it after seeing the mark. */
+function alreadyThere(run: ImportRun, request: PlannedRequest, current: readonly ApiMonitor[]): boolean {
+  if (run.allowExisting.has(request.sourceIds[0] ?? "")) return false;
+  return current.some((m) => sameCreatedMonitor(request.body, m));
 }
 
 async function pauseOutcome(run: ImportRun, index: number, api: ImportApi): Promise<ImportStop | undefined> {
@@ -481,6 +510,22 @@ export async function runImport(run: ImportRun, api: ImportApi, options: RunOpti
     outcome.errorCode = undefined;
     outcome.errorStatus = undefined;
     options.onUpdate?.(run);
+    // Read the list again right before this create: another tab or device may
+    // have created the same monitor since the run started.
+    let current: ApiMonitor[];
+    try {
+      current = await api.list();
+    } catch (error) {
+      run.stop = stopFor(error);
+      options.onUpdate?.(run);
+      return run;
+    }
+    if (alreadyThere(run, request, current)) {
+      outcome.status = "skipped";
+      outcome.skipReason = "Already in Canary: another tab or import created it.";
+      options.onUpdate?.(run);
+      continue;
+    }
     try {
       const monitor = await api.create(request.body);
       outcome.status = "created";
@@ -626,5 +671,5 @@ export function alertDestination(body: CreateMonitorRequest): string | null {
 
 /** Which limit each active monitor adds to, for the per-monitor Details. */
 export function monitorBudgetWeight(body: CreateMonitorRequest): number {
-  return budgetWeight({ type: body.type, interval_seconds: body.interval_seconds, follow_redirects: body.follow_redirects });
+  return budgetWeight({ type: body.type, interval_seconds: body.interval_seconds, paused: false, follow_redirects: body.follow_redirects });
 }

@@ -1,14 +1,21 @@
 // The Cloudflare check budget, shared by the API (which enforces it) and the
 // import preview (which shows it before anything is created). One weight per
 // monitor: a web check that follows redirects reserves one request per hop
-// plus the first, and a push result counts once.
+// plus the first, a push result counts once, and a keyword check counts in
+// its own budget.
 
 import { CLOUDFLARE_LIMITS, checkSubrequestCost } from "./scheduler/limits.ts";
+
+export interface BudgetLimits {
+  maxPullPerMinute: number | null;
+  maxTotalPerMinute: number | null;
+  maxKeywordPerMinute?: number | null;
+}
 
 export interface BudgetMonitor {
   type: "push" | "pull";
   interval_seconds: number;
-  paused?: boolean | number;
+  paused: boolean | number;
   /**
    * A timed pause resumes by itself, so it still counts towards the budget;
    * only an open-ended pause (`paused_until` null) frees a place.
@@ -19,11 +26,13 @@ export interface BudgetMonitor {
    * counts as `1 + maxRedirects` checks (4).
    */
   follow_redirects?: boolean | number;
+  /** A pull monitor with a keyword reads its body, so it counts in the keyword budget. */
+  keyword?: string | null | boolean;
 }
 
-export interface BudgetLimits {
-  maxPullPerMinute: number | null;
-  maxTotalPerMinute: number | null;
+/** Whether a budget monitor has a keyword. */
+export function hasKeywordBudget(monitor: BudgetMonitor): boolean {
+  return typeof monitor.keyword === "string" ? monitor.keyword.length > 0 : Boolean(monitor.keyword);
 }
 
 /** How many checks one run of a monitor counts as in the budget. */
@@ -60,7 +69,9 @@ export function checksPerMinute(
 
 export function formatBudgetRate(numerator: bigint, denominator: bigint): string {
   const value = Number(numerator) / Number(denominator);
-  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+  // Up to 6 decimals, trimmed: a rate barely over the limit (a daily monitor
+  // beside four every-minute ones is 4.000694) must not print as "4.00".
+  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(6)));
 }
 
 /** Monitors that run: open-ended pauses free their place, timed pauses do not. */
@@ -78,40 +89,83 @@ export function budgetEntry(monitor: BudgetMonitor): { interval: number; weight:
  * Checks a minute as the budget counts them: pull alone, and pull and push
  * together. May be fractional (a 120 s monitor is 0.5).
  */
-export function budgetUsage(monitors: readonly BudgetMonitor[]): { pull: number; total: number } {
+export function budgetUsage(monitors: readonly BudgetMonitor[]): { pull: number; total: number; keyword: number } {
   // Summed as floating point: the exact fraction can overflow with many
-  // unrelated intervals, and a figure for display needs no exactness.
+  // unrelated intervals, and a figure for display needs no exactness. Rounded
+  // to 6 decimals: the smallest positive rate is 60 / 31,536,000 (about
+  // 0.0000019), so any real excess over a whole-number limit survives, while
+  // floating-point noise such as 4.000000000000001 becomes exactly 4. That
+  // makes `used > allowed` agree with checkCheckBudget's exact fraction.
+  const round6 = (value: number): number => Math.round(value * 1e6) / 1e6;
   const rate = (list: readonly BudgetMonitor[]) =>
-    list.reduce((sum, monitor) => sum + (60 * budgetWeight(monitor)) / monitor.interval_seconds, 0);
+    round6(list.reduce((sum, monitor) => sum + (60 * budgetWeight(monitor)) / monitor.interval_seconds, 0));
+  const keywordRate = (list: readonly BudgetMonitor[]) =>
+    round6(list.reduce((sum, monitor) => sum + 60 / monitor.interval_seconds, 0));
   const active = activeBudgetMonitors(monitors);
-  return { pull: rate(active.filter((monitor) => monitor.type === "pull")), total: rate(active) };
-}
-
-/** Exact rate of a set of monitors, for warnings that name the rate. */
-export function budgetRate(monitors: readonly BudgetMonitor[], kind: "pull" | "total"): { numerator: bigint; denominator: bigint } {
-  const active = activeBudgetMonitors(monitors);
-  const list = kind === "pull" ? active.filter((monitor) => monitor.type === "pull") : active;
-  return checksPerMinute(list.map(budgetEntry));
+  return {
+    pull: rate(active.filter((monitor) => monitor.type === "pull")),
+    total: rate(active),
+    keyword: keywordRate(active.filter((monitor) => monitor.type === "pull" && hasKeywordBudget(monitor))),
+  };
 }
 
 export type BudgetResult = { ok: true } | { ok: false; code: "over_budget"; message: string };
 
+type Fraction = { numerator: bigint; denominator: bigint };
+
+/** Whether `candidate` uses more than `limit` per minute. */
+function overLimit(candidate: Fraction, limit: number): boolean {
+  return candidate.numerator > BigInt(limit) * candidate.denominator;
+}
+
+/** Whether `candidate` uses more than `previous`; with no previous set, any over-limit use counts. */
+function raises(candidate: Fraction, previous: Fraction | null): boolean {
+  return previous === null || candidate.numerator * previous.denominator > previous.numerator * candidate.denominator;
+}
+
 /**
  * Check a candidate monitor set against the Cloudflare budget: at most 40 pull
- * checks per minute and 50 results per minute in total. Paused monitors do not
+ * checks per minute, 50 results per minute in total, and Canary's own limit
+ * of 4 keyword checks per minute on Cloudflare (each keyword monitor counts
+ * one keyword check per run, whatever its redirects). Paused monitors do not
  * run, so they are left out. Other targets have no budget.
+ *
+ * With `previous` (the monitor set before the change), a budget already over
+ * its limit is only refused when the change raises that use: a rename, a
+ * slower interval, removing a keyword or creating a monitor without one can
+ * still go through, so an installation copied into the database over budget
+ * can be edited back down. The comparison is the exact fraction, the same
+ * value budgetUsage rounds to 6 decimals for display.
  */
 export function checkCheckBudget(
   monitors: readonly BudgetMonitor[],
   limits: BudgetLimits,
+  previous?: readonly BudgetMonitor[],
 ): BudgetResult {
   if (limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null) return { ok: true };
   const active = activeBudgetMonitors(monitors);
   const pullIntervals = active.filter((monitor) => monitor.type === "pull").map(budgetEntry);
   const allIntervals = active.map(budgetEntry);
+  const keywordIntervals = active
+    .filter((monitor) => monitor.type === "pull" && hasKeywordBudget(monitor))
+    .map((monitor) => ({ interval: monitor.interval_seconds, weight: 1 }));
+  const previousActive = previous === undefined ? null : activeBudgetMonitors(previous);
+  const previousPull =
+    previousActive === null
+      ? null
+      : checksPerMinute(previousActive.filter((monitor) => monitor.type === "pull").map(budgetEntry));
+  const previousTotal = previousActive === null ? null : checksPerMinute(previousActive.map(budgetEntry));
+  const previousKeyword =
+    previousActive === null
+      ? null
+      : checksPerMinute(
+          previousActive
+            .filter((monitor) => monitor.type === "pull" && hasKeywordBudget(monitor))
+            .map((monitor) => ({ interval: monitor.interval_seconds, weight: 1 })),
+        );
 
   const pull = checksPerMinute(pullIntervals);
-  if (pull.numerator > BigInt(limits.maxPullPerMinute) * pull.denominator) {
+  if (overLimit(pull, limits.maxPullPerMinute) && raises(pull, previousPull)) {
     return {
       ok: false,
       code: "over_budget",
@@ -122,7 +176,7 @@ export function checkCheckBudget(
     };
   }
   const total = checksPerMinute(allIntervals);
-  if (total.numerator > BigInt(limits.maxTotalPerMinute) * total.denominator) {
+  if (overLimit(total, limits.maxTotalPerMinute) && raises(total, previousTotal)) {
     return {
       ok: false,
       code: "over_budget",
@@ -132,5 +186,34 @@ export function checkCheckBudget(
         `${formatBudgetRate(total.numerator, total.denominator)} per minute.`,
     };
   }
+  if (limits.maxKeywordPerMinute !== null && limits.maxKeywordPerMinute !== undefined) {
+    const keyword = checksPerMinute(keywordIntervals);
+    if (overLimit(keyword, limits.maxKeywordPerMinute) && raises(keyword, previousKeyword)) {
+      return {
+        ok: false,
+        code: "over_budget",
+        message:
+          `Keyword checks are over Canary's limit on Cloudflare: at most ${limits.maxKeywordPerMinute} ` +
+          `keyword checks per minute are allowed, but this configuration would run ` +
+          `${formatBudgetRate(keyword.numerator, keyword.denominator)} per minute.`,
+      };
+    }
+  }
   return { ok: true };
+}
+
+/** Exact rate of a set of monitors, for warnings that name the rate. */
+export function budgetRate(monitors: readonly BudgetMonitor[], kind: "pull" | "total" | "keyword"): { numerator: bigint; denominator: bigint } {
+  const active = activeBudgetMonitors(monitors);
+  if (kind === "pull") {
+    return checksPerMinute(active.filter((monitor) => monitor.type === "pull").map(budgetEntry));
+  }
+  if (kind === "keyword") {
+    return checksPerMinute(
+      active
+        .filter((monitor) => monitor.type === "pull" && hasKeywordBudget(monitor))
+        .map((monitor) => ({ interval: monitor.interval_seconds, weight: 1 })),
+    );
+  }
+  return checksPerMinute(active.map(budgetEntry));
 }

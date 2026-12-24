@@ -29,14 +29,17 @@ import {
 } from "../src/client/lib/import.ts";
 import {
   DIFFERENCE_KINDS,
+  alertLossFromParts,
   buildMonitorViews,
   differenceKindText,
   differencesFor,
   fileNotes,
+  isAlertingKind,
   leftOutMonitors,
   monitorTypeLabel,
   pushTokenChoiceNote,
   runDifferences,
+  shortSkipReason,
   senderRows,
   shellCommand,
   withoutAlerts,
@@ -76,6 +79,8 @@ const MONITOR_COLUMNS: ReadonlyArray<readonly [string, string]> = [
   ["name", "VARCHAR(150)"],
   ["active", "BOOLEAN NOT NULL DEFAULT 1"],
   ["interval", "INTEGER NOT NULL DEFAULT 20"],
+  ["keyword", "VARCHAR(255)"],
+  ["invert_keyword", "BOOLEAN default 0 not null"],
   ["url", "TEXT"],
   ["type", "VARCHAR(20)"],
   ["maxretries", "INTEGER NOT NULL DEFAULT 0"],
@@ -492,7 +497,7 @@ test("budget preview counts redirects and current use exactly as the API does", 
   // The same shared check the API runs says the same.
   const combined = plan.requests
     .filter((r) => !r.paused)
-    .map((r) => ({ type: r.body.type, interval_seconds: r.body.interval_seconds, follow_redirects: r.body.follow_redirects }));
+    .map((r) => ({ type: r.body.type, interval_seconds: r.body.interval_seconds, paused: false, follow_redirects: r.body.follow_redirects }));
   assert.equal(checkCheckBudget(combined, importLimitsFor("cloudflare")).ok, false);
 
   // The two ways out: fewer monitors, or stop following redirects (only when chosen).
@@ -526,7 +531,7 @@ test("budget preview counts redirects and current use exactly as the API does", 
   }));
   assert.equal(
     checkCheckBudget(
-      [...existingBudget, ...withExisting.requests.map((r) => ({ type: r.body.type, interval_seconds: r.body.interval_seconds, follow_redirects: r.body.follow_redirects }))],
+      [...existingBudget, ...withExisting.requests.map((r) => ({ type: r.body.type, interval_seconds: r.body.interval_seconds, paused: false, follow_redirects: r.body.follow_redirects }))],
       importLimitsFor("cloudflare"),
     ).ok,
     false,
@@ -764,7 +769,7 @@ test("a lost answer is unknown until the monitor list is read again, then resolv
     },
     async list() {
       lists2 += 1;
-      if (lists2 > 1) throw new ApiError(503, "unavailable", "database busy");
+      if (lists2 > 2) throw new ApiError(503, "unavailable", "database busy");
       return [];
     },
   };
@@ -841,8 +846,8 @@ test("alert destinations are shown without secrets, and the preview words stay p
   assert.equal(view("Duplicate Example").group, "look");
   assert.equal(view("Private Example").group, "look");
   assert.equal(view("Self Signed Example").group, "look");
-  assert.equal(view("Example Web").group, "ready");
-  assert.equal(view("Example Web").note, "Every minute instead of 20 s");
+  assert.equal(view("Example Web").group, "look");
+  assert.equal(view("Example Web").note, "Telegram template not imported");
   assert.equal(view("Private Example").note, "Private address not reachable");
   assert.equal(view("Self Signed Example").note, "Certificate check stays on");
   assert.equal(view("DNS Example").note, "Not supported");
@@ -853,6 +858,17 @@ test("alert destinations are shown without secrets, and the preview words stay p
   const details = view("Example Web").details.map((d) => `${d.label}: ${d.text}`).join("\n");
   assert.ok(details.includes("Telegram · chat 100200300"));
   assert.ok(details.includes("Checks every minute instead of every 20 s"));
+  const plainInterval = backupPreview([httpBackup(1, "Interval Site", { interval: 20 })]);
+  const intervalView = buildMonitorViews(plainInterval, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views[0]!;
+  assert.equal(intervalView.note, "Every minute instead of 20 s");
   assert.ok(details.includes("Gives up after 8 s instead of 48 s"));
   assert.ok(details.includes("Each check counts as 4 towards the Cloudflare limit"));
   assert.ok(details.includes("custom Telegram message template") || details.includes("Telegram message template"));
@@ -1001,6 +1017,7 @@ test("the result's sender to-do list has complete addresses in the right order",
   assert.equal(ordinaryRows[0]!.name, "Nightly backup");
   assert.deepEqual(ordinaryRows[0]!.parts, [
     { text: "use this command instead", address: shellCommand("https://canary.example/api/push/nightly-token-1"), copyLabel: "Copy command" },
+    { text: "or this address", address: "https://canary.example/api/push/nightly-token-1", copyLabel: "Copy address" },
   ]);
 
   // A combined pair: main first, then the Health sender with both full addresses.
@@ -1017,7 +1034,10 @@ test("the result's sender to-do list has complete addresses in the right order",
   assert.equal(pairRows.length, 2);
   assert.equal(pairRows[0]!.step, 1);
   assert.equal(pairRows[0]!.name, "Watchdog - Example");
-  assert.equal(pairRows[0]!.parts[0]!.address, shellCommand("https://canary.example/api/push/main-token-1"));
+  assert.deepEqual(pairRows[0]!.parts, [
+    { text: "use this command when working", address: shellCommand("https://canary.example/api/push/main-token-1"), copyLabel: "Copy command" },
+    { text: "or this address", address: "https://canary.example/api/push/main-token-1", copyLabel: "Copy address" },
+  ]);
   assert.equal(pairRows[1]!.step, 2);
   assert.equal(pairRows[1]!.name, "Watchdog - Example Health");
   assert.deepEqual(pairRows[1]!.parts, [
@@ -1250,6 +1270,8 @@ test("a combined pair tells which alert channel is kept or dropped on the row", 
   assert.equal(healthBoth.note, "Alert channel Webhook · hooks.example.test won't be used");
   const healthDetails = healthBoth.details.map((d) => d.text).join("\n");
   assert.ok(healthDetails.includes("This channel (Webhook · hooks.example.test) is not used if combined; the combined monitor keeps Telegram · chat 100200300."));
+  const mainDetails = mainBoth.details.map((d) => d.text).join("\n");
+  assert.ok(mainDetails.includes("The Health monitor's alert channel (Webhook · hooks.example.test) is not used on the combined monitor."));
   const bothDiffs = differencesFor(both, { target: "cloudflare", includeSecrets: true, keepPushTokens: true, joined: new Set([both.pairSuggestions[0]!.id]) });
   assert.ok(bothDiffs.some((d) => d.includes("Alert channel from Watchdog - Example Health (Webhook · hooks.example.test) is not used on the combined monitor.")));
 
@@ -1372,16 +1394,24 @@ test("every kind of importer difference has words on the page", async () => {
     assert.ok(changeKinds.some((k) => k.match === field), `change kind without words: ${field}`);
   }
   const literals = new Set<string>();
-  const re = /(?:gaps|warnings)\.push\(\s*(?:`([^`$]*)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/g;
+  const re = /(?:gaps|warnings|droppedFromHealth)\.(?:push|unshift)\(\s*(?:`([^`]*)`|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/g;
   for (const m of source.matchAll(re)) {
     const text = (m[1] ?? m[2] ?? m[3] ?? "").replace(/\\"/g, '"').replace(/\\'/g, "'").trim();
-    if (text) literals.add(text);
+    // Budget warnings are shown by the shared budget notice, not the parser's text.
+    if (text && !text.startsWith("${scope}")) literals.add(text);
   }
+  const kinds = DIFFERENCE_KINDS.filter((k) => k.type === "gap" || k.type === "warning");
   for (const literal of literals) {
-    const matched = DIFFERENCE_KINDS.filter((k) => k.type !== "change").some(
-      (k) => literal.startsWith(k.match) || k.match.startsWith(literal),
+    const matched = kinds.some(
+      (k) => literal.startsWith(k.match) && (k.contains === undefined || literal.includes(k.contains)),
     );
-    assert.ok(matched, `importer message kind without words on the page: ${literal.slice(0, 80)}`);
+    assert.ok(matched, `importer message kind without words on the page: ${literal.slice(0, 90)}`);
+  }
+  for (const kind of kinds) {
+    const matched = [...literals].some(
+      (literal) => literal.startsWith(kind.match) && (kind.contains === undefined || literal.includes(kind.contains)),
+    );
+    assert.ok(matched, `registry entry matches no importer message: ${kind.id}`);
   }
   for (const kind of DIFFERENCE_KINDS) {
     assert.ok(kind.where.length > 0, kind.id);
@@ -1389,6 +1419,21 @@ test("every kind of importer difference has words on the page", async () => {
     assert.ok(words.length > 0, `no words for ${kind.id}`);
     assert.ok(words.toLowerCase().includes(kind.expect.toLowerCase()), `${kind.id}: expected ${kind.expect}, got ${words}`);
     for (const banned of BANNED_WORDS) assert.ok(!words.toLowerCase().includes(banned), `${kind.id} contains internal word ${banned}`);
+  }
+});
+
+test("every alerting kind has its own row sentence", () => {
+  for (const kind of DIFFERENCE_KINDS.filter(isAlertingKind)) {
+    if (kind.type === "change") {
+      assert.ok(kind.expect.includes("2xx"), "changed codes say the new rule");
+      continue;
+    }
+    if (kind.type === "page") continue;
+    const note =
+      kind.type === "warning"
+        ? alertLossFromParts({ gaps: [], warnings: [kind.sample], keptChannels: 1 })
+        : alertLossFromParts({ gaps: [kind.sample], warnings: [], keptChannels: kind.id === "gap-additional-notification" ? 1 : 0 });
+    assert.ok(note.length > 0, `alerting kind has no row sentence: ${kind.id}`);
   }
 });
 
@@ -1561,4 +1606,361 @@ test("Check the list and continue finishes a monitor created before a 5xx and pa
   const rows = controller.resultSenderRows();
   assert.deepEqual(rows.map((r) => r.name), ["Paused Push", "Second Push"]);
   assert.ok(rows[0]!.parts[0]!.address.startsWith("curl -sS -X POST 'https://canary.example/api/push/"));
+});
+
+test("the frozen preview stays through a retry, skip, finish, stop and sign-in, and only Change my choice thaws it", async () => {
+  const monitors = Array.from({ length: 10 }, (_, i) => httpBackup(i + 1, `Site ${i + 1}`));
+  monitors.push(pushBackup(11, "Refused Push", { pushToken: "refused-token" }));
+  const snapshot = await readKumaSnapshot(JSON.stringify({ version: "1", monitorList: monitors }), options({ includePushTokens: true }));
+  const server: ApiMonitor[] = [];
+  let calls = 0;
+  let refuse = true;
+  const api: ImportApi = {
+    async create(body) {
+      calls += 1;
+      if (body.name === "Refused Push" && refuse) throw new ApiError(400, "invalid_request", "bad request");
+      const monitor = existingMonitor({
+        id: `c-${calls}`,
+        name: body.name,
+        type: body.type,
+        url: body.url ?? null,
+        interval_seconds: body.interval_seconds,
+        follow_redirects: body.follow_redirects ?? false,
+        push_token: body.push_token ?? null,
+      });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const controller = new ImportController({ api, target: "cloudflare", origin: "https://canary.example", existing: [] });
+  controller.setSnapshot(snapshot);
+  controller.setKeepPushTokens(true);
+  await controller.start();
+  assert.equal(controller.phase(), "finished-refused");
+  const frozen = controller.frozen;
+  assert.ok(frozen, "the preview is still stored after a run with refusals");
+  assert.equal(controller.current(), frozen);
+  assert.equal(controller.current()!.plan.budget.pullAfter, 40);
+  // A retry does not thaw the preview or bring back the limit warning.
+  refuse = false;
+  await controller.retryOutcome(10, { interval_seconds: 60 });
+  assert.equal(controller.phase(), "finished");
+  assert.equal(controller.current(), frozen, "retry keeps the stored preview");
+  assert.equal(controller.current()!.plan.budget.ok, true);
+  assert.ok(controller.current()!.views.every((v) => v.group !== "look"));
+  // Ticks and options cannot change during or after a run.
+  const before = new Set(controller.selected);
+  controller.toggleMonitor(controller.preview!.monitors[0]!.sourceId);
+  controller.togglePair("any");
+  controller.setIncludeSecrets(true);
+  controller.setKeepPushTokens(false);
+  assert.deepEqual([...controller.selected], [...before]);
+  assert.equal(controller.includeSecrets, false);
+  assert.equal(controller.keepPushTokens, true);
+  // Only Change my choice thaws it.
+  controller.setExisting([...server]);
+  controller.changeChoice();
+  assert.equal(controller.frozen, undefined);
+  assert.equal(controller.run, undefined);
+  const live = controller.current()!;
+  assert.notEqual(live, frozen);
+  assert.equal(live.views.filter((v) => v.group === "look").length, 11, "created monitors are marked and unticked after thawing");
+  assert.ok(live.views.every((v) => v.duplicate !== null));
+});
+
+test("a monitor another tab creates mid-run is skipped and shown as Already in Canary", async () => {
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({ version: "1", monitorList: [httpBackup(1, "First Site"), httpBackup(2, "Second Site")] }),
+    options(),
+  );
+  const server: ApiMonitor[] = [];
+  let created = 0;
+  let listCalls = 0;
+  const api: ImportApi = {
+    async create(body) {
+      created += 1;
+      const monitor = existingMonitor({ id: `c-${created}`, name: body.name, type: "pull", url: body.url ?? null, interval_seconds: 60, follow_redirects: true });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      listCalls += 1;
+      // Another tab creates First Site after this run started (after the start
+      // and prepare reads) but before the first create.
+      if (listCalls === 3) {
+        server.push(existingMonitor({ id: "other-tab", name: "First Site", type: "pull", url: "https://site-1.example.test/", interval_seconds: 60, follow_redirects: true }));
+      }
+      return [...server];
+    },
+  };
+  const controller = new ImportController({ api, target: "cloudflare", origin: "https://canary.example", existing: [] });
+  controller.setSnapshot(snapshot);
+  await controller.start();
+  assert.equal(controller.phase(), "finished");
+  assert.equal(controller.run?.outcomes[0]!.status, "skipped");
+  assert.match(controller.run?.outcomes[0]!.skipReason ?? "", /Already in Canary/);
+  assert.equal(controller.progressFor(controller.run!.outcomes[0]!.sourceIds[0]!), "Already in Canary");
+  assert.equal(controller.run?.outcomes[1]!.status, "created");
+  assert.equal(created, 1, "First Site was not created twice");
+  assert.equal(controller.resultLeftOut().find((m) => m.name === "First Site")?.reason, "Already in Canary");
+});
+
+test("a monitor already in Canary is only created when ticked after seeing the mark", async () => {
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({ version: "1", monitorList: [httpBackup(1, "Site One"), pushBackup(2, "Push One", { pushToken: "tok" })] }),
+    options({ includePushTokens: true }),
+  );
+  const existing = [existingMonitor({ id: "old", name: "Site One", type: "pull", url: "https://site-1.example.test/", interval_seconds: 60, follow_redirects: true })];
+  const server = [...existing];
+  let created = 0;
+  const api: ImportApi = {
+    async create(body) {
+      created += 1;
+      const monitor = existingMonitor({ id: `c-${created}`, name: body.name, type: "pull", url: body.url ?? null, interval_seconds: 60, follow_redirects: true });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const controller = new ImportController({ api, target: "cloudflare", origin: "https://canary.example", existing });
+  controller.setSnapshot(snapshot);
+  const siteId = controller.preview!.monitors.find((m) => m.name === "Site One")!.sourceId;
+  assert.equal(controller.selected.has(siteId), false, "marked duplicate starts unticked");
+  // Tick after seeing the mark: it is now allowed.
+  controller.toggleMonitor(siteId);
+  assert.equal(controller.selected.has(siteId), true);
+  await controller.start();
+  assert.equal(created, 2, "the ticked duplicate and the new push monitor were created");
+  // A list refresh that reveals a new duplicate untickes it.
+  controller.changeChoice();
+  controller.toggleMonitor(siteId);
+  const extra = existingMonitor({ id: "new-dup", name: "Push One", type: "push", push_token: "tok" });
+  controller.setExisting([...server, extra]);
+  const pushId = controller.preview!.monitors.find((m) => m.name === "Push One")!.sourceId;
+  assert.equal(controller.selected.has(pushId), false, "a row that turns out to exist is unticked");
+  assert.equal(controller.current()!.views.find((v) => v.monitor.sourceId === pushId)!.note, "Already in Canary");
+});
+
+test("Skip this monitor and continue gets past a monitor that always answers 5xx", async () => {
+  const snapshot = await readKumaSnapshot(
+    JSON.stringify({ version: "1", monitorList: [pushBackup(1, "Broken Push"), pushBackup(2, "Good Push")] }),
+    options(),
+  );
+  const server: ApiMonitor[] = [];
+  let goodCalls = 0;
+  const api: ImportApi = {
+    async create(body) {
+      if (body.name === "Broken Push") throw new ApiError(502, "bad_gateway", "Bad gateway");
+      goodCalls += 1;
+      const monitor = existingMonitor({ id: `c-${goodCalls}`, name: body.name, type: "push" });
+      server.push(monitor);
+      return monitor;
+    },
+    async pause() {
+      throw new Error("not used");
+    },
+    async list() {
+      return [...server];
+    },
+  };
+  const controller = new ImportController({ api, target: "cloudflare", origin: "https://canary.example", existing: [] });
+  controller.setSnapshot(snapshot);
+  await controller.start();
+  assert.equal(controller.phase(), "stopped");
+  assert.equal(controller.run?.outcomes[0]!.status, "unknown");
+  assert.equal(await controller.skipStopped(), true);
+  assert.equal(controller.phase(), "finished");
+  assert.equal(controller.run?.outcomes[0]!.status, "skipped");
+  assert.equal(controller.run?.outcomes[1]!.status, "created");
+  assert.equal(controller.frozen !== undefined, true, "the preview stays frozen after skipping");
+});
+
+test("keywords: keyword monitors import, inverted ones do not, and the 200-character limit and keyword budget are enforced", async () => {
+  const keywordMonitor = (id: number, name: string, keyword: unknown, extra: Record<string, unknown> = {}) => ({
+    id,
+    name,
+    type: "keyword",
+    interval: 60,
+    url: `https://keyword-${id}.example.test/`,
+    keyword,
+    maxretries: 0,
+    active: true,
+    ...extra,
+  });
+  const preview = backupPreview([
+    keywordMonitor(1, "Keyword Site", "Ready to serve"),
+    keywordMonitor(2, "Inverted Keyword", "Ready", { invertKeyword: true }),
+    keywordMonitor(3, "Long Keyword", "😀".repeat(201)),
+    keywordMonitor(4, "Exact Limit Keyword", "😀".repeat(200)),
+    keywordMonitor(5, "Empty Keyword", ""),
+    keywordMonitor(6, "Control Keyword", "line\nbreak"),
+    keywordMonitor(7, "Head Keyword", "Ready", { method: "HEAD" }),
+  ]);
+  const byName = (name: string) => preview.monitors.find((m) => m.name === name)!;
+  assert.equal(byName("Keyword Site").action, "create");
+  assert.equal(byName("Keyword Site").draft?.keyword, "Ready to serve");
+  assert.equal(byName("Keyword Site").draft?.type, "pull");
+  assert.equal(monitorTypeLabel(byName("Keyword Site")), "Web");
+  assert.ok(byName("Inverted Keyword").skipReason?.includes("inverted"));
+  assert.ok(byName("Long Keyword").skipReason?.includes("200-character"));
+  assert.equal(byName("Exact Limit Keyword").action, "create");
+  assert.equal(byName("Exact Limit Keyword").draft?.keyword, "😀".repeat(200));
+  assert.ok(byName("Empty Keyword").skipReason?.includes("no keyword"));
+  assert.ok(byName("Control Keyword").skipReason?.includes("control characters"));
+  assert.ok(byName("Head Keyword").skipReason?.includes("HEAD"));
+  assert.equal(shortSkipReason(byName("Long Keyword")), "Keyword too long");
+
+  // Keyword budget on Cloudflare: 4 a minute, counted with existing keyword monitors.
+  const keywordBackup = (count: number) => Array.from({ length: count }, (_, i) => keywordMonitor(i + 1, `K ${i + 1}`, "ok"));
+  const five = backupPreview(keywordBackup(5));
+  const fivePlan = planImport(five, [], defaultSelection(five, []), new Set());
+  assert.equal(fivePlan.budget.ok, false);
+  assert.equal(fivePlan.budget.over, "keyword");
+  assert.equal(fivePlan.budget.overRateText, "5");
+  assert.equal(fivePlan.budget.keywordAfter, 5);
+  assert.equal(fivePlan.budget.keywordLimit, 4);
+  const four = backupPreview(keywordBackup(4));
+  assert.equal(planImport(four, [], defaultSelection(four, []), new Set()).budget.ok, true);
+  const existingKeyword = existingMonitor({ id: "ek", name: "Existing K", type: "pull", url: "https://existing-k.example.test/", interval_seconds: 60, keyword: "ok" });
+  assert.equal(planImport(four, [existingKeyword], defaultSelection(four, []), new Set()).budget.over, "keyword");
+  assert.equal(planImport(five, [], defaultSelection(five, []), new Set(), {}).budget.over, "keyword");
+  const nodePreview = backupPreview(keywordBackup(5), { target: "node" });
+  const nodePlan = planImport(nodePreview, [], defaultSelection(nodePreview, []), new Set());
+  assert.equal(nodePlan.budget.ok, true, "the Cloudflare keyword limit does not apply on Node");
+});
+
+test("commands quote safely, and the sender rows keep a failure-reporting script working", () => {
+  assert.equal(shellCommand("https://x.test/api/push/t?a=1&b=2"), "curl -sS -X POST 'https://x.test/api/push/t?a=1&b=2'");
+  assert.equal(shellCommand("https://x.test/a'b"), "curl -sS -X POST 'https://x.test/a'\\''b'");
+  const preview = backupPreview(
+    [pushBackup(1, "Watchdog - Pair", { pushToken: "main" }), pushBackup(2, "Watchdog - Pair Health", { pushToken: "health" }), pushBackup(3, "Ordinary Push", { pushToken: "ordinary" })],
+    { includePushTokens: true },
+  );
+  const pair = preview.pairSuggestions[0]!;
+  const plan = planImport(preview, [], defaultSelection(preview, []), new Set([pair.id]));
+  const run = createImportRun(plan.requests, []);
+  for (const [i, token] of [[0, "main"], [1, "ordinary"]] as const) {
+    run.outcomes[i]!.status = "created";
+    run.outcomes[i]!.monitor = existingMonitor({ id: `m${i}`, name: run.outcomes[i]!.name, type: "push", push_token: token });
+  }
+  const rows = senderRows(run, "https://canary.example");
+  const main = rows.find((r) => r.step === 1)!;
+  assert.equal(main.parts[0]!.text, "use this command when working");
+  assert.equal(main.parts[1]!.copyLabel, "Copy address");
+  assert.equal(main.parts[1]!.address, "https://canary.example/api/push/main");
+  const ordinary = rows.find((r) => r.step === null)!;
+  assert.equal(ordinary.parts[0]!.copyLabel, "Copy command");
+  assert.equal(ordinary.parts[1]!.copyLabel, "Copy address");
+  assert.equal(ordinary.parts[1]!.address, "https://canary.example/api/push/ordinary");
+  const health = rows.find((r) => r.step === 2)!;
+  assert.equal(health.parts.length, 2);
+  assert.ok(health.parts.every((p) => p.address.includes("check=health&status=")));
+});
+
+test("a second alert channel, an unsupported service or an inactive channel is on the row and kept in Details", () => {
+  const notifications = [
+    { id: 1, name: "Main Telegram", config: JSON.stringify({ type: "telegram", telegramBotToken: "100200300:synthetic-bot-token-ok", telegramChatID: "100200300" }), active: 1 },
+    { id: 2, name: "Second Hook", config: JSON.stringify({ type: "webhook", webhookURL: "https://hooks.example.test/second" }), active: 1 },
+    { id: 3, name: "Discord", config: JSON.stringify({ type: "discord", webhookURL: "https://discord.example.test/hook" }), active: 1 },
+    { id: 4, name: "Off Hook", config: JSON.stringify({ type: "webhook", webhookURL: "https://hooks.example.test/off" }), active: 0 },
+  ];
+  const preview = backupPreview(
+    [
+      pushBackup(1, "Two Channels", { notificationIDList: { "1": true, "2": true } }),
+      pushBackup(2, "Two Channels Again", { notificationIDList: { "1": true, "2": true } }),
+      pushBackup(3, "Discord Only", { notificationIDList: { "3": true } }),
+      pushBackup(4, "Discord Beside Telegram", { notificationIDList: { "1": true, "3": true } }),
+      pushBackup(5, "Inactive Only", { notificationIDList: { "4": true } }),
+    ],
+    { includeSecrets: true, includePushTokens: true },
+    notifications,
+  );
+  const views = buildMonitorViews(preview, {
+    target: "cloudflare",
+    includeSecrets: true,
+    keepPushTokens: true,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views;
+  const byName = (name: string) => views.find((v) => v.monitor.name === name)!;
+  const two = byName("Two Channels");
+  assert.equal(two.group, "look");
+  assert.equal(two.note, "1 of 2 alert channels imported");
+  assert.ok(two.details.some((d) => d.text.includes("Only one alert channel per monitor is imported") && d.keep === true), "alert line stays in Details");
+  const again = byName("Two Channels Again");
+  assert.ok(again.details.some((d) => d.text.includes("Only one alert channel per monitor is imported") && d.keep === true), "shared alert line stays in Details for every row");
+  assert.equal(byName("Discord Only").group, "look");
+  assert.equal(byName("Discord Only").note, "Alert service not supported");
+  assert.equal(byName("Discord Beside Telegram").group, "look");
+  assert.equal(byName("Discord Beside Telegram").note, "Alert service not supported");
+  assert.equal(byName("Inactive Only").group, "look");
+  assert.equal(byName("Inactive Only").note, "Alert channel is inactive");
+
+  // A channel named "Proxy alerts" must not produce the Proxy row note.
+  const named = backupPreview(
+    [pushBackup(1, "Named Channel", { notificationIDList: { "1": true } })],
+    { includeSecrets: true },
+    [{ id: 1, name: "Proxy alerts", config: JSON.stringify({ type: "discord", webhookURL: "https://discord.example.test/x" }), active: 1 }],
+  );
+  const namedView = buildMonitorViews(named, {
+    target: "cloudflare",
+    includeSecrets: true,
+    keepPushTokens: true,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views[0]!;
+  assert.equal(namedView.note, "Alert service not supported");
+  assert.ok(!namedView.note.includes("Proxy"));
+});
+
+test("keyword monitors are read from a database too, and inverted ones stay not supported", async () => {
+  const db = new SQL.Database();
+  db.exec(schemaSql(false));
+  const exec = db as unknown as ExecDb;
+  insertRow(exec, "monitor", monitorRow({ id: 1, name: "DB Keyword", type: "keyword", url: "https://kw.example.test/", keyword: "Ready to serve", invert_keyword: 0 }));
+  insertRow(exec, "monitor", monitorRow({ id: 2, name: "DB Inverted Keyword", type: "keyword", url: "https://kw2.example.test/", keyword: "Ready", invert_keyword: 1 }));
+  const bytes = (db as unknown as { export(): Uint8Array }).export();
+  db.close();
+  const preview = buildPreview(await readKumaSnapshot(bytes, options()), options());
+  const good = preview.monitors.find((m) => m.name === "DB Keyword")!;
+  assert.equal(good.action, "create");
+  assert.equal(good.draft?.keyword, "Ready to serve");
+  const inverted = preview.monitors.find((m) => m.name === "DB Inverted Keyword")!;
+  assert.equal(inverted.action, "skip");
+  assert.ok(inverted.skipReason?.includes("inverted"));
+});
+
+test("an interval above one year is explained as the longest interval, not the shortest", () => {
+  const preview = backupPreview([httpBackup(1, "Yearly Site", { interval: 40_000_000 })]);
+  const view = buildMonitorViews(preview, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views[0]!;
+  const details = view.details.map((d) => d.text).join("\n");
+  assert.ok(details.includes("because that is the longest interval here"), details);
+  const changed = view.details.find((d) => d.label === "Changed")!;
+  assert.ok(!changed.text.includes("shortest interval"), changed.text);
 });

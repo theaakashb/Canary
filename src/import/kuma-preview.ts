@@ -31,6 +31,7 @@ import {
 import type { RawMonitor, RawNotification, RawSnapshot } from "./kuma-parse.ts";
 import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
 import { budgetRate, formatBudgetRate } from "../budget.ts";
+import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
 
 /** Copy a draft's notification settings onto another draft (pair joining). */
 function copyNotificationFields(target: CreateMonitorRequest, source: CreateMonitorRequest): void {
@@ -599,7 +600,8 @@ function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[]): void {
 }
 
 function sourceTypeIsHttp(sourceType: string): boolean {
-  return sourceType.trim().toLowerCase() === "http";
+  const type = sourceType.trim().toLowerCase();
+  return type === "http" || type === "keyword";
 }
 
 /**
@@ -718,11 +720,14 @@ function buildMonitorPreview(
   }
   const sourceType = raw.type.trim();
   const type = sourceType.toLowerCase();
-  if (type !== "http" && type !== "push") {
-    return skip(`Monitor type "${sourceType}" is not supported; Canary supports only HTTP(S) pull and push monitors.`);
+  if (type !== "http" && type !== "keyword" && type !== "push") {
+    return skip(`Monitor type "${sourceType}" is not supported; Canary supports only HTTP(S) pull, keyword pull and push monitors.`);
   }
   if (lenientBoolean(raw.upsideDown) === true) {
     return skip("This monitor is inverted (upside_down): up and down are swapped in Uptime Kuma, and Canary cannot express that.");
+  }
+  if (lenientBoolean(raw.invertKeyword) === true) {
+    return skip("This monitor is inverted (invert_keyword): it alerts when the keyword is missing, and Canary only checks that a keyword appears.");
   }
   if (typeof raw.name !== "string" || raw.name.trim().length === 0) {
     return skip("Monitor has no readable name.");
@@ -750,6 +755,20 @@ function buildMonitorPreview(
   }
   const interval = adjustInterval(raw.interval, limits, changes);
   reportCommonDroppedSettings(raw, gaps);
+
+  let keyword: string | null = null;
+  if (raw.keyword !== null && raw.keyword !== undefined) {
+    if (typeof raw.keyword !== "string") return skip("Keyword could not be read.", name);
+    if (raw.keyword.length > 0) {
+      if (!raw.keyword.isWellFormed()) return skip("Keyword is not valid Unicode text.", name);
+      if (/\p{Cc}/u.test(raw.keyword)) return skip("Keyword contains control characters.", name);
+      if (Array.from(raw.keyword).length > KEYWORD_MAX_LENGTH) {
+        return skip(`Keyword is longer than Canary's ${KEYWORD_MAX_LENGTH}-character limit.`, name);
+      }
+      keyword = raw.keyword;
+    }
+  }
+  if (type === "keyword" && keyword === null) return skip("Keyword monitor has no keyword text.", name);
 
   if (type === "push") {
     let keptPushToken: string | null = null;
@@ -866,6 +885,9 @@ function buildMonitorPreview(
     });
     method = "GET";
   }
+  if (keyword !== null && method === "HEAD") {
+    return skip("Keyword checks cannot use HEAD; use GET in Uptime Kuma.", name);
+  }
 
   const statusCodes = readAcceptedStatusCodes(raw.acceptedStatusCodesRaw);
   if (!statusCodes.ok) {
@@ -968,6 +990,7 @@ function buildMonitorPreview(
     timeout_ms: effectiveTimeoutMs(timeout, raw.interval, limits, changes),
     follow_redirects: followRedirects,
   };
+  if (keyword !== null) draft.keyword = keyword;
   if (ignoreTls === true && limits.target === "node") draft.ignore_tls = true;
   applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);
   return finish("create", name, sourceType, null, draft);
@@ -1072,10 +1095,13 @@ function budgetWarnings(
   const budgets = running.map((body) => ({
     type: body.type,
     interval_seconds: body.interval_seconds,
+    paused: false,
     follow_redirects: body.follow_redirects,
+    keyword: body.keyword ?? null,
   }));
   const pull = budgetRate(budgets, "pull");
   const total = budgetRate(budgets, "total");
+  const keyword = budgetRate(budgets, "keyword");
   const warnings: string[] = [];
   if (pull.numerator > BigInt(limits.maxPullPerMinute) * pull.denominator) {
     warnings.push(
@@ -1085,6 +1111,11 @@ function budgetWarnings(
   if (total.numerator > BigInt(limits.maxTotalPerMinute) * total.denominator) {
     warnings.push(
       `${scope} would need ${formatBudgetRate(total.numerator, total.denominator)} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
+    );
+  }
+  if (limits.maxKeywordPerMinute !== null && keyword.numerator > BigInt(limits.maxKeywordPerMinute) * keyword.denominator) {
+    warnings.push(
+      `${scope} would run ${formatBudgetRate(keyword.numerator, keyword.denominator)} keyword checks a minute on Cloudflare; the budget is ${limits.maxKeywordPerMinute} and the API refuses configurations over it.`,
     );
   }
   return warnings;

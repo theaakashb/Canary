@@ -20,6 +20,8 @@ export interface CreateMonitorRequest {
   expected_status?: number | null;
   timeout_ms?: number;
   follow_redirects?: boolean;
+  /** Exact, case-sensitive text that must appear in the response body. */
+  keyword?: string;
   /** Sent only for the Docker/Node target; the API refuses it on Cloudflare. */
   ignore_tls?: boolean;
   notify_type?: "telegram" | "webhook";
@@ -254,6 +256,7 @@ export interface TargetImportLimits {
   allowPrivateTargets: boolean;
   maxPullPerMinute: number | null;
   maxTotalPerMinute: number | null;
+  maxKeywordPerMinute: number | null;
 }
 
 /**
@@ -294,6 +297,7 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
       allowPrivateTargets: true,
       maxPullPerMinute: null,
       maxTotalPerMinute: null,
+      maxKeywordPerMinute: null,
     };
   }
   return {
@@ -307,6 +311,7 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
     allowPrivateTargets: false,
     maxPullPerMinute: 40,
     maxTotalPerMinute: 50,
+    maxKeywordPerMinute: 4,
   };
 }
 

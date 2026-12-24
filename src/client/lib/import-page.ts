@@ -10,6 +10,7 @@ import {
   cloneRun,
   createImportRun,
   defaultSelection,
+  duplicateReason,
   importPhase,
   joinablePairs,
   planImport,
@@ -63,6 +64,8 @@ export class ImportController {
   noRedirect = new Set<string>();
   run?: ImportRun;
   busy = false;
+  /** Rows the person ticked after seeing "Already in Canary". */
+  confirmedDuplicates = new Set<string>();
   /** The preview and plan as they were when Import was pressed. */
   frozen?: PreviewSnapshot;
   runPreview?: KumaPreview;
@@ -86,7 +89,41 @@ export class ImportController {
 
   setExisting(list: ApiMonitor[]): void {
     this.existing = list;
+    if (this.run === undefined && !this.busy) this.reconcileSelection();
     this.notify();
+  }
+
+  /**
+   * Rows that now exist in Canary are unticked unless the person ticked that
+   * row after seeing "Already in Canary". Returns true when the selection changed.
+   */
+  private reconcileSelection(): boolean {
+    if (!this.preview) return false;
+    let changed = false;
+    for (const monitor of this.preview.monitors) {
+      if (monitor.action !== "create") continue;
+      const exists = duplicateReason(monitor, this.existing) !== null;
+      if (!exists) {
+        this.confirmedDuplicates.delete(monitor.sourceId);
+        continue;
+      }
+      if (this.selected.has(monitor.sourceId) && !this.confirmedDuplicates.has(monitor.sourceId)) {
+        this.selected.delete(monitor.sourceId);
+        changed = true;
+      }
+    }
+    if (changed) {
+      const joinable = this.joinable();
+      for (const pair of this.preview.pairSuggestions) {
+        if (!joinable.has(pair.id)) this.joined.delete(pair.id);
+      }
+    }
+    return changed;
+  }
+
+  /** The only place the stored preview is thawed. */
+  private thaw(): void {
+    this.frozen = undefined;
   }
 
   setTarget(target: ImportTarget): void {
@@ -104,11 +141,12 @@ export class ImportController {
     this.joined = new Set();
     this.noRedirect = new Set();
     this.run = undefined;
-    this.frozen = undefined;
+    this.thaw();
     this.runPreview = undefined;
     this.runPlan = undefined;
     this.busy = false;
     this.reported = new Set();
+    this.confirmedDuplicates = new Set();
     this.preview = buildPreview(snapshot, { target: this.target, includeSecrets: false, includePushTokens: false });
     this.selected = defaultSelection(this.preview, this.existing);
     this.notify();
@@ -123,11 +161,24 @@ export class ImportController {
     this.joined = new Set();
     this.noRedirect = new Set();
     this.run = undefined;
-    this.frozen = undefined;
+    this.thaw();
     this.runPreview = undefined;
     this.runPlan = undefined;
     this.busy = false;
     this.reported = new Set();
+    this.confirmedDuplicates = new Set();
+    this.notify();
+  }
+
+  /** Back to the choices with the current list: the one action that thaws a frozen preview. */
+  changeChoice(): void {
+    if (this.busy) return;
+    this.thaw();
+    this.run = undefined;
+    this.runPreview = undefined;
+    this.runPlan = undefined;
+    this.confirmedDuplicates = new Set();
+    this.reconcileSelection();
     this.notify();
   }
 
@@ -160,8 +211,14 @@ export class ImportController {
   toggleMonitor(sourceId: string): void {
     if (this.run !== undefined || this.busy) return;
     const next = new Set(this.selected);
-    if (next.has(sourceId)) next.delete(sourceId);
-    else next.add(sourceId);
+    if (next.has(sourceId)) {
+      next.delete(sourceId);
+      this.confirmedDuplicates.delete(sourceId);
+    } else {
+      next.add(sourceId);
+      const monitor = this.preview?.monitors.find((m) => m.sourceId === sourceId);
+      if (monitor && duplicateReason(monitor, this.existing) !== null) this.confirmedDuplicates.add(sourceId);
+    }
     this.selected = next;
     const joinable = this.joinable();
     for (const pair of this.preview?.pairSuggestions ?? []) {
@@ -263,7 +320,7 @@ export class ImportController {
       case "unknown":
         return "Unknown";
       case "skipped":
-        return "Not imported";
+        return /Already in Canary/i.test(outcome.skipReason ?? "") ? "Already in Canary" : "Not imported";
       case "pending": {
         if (!this.busy) return "Not tried yet";
         const firstPending = this.run.outcomes.findIndex((o) => o.status === "pending");
@@ -297,7 +354,6 @@ export class ImportController {
           this.deps.onCreated?.(outcome.monitor);
         }
       }
-      if (allImported(finished)) this.frozen = undefined;
       if (finished.stop?.kind === "session") this.deps.onSessionExpired?.();
       else {
         this.deps.onRefresh?.();
@@ -312,15 +368,31 @@ export class ImportController {
   /** Start the import from the current choices, freezing the preview as it was. */
   async start(): Promise<void> {
     if (this.run !== undefined || this.busy) return;
+    this.busy = true;
+    this.notify();
+    // Read the list right before the start and leave out anything already there.
+    try {
+      const latest = await this.deps.api.list();
+      this.existing = latest;
+      this.reconcileSelection();
+    } catch {
+      // runImport reads the list again and stops with the reason.
+    }
     const live = this.live();
-    if (!live || live.plan.requests.length === 0) return;
+    if (!live || live.plan.requests.length === 0) {
+      this.busy = false;
+      this.notify();
+      return;
+    }
     this.runPreview = live.preview;
     this.runPlan = live.plan;
     this.runIncludeSecrets = this.includeSecrets;
     this.runKeepPushTokens = this.keepPushTokens;
     this.frozen = live;
     this.reported = new Set();
-    await this.execute(createImportRun(live.plan.requests, this.existing));
+    const allowExisting = new Set(this.confirmedDuplicates);
+    this.confirmedDuplicates = new Set();
+    await this.execute(createImportRun(live.plan.requests, this.existing, allowExisting));
   }
 
   /** Read the list and continue what was left after a stop. */
@@ -348,11 +420,26 @@ export class ImportController {
     if (!this.run || this.busy) return;
     this.run = skipRunOutcome(this.run, index);
     if (allImported(this.run)) {
-      this.frozen = undefined;
       this.deps.onRefresh?.();
       this.deps.onInstallation?.();
     }
     this.notify();
+  }
+
+  /** Skip the monitor that stopped the run (for example one that always answers 5xx) and continue. */
+  async skipStopped(): Promise<boolean> {
+    if (!this.run || this.busy) return false;
+    const index = this.run.outcomes.findIndex((o) => o.status === "unknown" || o.status === "refused");
+    if (index < 0) return false;
+    const working = cloneRun(this.run);
+    working.outcomes[index]!.status = "skipped";
+    working.outcomes[index]!.skipReason = "Skipped by you.";
+    working.outcomes[index]!.error = undefined;
+    working.outcomes[index]!.errorCode = undefined;
+    working.outcomes[index]!.errorStatus = undefined;
+    working.stop = undefined;
+    await this.execute(working);
+    return true;
   }
 
   resultSenderRows(): SenderRow[] {
