@@ -28,6 +28,10 @@ export interface FakeApi {
   addDatabase(name: string, uuid?: string): FakeDatabase;
   /** SQL containing this text is answered with HTTP 200 and `success: false`, and not run. */
   reportFailureFor?: string;
+  /** The Worker's bindings, as last changed in the dashboard; `cf deploy` then compares them with the new ones. */
+  dashboardBindings?: Record<string, unknown>[];
+  /** The rest of that Worker's settings, such as its compatibility date. */
+  dashboardScript?: Record<string, unknown>;
   /** Paths of requests that got the catch-all answer. */
   unhandled: string[];
   close(): Promise<void>;
@@ -161,6 +165,19 @@ export async function startFakeApi(): Promise<FakeApi> {
         return send(200, ok(runSql(db.sqlite, sql)));
       } catch (error) {
         return send(400, fail(7500, error instanceof Error ? error.message : String(error)));
+      }
+    }
+    if (api.dashboardBindings && method === "GET") {
+      if (/\/workers\/scripts\/[^/]+\/bindings$/.test(path)) return send(200, ok(api.dashboardBindings));
+      if (/\/workers\/scripts\/[^/]+\/schedules$/.test(path)) return send(200, ok({ schedules: [{ cron: "* * * * *" }] }));
+      if (/\/workers\/services\/[^/]+$/.test(path)) {
+        return send(200, ok({
+          id: "canary",
+          default_environment: {
+            environment: "production",
+            script: { id: "canary", tag: "fake-tag", last_deployed_from: "dash", ...api.dashboardScript },
+          },
+        }));
       }
     }
     for (const [pattern, answer] of WORKER_ROUTES) {

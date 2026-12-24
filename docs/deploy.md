@@ -93,7 +93,9 @@ turned off, it depends on what Cloudflare reports as the Worker's last deploy:
 
 - If that came from the dashboard, `cf deploy` stops with "Aborting the upload
   operation because of conflicts", and the version already deployed keeps
-  running.
+  running. The exception is [`HOME_ROUTES`](two-canaries.md#let-the-backup-see-your-home):
+  when only the home routes differ, `npm run deploy:production` deploys the
+  new ones. When other settings differ too, it stops and names them.
 - Otherwise `cf deploy` does not compare the settings. It sets the cron and
   `workers.dev` back to what the config says, without a warning, so an address
   you turned off can come back.
@@ -161,8 +163,9 @@ pull request: treat it as public.
 
 With [`HOME_ROUTES`](two-canaries.md#let-the-backup-see-your-home) set,
 `npm run deploy:production` leaves the lines of `cf deploy` that contain a
-home address or a VPC service id out of the log. A plain `cf deploy` prints
-them.
+home address or a VPC service id out of the log, for the new routes and for
+the ones that are live. It does so without `HOME_ROUTES` too. A plain
+`cf deploy` prints them.
 
 ## Deploy by hand
 
