@@ -137,8 +137,10 @@ export async function deploy(target: Target): Promise<void> {
   }
 
   // `cf previews deploy` drops a D1 binding that has a name but no ID, and
-  // `cf deploy` would look the name up again: give both the ID.
-  workerConfig.env = { ...workerConfig.env, DB: { ...binding, id } };
+  // `cf deploy` would look the name up again: give both the ID. Production gets
+  // the ID alone: after a secret is added in the dashboard, `cf deploy` takes
+  // the name for a conflicting change and stops.
+  workerConfig.env = { ...workerConfig.env, DB: isPreview ? { ...binding, id } : { type: "d1", id } };
   writeFileSync(workerConfigPath, JSON.stringify(workerConfig));
 
   if (!isPreview) {

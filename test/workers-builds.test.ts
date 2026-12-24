@@ -128,6 +128,9 @@ test("production, first run: creates the database, migrates it, deploys with its
     assert.deepEqual(applied(api, "canary"), await migrationFiles());
     const metadata = uploadedMetadata(api, WORKER_VERSION) as { bindings: { name: string; database_id?: string }[] };
     assert.equal(metadata.bindings.find((binding) => binding.name === "DB")?.database_id, db.uuid);
+    // With the name, `cf deploy` stops after a secret was added in the dashboard.
+    const workerPath = join(project, ".cloudflare", "output", "v1", "workers", "default", "worker.config.json");
+    assert.deepEqual(JSON.parse(await readFile(workerPath, "utf8")).env.DB, { type: "d1", id: db.uuid });
     assert.ok(api.requests.some((request) => request.method === "PUT" && request.path.endsWith("/schedules")));
     assert.deepEqual(api.unhandled, []);
 
