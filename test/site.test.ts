@@ -1044,6 +1044,36 @@ test("demo address rules: /import with trailing slashes, unknown hashes and hash
   assert.equal(hashHref("/status", origin), null);
 });
 
+test("the demo hides every importer link and the card or settings group around it", () => {
+  const css = readFileSync(join(ROOT, "site/site.css"), "utf8");
+  assert.ok(
+    css.includes('.st-app a[href="/import"], .st-app .cn-fieldset:has(a[href="/import"]), .st-app .cn-card:has(a[href="/import"]) { display: none; }'),
+    "the demo no longer hides the importer",
+  );
+  // Every link to the importer in the dashboard is written as the CSS expects it, inside a settings group or a card.
+  const ui = join(ROOT, "src/client/ui");
+  const found: string[] = [];
+  for (const file of readdirSync(ui).filter((name) => name.endsWith(".tsx") && name !== "import.tsx")) {
+    const source = readFileSync(join(ui, file), "utf8");
+    for (const link of source.matchAll(/href=\{?["'`][^"'`]*\bimport\b[^"'`]*["'`]/g)) {
+      assert.equal(link[0], 'href="/import"', `${file}: an importer link the demo's CSS does not hide`);
+      // The containers open at the link: an unclosed fieldset or div.
+      const open: string[] = [];
+      for (const tag of source.slice(0, link.index).matchAll(/<(\/?)(div|fieldset)\b([^>]*?)(\/?)>/g)) {
+        if (tag[4] === "/") continue;
+        if (tag[1] === "/") open.pop();
+        else open.push(tag[3]);
+      }
+      assert.ok(
+        open.some((attributes) => /class="[^"]*\bcn-(fieldset|card)\b/.test(attributes)),
+        `${file}: the importer link is not inside a .cn-fieldset or .cn-card the demo hides`,
+      );
+      found.push(file);
+    }
+  }
+  assert.deepEqual(found.sort(), ["overview.tsx", "pages.tsx"], "the importer links are the empty board's card and the Settings group");
+});
+
 test("the site build swaps the import page for a stub and emits no WASM", () => {
   assert.equal(siteResolveId("./import.tsx", "/repo/src/client/ui/app.tsx"), IMPORT_PAGE_STUB);
   assert.equal(siteResolveId("sql.js/dist/sql-wasm.wasm?url", "/repo/src/client/ui/app.tsx"), NO_WASM);
