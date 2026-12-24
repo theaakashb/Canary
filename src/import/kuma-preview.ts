@@ -30,6 +30,8 @@ import {
 } from "./kuma-types.ts";
 import type { RawMonitor, RawNotification, RawSnapshot } from "./kuma-parse.ts";
 import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
+import { budgetRate, formatBudgetRate } from "../budget.ts";
+import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
 
 /** Copy a draft's notification settings onto another draft (pair joining). */
 function copyNotificationFields(target: CreateMonitorRequest, source: CreateMonitorRequest): void {
@@ -490,16 +492,16 @@ function applyNotifications(
 function reportCommonDroppedSettings(raw: RawMonitor, gaps: string[]): void {
   if (raw.maintenanceTitles.length > 0) {
     gaps.push(
-      `Maintenance windows are not imported (${raw.maintenanceTitles.join(", ")}); Canary has none, so alerts will fire during them.`,
+      `Maintenance windows are not imported (${raw.maintenanceTitles.join(", ")}); add them under Maintenance in Canary, or alerts will fire during them.`,
     );
   } else if (raw.underMaintenance) {
-    gaps.push("This monitor was under maintenance when the backup was made; maintenance windows are not imported, so alerts will fire during them.");
+    gaps.push("This monitor was under maintenance when the backup was made; maintenance windows are not imported, so alerts will fire during them. Add them under Maintenance in Canary.");
   }
   if (raw.groupNames.length > 0) {
-    gaps.push(`Status-page groups not imported: ${raw.groupNames.join(", ")}.`);
+    gaps.push(`Status-page groups not imported: ${raw.groupNames.join(", ")}; Canary monitor groups are set on each monitor's edit page.`);
   }
   if (raw.parent !== null && raw.parent !== undefined) {
-    gaps.push("Monitor group membership (parent) is not imported.");
+    gaps.push("Monitor group membership is not imported; set a group on the monitor's edit page in Canary.");
   }
   const resend = raw.resendInterval;
   if (typeof resend === "number" && Number.isFinite(resend) && resend > 0) {
@@ -598,7 +600,8 @@ function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[]): void {
 }
 
 function sourceTypeIsHttp(sourceType: string): boolean {
-  return sourceType.trim().toLowerCase() === "http";
+  const type = sourceType.trim().toLowerCase();
+  return type === "http" || type === "keyword";
 }
 
 /**
@@ -676,6 +679,7 @@ function buildMonitorPreview(
   limits: TargetImportLimits,
 ): MonitorPreview {
   const includeSecrets = options.includeSecrets === true;
+  const keepPushTokens = options.includePushTokens ?? includeSecrets;
   const changes: MonitorChange[] = [];
   const warnings: string[] = [];
   const gaps: string[] = [];
@@ -716,18 +720,23 @@ function buildMonitorPreview(
   }
   const sourceType = raw.type.trim();
   const type = sourceType.toLowerCase();
-  if (type !== "http" && type !== "push") {
-    return skip(`Monitor type "${sourceType}" is not supported; Canary supports only HTTP(S) pull and push monitors.`);
+  if (type !== "http" && type !== "keyword" && type !== "push") {
+    return skip(`Monitor type "${sourceType}" is not supported; Canary supports only HTTP(S) pull, keyword pull and push monitors.`);
   }
   if (lenientBoolean(raw.upsideDown) === true) {
     return skip("This monitor is inverted (upside_down): up and down are swapped in Uptime Kuma, and Canary cannot express that.");
+  }
+  if (type === "keyword" && lenientBoolean(raw.invertKeyword) === true) {
+    return skip("This monitor is inverted (invert_keyword): it alerts when the keyword is missing, and Canary only checks that a keyword appears.");
   }
   if (typeof raw.name !== "string" || raw.name.trim().length === 0) {
     return skip("Monitor has no readable name.");
   }
   let name = raw.name.trim();
   if (name.length > MAX_NAME_LENGTH) {
-    const truncated = name.slice(0, MAX_NAME_LENGTH);
+    // Cut between characters, never inside a surrogate pair (an emoji).
+    const code = name.charCodeAt(MAX_NAME_LENGTH - 1);
+    const truncated = name.slice(0, code >= 0xd800 && code <= 0xdbff ? MAX_NAME_LENGTH - 1 : MAX_NAME_LENGTH);
     changes.push({
       field: "name",
       from: name.length,
@@ -747,15 +756,34 @@ function buildMonitorPreview(
   const interval = adjustInterval(raw.interval, limits, changes);
   reportCommonDroppedSettings(raw, gaps);
 
+  // Uptime Kuma uses the keyword columns only for its keyword monitor type;
+  // a plain web monitor with an old keyword or invert flag is still a plain
+  // web monitor.
+  let keyword: string | null = null;
+  if (type === "keyword") {
+    if (raw.keyword !== null && raw.keyword !== undefined) {
+      if (typeof raw.keyword !== "string") return skip("Keyword could not be read.", name);
+      if (raw.keyword.length > 0) {
+        if (!raw.keyword.isWellFormed()) return skip("Keyword is not valid Unicode text.", name);
+        if (/\p{Cc}/u.test(raw.keyword)) return skip("Keyword contains control characters.", name);
+        if (Array.from(raw.keyword).length > KEYWORD_MAX_LENGTH) {
+          return skip(`Keyword is longer than Canary's ${KEYWORD_MAX_LENGTH}-character limit.`, name);
+        }
+        keyword = raw.keyword;
+      }
+    }
+    if (keyword === null) return skip("Keyword monitor has no keyword text.", name);
+  }
+
   if (type === "push") {
     let keptPushToken: string | null = null;
     if (typeof raw.pushToken === "string" && raw.pushToken.trim().length > 0) {
       const token = raw.pushToken.trim();
       secrets.pushToken = true;
-      if (includeSecrets) secretValues(secrets).pushToken = token;
-      if (!includeSecrets) {
+      if (keepPushTokens) secretValues(secrets).pushToken = token;
+      if (!keepPushTokens) {
         gaps.push(
-          "The Uptime Kuma push token cannot be kept because secrets were not opted in, so a new token will be issued and senders must be updated.",
+          "The Uptime Kuma push token cannot be kept because keeping push tokens was not chosen, so a new token will be issued and senders must be updated.",
         );
       } else if (isValidPushToken(token)) {
         keptPushToken = token;
@@ -862,6 +890,9 @@ function buildMonitorPreview(
     });
     method = "GET";
   }
+  if (keyword !== null && method === "HEAD") {
+    return skip("Keyword checks cannot use HEAD; use GET in Uptime Kuma.", name);
+  }
 
   const statusCodes = readAcceptedStatusCodes(raw.acceptedStatusCodesRaw);
   if (!statusCodes.ok) {
@@ -964,6 +995,7 @@ function buildMonitorPreview(
     timeout_ms: effectiveTimeoutMs(timeout, raw.interval, limits, changes),
     follow_redirects: followRedirects,
   };
+  if (keyword !== null) draft.keyword = keyword;
   if (ignoreTls === true && limits.target === "node") draft.ignore_tls = true;
   applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);
   return finish("create", name, sourceType, null, draft);
@@ -1053,40 +1085,11 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
   return suggestions;
 }
 
-function gcd(a: bigint, b: bigint): bigint {
-  let x = a < 0n ? -a : a;
-  let y = b < 0n ? -b : b;
-  while (y !== 0n) {
-    const next = x % y;
-    x = y;
-    y = next;
-  }
-  return x === 0n ? 1n : x;
-}
-
-/** Exact sum of 60 / interval, as the API's own budget check computes it. */
-function checksPerMinute(intervals: readonly number[]): { numerator: bigint; denominator: bigint } {
-  let numerator = 0n;
-  let denominator = 1n;
-  for (const interval of intervals) {
-    const nextNumerator = numerator * BigInt(interval) + 60n * denominator;
-    const nextDenominator = denominator * BigInt(interval);
-    const divisor = gcd(nextNumerator, nextDenominator);
-    numerator = nextNumerator / divisor;
-    denominator = nextDenominator / divisor;
-  }
-  return { numerator, denominator };
-}
-
-function formatRate(numerator: bigint, denominator: bigint): string {
-  const value = Number(numerator) / Number(denominator);
-  return Number.isInteger(value) ? String(value) : value.toFixed(2);
-}
-
 /**
  * Warn when the monitors that will run exceed the Cloudflare budget. Paused
  * monitors do not run (the plan pauses them right after creating them), and
- * the Health half of a joined pair is not created.
+ * the Health half of a joined pair is not created. The weight and rate come
+ * from the API's own budget code (src/budget.ts).
  */
 function budgetWarnings(
   running: readonly CreateMonitorRequest[],
@@ -1094,17 +1097,30 @@ function budgetWarnings(
   scope: string,
 ): string[] {
   if (limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null) return [];
-  const pull = checksPerMinute(running.filter((body) => body.type === "pull").map((body) => body.interval_seconds));
-  const total = checksPerMinute(running.map((body) => body.interval_seconds));
+  const budgets = running.map((body) => ({
+    type: body.type,
+    interval_seconds: body.interval_seconds,
+    paused: false,
+    follow_redirects: body.follow_redirects,
+    keyword: body.keyword ?? null,
+  }));
+  const pull = budgetRate(budgets, "pull");
+  const total = budgetRate(budgets, "total");
+  const keyword = budgetRate(budgets, "keyword");
   const warnings: string[] = [];
   if (pull.numerator > BigInt(limits.maxPullPerMinute) * pull.denominator) {
     warnings.push(
-      `${scope} would run ${formatRate(pull.numerator, pull.denominator)} pull checks a minute on Cloudflare; the budget is ${limits.maxPullPerMinute} and the API refuses configurations over it.`,
+      `${scope} would run ${formatBudgetRate(pull.numerator, pull.denominator)} pull checks a minute on Cloudflare; the budget is ${limits.maxPullPerMinute} and the API refuses configurations over it.`,
     );
   }
   if (total.numerator > BigInt(limits.maxTotalPerMinute) * total.denominator) {
     warnings.push(
-      `${scope} would need ${formatRate(total.numerator, total.denominator)} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
+      `${scope} would need ${formatBudgetRate(total.numerator, total.denominator)} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
+    );
+  }
+  if (limits.maxKeywordPerMinute !== null && keyword.numerator > BigInt(limits.maxKeywordPerMinute) * keyword.denominator) {
+    warnings.push(
+      `${scope} would run ${formatBudgetRate(keyword.numerator, keyword.denominator)} keyword checks a minute on Cloudflare; the budget is ${limits.maxKeywordPerMinute} and the API refuses configurations over it.`,
     );
   }
   return warnings;
@@ -1123,7 +1139,7 @@ export function buildPreview(snapshot: RawSnapshot, options: KumaImportOptions):
   const warnings: string[] = ["Monitor history is not imported."];
   const gaps: string[] = [];
   if (snapshot.groupNames.length > 0) {
-    gaps.push(`Status-page groups are not imported: ${snapshot.groupNames.join(", ")}.`);
+    gaps.push(`Status-page groups are not imported: ${snapshot.groupNames.join(", ")}; Canary monitor groups are set on each monitor's edit page.`);
   }
   const monitors = snapshot.monitors.map((raw) => buildMonitorPreview(raw, snapshot, options, limits));
   const pairSuggestions = suggestPairs(monitors, warnings);

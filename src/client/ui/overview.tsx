@@ -59,7 +59,7 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
     return (
       <>
         <Top mood="nodata" title="No monitors yet" lead="Add the first thing Canary should watch." />
-        <section class="cn-first" aria-label="Two kinds of monitor">
+        <section class="cn-first" aria-label="Ways to add monitors">
           <div class="cn-card">
             <Chip>Web</Chip>
             <h2 class="cn-h2">Canary visits an address</h2>
@@ -71,6 +71,12 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
             <h2 class="cn-h2">Your job reports in</h2>
             <p class="cn-soft">For backups, scripts and devices. They call Canary when they finish. Canary tells you when a call is late.</p>
             <a class="cn-btn cn-btn-outline" href="/add?type=push">Add a push monitor</a>
+          </div>
+          <div class="cn-card">
+            <Chip>Import</Chip>
+            <h2 class="cn-h2">Coming from Uptime Kuma</h2>
+            <p class="cn-soft">Read a <code>kuma.db</code> or a v1 JSON backup in your browser, preview every monitor, then import the ones you choose.</p>
+            <a class="cn-btn cn-btn-outline" href="/import">Import from Uptime Kuma</a>
           </div>
         </section>
         {side}

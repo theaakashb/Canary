@@ -1,20 +1,10 @@
 // Calls to Canary's admin API. The session cookie does the signing in; the
 // admin token is sent once, to sign in, and never kept.
 
+import { ApiError } from "./problem.ts";
 import type { ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
 
-export class ApiError extends Error {
-  /** 0 when Canary could not be reached at all. */
-  readonly status: number;
-  readonly code: string;
-  readonly retryAfter?: number;
-  constructor(status: number, code: string, message: string, retryAfter?: number) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    this.retryAfter = retryAfter;
-  }
-}
+export { ApiError, problemText } from "./problem.ts";
 
 async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   let response: Response;
@@ -75,14 +65,3 @@ export const api = {
   removeWindow: (id: string) => call<void>("DELETE", `/maintenance-windows/${encodeURIComponent(id)}`),
   endWindow: (id: string) => call<ApiMaintenanceWindow>("POST", `/maintenance-windows/${encodeURIComponent(id)}/end`),
 };
-
-/** A failed call in the page's words: what went wrong, then what to do. */
-export function problemText(error: unknown): string {
-  if (!(error instanceof ApiError)) return "Something went wrong in this page. Reload it and try again.";
-  if (error.status === 0) return "Canary could not be reached. Check the connection and try again.";
-  if (error.code === "rate_limited") return `A test was sent less than 30 seconds ago. Try again in ${error.retryAfter ?? 30} s.`;
-  if (error.code === "not_configured") return "This monitor has no channel. Add one on its edit page.";
-  if (error.code === "delivery_failed" || error.code === "invalid_settings") return error.message;
-  if (error.code === "not_found") return "This monitor no longer exists.";
-  return `Canary answered ${error.status}: ${error.message}`;
-}
