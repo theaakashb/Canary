@@ -4,6 +4,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api, ApiError, problemText, saveFailure } from "../lib/api.ts";
 import { every, meter, sentence, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
+import { routeNotice } from "../lib/router.ts";
 import type { ApiMeter, ApiMonitor, ApiSyncStatus, Visibility } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { Seg } from "./fields.tsx";
@@ -27,7 +28,7 @@ export function AlertsPage({ data, actions }: { data: Data; actions: Actions }) 
     setBusy(m.id);
     try {
       await api.testAlert(m.id);
-      setSaid({ ok: true, text: `Test sent for ${m.name}.` });
+      setSaid({ ok: true, text: routeNotice("alerts", { name: m.name }, `Test sent for ${m.name}.`) });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else setSaid({ ok: false, text: `${m.name}: ${problemText(error)}` });

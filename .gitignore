@@ -1,6 +1,8 @@
 node_modules/
 dist/
 dist-node/
+dist-site/
+site-shots/
 .cloudflare/
 .wrangler/
 .dev.vars*

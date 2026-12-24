@@ -6,6 +6,16 @@ import type { ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, Api
 
 export { ApiError, problemText } from "./problem.ts";
 
+/** The one request function the page uses: fetch in the app, a local stand-in in the demo. */
+export type ApiRequest = (url: string, init: RequestInit) => Promise<Response>;
+
+let request: ApiRequest = (url, init) => fetch(url, init);
+
+/** Replace the request function (the demo does). The app never calls this. */
+export function setRequest(next: ApiRequest): void {
+  request = next;
+}
+
 /**
  * How far the Date header may differ from this device's clock and still be trusted: up to 7 minutes covers
  * a device clock that is a few minutes off, while a Date header 10 minutes old (from a caching middlebox)
@@ -61,7 +71,7 @@ async function callMeta<T>(method: string, path: string, body?: unknown, signal?
       cache: "no-store",
       signal: controller.signal,
     } as RequestInit;
-    response = await Promise.race([fetch(`/api/v1${path}`, init), aborted]);
+    response = await Promise.race([request(`/api/v1${path}`, init), aborted]);
     const header = response.headers.get("Date");
     const parsedDate = header === null ? Number.NaN : Date.parse(header);
     serverDate = Number.isFinite(parsedDate) ? parsedDate : null;

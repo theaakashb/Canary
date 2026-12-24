@@ -41,8 +41,7 @@ import { startTargets, type FakeTargets } from "./helpers/targets.ts";
  * - `site`: a pull check of a public site (every minute unless a test says
  *   otherwise).
  *
- * All copied monitors share the main-watching monitor's webhook, as the channel
- * rule makes them, so messages are counted apart by monitor id. The
+ * Each has its own webhook, so the messages of each are counted apart. The
  * pushes of minute m arrive 20 s (main) or 15 s (senders) before the tick of
  * minute m. So x or y last pushed in minute m is missed at the tick of minute
  * m + 2 (its deadline is m + 2 minutes minus 15 s), and main last heard in
@@ -55,7 +54,6 @@ const MIN = 60_000;
 const H = 1_700_006_400_000;
 const SHORT = 300;
 const MAIN = "main";
-const SYNC_TOKEN = "unit-test-sync-token-bbbbbbbbbbbbbbbb";
 
 const CF_ALERTS: AlertLimits = { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs: SHORT, allowPrivateTargets: true };
 const NODE_ALERTS: AlertLimits = { ...NODE_ALERT_LIMITS, timeoutMs: SHORT };
@@ -108,7 +106,7 @@ function webhook(name: string): Partial<MonitorRecord> {
 
 /** Messages each monitor's webhook received. */
 function messages(name: string): Record<string, unknown>[] {
-  return fake.hooks("/hook/main").filter((message) => (message.monitor as { id?: string } | undefined)?.id === name);
+  return fake.hooks(`/hook/${name}`);
 }
 
 function states(message: Record<string, unknown>): string[] {
@@ -140,15 +138,7 @@ async function setup(adapter: DbAdapter, options: SetupOptions = {}): Promise<vo
     ...(options.mainChannel === false ? {} : webhook("main")),
   });
   for (const id of options.fast === false ? [] : ["x", "y"]) {
-    await insertMonitor(adapter, {
-      id,
-      name: `Watchdog - ${id.toUpperCase()}`,
-      interval_seconds: 60,
-      grace_seconds: 60,
-      copied_from: `main-${id}`,
-      sync_alerts: 1,
-      ...webhook("main"),
-    });
+    await insertMonitor(adapter, { id, name: `Watchdog - ${id.toUpperCase()}`, interval_seconds: 60, grace_seconds: 60, ...webhook(id) });
   }
   for (const extra of options.extra ?? []) {
     await insertMonitor(adapter, {
@@ -156,9 +146,7 @@ async function setup(adapter: DbAdapter, options: SetupOptions = {}): Promise<vo
       name: `Watchdog - ${extra.id}`,
       interval_seconds: extra.interval,
       grace_seconds: extra.grace,
-      copied_from: `main-${extra.id}`,
-      sync_alerts: 1,
-      ...webhook("main"),
+      ...webhook(extra.id),
     });
   }
   await insertMonitor(adapter, {
@@ -168,9 +156,7 @@ async function setup(adapter: DbAdapter, options: SetupOptions = {}): Promise<vo
     url: targets.url("/ok?m=site"),
     interval_seconds: options.siteInterval ?? 60,
     timeout_ms: SHORT,
-    copied_from: "main-site",
-    sync_alerts: 1,
-    ...webhook("main"),
+    ...webhook("site"),
   });
   if (options.standby !== false) await setStandbyForStatement(adapter, MAIN).run();
 }
@@ -191,7 +177,6 @@ function tick(adapter: DbAdapter, at: number, extra: { heartbeatUrl?: string; fe
     alertLimits: CF_ALERTS,
     subrequestLimit: CLOUDFLARE_SUBREQUESTS,
     now: at,
-    syncToken: SYNC_TOKEN,
     log: () => undefined,
     ...extra,
   });
@@ -530,7 +515,7 @@ both("blocker 2: a main message given up while the alert service is down does no
   await setup(adapter);
   await minutes(adapter, 0, 2, () => ALL);
   // The backup's alert service fails for every monitor from minute 3.
-  fake.mode("main", "fail");
+  for (const name of ["main", "x", "y", "site"]) fake.mode(name, "fail");
   await minutes(adapter, 3, 22, () => ({}));
   // Main's down message (raised at minute 7) was tried at 7, 8, 10, 14 and 22 and given up.
   const mainState = await deliveryState(adapter, MAIN);
@@ -538,13 +523,13 @@ both("blocker 2: a main message given up while the alert service is down does no
   assert.notEqual(mainState?.failed_at, null);
   assert.equal(await waiting(adapter, MAIN), 0);
   assert.equal(await waiting(adapter, "x"), 1, "still held while main's message was on its way");
-  assert.equal(messages("main").length, 5, "five failed tries");
-  assert.equal(messages("x").length, 0, "x was not tried while main's message was on its way");
+  assert.equal(fake.hooks("/hook/main").length, 5, "five failed tries");
+  assert.equal(fake.hooks("/hook/x").length, 0, "x was not tried while main's message was on its way");
   // x and y are sent from minute 23 (main's message given up), fail at 23,
   // 24 and 26, and are delivered at 30 once the service is back.
   await minutes(adapter, 23, 27, () => ({}));
-  assert.equal(messages("x").length, 3, "tried at 23, 24 and 26 while the service is down");
-  fake.mode("main", "ok");
+  assert.equal(fake.hooks("/hook/x").length, 3, "tried at 23, 24 and 26 while the service is down");
+  for (const name of ["main", "x", "y", "site"]) fake.mode(name, "ok");
   await minutes(adapter, 28, 31, () => ({}));
   for (const id of ["x", "y"]) {
     assert.equal(await waiting(adapter, id), 0);
@@ -558,7 +543,7 @@ both("blocker 2: a main message given up while the alert service is down does no
     });
     assert.deepEqual(messages(id).map(states), Array(4).fill(["up>down"]), "tried at 23, 24, 26 and delivered at 30");
   }
-  assert.equal(messages("main").length, 5, "the main message was never delivered");
+  assert.equal(fake.hooks("/hook/main").length, 5, "the main message was never delivered");
 });
 
 both("blocker 2: a main-watching monitor with no channel holds nothing", async (adapter) => {
@@ -867,7 +852,6 @@ function baseMonitor(): StandbyMonitor {
     grace_seconds: 240,
     notify_type: "webhook",
     up_since: H,
-    copied_from: null,
   };
 }
 
@@ -979,7 +963,6 @@ function pair(mainDb: DbAdapter, backupDb: DbAdapter, clock: { now: number; inte
         limits: CF_TICK,
         alertLimits: CF_ALERTS,
         subrequestLimit: CLOUDFLARE_SUBREQUESTS,
-        syncToken: SYNC_TOKEN,
         fetch: fetchFor("backup"),
         now: at,
         log: () => undefined,
@@ -1004,7 +987,6 @@ async function pairSetup(mainDb: DbAdapter, backupDb: DbAdapter, ids: readonly s
         interval_seconds: 60,
         grace_seconds: 60,
         push_token: `token-${id}-0000`,
-        ...(side === "backup" ? { copied_from: `main-${id}`, sync_alerts: 1 } : {}),
         ...pairHook(side, id),
       });
     }

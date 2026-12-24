@@ -29,6 +29,8 @@ jobs:
         run: make test
       - name: build
         run: npm run build
+      - name: build public page
+        run: SITE_URL=https://example.com npm run build:site
       - name: smoke test Node server
         run: |
           PORT=3100 node dist-node/node.js > node-server.log 2>&1 &

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import { badgeName, badgeSvg, escapeXml } from "../src/api/badge.ts";
-import { BADGE_READS, PUBLIC_FAILURE_HOLD_MS, PublicStatusCache, resetPublicStatusCache } from "../src/api/public-cache.ts";
+import { BADGE_READS, PUBLIC_CLAIM_MS, PublicStatusCache, resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { setVisibility } from "../src/api/settings.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
@@ -333,6 +333,24 @@ function slowAdapter(adapter: DbAdapter, delayMs: number, failMonitors = false):
   return { prepare: (sql: string) => wrap(sql, adapter.prepare(sql)), batch: (statements) => adapter.batch(statements) };
 }
 
+/** An adapter that serves only the stored-snapshot read and fails every other query, like a dead database mid-rebuild. */
+function failAfterRead(adapter: DbAdapter): DbAdapter {
+  const fail = (): Promise<never> => Promise.reject(new Error("database unavailable"));
+  return {
+    prepare(sql: string): DbStatement {
+      if (/^SELECT value FROM settings WHERE key = \?$/.test(sql)) return adapter.prepare(sql);
+      const statement: DbStatement = {
+        bind: () => statement,
+        first: fail as DbStatement["first"],
+        all: fail as DbStatement["all"],
+        run: fail as DbStatement["run"],
+      };
+      return statement;
+    },
+    batch: fail,
+  };
+}
+
 both("5 and 20 badges at once with an old snapshot all load: one rebuilds, the rest wait and read the fresh snapshot", async (backend) => {
   const env = envFor(backend);
   const m = await insertMonitor(backend.adapter, { id: "mon-burst", name: "Burst one", state: "up" });
@@ -565,20 +583,20 @@ both("switching public status off is written into the stored snapshot at once, s
     env,
   );
   assert.equal(patch.status, 200);
-  // Even with a rebuild that cannot finish, the stored snapshot now says off.
+  // Even when every query after the snapshot read fails, the badge trusts the stored off at once.
   await backend.adapter
     .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', 0) WHERE key = 'public_snapshot'")
     .bind(Date.now() - 120_000)
     .run();
   resetPublicStatusCache();
-  const response = await badge(envFor(backend, slowAdapter(backend.adapter, 1, true)), m.id);
+  const response = await badge(envFor(backend, failAfterRead(backend.adapter)), m.id);
   assert.equal(response.status, 404);
   assert.equal(await response.text(), "Not Found");
   assert.equal(response.headers.get("cache-control"), "no-store");
 });
 
 
-both("a stored off that was never built is not trusted: the first build can be claimed after the 5 s hold, and never answers 404", async (backend) => {
+both("a stored off that was never built is not trusted: the first build can be claimed once the claim runs out, and never answers 404", async (backend) => {
   await insertMonitor(backend.adapter, { id: "mon-first", name: "First one", state: "up" });
   await setVisibility(backend.adapter, "status");
   resetPublicStatusCache();
@@ -594,8 +612,8 @@ both("a stored off that was never built is not trusted: the first build can be c
   const cache = new PublicStatusCache({ now: () => now });
   const waiting = await cache.badge(backend.adapter);
   assert.equal(waiting.kind, "unknown", "within the hold it is grey, never 404 from a placeholder that was never built");
-  // After the same 5-second pause the badge starts the first build itself.
-  now = t0 + PUBLIC_FAILURE_HOLD_MS + 1;
+  // Once the 15-second claim runs out the badge starts the first build itself.
+  now = t0 + PUBLIC_CLAIM_MS + 1;
   const fresh = await cache.badge(backend.adapter);
   assert.equal(fresh.kind, "ok");
   assert.equal(fresh.kind === "ok" && fresh.monitors[0].name, "First one");
@@ -613,8 +631,8 @@ both("after a failed first build the badge recovers by itself once the database 
   const failing = slowAdapter(backend.adapter, 0, true);
   const failed = await cache.badge(failing);
   assert.equal(failed.kind, "unknown", "grey while the first build fails");
-  // The database works again: after the 5-second hold the next badge builds the snapshot and finds the monitor.
-  now = t0 + PUBLIC_FAILURE_HOLD_MS + 1;
+  // The database works again: once the claim runs out the next badge builds the snapshot and finds the monitor.
+  now = t0 + PUBLIC_CLAIM_MS + 1;
   const recovered = await cache.badge(backend.adapter);
   assert.equal(recovered.kind, "ok", "the badge recovers without the public page being opened");
   assert.equal(recovered.kind === "ok" && recovered.monitors.some((entry) => entry.id === m.id), true);
@@ -631,4 +649,77 @@ both("the first badges on a fresh database never answer 404: fresh or grey, neve
   const bodies = await Promise.all(responses.map((r) => r.text()));
   for (const body of bodies) assert.ok(body.includes("First burst") || body.includes(">unknown</text>"), "fresh or grey, never 404");
   assert.ok(bodies.some((body) => body.includes("First burst")), "at least one badge built the first snapshot");
+});
+
+both("a claim on a built snapshot is held for 15 s, not 5 s", async (backend) => {
+  await insertMonitor(backend.adapter, { id: "mon-hold15", name: "Hold one", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const T = Date.now();
+  const primed = await new PublicStatusCache({ now: () => T }).get(backend.adapter, { sharePending: false });
+  assert.equal(primed.kind, "ok");
+  // Another request claimed 6 s ago; the snapshot is older than the 60 s limit.
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.built_at', ?, '$.claimed_at', ?) WHERE key = 'public_snapshot'")
+    .bind(T - 120_000, T - 6_000)
+    .run();
+  const readRow = async (): Promise<{ built_at: number; claimed_at: number }> =>
+    JSON.parse((await backend.adapter.prepare("SELECT value FROM settings WHERE key = 'public_snapshot'").first<{ value: string }>())!.value) as {
+      built_at: number;
+      claimed_at: number;
+    };
+  const before = await readRow();
+  const answer = await new PublicStatusCache({ now: () => T }).badge(backend.adapter);
+  assert.equal(answer.kind, "unknown", "6 s after another claim the badge does not take it over");
+  const after = await readRow();
+  assert.equal(after.claimed_at, before.claimed_at, "no new claim");
+  assert.equal(after.built_at, before.built_at, "no rebuild");
+});
+
+both("a slow first build keeps its claim and is stored while badges ask during it", async (backend) => {
+  const m = await insertMonitor(backend.adapter, { id: "mon-slowfirst", name: "Slow first", state: "up" });
+  await setVisibility(backend.adapter, "status");
+  resetPublicStatusCache();
+  resetVisibilityCache();
+  const T = Date.now();
+  let now = T;
+  let reached: () => void = () => {};
+  const atMonitorRead = new Promise<void>((resolve) => (reached = resolve));
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let delayed = false;
+  const slowFirst: DbAdapter = {
+    prepare(query: string): DbStatement {
+      const statement = backend.adapter.prepare(query);
+      if (delayed || !/FROM monitors ORDER BY/.test(query)) return statement;
+      delayed = true;
+      const wrap = (inner: DbStatement): DbStatement => ({
+        bind: (...values: unknown[]) => wrap(inner.bind(...values)),
+        first: inner.first.bind(inner) as DbStatement["first"],
+        all: (async () => {
+          reached();
+          await held;
+          return inner.all();
+        }) as DbStatement["all"],
+        run: inner.run.bind(inner) as DbStatement["run"],
+      });
+      return wrap(statement);
+    },
+    batch: (statements) => backend.adapter.batch(statements),
+  };
+  const cache = new PublicStatusCache({ now: () => now });
+  const first = cache.badge(slowFirst);
+  await atMonitorRead;
+  // The build has run 6 s, past the old 5 s first hold, and is still inside the 10 s limit.
+  now = T + 6_000;
+  const during = await cache.badge(slowAdapter(backend.adapter, 0, true));
+  assert.equal(during.kind, "unknown", "a badge asking during the first build loses the claim");
+  release();
+  const built = await first;
+  assert.equal(built.kind, "ok");
+  const row = await backend.adapter.prepare("SELECT value FROM settings WHERE key = 'public_snapshot'").first<{ value: string }>();
+  const saved = JSON.parse(row!.value) as { built_at: number; monitors: { id: string }[] };
+  assert.ok(saved.built_at > 0, "the slow first build was stored");
+  assert.equal(saved.monitors[0]?.id, m.id);
 });
