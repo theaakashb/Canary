@@ -75,8 +75,10 @@ export type StandbyMonitor = Pick<
   | "grace_seconds"
   | "notify_type"
   | "up_since"
-  | "copied_from"
->;
+> & {
+  /** Present on monitor rows; optional for callers that build the view by hand. */
+  copied_from?: string | null;
+};
 
 /** The main one missed its own push deadline: it is silent, not pushed `down`. */
 export function missed(monitor: StandbyMonitor): boolean {
@@ -165,10 +167,38 @@ export function darkAnnounced(
   return state.attempts < maxAttempts;
 }
 
+/**
+ * What backup mode holds on this Canary, decided in one place. First match wins:
+ * - `none`: `standby_for` is unset or `SYNC_URL` is set; or a copy waits for
+ *   confirmation (`sync_in.pending_confirm`); or the copy was received before
+ *   and is off now. Nothing is held: alerts go out at once.
+ * - `main`: the copy is not on here and no copy was ever received
+ *   (`sync_in.last_success_at` is empty). Backup mode holds, drops and sends
+ *   monitors made by hand exactly as it did before the copy existed.
+ * - `copy`: the copy is on here. Only copied monitors are held.
+ */
+export type BackupHold = "none" | "main" | "copy";
+
+export interface BackupHoldInput {
+  standbyFor: string | null;
+  syncUrlSet: boolean;
+  pendingConfirm: boolean;
+  copyOn: boolean;
+  receivedCopy: boolean;
+}
+
+export function backupHold(input: BackupHoldInput): BackupHold {
+  if (input.standbyFor === null || input.syncUrlSet) return "none";
+  if (input.pendingConfirm) return "none";
+  if (!input.copyOn && !input.receivedCopy) return "main";
+  if (input.copyOn) return "copy";
+  return "none";
+}
+
 export interface HoldInput {
   view: StandbyView;
-  /** Whether this Canary is a backup with the copy on; otherwise nothing is held. */
-  copyActive?: boolean;
+  /** What backup mode holds here, from `backupHold`. */
+  hold: BackupHold;
   monitor: StandbyMonitor;
   /** The waiting alerts carried by one message, oldest first. */
   rows: readonly { id: number; created_at: number }[];
@@ -199,13 +229,16 @@ const SEND: HoldDecision = { send: true, dropIds: [], dark: false };
  * The caller handles an open batch itself, never calling this for one.
  */
 export function holdDecision(input: HoldInput): HoldDecision {
-  const { view, monitor, rows, open, sentState, now } = input;
-  if (input.copyActive === false) return SEND;
+  const { view, hold, monitor, rows, open, sentState, now } = input;
+  if (hold === "none") return SEND;
   if (open) return SEND;
   if (monitor.id === view.mainId) return SEND;
-  // Only copied monitors are held. A monitor made here by hand is known to
-  // nobody else and always alerts at once.
-  if (monitor.copied_from === null) return SEND;
+  const copied = monitor.copied_from !== null && monitor.copied_from !== undefined;
+  // Before any copy was received, backup mode holds monitors made by hand as
+  // it always did; a copied row sends at once. With the copy on, only copied
+  // monitors are held, and a monitor made here by hand always alerts at once.
+  if (hold === "main" && copied) return SEND;
+  if (hold === "copy" && !copied) return SEND;
   // This Canary reported a failure: report the rest, up to the recovery.
   if (sentState !== null && sentState !== "up") return SEND;
   if (view.alive) {

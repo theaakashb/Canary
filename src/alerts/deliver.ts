@@ -13,6 +13,7 @@ import {
   type AlertLimits,
 } from "./limits.ts";
 import {
+  backupHold,
   darkAnnounced,
   holdDecision,
   mainNote,
@@ -79,8 +80,10 @@ export interface DeliveryOptions {
    * the same `batch()` as the give-up (true when a heartbeat URL is set).
    */
   recordDegraded?: boolean;
-  /** Whether this Canary is a backup with the copy on; false holds nothing. */
-  copyActive?: boolean;
+  /** Whether the settings copy is on here (valid SYNC_TOKEN and no SYNC_URL). */
+  copyOn?: boolean;
+  /** Whether SYNC_URL is set on this Canary, so it is a main and holds nothing. */
+  syncUrlSet?: boolean;
 }
 
 export interface DeliveryReport {
@@ -331,7 +334,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const log = options.log ?? ((message: string) => console.warn(message));
   const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const maxSends = Math.max(0, Math.min(limits.maxSends, options.maxSends ?? limits.maxSends));
-  const copyActive = options.copyActive === true;
+  const copyOn = options.copyOn === true;
   const report: DeliveryReport = {
     waiting: 0,
     subrequests: 0,
@@ -387,13 +390,21 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const view = standbyView(standbyFor, monitors, now);
   const aliveSince = view?.alive ? (monitors.get(view.mainId)?.up_since ?? null) : null;
   const mainMonitor = view === null ? undefined : monitors.get(view.mainId);
+  const syncState = parseSyncIn((syncRows?.results[0] as { value: string } | undefined)?.value ?? null);
+  const hold = backupHold({
+    standbyFor,
+    syncUrlSet: options.syncUrlSet === true,
+    pendingConfirm: syncState.pending_confirm !== null,
+    copyOn,
+    receivedCopy: syncState.last_success_at !== null,
+  });
   // While the copy is on, a copied monitor alerts only when sync_alerts is 1,
   // through the standby_for monitor's channel from these rows when it has one.
   // With the copy off (or this is the main), its stored channel is used and
   // sync_alerts is ignored.
   for (const monitor of monitors.values()) {
     if (monitor.copied_from === null) continue;
-    if (!copiedAlertsEnabled(monitor, copyActive)) {
+    if (!copiedAlertsEnabled(monitor, copyOn)) {
       monitor.notify_type = null;
       monitor.notify_webhook_url = null;
       monitor.notify_telegram_bot_token = null;
@@ -402,7 +413,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       monitor.notify_telegram_silent = 0;
       continue;
     }
-    if (copyActive && mainMonitor !== undefined && mainMonitor.notify_type !== null) {
+    if (copyOn && mainMonitor !== undefined && mainMonitor.notify_type !== null) {
       monitor.notify_type = mainMonitor.notify_type;
       monitor.notify_webhook_url = mainMonitor.notify_webhook_url;
       monitor.notify_telegram_bot_token = mainMonitor.notify_telegram_bot_token;
@@ -411,7 +422,6 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       monitor.notify_telegram_silent = mainMonitor.notify_telegram_silent;
     }
   }
-  const syncState = parseSyncIn((syncRows?.results[0] as { value: string } | undefined)?.value ?? null);
   const unwatched = {
     home: syncState.last_copy?.skipped.filter((entry) => entry.reason === "home").length ?? 0,
     selfSigned: syncState.last_copy?.skipped.filter((entry) => entry.reason === "self-signed").length ?? 0,
@@ -526,7 +536,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
         ? { send: true, dropIds: [], dark: false }
         : holdDecision({
             view,
-            copyActive,
+            hold,
             monitor: queue.monitor,
             rows: queue.rows,
             open: queue.open,

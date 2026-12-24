@@ -35,6 +35,7 @@ import {
 import { reconcileMaintenance } from "../api/maintenance.ts";
 import { parseSyncPayload, type SyncMonitorPayload, type SyncPayload, type SyncWindowPayload } from "./snapshot.ts";
 import { safeLine } from "../alerts/format.ts";
+import { clearSentStateStatement } from "../alerts/status.ts";
 import {
   acquireSyncLock,
   readSyncIn,
@@ -616,6 +617,9 @@ export async function applySync(
       if (configChanged) {
         const nextRev = crypto.randomUUID();
         statements.push(configUpdateStatement(adapter, target, current, now, nextRev));
+        if (current.notify_type !== null && target.channel.notify_type === null) {
+          statements.push(clearSentStateStatement(adapter, current.id));
+        }
         const resetFailures = checkConfigChanged(current, m) ? 0 : current.fail_count;
         current = {
           ...current,

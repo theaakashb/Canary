@@ -52,6 +52,8 @@ export interface TickOptions {
   signal?: AbortSignal;
   /** Wall clock for the deadline and latencies. Defaults to `Date.now`. */
   clock?: () => number;
+  /** Whether the settings copy is on here, so a copied monitor set to alert raises one. */
+  copyOn?: boolean;
 }
 
 export interface TickReport {
@@ -86,6 +88,8 @@ export interface TickReport {
   maintenanceStarted: number;
   /** Monitors whose maintenance window ended and resumed in this tick's write batch. */
   maintenanceEnded: number;
+  /** Raw `sync_out` setting, read in the tick's read batch so the copy check adds no query. */
+  syncOut: string | null;
 }
 
 export interface TickPlan {
@@ -293,9 +297,10 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     resumed: 0,
     maintenanceStarted: 0,
     maintenanceEnded: 0,
+    syncOut: null,
   };
 
-  const [claim, state, monitors, windowRows] = await adapter.batch<Record<string, unknown>>([
+  const [claim, state, monitors, windowRows, syncOutRow] = await adapter.batch<Record<string, unknown>>([
     adapter
       .prepare(
         `INSERT INTO scheduler_state (id, last_run_at, lease_id, lease_until) VALUES (1, NULL, ?, ?)
@@ -313,12 +318,15 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       .bind(startedAt),
     // Every window, in the same read batch (no extra query; no rows when there are none).
     adapter.prepare("SELECT * FROM maintenance_windows"),
+    // The main's copy state, in the same read batch: no query when the copy is off.
+    adapter.prepare("SELECT value FROM settings WHERE key = 'sync_out'"),
   ]);
+  report.syncOut = (syncOutRow?.results[0] as { value: string } | undefined)?.value ?? null;
   if ((claim?.meta.changes ?? 0) === 0) return report;
   report.ran = true;
 
   try {
-    const context: EngineContext = schedulerContext(state?.results[0]);
+    const context: EngineContext = { ...schedulerContext(state?.results[0]), copyOn: options.copyOn === true };
     const lastRunAt = context.lastRunAt;
     report.lastRunAt = lastRunAt;
     const monitorRows = (monitors?.results ?? []) as unknown as MonitorRecord[];

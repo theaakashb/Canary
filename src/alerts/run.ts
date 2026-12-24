@@ -18,6 +18,7 @@ import { prepareSync, runPreparedSync, syncStale, type PreparedSync } from "../s
 import type { ResolveHost } from "../sync/snapshot.ts";
 import type { SyncOutState } from "../sync/state.ts";
 import { copyIsOn } from "../sync/active.ts";
+import { hasSyncUrl } from "../sync/url.ts";
 import { syncCopiedChannels } from "../sync/channel.ts";
 
 export interface ScheduledTickOptions extends TickOptions {
@@ -59,13 +60,13 @@ export interface ScheduledTickReport {
  * that gets through, and is kept in the database so a restart keeps it.
  */
 export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTickOptions): Promise<ScheduledTickReport> {
-  const tick = await runTick(adapter, options);
+  const copyActive = copyIsOn(options.syncToken, options.syncUrl);
+  const tick = await runTick(adapter, { ...options, copyOn: copyActive });
   const report: ScheduledTickReport = { tick, alerts: null, heartbeat: null, subrequests: tick.subrequests };
   if (!tick.ran || options.signal?.aborted) return report;
 
   const log = options.log ?? ((message: string) => console.warn(message));
   const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
-  const copyActive = copyIsOn(options.syncToken, options.syncUrl);
   // After the checks and right before sending: a backup with the copy on
   // moves copied monitors to the standby_for channel. Copy off or main: no
   // query at all.
@@ -90,7 +91,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       allowPrivateTargets: options.alertLimits.allowPrivateTargets,
       resolveHost: options.resolveHost,
       log,
-    });
+    }, tick.syncOut);
   } catch (error) {
     log(`settings copy could not be prepared: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -108,7 +109,8 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       telegramApi: options.telegramApi,
       log,
       recordDegraded: heartbeatUrl !== "",
-      copyActive,
+      copyOn: copyActive,
+      syncUrlSet: hasSyncUrl(options.syncUrl),
     });
     report.subrequests += report.alerts.subrequests;
     trouble = report.alerts.trouble;

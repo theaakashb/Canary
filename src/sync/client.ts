@@ -12,6 +12,7 @@ import { checkSyncUrl, hasSyncUrl, originOf } from "./url.ts";
 import { buildSnapshot, payloadOf, type BuiltSnapshot, type ResolveHost, type SyncPayload } from "./snapshot.ts";
 import {
   emptySyncOut,
+  parseSyncOut,
   readSyncOut,
   syncOutStatement,
   type SkippedMonitor,
@@ -76,8 +77,12 @@ export function syncStale(state: SyncOutState | null, now: number, syncUrl: stri
  * happens here; the only write marks needs_copy while the copy is off or
  * misconfigured.
  */
-export async function prepareSync(adapter: DbAdapter, options: SyncOptions): Promise<PreparedSync> {
-  const state = await readSyncOut(adapter);
+export async function prepareSync(
+  adapter: DbAdapter,
+  options: SyncOptions,
+  preloadedSyncOut?: string | null,
+): Promise<PreparedSync> {
+  const state = preloadedSyncOut === undefined ? await readSyncOut(adapter) : parseSyncOut(preloadedSyncOut);
   const mainId = state?.main_id ?? crypto.randomUUID();
   const token = checkSyncToken(options.token);
   const url = checkSyncUrl(options.syncUrl);

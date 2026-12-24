@@ -17,9 +17,9 @@ export function copyIsOn(token: string | undefined, syncUrl: string | undefined)
  * a copied monitor only follows sync_alerts while the copy is on here.
  */
 export function copiedAlertsEnabled(
-  row: { copied_from: string | null; sync_alerts: number },
+  row: { copied_from?: string | null; sync_alerts: number },
   copyOn: boolean,
 ): boolean {
-  if (row.copied_from === null) return true;
+  if (row.copied_from === null || row.copied_from === undefined) return true;
   return copyOn ? row.sync_alerts === 1 : true;
 }

@@ -15,11 +15,15 @@ import {
   type PushInput,
 } from "../state/engine.ts";
 import { activeMaintenanceFor, maintenancePause, readMaintenanceWindows } from "../state/maintenance.ts";
+import { copyIsOn } from "../sync/active.ts";
 
 export interface PushBindings {
   DB: DbAdapter;
   /** Set by the Node entrypoint; absent means Cloudflare. */
   TARGET?: "cloudflare" | "node";
+  /** The settings copy settings, so a copied monitor set to alert raises one. */
+  SYNC_TOKEN?: string;
+  SYNC_URL?: string;
 }
 
 export interface PushRouteOptions {
@@ -153,6 +157,7 @@ export function createPushRoutes(options: PushRouteOptions = {}): Hono<{ Binding
       ...(await readSchedulerContext(adapter)),
       // On Cloudflare a push limit stored above today's cap is held to it.
       pushLimitCap: c.env.TARGET === "node" ? undefined : CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR,
+      copyOn: copyIsOn(c.env.SYNC_TOKEN, c.env.SYNC_URL),
     };
     // With windows stored, the monitor's pause is brought in line first, also
     // before the next tick does it: under a window the push is only a sign of
