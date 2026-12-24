@@ -20,6 +20,17 @@ export interface TickLimits {
   /** Redirect hops a check follows at most, when its monitor enables them. */
   maxRedirects: number;
   /**
+   * Decoded bytes of response body a keyword check reads at most. Cloudflare
+   * reads 64 KB; Docker/Node reads 1 MB.
+   */
+  keywordBodyLimitBytes: number;
+  /**
+   * Keyword checks one tick starts at most. Cloudflare starts 4, so the body
+   * reads stay inside Workers Free's 10 ms CPU per scheduled run; Docker/Node
+   * has no such cap.
+   */
+  keywordChecksPerTick: number;
+  /**
    * A check is started only if its timeout ends within this many ms of the
    * tick's start, so every check finishes inside the tick.
    */
@@ -34,6 +45,14 @@ export interface TickLimits {
   /** Whether private-network and local targets may be checked. */
   allowPrivateTargets: boolean;
 }
+
+/** Keyword checks a minute allowed on Cloudflare, across all monitors. */
+export const CLOUDFLARE_KEYWORD_PER_MINUTE = 4;
+/** Decoded body bytes a keyword check reads at most on each target. */
+export const CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES = 64 * 1024;
+export const NODE_KEYWORD_BODY_LIMIT_BYTES = 1024 * 1024;
+/** Keyword checks one Cloudflare tick starts at most. */
+export const CLOUDFLARE_KEYWORD_CHECKS_PER_TICK = 4;
 
 /** Subrequests per Cloudflare invocation, and those kept for alerts and the self-heartbeat. */
 export const CLOUDFLARE_SUBREQUESTS = 50;
@@ -51,6 +70,8 @@ export const CLOUDFLARE_LIMITS: TickLimits = {
   concurrency: 6,
   maxTimeoutMs: 8_000,
   maxRedirects: 3,
+  keywordBodyLimitBytes: CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES,
+  keywordChecksPerTick: CLOUDFLARE_KEYWORD_CHECKS_PER_TICK,
   deadlineMs: 58_000,
   leaseMs: 90_000,
   dueSlackMs: 10_000,
@@ -65,6 +86,8 @@ export const NODE_LIMITS: TickLimits = {
   concurrency: 16,
   maxTimeoutMs: 30_000,
   maxRedirects: 3,
+  keywordBodyLimitBytes: NODE_KEYWORD_BODY_LIMIT_BYTES,
+  keywordChecksPerTick: Number.POSITIVE_INFINITY,
   deadlineMs: 45_000,
   leaseMs: 75_000,
   dueSlackMs: 2_000,

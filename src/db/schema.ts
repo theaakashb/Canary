@@ -315,6 +315,19 @@ export const MONITOR_GROUP_SCHEMA_SQL = `-- Migration number: 0009
 ALTER TABLE monitors ADD COLUMN group_name TEXT;
 `;
 
+/**
+ * `migrations/0010_keyword.sql`; a test asserts the two stay identical.
+ * Numbered 0010 and recorded by id, so it applies with or without 0008.
+ */
+export const KEYWORD_SCHEMA_SQL = `-- Migration number: 0010
+-- Optional keyword check for pull monitors: a text that must appear in the
+-- response body. NULL means no keyword and the body is not read. Written only
+-- when a monitor is created or changed, never per check. Numbered 0010 and
+-- recorded by id, so it applies with or without 0008.
+
+ALTER TABLE monitors ADD COLUMN keyword TEXT;
+`;
+
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -337,6 +350,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0007_maintenance_windows", sql: MAINTENANCE_WINDOWS_SCHEMA_SQL },
   { id: "0008_standby", sql: STANDBY_SCHEMA_SQL },
   { id: "0009_monitor_group", sql: MONITOR_GROUP_SCHEMA_SQL },
+  { id: "0010_keyword", sql: KEYWORD_SCHEMA_SQL },
   { id: "0011_sync", sql: SYNC_SCHEMA_SQL },
 ];
 

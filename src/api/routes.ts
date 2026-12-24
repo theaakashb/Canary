@@ -21,7 +21,7 @@ import {
   requireAdmin,
   sessionCookieHeader,
 } from "./auth.ts";
-import { budgetUsage, checkCheckBudget, limitsFor } from "./limits.ts";
+import { budgetUsage, checkCheckBudget, limitsFor, type BudgetMonitor } from "./limits.ts";
 import {
   adminMonitor,
   budgetMonitors,
@@ -195,6 +195,18 @@ async function setPausedRespectingMaintenance(
 
 type PauseChange = { ok: true } | { ok: false; status: number; code: string; message: string };
 
+/** A stored monitor row as the budget sees it. */
+function storedBudgetMonitor(row: MonitorRecord): BudgetMonitor {
+  return {
+    type: row.type,
+    interval_seconds: row.interval_seconds,
+    follow_redirects: row.follow_redirects,
+    keyword: row.keyword !== null && row.keyword.length > 0,
+    paused: row.paused !== 0,
+    paused_until: row.paused_until ?? null,
+  };
+}
+
 /**
  * The one path for pausing and resuming one monitor, from the pause and
  * resume routes and from `PATCH {"paused": ...}`: the budget check, then the
@@ -212,13 +224,20 @@ async function changePause(
 ): Promise<PauseChange> {
   const needsBudget = paused ? row.paused !== 0 && row.paused_until === null && until !== null : row.paused !== 0;
   if (needsBudget) {
-    const budgetError = await checkMonitorBudget(db, limits, row.id, {
-      type: row.type,
-      interval_seconds: row.interval_seconds,
-      follow_redirects: row.follow_redirects,
-      paused,
-      paused_until: paused ? until : null,
-    });
+    const budgetError = await checkMonitorBudget(
+      db,
+      limits,
+      row.id,
+      {
+        type: row.type,
+        interval_seconds: row.interval_seconds,
+        follow_redirects: row.follow_redirects,
+        keyword: row.keyword !== null && row.keyword.length > 0,
+        paused,
+        paused_until: paused ? until : null,
+      },
+      storedBudgetMonitor(row),
+    );
     if (budgetError !== null) return { ok: false, status: 400, code: "over_budget", message: budgetError };
   }
   const outcome = paused
@@ -384,6 +403,8 @@ async function getInstallation(c: Context<ApiEnv>): Promise<Response> {
       max_push_limit_per_hour: limits.maxPushLimitPerHour,
       web_checks_per_minute: { used: used.pull, allowed: limits.maxPullPerMinute },
       results_per_minute: { used: used.total, allowed: limits.maxTotalPerMinute },
+      keyword_checks_per_minute: { used: used.keyword, allowed: limits.maxKeywordPerMinute },
+      keyword_body_limit_bytes: limits.keywordBodyLimitBytes,
       unverified_certificates: limits.target === "node",
       heartbeat_configured: typeof c.env.HEARTBEAT_URL === "string" && c.env.HEARTBEAT_URL.trim() !== "",
     },
@@ -405,12 +426,19 @@ async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
   if (pushToken !== null && (await isPushTokenInUse(db, pushToken))) {
     return errorResponse(c, 409, "push_token_in_use", "push_token is already in use");
   }
-  const budgetError = await checkMonitorBudget(db, limits, null, {
-    type: parsed.value.type,
-    interval_seconds: parsed.value.interval_seconds,
-    follow_redirects: parsed.value.follow_redirects,
-    paused: false,
-  });
+  const budgetError = await checkMonitorBudget(
+    db,
+    limits,
+    null,
+    {
+      type: parsed.value.type,
+      interval_seconds: parsed.value.interval_seconds,
+      follow_redirects: parsed.value.follow_redirects,
+      keyword: parsed.value.keyword !== null,
+      paused: false,
+    },
+    null,
+  );
   if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
   const config = { ...parsed.value, group_name: await canonicalGroupName(db, parsed.value.group_name, null) };
   let id: string;
@@ -460,13 +488,20 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
     // from this request is open-ended unless the pause route set an end time.
     const pausedUntil =
       paused === undefined || paused === (row.paused !== 0) ? (row.paused_until ?? null) : null;
-    const budgetError = await checkMonitorBudget(db, limits, id, {
-      type: row.type,
-      interval_seconds: config.interval_seconds,
-      follow_redirects: config.follow_redirects,
-      paused: effectivePaused,
-      paused_until: effectivePaused ? pausedUntil : null,
-    });
+    const budgetError = await checkMonitorBudget(
+      db,
+      limits,
+      id,
+      {
+        type: row.type,
+        interval_seconds: config.interval_seconds,
+        follow_redirects: config.follow_redirects,
+        keyword: config.keyword !== null,
+        paused: effectivePaused,
+        paused_until: effectivePaused ? pausedUntil : null,
+      },
+      storedBudgetMonitor(row),
+    );
     if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
 
     let current = row;
@@ -636,10 +671,12 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
       type: row.type,
       interval_seconds: row.interval_seconds,
       follow_redirects: row.follow_redirects,
+      keyword: row.keyword !== null && row.keyword.length > 0,
       paused: false,
       paused_until: null,
     })),
     limits,
+    rows.map(storedBudgetMonitor),
   );
   if (!budget.ok) return errorResponse(c, 400, "over_budget", budget.message);
   const now = Date.now();

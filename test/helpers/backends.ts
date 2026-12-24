@@ -237,6 +237,7 @@ export async function insertMonitor(
     latency_threshold_ms: null,
     follow_redirects: 0,
     ignore_tls: 0,
+    keyword: null,
     group_name: null,
     copied_from: null,
     sync_alerts: 0,

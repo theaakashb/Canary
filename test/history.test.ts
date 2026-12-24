@@ -562,6 +562,8 @@ both("the installation's facts and limits, without the heartbeat's URL", async (
     max_push_limit_per_hour: 120,
     web_checks_per_minute: { used: 4, allowed: 40 },
     results_per_minute: { used: 6, allowed: 50 },
+    keyword_checks_per_minute: { used: 0, allowed: 4 },
+    keyword_body_limit_bytes: 65536,
     unverified_certificates: false,
     heartbeat_configured: true,
   });
@@ -589,6 +591,8 @@ both("the installation's facts and limits, without the heartbeat's URL", async (
     max_push_limit_per_hour: 86400,
     web_checks_per_minute: { used: 4, allowed: null },
     results_per_minute: { used: 6, allowed: null },
+    keyword_checks_per_minute: { used: 0, allowed: null },
+    keyword_body_limit_bytes: 1048576,
     unverified_certificates: true,
     heartbeat_configured: false,
   });

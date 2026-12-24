@@ -70,6 +70,7 @@ function row(url: string, ignoreTls: boolean, timeoutMs: number): MonitorRecord 
     latency_threshold_ms: null,
     follow_redirects: 0,
     ignore_tls: ignoreTls ? 1 : 0,
+    keyword: null,
     group_name: null,
     copied_from: null,
     sync_alerts: 0,
