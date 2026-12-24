@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "preact/hooks";
 import { api, ApiError, problemText, saveFailure } from "../lib/api.ts";
+import { backupChoices, backupWarnings } from "../lib/backup-mode.ts";
 import { every, meter, sentence, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
@@ -168,6 +169,9 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [vis, setVis] = useState<Visibility>();
   const [savedRefresh, setSavedRefresh] = useState<PublicRefreshSeconds>();
   const [refresh, setRefresh] = useState<PublicRefreshSeconds>();
+  // undefined: not loaded; null: off.
+  const [savedBackup, setSavedBackup] = useState<string | null>();
+  const [backup, setBackup] = useState<string | null>();
   const [loadProblem, setLoadProblem] = useState<string>();
   const [problem, setProblem] = useState<{ lead: string; text: string }>();
   const [signOutProblem, setSignOutProblem] = useState<string>();
@@ -193,6 +197,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
         setVis(s.visibility);
         setSavedRefresh(loadedRefresh);
         setRefresh(loadedRefresh);
+        setSavedBackup(s.standby_for);
+        setBackup(s.standby_for);
       },
       (error: unknown) => {
         if (!live) return;
@@ -248,14 +254,19 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     setProblem(undefined);
     prefs.setTheme(theme);
     prefs.setView(view);
-    if ((vis && vis !== saved) || refresh !== savedRefresh) {
+    const backupChanged = backup !== savedBackup;
+    if ((vis && vis !== saved) || refresh !== savedRefresh || backupChanged) {
       setBusy(true);
       try {
-        const s = await api.saveSettings(vis ?? saved!, refresh);
+        const s = await api.saveSettings(vis ?? saved!, refresh, backupChanged ? backup : undefined);
         const next = refreshSecondsOf(s.public_refresh_seconds);
         setSaved(s.visibility);
         setSavedRefresh(next);
         setRefresh(next);
+        setSavedBackup(s.standby_for);
+        setBackup(s.standby_for);
+        // The settings copy's warning about this monitor is read with the next refresh.
+        if (backupChanged) void actions.refresh();
       } catch (error) {
         if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
         else setProblem(saveFailure(error));
@@ -268,6 +279,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   }
 
   const cloudflare = inst?.platform === "cloudflare";
+  const choices = backup === undefined ? [] : backupChoices(data.monitors!, backup);
   return (
     <form class="cn-form" onSubmit={(e) => void save(e)}>
       <div class="cn-pagehead">
@@ -317,6 +329,36 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
           </p>
         ) : null}
       </fieldset>
+
+      {backup !== undefined ? (
+        <fieldset class="cn-fieldset">
+          <legend>Backup mode</legend>
+          <p class="cn-soft" id="backup-what">On a backup Canary, this holds alerts back while the main Canary keeps reporting to the chosen push monitor.</p>
+          {choices.length > 1 ? (
+            <div class="cn-field">
+              <label for="backup">Monitor that watches the main Canary</label>
+              <select class="cn-select" id="backup" aria-describedby="backup-what" value={backup ?? ""} onChange={(e) => setBackup(e.currentTarget.value || null)}>
+                {choices.map(([value, word]) => (
+                  <option key={value} value={value}>
+                    {word}
+                  </option>
+                ))}
+              </select>
+              <div role="status">
+                {backupWarnings(data.monitors!, backup, sync?.role).map((text) => (
+                  <p class="cn-hint cn-is-down" key={text}>
+                    {text}
+                  </p>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <p class="cn-hint">
+              To use it, first <a href="/add?type=push">add a push monitor</a> for the main Canary to report to.
+            </p>
+          )}
+        </fieldset>
+      ) : null}
 
       <fieldset class="cn-fieldset">
         <legend>Import from Uptime Kuma</legend>

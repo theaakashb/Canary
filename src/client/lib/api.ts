@@ -112,6 +112,13 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
   return (await callMeta<T>(method, path, body, signal)).data;
 }
 
+interface ApiSettings {
+  visibility: Visibility;
+  public_refresh_seconds: PublicRefreshSeconds;
+  /** Absent from a server without it (the demo), and the choice is then not shown. */
+  standby_for?: string | null;
+}
+
 export const api = {
   signIn: (token: string) => call<{ expires_at: number }>("POST", "/session", { token }),
   signOut: () => call<void>("DELETE", "/session"),
@@ -125,11 +132,13 @@ export const api = {
   testAlert: (id: string) => call<{ ok: true }>("POST", `/monitors/${encodeURIComponent(id)}/test-alert`),
   uptime: (id: string) => call<ApiUptime>("GET", `/monitors/${encodeURIComponent(id)}/uptime`),
   history: (id: string) => call<ApiHistory>("GET", `/monitors/${encodeURIComponent(id)}/history`),
-  settings: () => call<{ visibility: Visibility; public_refresh_seconds: PublicRefreshSeconds }>("GET", "/settings"),
-  saveSettings: (visibility: Visibility, refreshSeconds: PublicRefreshSeconds) =>
-    call<{ visibility: Visibility; public_refresh_seconds: PublicRefreshSeconds }>("PATCH", "/settings", {
+  settings: () => call<ApiSettings>("GET", "/settings"),
+  /** `standbyFor` is sent only when it changed: undefined leaves it as it is, null turns backup mode off. */
+  saveSettings: (visibility: Visibility, refreshSeconds: PublicRefreshSeconds, standbyFor?: string | null) =>
+    call<ApiSettings>("PATCH", "/settings", {
       visibility,
       public_refresh_seconds: refreshSeconds,
+      standby_for: standbyFor,
     }),
   sync: () => call<ApiSyncStatus>("GET", "/sync"),
   confirmSync: (mainId: string, allowEmpty: boolean) =>
