@@ -86,6 +86,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
 | `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Changing `url` keeps it: switch it off when the new host has a valid certificate. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
+| `keyword` | `null` | Pull only. Exact, case-sensitive text that must appear in the response body; empty or `null` is no keyword. At most 200 Unicode characters; control characters and text that is not valid Unicode are refused. Not trimmed: spaces are part of the text. Refused on push monitors, and refused with `method: "HEAD"` when `method` or `keyword` is part of the request (a `HEAD` answer has no body). The body read limit is 64 KB on Cloudflare and 1 MB on Docker/Node. On Cloudflare Canary allows at most 4 keyword checks a minute across all monitors (a 5-minute monitor counts one fifth); a create, change or resume that raises the use over it is refused with 400 `over_budget`. The admin API returns it; the public status endpoint never does, and messages never quote the body or the keyword. See [HTTP checks](http-checks.md#keyword-checks). |
 | `push_limit_per_hour` | `120` | 1 to 120 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. A supplied token must be random (the push endpoint has no other protection), not a guessable value such as `aaaaaaaaaa` or `1234567890`, which Canary does not detect and accepts. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
@@ -109,7 +110,7 @@ Unknown fields are refused with 400. A created push monitor gets a random `push_
 
 - **Intervals:** under 60 s is refused on Cloudflare and under 10 s on Docker/Node, with a message naming the target.
 - **Push limit:** `push_limit_per_hour` above 120 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
-- **Pull budget (Cloudflare only):** at most 40 pull checks per minute and 50 results per minute in total (pull and push). A create, change, resume or resume-all that would exceed either is refused with 400 `over_budget` and the reason. Paused monitors are left out, except timed pauses, which resume by themselves and still count. Docker has no such budget.
+- **Pull budget (Cloudflare only):** at most 40 pull checks per minute, 50 results per minute in total (pull and push), and Canary's own limit of 4 keyword checks per minute. A create, change, resume or resume-all that would exceed a limit is refused with 400 `over_budget` and the reason, unless it does not raise the use of a limit already over its limit (for example a rename, a slower interval, removing a keyword, or a monitor without a keyword), so an over-budget installation can be edited back down. Paused monitors are left out, except timed pauses, which resume by themselves and still count. Docker has no such budget. The figures are rounded to 6 decimals, so a full budget shows as its limit.
 
 Example: create a pull monitor:
 
@@ -119,6 +120,10 @@ curl -X POST https://canary.example.com/api/v1/monitors \
   -H "Content-Type: application/json" \
   -d '{"name":"API - Example","type":"pull","interval_seconds":60,"url":"https://example.com/health"}'
 ```
+
+Add `"keyword":"ok"` to require an exact, case-sensitive text in the response
+body; `null` or `""` clears it on `PATCH`. On Cloudflare a keyword monitor
+counts towards 4 keyword checks a minute, and at most 4 run in one tick.
 
 ## Test alerts
 
@@ -173,7 +178,7 @@ The list is cheap to poll: the settled days of every monitor come from one store
 
 ## Installation
 
-`GET /api/v1/installation` gives the facts the settings page shows, and the limits for form hints:
+`GET /api/v1/installation` gives the facts the settings page shows, and the limits for form hints (the keyword check limit is Canary's own, not a Cloudflare quota):
 
 ```json
 {
@@ -183,18 +188,20 @@ The list is cheap to poll: the settled days of every monitor come from one store
   "max_push_limit_per_hour": 120,
   "web_checks_per_minute": {"used": 12.5, "allowed": 40},
   "results_per_minute": {"used": 14, "allowed": 50},
+  "keyword_checks_per_minute": {"used": 0.2, "allowed": 4},
+  "keyword_body_limit_bytes": 65536,
   "unverified_certificates": false,
   "heartbeat_configured": true
 }
 ```
 
-On Docker/Node `platform` is `"node"`, the limits are 10, 30000 and 86400, `allowed` is `null` (no budget) and `unverified_certificates` is `true`. `used` is the checks a minute the budget counts now (a pull monitor that follows redirects counts 4, an open-ended pause nothing, a timed pause its rate) and may be fractional. `heartbeat_configured` says whether `HEARTBEAT_URL` is set; the URL is never returned, and Canary does not store when it last sent one.
+On Docker/Node `platform` is `"node"`, the limits are 10, 30000 and 86400, `allowed` is `null` (no budget) and `unverified_certificates` is `true`; `keyword_body_limit_bytes` is 1048576. `used` is the checks a minute the budget counts now (a pull monitor that follows redirects counts 4, an open-ended pause nothing, a timed pause its rate) and may be fractional. `heartbeat_configured` says whether `HEARTBEAT_URL` is set; the URL is never returned, and Canary does not store when it last sent one.
 
 ## Pausing
 
 `POST /api/v1/monitors/:id/pause` with no body pauses until resumed. With `{"duration_seconds": 3600}` it sets `paused_until` (epoch milliseconds in responses) and the monitor resumes by itself on the first scheduler tick at or after that time. Pause-all and resume-all work the same way over every monitor, except that pause-all with a duration leaves a monitor that is already paused open-ended as it is. Turning one monitor's open-ended pause into a timed pause puts it back into the Cloudflare budget, so it is checked first and may be refused with `over_budget`. A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed. Pausing credits the time up to the pause to the state the monitor was in; a monitor already `down` after a missed push, or with a sub-check already expired, is credited up to the pause, less any time Canary was not running.
 
-Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`) resets its failure count, so a failure of the old target does not count against the new one. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
+Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`, `keyword`) resets its failure count, so a failure of the old target does not count against the new one. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
 
 Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied), then moves a pending deadline to one full new interval plus grace from the change, so the change itself never causes a missed push and a shorter interval takes effect at once.
 
@@ -248,7 +255,7 @@ Visibility is one setting for the whole instance, `off` by default:
 - `state` is `up`, `degraded`, `down` or `null` (no data, paused, or under maintenance).
 - `maintenance` is `null`, or `{"ends_at": <epoch ms>}` while an active maintenance window covers the monitor. The window's name is never public, at either visibility level.
 - `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters, each between 0 and 1; all are 0 when there is no data.
-- Target URLs, push tokens, notification settings and the last 60 results are never public. The public endpoint does not return `ignore_tls`, and stored messages never name it, and the common failure messages read the same whether a check verified the certificate or not; someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`. At `status` level, messages and check names are not public either.
+- Target URLs, push tokens, notification settings, keywords and the last 60 results are never public. The public endpoint does not return `ignore_tls`, and stored messages never name it, and the common failure messages read the same whether a check verified the certificate or not; someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`. A keyword check's failure message says only that the keyword was not found (and whether the first 64 KB, or 1 MB on Docker/Node, were read); it never quotes the body or the keyword. At `status` level, messages and check names are not public either.
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/settings \
