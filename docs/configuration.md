@@ -1,28 +1,78 @@
 # Configuration
 
-Every setting Canary has today. Settings are few while the project is a
-skeleton; each new feature adds its settings here.
+Every setting Canary has. Each new feature adds its settings here.
 
 | Setting | Where | Default | What it does |
 |---|---|---|---|
-| `PORT` | Environment variable, Node target and Docker | `3000` | Port the Node server listens on. The `-p` mapping must match the port the server listens on. |
-| `DATABASE_PATH` | Environment variable, Node target and Docker only | `canary.db` on Node; `/data/canary.db` in the Docker image | Path of the SQLite database file. The parent directory must exist. Canary opens it once at startup, runs the migrations and records them in `schema_migrations`; if it cannot, it logs why and stops. On Docker, mount a volume at `/data` to keep the database across container replacements. |
+| `PORT` | Environment variable, Node target and Docker | `3000` | Port the Node server listens on. The `-p` mapping must match it. |
+| `DATABASE_PATH` | Environment variable, Node target and Docker only | `canary.db` on Node; `/data/canary.db` in the Docker image | Path of the SQLite database file. The parent directory must exist. Canary opens it once at startup, runs the migrations and records them in `schema_migrations`; if it cannot, it logs why and stops. On Docker, mount a volume at `/data` to keep the database when the container is replaced. |
 | Worker name | `cloudflare.config.ts`, `worker.name` | `canary` | Name of the Cloudflare Worker. |
 | Compatibility date | `cloudflare.config.ts`, `worker.compatibilityDate` | `2026-12-22` | Compatibility date the Worker runs with. |
-| Cron trigger | `cloudflare.config.ts`, `worker.triggers` | `* * * * *` | Schedule the Worker's cron trigger fires on. Each firing is one scheduler tick: it resumes timed pauses that ended, runs due HTTP checks and evaluates push deadlines. Keep it at every minute; see [HTTP checks](http-checks.md). |
-| D1 binding | `cloudflare.config.ts`, `worker.env.DB` | Database `canary`, bound as `DB` | D1 database the Worker binds as `DB`. The scheduler, the push endpoint, the admin API and the public status endpoint use it, so apply the files in `migrations/` to it first; until then those routes answer 500 or 503. |
+| Cron trigger | `cloudflare.config.ts`, `worker.triggers` | `* * * * *` | When the Worker's cron trigger fires. Each firing is one scheduler tick: it resumes timed pauses that ended, runs due HTTP checks and evaluates push deadlines. Keep it at every minute; see [HTTP checks](http-checks.md). |
+| D1 binding | `cloudflare.config.ts`, `worker.env.DB` | Database `canary`, bound as `DB` | The D1 database the Worker binds as `DB`. The scheduler, the push endpoint, the admin API and the public status endpoint use it, so apply the files in `migrations/` to it first; until then those routes answer 500 or 503. |
 | Static assets | `cloudflare.config.ts`, `worker.assets` | SPA fallback; every request runs the Worker first, so the network gate covers the page and assets | How the Worker serves the page and the API. |
 | `ALLOWED_CLIENTS` | Worker secret on Cloudflare; environment variable on Node and Docker | Cloudflare: nobody. Node and Docker: loopback and private ranges | Comma-separated IPs, CIDR ranges and hostnames, or `*` for everyone, that may reach Canary. Push paths, and the public status paths while visibility is not `off`, are outside it. See [Access](access.md). |
 | `TRUSTED_PROXIES` | Environment variable, Node target and Docker only | No proxy is trusted | Comma-separated IPs, CIDR ranges and hostnames of proxies whose `X-Forwarded-For` is trusted. `*` is not accepted. See [Access](access.md). |
-| `ADMIN_TOKEN` | Worker secret on Cloudflare; environment variable on Node and Docker | Unset: admin API disabled | Admin Bearer token, at least 32 characters with no whitespace. When unset, short or invalid, every `/api/v1` route answers 503; `/api/health` still answers. See [API](api.md). |
-| `HEARTBEAT_URL` | Worker secret on Cloudflare; environment variable on Node and Docker | Unset: no heartbeat | One `GET` is sent to this URL after every scheduler tick whose database write succeeded, so an outside service notices when Canary stops or its database stops accepting writes. While Canary cannot deliver its alerts, the URL's `status` parameter is set to `degraded` and `msg` to `alerts cannot be delivered`: while a send failed and waits for its retry, and for one hour after an alert was given up. That hour starts at the first heartbeat that gets through after the give-up, not at the give-up itself, so a backup Canary still hears that alerts were lost after a long internet cut; the state is kept in the database (`settings`, key `heartbeat_degraded`) and survives a restart; the give-up marks it pending in the same write as the give-up, and a heartbeat writes nothing unless that state changes. `http` or `https`, no credentials; on Cloudflare no private-network or local host. See [SPEC.md](SPEC.md). It is optional: on Cloudflare set it as a secret on the Worker, and do not declare it in `cloudflare.config.ts`, where every declared secret must be set or the deploy stops. |
-| `SYNC_TOKEN` | Worker secret on Cloudflare; environment variable on Node and Docker | Unset: settings copy off | Separate token that lets the main Canary copy its monitors and maintenance windows to the backup. At least 32 characters with no whitespace, the same on both Canaries. It opens only `POST /api/v1/sync`, which stays behind the network gate; unset, the copy does nothing. See [Two Canaries](two-canaries.md). On Cloudflare set it as a Worker secret and do not declare it in `cloudflare.config.ts`. In Docker Compose, name it under `environment:` in `compose.yaml` as well as in `.env`; with `docker run`, pass `-e SYNC_TOKEN=...`. |
-| `SYNC_URL` | Worker secret on Cloudflare; environment variable on Node and Docker, main Canary only | Unset: this Canary never sends copies | The backup's address on the main Canary, for example `https://canary.example.com`; `https` only, `http` only for localhost tests, with no path or query. A Canary with `SYNC_URL` set sends copies only to that origin and refuses copies sent to it (409); a Canary without it never sends and accepts copies when `SYNC_TOKEN` is set. In Docker Compose name it under `environment:` in `compose.yaml` as well as in `.env`; with `docker run`, pass `-e SYNC_URL=...`. Do not declare it in `cloudflare.config.ts`. |
+| `ADMIN_TOKEN` | Worker secret on Cloudflare; environment variable on Node and Docker | Unset: admin API disabled | Admin Bearer token, at least 32 characters with no whitespace. When it is unset, short or invalid, every `/api/v1` route answers 503; `/api/health` still answers. See [API](api.md). |
+| `HEARTBEAT_URL` | Worker secret on Cloudflare; environment variable on Node and Docker | Unset: no heartbeat | A URL Canary calls after every tick, so an outside service notices when it stops. See [Self-heartbeat](#self-heartbeat). |
+| `SYNC_TOKEN` | Worker secret on Cloudflare; environment variable on Node and Docker | Unset: settings copy off | Lets the main Canary copy its monitors and maintenance windows to the backup. At least 32 characters with no whitespace, the same on both Canaries. It opens only `POST /api/v1/sync`, which stays behind the network gate. See [Two Canaries](two-canaries.md). |
+| `SYNC_URL` | Worker secret on Cloudflare; environment variable on Node and Docker, main Canary only | Unset: this Canary never sends copies | The backup's address, set on the main Canary, for example `https://canary.example.com`. `https` only (`http` only for localhost tests), with no path or query. A Canary with `SYNC_URL` set sends copies only to that origin and refuses copies sent to it (409). A Canary without it never sends, and accepts copies when `SYNC_TOKEN` is set. |
 
-Public visibility is a setting stored in the database, not an environment variable: it is `off` by default and changed with `PATCH /api/v1/settings`. So is `public_refresh_seconds`, how often the public page refreshes: `60` (default), `300` or `900`, also chosen in Settings. See [API and public status](api.md) and [Refresh](api.md#refresh).
+On Cloudflare, set `HEARTBEAT_URL`, `SYNC_TOKEN` and `SYNC_URL` as Worker
+secrets and do not declare them in `cloudflare.config.ts`: every declared
+secret must be set, or the deploy stops. In Docker Compose, a setting reaches
+the container only if `compose.yaml` names it under `environment:`, as well
+as `.env` setting it; with `docker run`, pass `-e SYNC_TOKEN=...` and so on.
 
-`standby_for` is also stored in the database and changed with `PATCH /api/v1/settings`: the id of the push monitor through which this Canary hears a main Canary. Unset (the default) changes nothing. Set, this Canary is a quiet backup; see [Two Canaries](two-canaries.md). It lives in the database, not the environment, because it names one of that database's monitors, and it can then be changed through the API on both targets without a redeploy or a new container.
+## Self-heartbeat
 
-`GET /api/health` answers 200 `{"status":"ok"}` while the scheduler's last tick is at most 4 minutes old and no more than 5 minutes in the future, and 503 `{"status":"unavailable"}` otherwise, with nothing more. On Node and Docker, the first 60 seconds after the server starts count as healthy if the database answers and no tick has failed since the start, so a container that has just started is not reported as failing, while one whose ticks fail is unhealthy within seconds. The Docker image's health check uses it. A board without a clock battery can start after a power cut with its clock behind the last stored tick; it shows as unhealthy until its clock is right again (which needs the network for time sync), and an automatic restarter may restart the container during that time.
+With `HEARTBEAT_URL` set, Canary sends one `GET` to it after every scheduler
+tick whose database write succeeded. An outside service then notices when
+Canary stops or its database stops accepting writes. The URL must be `http` or
+`https` with no credentials, and on Cloudflare not a private-network or local
+host.
 
-Notification settings and monitor options are per monitor and set through the API; see [API and public status](api.md).
+The URL's `status` parameter is set to `degraded`, and `msg` to
+`alerts cannot be delivered`, while Canary cannot deliver its alerts:
+
+- while a send has failed and waits for its retry;
+- for one hour after an alert was given up. The hour starts at the first
+  heartbeat that gets through after the give-up, so a backup Canary still
+  hears that alerts were lost after a long internet cut. This survives a
+  restart.
+
+After 2 days without a successful settings copy, it is also `degraded`, with
+`msg=settings copy failing`. The full rules are in [SPEC.md](SPEC.md).
+
+## Settings in the database
+
+These are changed with `PATCH /api/v1/settings` or in Settings, not in the
+environment:
+
+- **Public visibility:** `off` by default. See [API and public status](api.md).
+- **`public_refresh_seconds`:** how often the public page refreshes: `60`
+  (default), `300` or `900`. See [Refresh](api.md#refresh).
+- **`standby_for`:** the id of the push monitor through which this Canary
+  hears a main Canary. Unset (the default) changes nothing; set, this Canary
+  is a quiet backup. It names one of this database's monitors, so it lives in
+  the database and can be changed on both targets without a redeploy or a new
+  container. See [Two Canaries](two-canaries.md).
+
+Notification settings and monitor options are per monitor; see
+[API and public status](api.md).
+
+## Health check
+
+`GET /api/health` answers 200 `{"status":"ok"}` while the scheduler's last
+tick is at most 4 minutes old and no more than 5 minutes in the future.
+Otherwise it answers 503 `{"status":"unavailable"}`. It says nothing more and
+needs no token. The Docker image's health check uses it.
+
+- On Node and Docker, the first 60 seconds after the server starts count as
+  healthy if the database answers and no tick has failed since the start. A
+  container that has just started is not reported as failing, while one whose
+  ticks fail is unhealthy within seconds.
+- A board without a clock battery can start after a power cut with its clock
+  behind the last stored tick. It shows as unhealthy until its clock is right
+  again (which needs the network for time sync), and an automatic restarter
+  may restart the container meanwhile.
