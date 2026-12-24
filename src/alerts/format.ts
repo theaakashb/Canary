@@ -81,19 +81,24 @@ function utc(ms: number): string {
  * Telegram gets plain text (no parse mode, so a name cannot inject Markdown
  * or HTML) with the last `TELEGRAM_LINES` changes; a webhook gets every
  * change as JSON, where the name is data. `skipped` counts earlier changes
- * that were dropped without being delivered, and both say so.
+ * that were dropped without being delivered, and both say so. A backup
+ * (`standby`) names itself on the first line and in `backup`, and may add a
+ * note about the main Canary.
  */
 export function alertContent(
   monitor: { id: string; name: string },
   alerts: readonly AlertItem[],
   skipped = 0,
+  standby: { note: string | null } | null = null,
 ): AlertContent {
   const name = safeLine(monitor.name, NAME_LIMIT) || monitor.id;
   const shown = alerts.slice(-TELEGRAM_LINES);
-  const lines = [name];
+  // A backup's messages say so, first thing.
+  const lines = [standby ? `Backup Canary: ${name}` : name];
   if (skipped > 0) lines.push(`(${skipped} earlier ${skipped === 1 ? "change was" : "changes were"} dropped unsent)`);
   if (alerts.length > shown.length) lines.push(`(${alerts.length - shown.length} earlier changes not shown)`);
   for (const alert of shown) lines.push(`${alertText(alert)}, ${utc(alert.created_at)}`);
+  if (standby?.note) lines.push(standby.note);
   const last = alerts[alerts.length - 1];
   return {
     text: cutUnits(lines.join("\n"), TELEGRAM_TEXT_LIMIT),
@@ -102,6 +107,8 @@ export function alertContent(
       monitor: { id: monitor.id, name: monitor.name },
       state: last?.to_state ?? null,
       skipped,
+      // Only from a backup, so a webhook from any other Canary is unchanged.
+      ...(standby ? { backup: true, note: standby.note } : {}),
       alerts: alerts.map((alert) => ({
         id: alert.id,
         from: alert.from_state,

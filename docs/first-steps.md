@@ -35,7 +35,8 @@ answers:
 curl "$CANARY_URL/api/health"
 ```
 
-The answer is `{"status":"ok"}`. The admin requests below also need the
+The answer is `{"status":"ok"}` (503 `{"status":"unavailable"}` if the
+scheduler has not ticked for over 4 minutes). The admin requests below also need the
 network gate to let you in. On Docker, the default list lets in the host
 itself: its requests reach the container from Docker's gateway, a private
 address. If you set `ALLOWED_CLIENTS`, keep the private ranges in it (see
