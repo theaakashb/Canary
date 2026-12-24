@@ -27,7 +27,16 @@ import {
   startsWithSqliteHeader,
   type ImportApi,
 } from "../src/client/lib/import.ts";
-import { buildMonitorViews, fileNotes } from "../src/client/lib/import-view.ts";
+import {
+  buildMonitorViews,
+  differencesFor,
+  fileNotes,
+  leftOutMonitors,
+  monitorTypeLabel,
+  pushTokenChoiceNote,
+  runDifferences,
+  senderRows,
+} from "../src/client/lib/import-view.ts";
 import { checkCheckBudget } from "../src/budget.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import {
@@ -850,7 +859,7 @@ test("alert destinations are shown without secrets, and the preview words stay p
   for (const secret of ["synthetic-bot-token-1", "synthetic-webhook-secret", "query-secret-value", "synthetic-main-token-1"]) {
     assert.ok(!allText.includes(secret), `no secret in preview words: ${secret}`);
   }
-  for (const banned of ["ignore_tls", "maxretries", "plan marks", "opted in", "create API", "48000 ms", "maxredirects", "expiry_notification", "basic_auth"]) {
+  for (const banned of ["ignore_tls", "maxretries", "plan marks", "opted in", "create API", "48000 ms", "maxredirects", "expiry_notification", "basic_auth", "pull monitor", "consecutive failures", "joined monitor"]) {
     assert.ok(!allText.includes(banned), `no internal word in preview: ${banned}`);
   }
   assert.ok(commonNotes.some((n) => n.includes("two failed checks in a row")), "repeated retry note is said once");
@@ -967,4 +976,180 @@ test("the target limits used by the preview match the two targets", () => {
     { min: importLimitsFor("node").minIntervalSeconds, pull: importLimitsFor("node").maxPullPerMinute, private: importLimitsFor("node").allowPrivateTargets },
     { min: 10, pull: null, private: true },
   );
+});
+
+test("the result's sender to-do list has complete addresses in the right order", () => {
+  // An ordinary push monitor: one row, copy the whole address.
+  const ordinaryPreview = backupPreview([pushBackup(1, "Nightly backup", { pushToken: "nightly-token-1" })], { includePushTokens: true });
+  const ordinaryPlan = planImport(ordinaryPreview, [], defaultSelection(ordinaryPreview, []), new Set());
+  const ordinaryRun = createImportRun(ordinaryPlan.requests, []);
+  ordinaryRun.outcomes[0]!.status = "created";
+  ordinaryRun.outcomes[0]!.monitor = existingMonitor({ id: "m1", name: "Nightly backup", type: "push", push_token: "nightly-token-1" });
+  const ordinaryRows = senderRows(ordinaryRun, "https://canary.example");
+  assert.equal(ordinaryRows.length, 1);
+  assert.equal(ordinaryRows[0]!.step, null);
+  assert.equal(ordinaryRows[0]!.name, "Nightly backup");
+  assert.deepEqual(ordinaryRows[0]!.parts, [
+    { text: "use this address instead", address: "https://canary.example/api/push/nightly-token-1", copyLabel: "Copy address" },
+  ]);
+
+  // A combined pair: main first, then the Health sender with both full addresses.
+  const pairPreview = backupPreview(
+    [pushBackup(1, "Watchdog - Example", { pushToken: "main-token-1" }), pushBackup(2, "Watchdog - Example Health", { interval: 30, pushToken: "health-token-1" })],
+    { includePushTokens: true },
+  );
+  const pair = pairPreview.pairSuggestions[0]!;
+  const pairPlan = planImport(pairPreview, [], defaultSelection(pairPreview, []), new Set([pair.id]));
+  const pairRun = createImportRun(pairPlan.requests, []);
+  pairRun.outcomes[0]!.status = "created";
+  pairRun.outcomes[0]!.monitor = existingMonitor({ id: "m2", name: "Watchdog - Example", type: "push", push_token: "main-token-1" });
+  const pairRows = senderRows(pairRun, "https://canary.example/");
+  assert.equal(pairRows.length, 2);
+  assert.equal(pairRows[0]!.step, 1);
+  assert.equal(pairRows[0]!.name, "Watchdog - Example");
+  assert.equal(pairRows[0]!.parts[0]!.address, "https://canary.example/api/push/main-token-1");
+  assert.equal(pairRows[1]!.step, 2);
+  assert.equal(pairRows[1]!.name, "Watchdog - Example Health");
+  assert.deepEqual(pairRows[1]!.parts, [
+    { text: "send this when healthy", address: "https://canary.example/api/push/main-token-1?check=health&status=up&ttl=60", copyLabel: "Copy" },
+    { text: "and this when not", address: "https://canary.example/api/push/main-token-1?check=health&status=degraded&ttl=60", copyLabel: "Copy" },
+  ]);
+});
+
+test("differences are said once for all, in plain words, with no monitor prefixes", async () => {
+  const preview = await previewFor(false, { includeSecrets: true, includePushTokens: true });
+  const differences = differencesFor(preview, { target: "cloudflare", includeSecrets: true, keepPushTokens: true });
+  assert.ok(differences.includes("Monitor history is not imported."));
+  assert.ok(differences.includes("Follows at most 3 redirects instead of 10."));
+  assert.ok(differences.some((d) => d.includes("two failed checks in a row")));
+  assert.ok(differences.some((d) => d.includes("custom Telegram message template")));
+  assert.ok(differences.some((d) => d.includes("Example Group")));
+  const expiryPreview = backupPreview([httpBackup(1, "Expiry Site", { expiryNotification: true })], { includeSecrets: true, includePushTokens: true });
+  assert.ok(
+    differencesFor(expiryPreview, { target: "cloudflare", includeSecrets: true, keepPushTokens: true }).some((d) =>
+      d.includes("Certificate expiry alerts are not imported"),
+    ),
+  );
+  assert.equal(new Set(differences).size, differences.length, "no repeated line");
+  for (const line of differences) {
+    assert.ok(!line.startsWith("Example Web:") && !line.startsWith("Private Example:") && !line.startsWith("DNS Example:"), `no monitor prefix: ${line}`);
+  }
+
+  // A run's differences cover what was created, including a joined pair's dropped settings.
+  const pairPreview = backupPreview(
+    [pushBackup(1, "Watchdog - Example", { pushToken: "main-token-1" }), pushBackup(2, "Watchdog - Example Health", { interval: 30, maxretries: 1, retryInterval: 10, pushToken: "health-token-1" })],
+    { includePushTokens: true },
+  );
+  const pair = pairPreview.pairSuggestions[0]!;
+  const pairPlan = planImport(pairPreview, [], defaultSelection(pairPreview, []), new Set([pair.id]));
+  const pairRun = createImportRun(pairPlan.requests, []);
+  pairRun.outcomes[0]!.status = "created";
+  pairRun.outcomes[0]!.monitor = existingMonitor({ id: "m2", name: "Watchdog - Example", type: "push", push_token: "main-token-1" });
+  const runDiffs = runDifferences(pairRun, pairPreview, { target: "cloudflare", includeSecrets: true, keepPushTokens: true });
+  assert.ok(runDiffs.some((d) => d.includes("The Health monitor's retry wait is covered")));
+  assert.ok(runDiffs.some((d) => d.includes("The Health monitor's own push token is not kept")));
+  assert.ok(runDiffs.includes("Monitor history is not imported."));
+});
+
+test("Not imported lists only monitors, one short reason each", async () => {
+  const preview = await previewFor(false, { includeSecrets: true, includePushTokens: true });
+  const selection = defaultSelection(preview, EXISTING);
+  selection.delete(monitor(preview, "Private Example").sourceId);
+  const plan = planImport(preview, EXISTING, selection, new Set());
+  const run = createImportRun(plan.requests, []);
+  // Mark one chosen monitor as skipped by the person.
+  const index = run.outcomes.findIndex((o) => o.name === "Self Signed Example");
+  assert.ok(index >= 0);
+  run.outcomes[index]!.status = "skipped";
+  run.outcomes[index]!.skipReason = "Skipped by you.";
+  const left = leftOutMonitors(preview, plan, run);
+  const reason = (name: string) => left.find((item) => item.name === name)?.reason;
+  assert.equal(reason("DNS Example"), "DNS checks aren't supported");
+  assert.equal(reason("Duplicate Example"), "Already in Canary");
+  assert.equal(reason("Same Address"), "Already in Canary");
+  assert.equal(reason("Private Example"), "Not chosen");
+  assert.equal(reason("Self Signed Example"), "Skipped by you");
+  assert.ok(!left.some((item) => item.name === "Example Web"), "created monitors are not listed");
+  for (const item of left) assert.ok(item.reason.length < 60, item.reason);
+});
+
+test("the DNS row says DNS once, and the push-token line speaks in senders", async () => {
+  const preview = await previewFor(false);
+  const view = buildMonitorViews(preview, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: EXISTING,
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views.find((v) => v.monitor.name === "DNS Example")!;
+  assert.equal(monitorTypeLabel(view.monitor), "DNS");
+  assert.equal(view.what, "", "no second DNS line");
+  assert.equal(view.note, "Not supported");
+  assert.ok(view.details.some((d) => d.text.includes("DNS checks aren't supported")));
+
+  const on = pushTokenChoiceNote(true);
+  const off = pushTokenChoiceNote(false);
+  assert.match(on, /^On: senders /);
+  assert.match(off, /^Off: senders /);
+  assert.ok(on.includes("server's address"));
+  assert.ok(off.includes("new address"));
+  assert.ok(!on.includes("script") && !off.includes("script"));
+});
+
+test("no internal words appear in the preview's or the result's text", async () => {
+  const banned = [
+    "ignore_tls",
+    "maxretries",
+    "maxredirects",
+    "expiry_notification",
+    "pull monitor",
+    "consecutive failures",
+    "joined monitor",
+    "plan marks",
+    "opted in",
+    "create api",
+    "48000 ms",
+    "scripts",
+  ];
+  const texts: string[] = [];
+  for (const includeSecrets of [false, true]) {
+    for (const keepPushTokens of [false, true]) {
+      const preview = await previewFor(false, { includeSecrets, includePushTokens: keepPushTokens });
+      const selection = defaultSelection(preview, EXISTING);
+      const plan = planImport(preview, EXISTING, selection, new Set());
+      const ctx = {
+        target: "cloudflare" as const,
+        includeSecrets,
+        keepPushTokens,
+        existing: EXISTING,
+        noRedirect: new Set<string>(),
+        joined: new Set<string>(),
+        joinable: joinablePairs(preview, selection),
+      };
+      const { views, commonNotes } = buildMonitorViews(preview, ctx);
+      for (const view of views) {
+        texts.push(view.what, view.note, view.duplicate ?? "", ...view.details.map((d) => `${d.label}: ${d.text}`));
+      }
+      texts.push(...fileNotes(preview, commonNotes));
+      texts.push(...differencesFor(preview, { target: "cloudflare", includeSecrets, keepPushTokens }));
+      texts.push(...leftOutMonitors(preview, plan, undefined).map((m) => `${m.name}: ${m.reason}`));
+      const run = createImportRun(plan.requests, EXISTING);
+      for (const outcome of run.outcomes) {
+        texts.push(describeOutcome(outcome));
+        if (outcome.monitor === undefined) {
+          outcome.monitor = existingMonitor({ id: `m-${outcome.name}`, name: outcome.name, type: "push", push_token: "tok" });
+        }
+      }
+      for (const outcome of run.outcomes) outcome.status = "created";
+      for (const row of senderRows(run, "https://canary.example")) {
+        texts.push(row.name, ...row.parts.flatMap((part) => [part.text, part.address, part.copyLabel]));
+      }
+      texts.push(...runDifferences(run, preview, { target: "cloudflare", includeSecrets, keepPushTokens }));
+      texts.push(pushTokenChoiceNote(keepPushTokens));
+    }
+  }
+  const all = texts.join("\n").toLowerCase();
+  for (const word of banned) assert.ok(!all.includes(word), `internal word in page text: ${word}`);
 });

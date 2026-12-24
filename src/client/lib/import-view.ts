@@ -3,7 +3,7 @@
 // notes that are true for several monitors and are said once.
 
 import { every } from "./format.ts";
-import { alertDestination, duplicateReason, monitorBudgetWeight } from "./import.ts";
+import { alertDestination, duplicateReason, monitorBudgetWeight, type ImportPlanView, type ImportRun } from "./import.ts";
 import type { ApiMonitor } from "./types.ts";
 import {
   importLimitsFor,
@@ -209,7 +209,7 @@ function translateGap(gap: string): string {
 
 function skipReasonText(monitor: MonitorPreview): string {
   const reason = monitor.skipReason ?? "Not supported.";
-  if (reason.startsWith("Monitor type")) return `${monitor.sourceType || "This"} monitors are not supported; Canary checks web addresses and receives pushes.`;
+  if (reason.startsWith("Monitor type")) return `${(monitor.sourceType || "This").toUpperCase()} checks aren't supported. Canary checks web addresses and receives pushes.`;
   if (reason.startsWith("This monitor is inverted")) return "Inverted monitors are not supported; Uptime Kuma swaps up and down for them.";
   if (reason.startsWith("Monitor has no readable name")) return "The monitor has no readable name.";
   if (reason.startsWith("Interval is not")) return "The check interval could not be read.";
@@ -271,7 +271,7 @@ function displayUrl(url: string): string {
 
 function whatText(monitor: MonitorPreview, alert: string | null): string {
   if (monitor.action === "skip" || monitor.draft === null) {
-    return monitor.sourceType ? monitor.sourceType.toUpperCase() : "";
+    return "";
   }
   const d = monitor.draft;
   let what: string;
@@ -391,6 +391,183 @@ function detailsFor(
     lines.push({ label: line.startsWith("Left out") ? "Secrets" : "Not imported", text: line });
   }
   return lines;
+}
+
+
+/** The tag on a row: Web, Push, or the source type for an unsupported monitor. */
+export function monitorTypeLabel(monitor: MonitorPreview): string {
+  const kind = monitor.sourceType.trim().toLowerCase();
+  if (kind === "http") return "Web";
+  if (kind === "push") return "Push";
+  return monitor.sourceType.trim() ? monitor.sourceType.trim().toUpperCase() : "Other";
+}
+
+/** The one line under the push-token choice, in whichever position it is. */
+export function pushTokenChoiceNote(on: boolean): string {
+  return on ? "On: senders only change the server's address." : "Off: senders need a new address and token.";
+}
+
+/** A short reason for a monitor that will not be imported. */
+export function shortSkipReason(monitor: MonitorPreview): string {
+  const reason = monitor.skipReason ?? "Not supported.";
+  if (reason.startsWith("Monitor type")) return `${(monitor.sourceType || "This").toUpperCase()} checks aren't supported`;
+  if (reason.startsWith("This monitor is inverted")) return "Inverted checks aren't supported";
+  if (reason.startsWith("Monitor has no readable name")) return "No readable name";
+  if (reason.startsWith("Interval is not")) return "The check interval could not be read";
+  if (reason.startsWith("URL is missing")) return "No address";
+  if (reason.startsWith("URL is not a valid")) return "Not a valid web address";
+  if (reason.startsWith("URL is longer")) return "The address is too long";
+  if (reason.startsWith("Timeout could not")) return "The timeout could not be read";
+  if (reason.startsWith("Request headers")) return "The headers could not be read";
+  if (reason.startsWith("Monitor was skipped because its")) return "The accepted status codes could not be read";
+  if (reason.startsWith("ignore_tls")) return "The certificate setting could not be read";
+  if (reason.startsWith("HTTP method could not")) return "The HTTP method could not be read";
+  return "Not supported";
+}
+
+export interface LeftOutMonitor {
+  name: string;
+  reason: string;
+}
+
+/** The monitors that were left out, one line each with a short reason. */
+export function leftOutMonitors(
+  preview: KumaPreview,
+  plan: ImportPlanView | undefined,
+  run: ImportRun | undefined,
+): LeftOutMonitor[] {
+  const out: LeftOutMonitor[] = [];
+  const seen = new Set<string>();
+  const add = (name: string, reason: string) => {
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    out.push({ name, reason });
+  };
+  for (const monitor of preview.monitors) {
+    if (monitor.action === "skip") add(monitor.name, shortSkipReason(monitor));
+  }
+  for (const item of plan?.notSelected ?? []) {
+    add(item.name, /already exists/i.test(item.reason) ? "Already in Canary" : "Not chosen");
+  }
+  for (const outcome of run?.outcomes ?? []) {
+    if (outcome.status === "skipped") {
+      add(outcome.name, /Already in Canary/i.test(outcome.skipReason ?? "") ? "Already in Canary" : "Skipped by you");
+    }
+  }
+  return out;
+}
+
+/**
+ * Every difference from Uptime Kuma, once for all, in the preview's own
+ * words. With `sourceIds`, only those monitors' differences are included.
+ */
+export function differencesFor(
+  preview: KumaPreview,
+  options: { target: ImportTarget; includeSecrets: boolean; keepPushTokens: boolean; sourceIds?: ReadonlySet<string> },
+): string[] {
+  const ctx: ViewContext = {
+    target: options.target,
+    includeSecrets: options.includeSecrets,
+    keepPushTokens: options.keepPushTokens,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  };
+  const { views, commonNotes } = buildMonitorViews(preview, ctx);
+  const lines: string[] = [];
+  const add = (line: string) => {
+    if (line && !lines.includes(line)) lines.push(line);
+  };
+  for (const line of fileNotes(preview, commonNotes)) add(line);
+  for (const view of views) {
+    if (options.sourceIds !== undefined && !options.sourceIds.has(view.monitor.sourceId)) continue;
+    for (const line of view.details) {
+      if (line.label === "Changed" || line.label === "Note" || line.label === "Left out" || line.label === "Not imported" || line.label === "Secrets") {
+        add(line.text);
+      }
+    }
+  }
+  return lines;
+}
+
+/** The differences for what a run created, including what a joined pair dropped. */
+export function runDifferences(
+  run: ImportRun,
+  preview: KumaPreview,
+  options: { target: ImportTarget; includeSecrets: boolean; keepPushTokens: boolean },
+): string[] {
+  const created = new Set(run.outcomes.filter((o) => o.status === "created").flatMap((o) => o.sourceIds));
+  const lines = differencesFor(preview, { ...options, sourceIds: created });
+  const add = (line: string) => {
+    if (line && !lines.includes(line)) lines.push(line);
+  };
+  for (const request of run.requests) {
+    for (const gap of request.joinedPair?.droppedFromHealth ?? []) add(translateGap(gap));
+  }
+  return lines;
+}
+
+export interface SenderPart {
+  text: string;
+  address: string;
+  copyLabel: string;
+}
+
+export interface SenderRow {
+  key: string;
+  /** 1 and 2 for a combined pair; null for an ordinary sender. */
+  step: number | null;
+  name: string;
+  parts: SenderPart[];
+}
+
+export function pushAddress(origin: string, token: string): string {
+  return `${origin.replace(/\/+$/, "")}/api/push/${encodeURIComponent(token)}`;
+}
+
+/**
+ * The result's sender to-do list: one row per sender, in order. A combined
+ * pair has the main sender first and the Health sender second, with complete
+ * addresses including check, status and ttl.
+ */
+export function senderRows(run: ImportRun, origin: string): SenderRow[] {
+  const rows: SenderRow[] = [];
+  run.outcomes.forEach((outcome, index) => {
+    if (outcome.status !== "created" || outcome.monitor === undefined || outcome.monitor.type !== "push") return;
+    const token = outcome.monitor.push_token;
+    if (token === null || token === "") return;
+    const request = run.requests[index]!;
+    const base = pushAddress(origin, token);
+    const pair = request.joinedPair;
+    if (pair !== null) {
+      const check = encodeURIComponent(pair.subCheckName);
+      const ttl = pair.subCheckTtlSeconds;
+      rows.push({
+        key: `${outcome.monitor.id}-main`,
+        step: 1,
+        name: pair.mainName,
+        parts: [{ text: "use this address", address: base, copyLabel: "Copy address" }],
+      });
+      rows.push({
+        key: `${outcome.monitor.id}-health`,
+        step: 2,
+        name: pair.healthName,
+        parts: [
+          { text: "send this when healthy", address: `${base}?check=${check}&status=up&ttl=${ttl}`, copyLabel: "Copy" },
+          { text: "and this when not", address: `${base}?check=${check}&status=degraded&ttl=${ttl}`, copyLabel: "Copy" },
+        ],
+      });
+    } else {
+      rows.push({
+        key: outcome.monitor.id,
+        step: null,
+        name: outcome.name,
+        parts: [{ text: "use this address instead", address: base, copyLabel: "Copy address" }],
+      });
+    }
+  });
+  return rows;
 }
 
 /**

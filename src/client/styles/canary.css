@@ -457,6 +457,13 @@ dialog.cn-side::backdrop { background: var(--veil); }
   .cn-import-side { flex-basis: 100%; justify-content: flex-start; padding-left: 44px; }
 }
 
+.cn-import-todo-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.cn-import-copy { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.cn-import-copy-manual { flex-basis: 100%; }
+.cn-import-differences { padding: 0 4px; }
+.cn-import-differences > summary { margin-left: 0; }
+.cn-import-differences .cn-more-body { padding-top: 10px; }
+
 @media (prefers-reduced-motion: no-preference) {
   .cn-chevron { transition: transform 0.15s ease-out; }
   .cn-switch input::before { transition: left 0.15s ease-out; }

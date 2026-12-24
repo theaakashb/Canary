@@ -2,9 +2,11 @@
 // by what the person must do, import one monitor at a time, and see what to
 // change next.
 
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { Fragment } from "preact";
+import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks";
 import wasmUrl from "sql.js/dist/sql-wasm.wasm?url";
 import { api, problemText } from "../lib/api.ts";
+import { copyText } from "../lib/copy.ts";
 import {
   HEADER_BYTES,
   PHASE_TEXT,
@@ -28,17 +30,19 @@ import {
   GROUP_ORDER,
   GROUP_TITLE,
   buildMonitorViews,
-  fileNotes,
-  plainGap,
-  plainSkipReason,
-  plainWarning,
+  differencesFor,
+  leftOutMonitors,
+  monitorTypeLabel,
+  pushTokenChoiceNote,
+  runDifferences,
+  senderRows,
   type DetailLine,
   type MonitorView,
+  type SenderRow,
 } from "../lib/import-view.ts";
 import type { Actions, Data } from "./app.tsx";
 import { Switch } from "./fields.tsx";
 import { Chip, Notice } from "./parts.tsx";
-import { HowToPush } from "./side.tsx";
 import {
   KumaImportError,
   buildPreview,
@@ -133,7 +137,10 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
     () => (preview ? buildMonitorViews(preview, viewContext) : { views: [] as MonitorView[], commonNotes: [] as string[] }),
     [preview, viewContext],
   );
-  const notes = useMemo(() => (preview ? fileNotes(preview, built.commonNotes) : []), [preview, built.commonNotes]);
+  const differences = useMemo(
+    () => (preview ? differencesFor(preview, { target, includeSecrets, keepPushTokens }) : []),
+    [preview, target, includeSecrets, keepPushTokens],
+  );
 
   const phase = importPhase(run, busy);
   const showResult = run !== undefined && (phase === "finished" || phase === "finished-refused");
@@ -319,6 +326,9 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
         run={run}
         preview={runPreview}
         plan={runPlan}
+        target={target}
+        includeSecrets={includeSecrets}
+        keepPushTokens={keepPushTokens}
         phase={phase}
         busy={busy}
         editing={editing}
@@ -432,11 +442,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
               {hasPushChoice ? (
                 <Switch
                   label="Keep push tokens"
-                  note={
-                    keepPushTokens
-                      ? "Senders keep their token and change only the host address."
-                      : "New tokens are issued, so senders must change the host and token."
-                  }
+                  note={pushTokenChoiceNote(keepPushTokens)}
                   checked={keepPushTokens}
                   disabled={frozen}
                   onChange={setKeepPushTokens}
@@ -525,13 +531,22 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
             })}
           </section>
 
-          {notes.length > 0 ? (
-            <ul class="cn-hint cn-import-notes">
-              {notes.map((note, i) => (
-                <li key={i}>{note}</li>
-              ))}
-            </ul>
-          ) : null}
+          <details class="cn-more cn-import-differences">
+            <summary class="cn-btn cn-btn-text">What's different from Uptime Kuma</summary>
+            <div class="cn-more-body">
+              {differences.length > 0 ? (
+                <ul class="cn-list">
+                  {differences.map((line, i) => (
+                    <li key={i}>
+                      <span>{line}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p class="cn-soft">Nothing is different for the monitors you chose.</p>
+              )}
+            </div>
+          </details>
 
           {run && phase === "stopped" ? (
             <section class="cn-stack" aria-label="Import stopped">
@@ -560,7 +575,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                   <span class="cn-hint">The monitor list is read again first, so nothing is created twice.</span>
                 </div>
               )}
-              <SenderChanges run={run} />
+              <SenderTodo rows={senderRows(run, location.origin)} />
             </section>
           ) : null}
 
@@ -627,7 +642,7 @@ function MonitorRow({
 }) {
   const m = view.monitor;
   const isCreate = m.action === "create";
-  const typeLabel = m.sourceType.trim().toLowerCase() === "http" ? "Web" : m.sourceType.trim().toLowerCase() === "push" ? "Push" : m.sourceType;
+  const typeLabel = monitorTypeLabel(m);
   const canChooseRedirects = isCreate && m.draft?.type === "pull" && m.draft.follow_redirects === true && m.pairRole !== "health";
   return (
     <li class="cn-import-item">
@@ -731,46 +746,87 @@ function OutcomeLine({ outcome }: { outcome: ImportOutcome }) {
   );
 }
 
-function SenderChanges({ run }: { run: ImportRun }) {
-  const created = run.outcomes
-    .map((outcome, i) => ({ outcome, request: run.requests[i]! }))
-    .filter(({ outcome }) => outcome.status === "created" && outcome.monitor !== undefined && outcome.monitor.type === "push");
-  if (created.length === 0) return null;
-  const joined = created.some(({ request }) => request.joinedPair !== null);
+function CopyField({ label, address, name }: { label: string; address: string; name: string }) {
+  const [said, setSaid] = useState<string>();
+  const [revealed, setRevealed] = useState(false);
+  const id = useId();
+  const field = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!revealed) return;
+    field.current?.focus();
+    field.current?.select();
+  }, [revealed]);
+  async function copy() {
+    const result = await copyText(address);
+    if (result === "manual") {
+      setSaid(undefined);
+      setRevealed(true);
+    } else {
+      setRevealed(false);
+      setSaid("Copied.");
+    }
+  }
+  return (
+    <span class="cn-import-copy">
+      <button type="button" class="cn-btn cn-btn-outline" onClick={() => void copy()}>
+        {label}
+        <span class="cn-sr"> for {name}</span>
+      </button>
+      {said ? (
+        <span class="cn-hint" role="status">
+          {said}
+        </span>
+      ) : null}
+      {revealed ? (
+        <span class="cn-field cn-import-copy-manual">
+          <input
+            ref={field}
+            id={id}
+            class="cn-input cn-mono"
+            readOnly
+            value={address}
+            aria-label={`Address for ${name}`}
+            onFocus={(e) => e.currentTarget.select()}
+            onClick={(e) => e.currentTarget.select()}
+          />
+          <span class="cn-hint">This browser did not let the page copy. Select the address and copy it by hand.</span>
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function SenderTodo({ rows }: { rows: SenderRow[] }) {
+  if (rows.length === 0) return null;
+  const hasPair = rows.some((row) => row.step !== null);
   return (
     <fieldset class="cn-fieldset">
       <legend>What senders must change</legend>
-      {joined ? (
+      {hasPair ? (
         <p class="cn-hint">
-          Switch the main sender before the Health sender. Otherwise a Health failure that arrives before the first main push shows as degraded and never sends an alert.
+          Send the first address first: until the main monitor has heard from its sender, a health problem shows as degraded and sends no alert.{" "}
+          <a href={`${GUIDE_URL}#what-senders-must-change`} target="_blank" rel="noreferrer">
+            How these push addresses work
+          </a>
         </p>
       ) : null}
-      {created.map(({ outcome, request }) => {
-        const monitor = outcome.monitor!;
-        const tokenKept = request.body.push_token !== undefined && request.body.push_token === monitor.push_token;
-        const joinedPair = request.joinedPair;
-        return (
-          <div class="cn-stack" key={monitor.id}>
-            {joinedPair !== null ? (
-              <p>
-                <strong>{joinedPair.mainName}:</strong>{" "}
-                {tokenKept
-                  ? "the main sender only needs to change the host to Canary; its token is unchanged."
-                  : "the main sender must change the host to Canary and use the new token below."}{" "}
-                {joinedPair.senderAction}
-              </p>
-            ) : (
-              <p>
-                <strong>{outcome.name}:</strong>{" "}
-                {tokenKept
-                  ? "senders only need to change the host to Canary; the token is unchanged."
-                  : "senders must change the host to Canary and use the new token below."}
-              </p>
-            )}
-            <HowToPush token={monitor.push_token} />
-          </div>
-        );
-      })}
+      <ul class="cn-list cn-import-todo">
+        {rows.map((row) => (
+          <li key={row.key}>
+            <span class="cn-import-todo-line">
+              {row.step !== null ? <strong>{row.step}. </strong> : null}
+              <strong>{row.name}:</strong>{" "}
+              {row.parts.map((part, i) => (
+                <Fragment key={i}>
+                  {i > 0 ? " " : null}
+                  {part.text}{" "}
+                  <CopyField label={part.copyLabel} address={part.address} name={row.name} />
+                </Fragment>
+              ))}
+            </span>
+          </li>
+        ))}
+      </ul>
     </fieldset>
   );
 }
@@ -779,6 +835,9 @@ function ImportResult({
   run,
   preview,
   plan,
+  target,
+  includeSecrets,
+  keepPushTokens,
   phase,
   busy,
   editing,
@@ -792,6 +851,9 @@ function ImportResult({
   run: ImportRun;
   preview: KumaPreview;
   plan: ImportPlanView | undefined;
+  target: ImportTarget;
+  includeSecrets: boolean;
+  keepPushTokens: boolean;
   phase: "finished" | "finished-refused";
   busy: boolean;
   editing: number | null;
@@ -808,56 +870,9 @@ function ImportResult({
   const refused = run.outcomes
     .map((outcome, i) => ({ outcome, request: run.requests[i]!, i }))
     .filter((x) => x.outcome.status === "refused");
-  const skipped = run.outcomes
-    .map((outcome, i) => ({ outcome, request: run.requests[i]!, i }))
-    .filter((x) => x.outcome.status === "skipped");
-  const joinedPairs = plan?.joinedPairs ?? [];
-
-  const leftOut: string[] = [];
-  const add = (line: string) => {
-    if (!leftOut.includes(line)) leftOut.push(line);
-  };
-  add("Monitor history is not imported.");
-  for (const gap of preview.gaps) add(plainGap(gap));
-  for (const { outcome } of created) {
-    for (const sourceId of outcome.sourceIds) {
-      const monitor = preview.monitors.find((m) => m.sourceId === sourceId);
-      if (!monitor) continue;
-      if (monitor.pairRole === "health" && monitor.pairId !== null && joinedPairs.some((p) => p.id === monitor.pairId)) continue;
-      for (const gap of monitor.gaps) {
-        if (gap.startsWith("This monitor is paused in Uptime Kuma.")) continue;
-        if (gap.startsWith("Status-page groups not imported") && preview.gaps.some((g) => g.startsWith("Status-page groups are not imported"))) continue;
-        add(`${monitor.name}: ${plainGap(gap)}`);
-      }
-    }
-  }
-  for (const { request } of created) {
-    for (const gap of request.joinedPair?.droppedFromHealth ?? []) add(`${request.joinedPair?.mainName ?? request.body.name}: ${plainGap(gap)}`);
-    if (request.joinedPair?.notificationAction) add(`${request.joinedPair.mainName}: ${request.joinedPair.notificationAction}`);
-  }
-  for (const item of plan?.skipped ?? []) {
-    const monitor = preview.monitors.find((m) => m.sourceId === item.sourceId);
-    add(`${item.name}: ${monitor ? plainSkipReason(monitor) : item.reason}`);
-  }
-  for (const item of plan?.notSelected ?? []) add(`${item.name}: ${item.reason}`);
-  for (const { outcome } of skipped) add(`${outcome.name}: ${outcome.skipReason ?? "Skipped."}`);
-
-  const warnings: string[] = [];
-  const addWarning = (line: string) => {
-    if (!warnings.includes(line)) warnings.push(line);
-  };
-  for (const warning of preview.warnings) {
-    if (/history is not imported/i.test(warning) || warning.startsWith("This import") || warning.startsWith("This plan")) continue;
-    addWarning(preview.monitors[0] ? plainWarning(warning, preview.monitors[0], preview.target) : warning);
-  }
-  for (const { outcome } of created) {
-    for (const sourceId of outcome.sourceIds) {
-      const monitor = preview.monitors.find((m) => m.sourceId === sourceId);
-      if (!monitor) continue;
-      if (monitor.pairRole === "health" && monitor.pairId !== null && joinedPairs.some((p) => p.id === monitor.pairId)) continue;
-      for (const warning of monitor.warnings) addWarning(`${monitor.name}: ${plainWarning(warning, monitor, preview.target)}`);
-    }
-  }
+  const senders = senderRows(run, location.origin);
+  const leftOut = leftOutMonitors(preview, plan, run);
+  const differences = runDifferences(run, preview, { target, includeSecrets, keepPushTokens });
 
   return (
     <div class="cn-stack">
@@ -1011,7 +1026,7 @@ function ImportResult({
         </fieldset>
       ) : null}
 
-      <SenderChanges run={run} />
+      <SenderTodo rows={senders} />
 
       <fieldset class="cn-fieldset">
         <legend>Created</legend>
@@ -1032,27 +1047,37 @@ function ImportResult({
 
       <fieldset class="cn-fieldset">
         <legend>Not imported</legend>
-        <ul class="cn-list">
-          {leftOut.map((line, i) => (
-            <li key={i}>
-              <span>{line}</span>
-            </li>
-          ))}
-        </ul>
-      </fieldset>
-
-      {warnings.length > 0 ? (
-        <fieldset class="cn-fieldset">
-          <legend>Notes</legend>
+        {leftOut.length > 0 ? (
           <ul class="cn-list">
-            {warnings.map((line, i) => (
+            {leftOut.map((item, i) => (
               <li key={i}>
-                <span>{line}</span>
+                <span>
+                  <strong>{item.name}:</strong> {item.reason}
+                </span>
               </li>
             ))}
           </ul>
-        </fieldset>
-      ) : null}
+        ) : (
+          <p class="cn-soft">No monitors were left out.</p>
+        )}
+      </fieldset>
+
+      <details class="cn-more cn-import-differences">
+        <summary class="cn-btn cn-btn-text">What's different from Uptime Kuma</summary>
+        <div class="cn-more-body">
+          {differences.length > 0 ? (
+            <ul class="cn-list">
+              {differences.map((line, i) => (
+                <li key={i}>
+                  <span>{line}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p class="cn-soft">No differences.</p>
+          )}
+        </div>
+      </details>
 
       <div class="cn-row-actions">
         <button type="button" class="cn-btn cn-btn-outline" onClick={onRestart}>

@@ -53,6 +53,19 @@ URL credentials are never imported. Query values count as secrets: they are left
 
 The result lists each joined pair and its sender change. Switch the main sender before the Health sender. Otherwise a Health failure that arrives before the first main push shows as degraded and never sends an alert.
 
+## What senders must change
+
+After an import, the result gives each push sender the complete new address to use, with a copy button. You do not need to build the address yourself.
+
+- **An ordinary push monitor** gets one address, `https://<your-canary>/api/push/<token>`. The sender posts or gets that address instead of the old Uptime Kuma address.
+- **A combined pair** gets two rows. First, the main sender uses `https://<your-canary>/api/push/<main-token>`. Second, the Health sender always sends to that same address with `check=health`:
+  - when healthy: `https://<your-canary>/api/push/<main-token>?check=health&status=up&ttl=<seconds>`
+  - when not healthy: `https://<your-canary>/api/push/<main-token>?check=health&status=degraded&ttl=<seconds>`
+
+The Health sender must include `check=health` on every push. A push without it reports the main monitor itself, so `status=degraded` alone is cleared by the main sender's next push, and an `up` push alone can hide a dead main sender. A push without `status` counts as up. The `ttl` is required because a sub-check without one never expires; the result fills in the suggested number, which is the longer of twice the Health monitor's interval and its interval plus its retries.
+
+Change the main sender first. If the Health sender reports before the main monitor has heard from its sender, the monitor shows degraded but sends no alert.
+
 ### Cloudflare limits
 
 On Cloudflare, the shortest interval is 1 minute, the longest wait is 8 seconds, private addresses cannot be reached, and certificates are always verified. A web monitor that follows redirects counts as 4 checks a minute; one that does not counts as 1. Cloudflare allows 40 web checks a minute and 50 results a minute in total, including monitors already in Canary.
