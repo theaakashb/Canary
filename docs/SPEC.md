@@ -209,9 +209,9 @@ Limits read from Cloudflare's docs on 2026-12-22. D1 quotas are shared by the wh
 - On a backup with the copy on, the channel rule after the checks adds 3 queries (the `standby_for` setting, its monitor row, and the copied rows whose channel differs), and 1 write `batch()` only when a channel differs. The copy off, or the main, adds none.
 - The main's `sync_out` is read in the tick's read `batch()` and `sync_in` in delivery's read `batch()`, so a Canary using neither the copy nor backup mode makes no more queries per tick than without them.
 
-**CPU.** Not measured on Cloudflare; whether Workers would count such ticks the same way is unknown.
+**CPU.** Not measured on Cloudflare.
 
-- A tick parses and rewrites the JSON of every monitor it writes. A rough local figure only (see Simulated day): about 3 ms of Node CPU a tick on average and 5 to 7 ms at the 99th percentile. A few single ticks a day, at no fixed time and most of them during garbage collection, took over 10 ms, up to 34 ms on a busy machine.
+- A tick parses and rewrites the JSON of every monitor it writes. A rough local figure only (see Simulated day): about 3 ms of Node CPU a tick on average and 5 to 7 ms at the 99th percentile. A few single ticks a day, at no fixed time and most of them during garbage collection, took over 10 ms, up to 34 ms on a busy machine. Whether Workers would count such ticks the same way is unknown.
 - Keyword checks read at most 64 KB per check, with at most 4 keyword checks a minute and 4 a tick; their measured cost is under Keyword check.
 - Maintenance windows: with no windows the tick only sees an empty result (measured on Node: about 0.001 ms). 20 repeating windows across 5 time zones and 50 monitors took about 1.6 ms a tick on Node, leaving the 10 ms Cloudflare budget for the rest of the tick.
 
@@ -552,7 +552,7 @@ Changing interval or grace credits the elapsed time under the old deadline, then
 
 ### Settings copy
 
-The main Canary copies its monitors and maintenance windows to its backup, in one direction only. The guide explains a backup reachable under a second hostname.
+The main Canary copies its monitors and maintenance windows to its backup, in one direction only.
 
 **Settings.**
 
@@ -580,7 +580,7 @@ The main Canary copies its monitors and maintenance windows to its backup, in on
 **What is copied:** monitor name, type, interval (at least 60 s), grace, URL, method, expected status, timeout (at most 8 s), latency threshold, redirects, keyword, group, push token, push limit (at most 120), manual pause and its end time, maintenance pause (with the windows), and whether it alerts.
 
 - Skipped and listed: pull checks at private or local addresses, names resolving to one (resolved on the main Canary), the backup's own origin, and `ignore_tls` checks.
-- A pull check whose origin is `SYNC_URL`'s or `HEARTBEAT_URL`'s is skipped as the backup itself, with reason `backup`. It is listed as "This is the backup itself" and is not counted among the home checks.
+- A pull check whose origin is `SYNC_URL`'s or `HEARTBEAT_URL`'s is skipped as the backup itself, with reason `backup`. It is listed as "This is the backup itself" and is not counted among the home checks. The guide explains a backup reachable under a second hostname.
 - The count of home checks is stored on the backup and added to the message sent when the main Canary goes silent (`N checks at home aren't being watched`).
 - Windows are copied with their fields and early end. Their monitor ids are mapped to the backup's copied monitors. A window covering all monitors covers every copied monitor and never a hand-made one, and a window left covering none is not copied.
 
@@ -868,7 +868,7 @@ Optional: the setting `standby_for` (in `settings`, through `PATCH /api/v1/setti
 **Rule 2, dark.** Home is dark when all of these hold:
 
 - the main one missed its deadline;
-- no other push monitor was heard more than 60 s after its last push. The 60 s allow for the main one's last push being stored up to 30 s late (repeats are not written);
+- no other push monitor was heard more than 60 s after the main one's last push. The 60 s allow for the main one's last push being stored up to 30 s late (repeats are not written);
 - at least one other push monitor that was still within its deadline when the main one was last heard has missed its own deadline now. A sender silent since long before the main one went quiet is no evidence of a home outage.
 
 In the dark, the alerts of copied push monitors that missed their push wait, but only while the owner was told they wait: the main one's own `down` message is still on its way (queued, a usable channel, fewer than 5 attempts), or its last delivered message carried the dark text (`alert_status.sent_note` is `dark`, written in the same row update as `sent_state`). In every other case (the message said "This backup is alerting", it was given up, there is no channel, or home turned dark after it went out) they are sent. Pull checks still alert.

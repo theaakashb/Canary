@@ -125,19 +125,10 @@ Lookups are cached for 60 seconds:
   after 10 seconds.
 - A lookup where only one of the two record types succeeded still uses the
   records it got, and is retried after 10 seconds too.
-- When lookups overlap, a late one never replaces an unexpired entry that has
-  addresses, except that a full answer replaces one that is not a newer full
-  answer. A partial answer with addresses does replace a cached failure or
-  empty result.
-- A kept entry keeps its original expiry, so a late failure does not renew a
-  cached failure's 10 seconds.
-- On Cloudflare only finished lookups are shared between requests. A pending
-  lookup belongs to the request that started it and never settles if that
-  request is cancelled, so when the cache is cold each request does its own
-  lookup.
-- On Node and Docker, concurrent requests share one pending lookup. It settles
-  on its own three-second limit whatever happens to the requests, so a burst
-  of requests cannot queue lookups behind each other.
+- If lookups overlap, Canary keeps the newest complete answer.
+- Many requests at once cannot pile up behind a slow lookup: on Node a lookup
+  gives up after three seconds, and on Cloudflare each request does its own
+  until one has finished.
 
 ## Home IP or dynamic DNS
 
@@ -330,10 +321,10 @@ as for the tunnel: it should reach Canary, not an Access sign-in page.
 
 The Worker also answers on its `workers.dev` hostname and on Preview URLs, and
 a hostname application protects only the hostname you give it. Either turn
-those off for the Worker, or protect them too: **Workers & Pages > your Worker
-> Access > Protect this Worker behind Access** covers every hostname the
-Worker has, previews included. The most specific Access application wins, so
-the hostname application with the push overrides still applies to your
+those off for the Worker, or protect them too: **Workers & Pages > your
+Worker > Access > Protect this Worker behind Access** covers every hostname
+the Worker has, previews included. The most specific Access application wins,
+so the hostname application with the push overrides still applies to your
 hostname.
 
 ## Public status page
@@ -355,11 +346,8 @@ Access sign-in page before Canary's gate runs.
   A `..` path is resolved first, as browsers do, so `/assets/../status` is
   the same as `/status` and passes, while `/status/../api/v1/monitors` is
   `/api/v1/monitors` and is refused.
-- `/status` serves the public page's own built files. A missing file answers
-  404 and never falls back to the admin page. The build refuses to give the
-  public page any file outside that list. Pages and files with fixed names are
-  sent with `Cache-Control: no-cache`, hashed asset files as immutable; a 304
-  from the asset store passes through with the same headers.
+- `/status` serves only its own files. A missing file answers 404, never the
+  admin page.
 - Everything else stays gated for outsiders: the admin page and its assets,
   sign-in, every other `/api/v1` route, and the rest of the site.
 - While visibility is `off`, an outsider sees the same 403 page as for any

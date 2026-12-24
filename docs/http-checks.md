@@ -87,8 +87,8 @@ text that scripts add later is not seen.
   other monitors.
 - The body is never stored, logged or shown, and the message never quotes it
   or the keyword. The admin API shows the keyword; the public status endpoint
-  never returns it. Monitors without a keyword send the same requests as
-  monitors always did, and their bodies are not read.
+  never returns it. Without a keyword, the body is
+  not read.
 
 ### Keyword limit on Cloudflare
 

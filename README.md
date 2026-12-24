@@ -41,7 +41,9 @@ Start the Cloudflare target with `cf dev`. It refuses every client until
 ALLOWED_CLIENTS=127.0.0.1 npm run dev
 ```
 
-The page and API are at http://localhost:5173:
+The page and API are at http://localhost:5173. The health check answers
+`{"status":"unavailable"}` there, because no cron tick runs under `cf dev`; on
+the Node target below it answers `{"status":"ok"}`:
 
 ```sh
 curl http://localhost:5173/api/health
@@ -51,6 +53,7 @@ Or run the Node target, on port 3000 (`PORT=8080 npm start` changes it):
 
 ```sh
 npm run build
+export ADMIN_TOKEN="$(openssl rand -hex 32)"
 npm start
 ```
 

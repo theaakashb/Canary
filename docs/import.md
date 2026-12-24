@@ -84,7 +84,7 @@ If your script also reports failures, keep its status and msg and change only th
 
 For a combined pair:
 
-- **Change the main sender first.** If the Health sender reports before the main monitor has heard from its sender, a Health failure shows as degraded but never sends an alert.
+- **Change the main sender first.** If the Health sender reports before the main monitor has heard from its sender, the monitor shows no data, and a Health failure appears only on the sub-check and sends no alert.
 - **Keep the quotes around the Health addresses.** Pasted into a shell without quotes, everything from the first `&` is cut off, so `status=up` is sent with no `ttl` and a failing sender would look healthy for good.
 - **The Health sender must include `check=health` on every push.** A push without it reports the main monitor itself, so `status=degraded` alone is cleared by the main sender's next push, and an `up` push alone can hide a dead main sender. A push without `status` counts as up.
 - **The `ttl` is required,** because a sub-check without one never expires. The result fills in the suggested number: the longer of twice the Health monitor's interval and its interval plus its retries.

@@ -70,6 +70,9 @@ Prefer the header where your sender supports it: with the token in the URL, the 
 
 While a monitor is paused, pushes to it are still accepted with 200, but nothing is written: the response has `ok: true`, `written: false`, `changed: false` and `state: null`. No result, state, sub-check, deadline, event or alert changes, and a paused monitor stays "no data". A paused monitor raises no missed-push or sub-check expiry alert.
 
+During a maintenance window, pushes are remembered instead; see
+[Maintenance windows](api.md#maintenance-windows).
+
 Resuming, by hand or when a timed pause ends, starts a fresh interval plus grace from the resume time; pushes sent while paused are not replayed. A monitor that has never received a push gets no deadline from resuming either: it waits for its first push.
 
 ## Responses

@@ -43,7 +43,7 @@ Cloudflare target (Worker, static assets, D1 binding and cron trigger):
 ALLOWED_CLIENTS=127.0.0.1 npm run dev
 ```
 
-The Vite SPA and the Hono app are served together at http://localhost:5173. `GET /api/health` returns `{"status":"ok"}`.
+The Vite SPA and the Hono app are served together at http://localhost:5173. `GET /api/health` answers 503 `{"status":"unavailable"}` here, because no cron tick runs under `cf dev`; on the Node target it returns `{"status":"ok"}`.
 
 The Cloudflare target refuses every client until `ALLOWED_CLIENTS` is set. The command above allows loopback; use your own list there, or put the value in an untracked `.dev.vars` file. The Node target allows loopback and private addresses by default. See [docs/access.md](docs/access.md).
 

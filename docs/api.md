@@ -85,7 +85,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `interval_seconds` | required | At least 60 on Cloudflare, 10 on Docker/Node; at most 31,536,000. |
 | `grace_seconds` | `0` | 0 to 31,536,000. |
 | `url` | pull only | `http` or `https` URL. Required for pull; refused for push. |
-| `method` | `GET` | Pull only: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. |
+| `method` | `GET` | Pull only: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. Only `GET` and `HEAD` are ever sent; a check with another method fails. |
 | `expected_status` | `null` | Pull only: HTTP status 100 to 599, or `null`. |
 | `timeout_ms` | `8000` | 1 to 8000 on Cloudflare, 1 to 30000 on Docker/Node: the scheduler's limit on each target. |
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
@@ -332,7 +332,7 @@ Call the setting R. The answer comes from one stored snapshot for the whole depl
 **An open page:**
 
 - waits for the rest of R after each answer, and at least a minute, so what it shows is at most about R plus a minute old. After a failed load it tries again in a minute;
-- while it is visible, checks at least once a minute, and whenever it is shown again, whether that wait has passed by either the device's clock or the browser's own steady timer. A clock that is set back or forward, or a computer that slept, does not hold it on an old answer. A check sends no request;
+- while visible, checks at least once a minute, and when you return to it, whether it is time to refresh. A changed clock or a sleeping computer does not leave it on an old answer. The check itself sends no request;
 - loads once even in a background tab; after that, a hidden page asks nothing;
 - takes a new R from its next answer;
 - says "Out of date" and dims the list if an answer is older than R + 5 seconds when it arrives, or if the page could not refresh on time (it slept, its clock jumped, or the next request takes more than 5 seconds). A normal refresh never shows it.
@@ -340,7 +340,7 @@ Call the setting R. The answer comes from one stored snapshot for the whole depl
 **After a change through the API** (visibility, including turning it `off` or from `details` to `status`, a new R, or a change to monitors and maintenance windows), the next request rebuilds the snapshot.
 
 - The server instance that handled the change applies it at once. Another instance can still send the answer it holds in memory, with the full R, for up to 5 seconds.
-- After that, until a rebuild made after the change is stored, Canary serves the old answer only as it would at one minute: while it is under 60 seconds old, with `max-age` counted from 60 seconds and `refresh_seconds: 60`, whatever R is. That covers a request that arrives while the rebuild runs, and a rebuild that fails. Badges follow the same rule.
+- Until the rebuild is stored, Canary serves the old answer only while it is under 60 seconds old, whatever R is, and tells the browser the same. Badges follow the same rule.
 - A browser that already holds an answer or a badge can keep it for what is left of its `max-age`, and a page someone already has open keeps showing its answer until its next refresh. The public page itself never uses a cached answer.
 
 A check's result is not a change through the API: a monitor that goes down reaches the public answer within R. Uptime figures can lag by up to 10 minutes. While the snapshot is being rebuilt and no copy young enough exists, or after a database failure, the endpoint answers 503 with `no-store` and `Retry-After`; nothing is cached then. The network gate's exemption for outsiders keeps its 60-second limit whatever R is, so turning visibility `off` closes the page to outsiders within a minute, and a visibility read that fails or takes more than 2 seconds refuses outsiders.
@@ -380,4 +380,4 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
   -d '{"standby_for":"<monitor id>"}'
 ```
 
-Anything but the id of an existing push monitor, or `null`, is refused with 400 `invalid_request`. While that monitor is `up` and within its deadline, other monitors' alerts are held; if it is later deleted, paused or changed, this Canary sends everything. [Two Canaries](two-canaries.md) explains what is held, when, and what it does not cover.
+Anything but the id of an existing push monitor, or `null`, is refused with 400 `invalid_request`. While that monitor is `up` and within its deadline, the alerts of copied monitors are held (if the settings copy was never used, those of every other monitor); if it is later deleted, paused or changed, this Canary sends everything. [Two Canaries](two-canaries.md) explains what is held, when, and what it does not cover.

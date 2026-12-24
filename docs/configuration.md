@@ -46,17 +46,16 @@ After 2 days without a successful settings copy, it is also `degraded`, with
 
 ## Settings in the database
 
-These are changed with `PATCH /api/v1/settings` or in Settings, not in the
-environment:
+These are stored in the database, not in the environment. Change them with
+`PATCH /api/v1/settings`; the first two can also be changed in Settings:
 
 - **Public visibility:** `off` by default. See [API and public status](api.md).
 - **`public_refresh_seconds`:** how often the public page refreshes: `60`
   (default), `300` or `900`. See [Refresh](api.md#refresh).
 - **`standby_for`:** the id of the push monitor through which this Canary
   hears a main Canary. Unset (the default) changes nothing; set, this Canary
-  is a quiet backup. It names one of this database's monitors, so it lives in
-  the database and can be changed on both targets without a redeploy or a new
-  container. See [Two Canaries](two-canaries.md).
+  is a quiet backup. You can change it without a redeploy or a new container.
+  See [Two Canaries](two-canaries.md).
 
 Notification settings and monitor options are per monitor; see
 [API and public status](api.md).

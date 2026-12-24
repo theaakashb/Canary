@@ -57,7 +57,7 @@ and [copy the settings](#step-3-copy-the-settings-from-the-main-canary).
    gets the 403 page and goes `down`. See [Access](access.md).
 
 4. **Try it.** Check that `Home Canary` is `up` on the backup, stop the main
-   container for 8 minutes, then start it again. Expect one "down" 5 to 6
+   container for 8 minutes, then start it again. Expect one "down" 4½ to 6
    minutes after the stop, and one "recovered" after the start.
 
 What you get:
@@ -89,11 +89,11 @@ The backup keeps checking every monitor, but holds the alerts of some of them
 while the main Canary is alive. Which ones:
 
 - **Copied monitors**, from step 3, are held.
-- **A monitor made on the backup by hand** is known to nobody else, so it
-  always alerts at once, and a copy never changes or deletes it.
-- **Until the backup has received its first copy**, backup mode still holds
-  monitors made by hand, as it did before the copy existed. After that, it
-  holds only copied monitors, and only while the copy is on.
+- **Monitors made on the backup by hand** are held only until you switch the
+  copy on in step 3. If you stop after this step, they stay held.
+- **From step 3 on**, monitors made by hand always alert at once, because the
+  main Canary may not know them. A copy never changes or deletes them. If you
+  switch the copy off again after it has worked, nothing is held.
 - `Home Canary`'s own alerts are never held.
 
 Copied monitors send through the backup's own alert settings: the channel on
@@ -189,14 +189,15 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
    `-e SYNC_URL=https://canary.example.com` on the main one (or
    `--env-file .env`).
 
-   If a value does not reach the container, Settings says so, for example
-   "SYNC_TOKEN is not set here" or "SYNC_TOKEN is too short (at least 32
-   characters)".
+   If the **Settings copy** section is missing in Settings, neither value
+   reached the container. If only one is missing or wrong, the section says so,
+   for example "SYNC_TOKEN is not set here" or "SYNC_TOKEN is too short (at
+   least 32 characters)".
 
 4. **Keep the backup reachable from home.** The copy stays behind the same
    access gate as the rest of the API, so the main's address must be in the
-   backup's `ALLOWED_CLIENTS` (the same setting that lets `Cloud Canary` and
-   the heartbeat in).
+   backup's `ALLOWED_CLIENTS`, as it already must be for `Cloud Canary`. The
+   heartbeat is a push and does not need it.
 
    The backup never checks itself: a web check with the same origin as
    `SYNC_URL` or `HEARTBEAT_URL` is not copied. If the backup has a second
@@ -301,17 +302,12 @@ without a break for H. Then:
 - If the change came while the main one was not alive, it may never have been
   able to tell it. The alert is sent if the monitor is still failing, and
   deleted if it has recovered and the backup never told you about it.
-- **After a recovery the backup told you about**, a failure is sent, not
-  deleted, if the monitor fails again less than 4 × H after the main one
-  returned, before the main one has been alive with it up for H, and it is
-  still failing. The main one may have missed that recovery and then says
-  nothing. You may get that message twice, never none. The backup holds such a
-  failure for H like any other, and sends it with any newer changes waiting
-  for that monitor, then its recovery. So these repeats can arrive up to
-  5 × H after the main one returned.
-- A failure that starts once the main one has seen the monitor up for H, or
-  at the latest 4 × H after the main one returned, follows the usual rule
-  again.
+- **If the backup already told you a monitor recovered** and it fails again soon
+  after the main one returns, the backup sends that failure too, because the
+  main one may have missed the recovery. You may hear it twice, never not at
+  all. This applies to failures that start less than 4 × H after the return and
+  before the main one has seen the monitor up for H. They are held for H first,
+  so the last can arrive 5 × H after the return.
 
 **Recoveries follow failures.** If the backup told you something failed, it
 also tells you when it recovers, even if the main one is back by then.
@@ -336,13 +332,11 @@ treats it as not alive and sends its own alerts meanwhile. That hour is
 counted from the first heartbeat that gets through after the give-up, so it
 still reaches the backup after a long internet cut.
 
-**The longest hold** depends on `Home Canary`'s grace. For a web check it is
-the check's interval + D after the later of the change and the moment the main
-one last became `up`: 24 h 5 min 30 s for a daily check with the values above,
-or 24 h 10 min 30 s with a grace of 10 minutes (the API allows intervals up to
-a year). Any `degraded` spell, however short, breaks the main one's `up` time:
-the backup sends rather than holds while it lasts, and afterwards the main one
-has to be `up` without a break for H again.
+**The longest wait** for a web check is its interval + D. A daily check can wait
+24 h 5 min 30 s with the values above, or 24 h 10 min 30 s with a grace of 10
+minutes (intervals can be up to a year). It counts from the change or from the
+main one's return, whichever is later, and starts again after any `degraded`
+spell. While the main one is `degraded`, the backup sends at once.
 
 **Maintenance windows** are copied from the main Canary with the monitors, so
 the backup pauses the same copies at the same times. A window made on the
@@ -417,13 +411,11 @@ Settings screen shows **Copy waiting for confirmation** with a button.
 - Keyword checks are copied too and count against the backup's keyword limit.
 - The whole copy must fit the backup's check budget together with its
   hand-made monitors, or it is refused whole and the last copy stays.
-- It runs inside the existing scheduler tick, with no new timer: only when the
-  settings changed, once a day, or once an hour while a lookup is unknown.
-- An unchanged daily copy writes 3 rows on a Cloudflare backup (taking the
-  copy lock, storing the status and releasing the lock); changed rows add
-  about 2 rows each. A refused copy writes its error state again each minute
-  until it is solved. The write budget in [the spec](SPEC.md) includes these
-  rows.
+- It runs in the normal scheduler tick: after a change, once a day, and once an
+  hour while a name cannot be looked up.
+- On Cloudflare an unchanged daily copy writes 3 rows and each changed row
+  about 2 more. A refused copy writes its error again each minute until you fix
+  it.
 
 ## Everything on one device
 
