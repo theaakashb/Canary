@@ -39,6 +39,7 @@ import {
   historyBarHeight,
   historyBars,
   historyKeyScroll,
+  historyReadPending,
   historySummary,
   historyView,
   historyWordsState,
@@ -1585,8 +1586,14 @@ test("the maintenance page and the side page wire the tested helpers in place", 
   assert.ok(side.includes("createHistoryReader(\n      () => api.history(m.id),"), "the history is read through the tested reader");
   assert.ok(side.includes("return () => r.close();\n  }, [m.id]);"), "answers for another monitor are dropped");
   assert.ok(side.includes('extra.state === "ok" && extra.for === data.updatedAt ? newestChangeKey(extra.value.changes) : undefined'), "only this refresh's Changes list counts for the key");
-  assert.ok(side.includes("r.see({ kind, change: newestChange })") && side.includes("}, [m.id, kind, newestChange]);"), "the key is the state and the newest change");
-  assert.ok(side.includes("historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status }, history.seq !== readSeq)"), "saved state counts only while a newer read is pending");
+  assert.ok(side.includes("r.see({ kind, change: newestChange, refresh: data.updatedAt })") && side.includes("}, [m.id, kind, newestChange, data.updatedAt]);"), "the key is the state, the newest change and its refresh");
+  assert.ok(side.includes("historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status }, historyReadPending(history, readSeq, kind))"), "saved state counts only while a newer read is pending");
+  // The Changes list is noted with the refresh it was asked for, and each read with the state it was read for.
+  assert.ok(side.includes("const asked = data.updatedAt;") && side.includes('setExtra({ state: "ok", value, for: asked })'), "the list is noted with its own refresh");
+  assert.ok(
+    side.includes("if (!r.see({ kind, change: newestChange, refresh: data.updatedAt })) return;\n    // The answer arrives later, so the state it was read for is noted now.\n    readFor.current = { kind, latest: m.results.at(-1)?.status };\n    setReadSeq(r.seq);"),
+    "a started read notes its state and its number",
+  );
   assert.ok(side.includes('historyView("hours", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }'), "hourly strip gets the history data and the current state");
   assert.ok(side.includes('historyView("days", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }'), "daily strip gets the history data and the current state");
   assert.ok(side.includes('history.state === "failed" ?') && side.includes("The longer history could not be loaded."), "a failed history read shows an error, not strips that could say No failures");
@@ -2420,6 +2427,68 @@ test("history reads: once on opening, none without a change, one per change, and
   // The newest change's identity: its time and new state, "" for no changes.
   assert.equal(newestChangeKey([{ at: 3000, to: "up" }, { at: 2000, to: "down" }]), "3000:up");
   assert.equal(newestChangeKey([]), "");
+});
+
+test("history reads: a first list from a later refresh than the read reads again", () => {
+  // Opened at refresh 1, whose Changes list failed; the history was read then.
+  const opened: HistoryKey = { kind: "up", change: undefined, refresh: 1 };
+  const first = nextHistoryRead(undefined, opened);
+  assert.equal(first.read, true);
+  // Refresh 1's list arrives late but still belongs to it: no second read.
+  assert.equal(nextHistoryRead(first.known, { kind: "up", change: "1000:up", refresh: 1 }).read, false);
+  // Refreshes 2 to 4 have no list either: nothing changes.
+  let known = first.known;
+  for (const refresh of [2, 3, 4]) {
+    const step = nextHistoryRead(known, { kind: "up", change: undefined, refresh });
+    assert.equal(step.read, false);
+    known = step.known;
+  }
+  // Refresh 5's list shows an outage that started and ended while the tab was hidden: it reads.
+  assert.equal(nextHistoryRead(known, { kind: "up", change: "5000:up", refresh: 5 }).read, true);
+  // A new state from refresh 6, then refresh 6's list: one read, not two.
+  const down = nextHistoryRead({ kind: "up", change: "5000:up", refresh: 5 }, { kind: "down", change: undefined, refresh: 6 });
+  assert.equal(down.read, true);
+  assert.equal(nextHistoryRead(down.known, { kind: "down", change: "6000:down", refresh: 6 }).read, false);
+});
+
+test("history reader: the key sequences read as nextHistoryRead says, and keep the key of the last read", () => {
+  const count = (keys: HistoryKey[]): number => {
+    let loads = 0;
+    const reader = createHistoryReader(
+      () => {
+        loads++;
+        return new Promise<never>(() => undefined);
+      },
+      () => undefined,
+    );
+    for (const key of keys) reader.see(key);
+    assert.equal(reader.seq, loads);
+    return loads;
+  };
+  const opened: HistoryKey = { kind: "up", change: undefined, refresh: 1 };
+  const list: HistoryKey = { kind: "up", change: "1000:up", refresh: 1 };
+  assert.equal(count([opened, list]), 1);
+  // An ordinary refresh, its list not there yet, then its list with a newer change: a second read.
+  assert.equal(count([opened, list, { kind: "up", change: undefined, refresh: 2 }, { kind: "up", change: "2000:up", refresh: 2 }]), 2);
+  // The same newest change at every refresh: no more reads.
+  const same: HistoryKey[] = [opened, list];
+  for (let refresh = 2; refresh < 10; refresh++) same.push({ kind: "up", change: undefined, refresh }, { kind: "up", change: "1000:up", refresh });
+  assert.equal(count(same), 1);
+  // A new state and then its list, from one refresh: one more read.
+  assert.equal(count([opened, list, { kind: "down", change: undefined, refresh: 2 }, { kind: "down", change: "2000:down", refresh: 2 }]), 2);
+});
+
+test("history words: a read counts as pending while the state it was read for is not the live state", () => {
+  // The read for the new state has not started yet (the frame before the effect): still pending.
+  assert.equal(historyReadPending({ seq: 1, kind: "down" }, 1, "up"), true);
+  // A newer read is under way.
+  assert.equal(historyReadPending({ seq: 1, kind: "up" }, 2, "up"), true);
+  // The shown answer is the newest read, for the live state.
+  assert.equal(historyReadPending({ seq: 2, kind: "up" }, 2, "up"), false);
+  // At a recovery, that frame keeps "Down now." instead of the live state's words.
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const words = historyWordsState({ state: "down", latest: "down" }, { state: "up", latest: "up" }, historyReadPending({ seq: 1, kind: "down" }, 1, "up"));
+  assert.equal(historySummary("hours", Array(168).fill(up), words), "Down now.");
 });
 
 test("history reader: a late answer or error for an earlier key or after close is ignored", async () => {

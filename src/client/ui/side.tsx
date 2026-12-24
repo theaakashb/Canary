@@ -30,6 +30,7 @@ import {
   createHistoryReader,
   historyBarHeight,
   historyKeyScroll,
+  historyReadPending,
   historyView,
   historyWordsState,
   newestChangeKey,
@@ -174,11 +175,11 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   useEffect(() => {
     const r = reader.current;
     if (!r) return;
-    if (!r.see({ kind, change: newestChange })) return;
+    if (!r.see({ kind, change: newestChange, refresh: data.updatedAt })) return;
     // The answer arrives later, so the state it was read for is noted now.
     readFor.current = { kind, latest: m.results.at(-1)?.status };
     setReadSeq(r.seq);
-  }, [m.id, kind, newestChange]);
+  }, [m.id, kind, newestChange, data.updatedAt]);
 
   // Whether the public status page is on: the badge button is offered only then.
   useEffect(() => {
@@ -197,7 +198,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   const lastPush = push ? m.own_at : null;
   const historyWords =
     history.state === "ok"
-      ? historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status }, history.seq !== readSeq)
+      ? historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status }, historyReadPending(history, readSeq, kind))
       : { state: kind, latest: last?.status };
 
   const notices: JSX.Element[] = [];
