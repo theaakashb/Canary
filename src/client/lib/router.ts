@@ -2,6 +2,8 @@
 // own address and history; the public demo keeps its route in the hash so a
 // reload or a shared link works at any path.
 
+import { parseRoute, type Route } from "./route.ts";
+
 export interface RouteLocation {
   pathname: string;
   search: string;
@@ -72,4 +74,11 @@ export function routeNotice(
   fallback: string,
 ): string {
   return router.notice ? router.notice(surface, detail, fallback) : fallback;
+}
+
+/** Move to a screen and read the route the router kept for it. */
+export function pushRoute(to: string, replace = false): Route {
+  pushLocation(to, replace);
+  const here = currentLocation();
+  return parseRoute(here.pathname, here.search);
 }

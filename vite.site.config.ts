@@ -27,18 +27,22 @@ function siteUrl(): string {
   return raw.replace(/\/+$/, "");
 }
 
-const IMPORT_PAGE_STUB = join(dirname(fileURLToPath(import.meta.url)), "site", "import-stub.tsx");
-const NO_WASM = "\0canary-site-no-wasm";
+export const IMPORT_PAGE_STUB = join(dirname(fileURLToPath(import.meta.url)), "site", "import-stub.tsx");
+export const NO_WASM = "\0canary-site-no-wasm";
+
+export function siteResolveId(source: string, importer?: string): string | null {
+  // The demo does not include the Uptime Kuma import page or sql.js's WASM.
+  if ((source === "./import.tsx" || source === "../ui/import.tsx") && importer?.replace(/\\/g, "/").endsWith("/src/client/ui/app.tsx")) return IMPORT_PAGE_STUB;
+  if (source === "sql.js/dist/sql-wasm.wasm?url") return NO_WASM;
+  return null;
+}
 
 function sitePlugin(base: string): Plugin {
   return {
     name: "canary-site",
     enforce: "pre",
     resolveId(source, importer) {
-      // The demo does not include the Uptime Kuma import page or sql.js's WASM.
-      if ((source === "./import.tsx" || source === "../ui/import.tsx") && importer?.replace(/\\/g, "/").endsWith("/src/client/ui/app.tsx")) return IMPORT_PAGE_STUB;
-      if (source === "sql.js/dist/sql-wasm.wasm?url") return NO_WASM;
-      return null;
+      return siteResolveId(source, importer);
     },
     load(id) {
       if (id === NO_WASM) return 'export default "";';

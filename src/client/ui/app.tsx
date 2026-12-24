@@ -8,7 +8,7 @@ import { AppController, type AppData } from "../lib/app-state.ts";
 import type { Mood } from "../lib/bird.ts";
 import { hero } from "../lib/monitor.ts";
 import { href, parseRoute, section, type Route } from "../lib/route.ts";
-import { currentLocation, ownsLocation, pushLocation, routeTitle } from "../lib/router.ts";
+import { currentLocation, ownsLocation, pushRoute, routeTitle } from "../lib/router.ts";
 import { adminDisabled, dialogCancelled, dialogSignedIn, type SessionState } from "../lib/session.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import { AlertsPage, SettingsPage } from "./pages.tsx";
@@ -122,9 +122,7 @@ export function App() {
 
   const lastPage = useRef(route.page);
   const navigate = useCallback((to: string, replace = false) => {
-    pushLocation(to, replace);
-    const here = currentLocation();
-    setRoute(parseRoute(here.pathname, here.search));
+    setRoute(pushRoute(to, replace));
   }, []);
 
   useEffect(() => {

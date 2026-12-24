@@ -10,6 +10,7 @@ import { setRequest } from "../src/client/lib/api.ts";
 import { applyTheme, followDevice } from "../src/client/lib/prefs.ts";
 import { currentLocation, pushLocation, setRouter, type RouteLocation } from "../src/client/lib/router.ts";
 import { App } from "../src/client/ui/app.tsx";
+import { boardOnly, fromHashString, hashHref, initialHash } from "./demo-route.ts";
 import { createStandin } from "./standin.ts";
 import { createTour } from "./tour.ts";
 
@@ -34,16 +35,7 @@ function parseTarget(to: string): RouteLocation {
 }
 
 function fromHash(): RouteLocation | null {
-  const hash = location.hash;
-  if (!hash.startsWith("#/")) return null;
-  const rest = hash.slice(1);
-  const q = rest.indexOf("?");
-  return q >= 0 ? { pathname: rest.slice(0, q), search: rest.slice(q) } : { pathname: rest, search: "" };
-}
-
-/** The demo has no import page: its address leads back to the board. */
-function boardOnly(loc: RouteLocation): RouteLocation {
-  return loc.pathname === "/import" ? { pathname: "/", search: "" } : loc;
+  return fromHashString(location.hash);
 }
 
 function initialLocation(): RouteLocation {
@@ -56,11 +48,19 @@ function initialLocation(): RouteLocation {
 }
 
 let last = initialLocation();
+// Give the first screen a hash address, so the first press of Back leaves it.
+const firstHash = initialHash(last, location.hash);
+if (firstHash !== null) history.replaceState(null, "", firstHash);
 setRouter({
   current() {
     const hash = fromHash();
     if (hash) {
       last = boardOnly(hash);
+      return last;
+    }
+    // A plain anchor (#demo, #run) is not a screen: the board shows.
+    if (location.hash && location.hash !== "#") {
+      last = { pathname: "/", search: "" };
       return last;
     }
     return last;
@@ -117,6 +117,14 @@ function drawBirds(root: ParentNode): void {
 }
 drawBirds(document);
 
+/** Links inside the demo carry a hash address, so a new tab or ctrl-click opens the same screen. */
+function hashLinks(root: ParentNode): void {
+  for (const a of root.querySelectorAll<HTMLAnchorElement>("a[href]")) {
+    const next = hashHref(a.getAttribute("href") ?? "", location.origin);
+    if (next !== null && a.getAttribute("href") !== next) a.setAttribute("href", next);
+  }
+}
+
 const app = document.querySelector<HTMLElement>("[data-app]")!;
 const guide = document.querySelector<HTMLElement>("[data-guide]")!;
 const demo = document.querySelector<HTMLElement>(".st-demo")!;
@@ -124,6 +132,13 @@ const demo = document.querySelector<HTMLElement>(".st-demo")!;
 const standin = createStandin();
 setRequest(standin.request);
 render(<App />, app);
+hashLinks(app);
+new MutationObserver(() => hashLinks(app)).observe(app, {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeFilter: ["href"],
+});
 standin.start();
 
 createTour(standin, {

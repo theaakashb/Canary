@@ -4,16 +4,18 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { alertContent } from "../src/alerts/format.ts";
 import { api, ApiError, setRequest } from "../src/client/lib/api.ts";
-import { browserRouter, currentLocation, ownsLocation, pushLocation, routeNotice, routeTitle, setRouter, type Router } from "../src/client/lib/router.ts";
+import { browserRouter, currentLocation, ownsLocation, pushRoute, routeNotice, routeTitle, setRouter, type Router } from "../src/client/lib/router.ts";
 import { parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiUptime } from "../src/client/lib/types.ts";
 import { createStandin, type MaintenanceWindow, type StorageLike } from "../site/standin.ts";
+import { boardOnly, fromHashString, hashHref, initialHash } from "../site/demo-route.ts";
 import { advanceTour, guideName, guideView, prefillPlan } from "../site/tour-steps.ts";
+import { IMPORT_PAGE_STUB, NO_WASM, siteResolveId } from "../vite.site.config.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const START = new Date(2026, 11, 23, 10, 0, 0).getTime();
@@ -430,6 +432,10 @@ test("the page's sources keep their strict CSP, relative addresses and notices",
   assert.ok(css.includes(".st-app { min-width: 0; min-height:"), "the demo does not reserve its height");
   assert.ok(css.includes(".st-step { min-width: 0;") && css.includes("overflow-wrap: anywhere;"), "the guide does not break long words");
   assert.ok(css.includes('a[href="/import"]'), "the demo does not hide the import page links");
+  assert.ok(readFileSync(join(ROOT, "src/client/ui/app.tsx"), "utf8").includes("setRoute(pushRoute(to, replace))"), "navigate no longer reads the router's route");
+  const mainSource = readFileSync(join(ROOT, "site/main.tsx"), "utf8");
+  assert.ok(mainSource.includes("initialHash(last, location.hash)"), "the first screen gets no hash address");
+  assert.ok(mainSource.includes("hashLinks(app)"), "demo links do not carry hash addresses");
   const appCss = readFileSync(join(ROOT, "src/client/styles/canary.css"), "utf8");
   assert.ok(appCss.includes(".cn-headline {") && appCss.includes("letter-spacing: -0.03em; overflow-wrap: anywhere;"), "headlines do not break long words");
   assert.ok(appCss.includes(".cn-lead { max-width: 560px; font-size: 18px; color: var(--soft); overflow-wrap: anywhere; }"), "lead text does not break long words");
@@ -749,15 +755,23 @@ test("router: push and replace, the /status rule and the title hook", () => {
   const oldHistory = g.history;
   g.location = { pathname: "/settings", search: "?from=test" };
   g.history = {
-    pushState: (...args: unknown[]) => calls.push(`push:${String(args[2])}`),
-    replaceState: (...args: unknown[]) => calls.push(`replace:${String(args[2])}`),
+    pushState: (...args: unknown[]) => {
+      const to = new URL(String(args[2]), "https://example.com");
+      g.location = { pathname: to.pathname, search: to.search };
+      calls.push(`push:${String(args[2])}`);
+    },
+    replaceState: (...args: unknown[]) => {
+      const to = new URL(String(args[2]), "https://example.com");
+      g.location = { pathname: to.pathname, search: to.search };
+      calls.push(`replace:${String(args[2])}`);
+    },
   };
   try {
     setRouter(browserRouter);
     assert.deepEqual(currentLocation(), { pathname: "/settings", search: "?from=test" });
-    pushLocation("/alerts");
-    pushLocation("/monitors/x", true);
-    assert.deepEqual(calls, ["push:/alerts", "replace:/monitors/x"]);
+    assert.deepEqual(pushRoute("/alerts"), { page: "alerts" });
+    assert.deepEqual(pushRoute("/settings", true), { page: "settings" });
+    assert.deepEqual(calls, ["push:/alerts", "replace:/settings"]);
     assert.equal(ownsLocation(new URL("https://example.com/status")), false);
     assert.equal(ownsLocation(new URL("https://example.com/status/app.js")), false);
     assert.equal(ownsLocation(new URL("https://example.com/api/v1/monitors")), false);
@@ -776,6 +790,17 @@ test("router: push and replace, the /status rule and the title hook", () => {
             ? `The demo sends nothing. The real Canary would send a test for ${detail.name} now.`
             : "The demo sends nothing. The real Canary would send a test alert now.",
     };
+    let current: { pathname: string; search: string } = { pathname: "/", search: "" };
+    const normalizing: Router = {
+      current: () => current,
+      push(to) {
+        current = to.replace(/\/+$/, "") === "/import" ? { pathname: "/", search: "" } : { pathname: to, search: "" };
+      },
+      owns: () => true,
+    };
+    setRouter(normalizing);
+    // A router that sends /import to the board decides the route, not the address that was asked for.
+    assert.deepEqual(pushRoute("/import"), { page: "monitors" });
     setRouter(demo);
     assert.equal(ownsLocation(new URL("https://example.com/status")), true);
     assert.equal(routeTitle("Monitors · Canary"), "Canary: an uptime monitor you run yourself");
@@ -957,4 +982,53 @@ test("the stand-in refuses an address over 2,048 characters, as the API does, an
   // The 2,048-character address survives a reload.
   const again = createStandin({ storage: env.storage, now: () => env.now, autoTick: false });
   assert.equal(again.getMonitor(id)?.url, at(2048));
+});
+
+
+test("demo address rules: /import with trailing slashes, unknown hashes and hash links", () => {
+  assert.deepEqual(boardOnly({ pathname: "/import", search: "" }), { pathname: "/", search: "" });
+  assert.deepEqual(boardOnly({ pathname: "/import/", search: "" }), { pathname: "/", search: "" });
+  assert.deepEqual(boardOnly({ pathname: "/import///", search: "?a=1" }), { pathname: "/", search: "" });
+  assert.deepEqual(boardOnly({ pathname: "/imports", search: "" }), { pathname: "/imports", search: "" });
+  assert.deepEqual(boardOnly({ pathname: "/settings/", search: "" }), { pathname: "/settings/", search: "" });
+  assert.equal(initialHash({ pathname: "/", search: "" }, ""), "#/");
+  assert.equal(initialHash({ pathname: "/settings", search: "?a=1" }, "#demo"), "#/settings?a=1");
+  assert.equal(initialHash({ pathname: "/", search: "" }, "#/monitors/api"), null);
+  assert.deepEqual(fromHashString("#/monitors/api"), { pathname: "/monitors/api", search: "" });
+  assert.deepEqual(fromHashString("#/add?type=push"), { pathname: "/add", search: "?type=push" });
+  assert.equal(fromHashString("#demo"), null);
+  assert.equal(fromHashString(""), null);
+  const origin = "https://example.com";
+  assert.equal(hashHref("/monitors/api", origin), "#/monitors/api");
+  assert.equal(hashHref("/add?type=push", origin), "#/add?type=push");
+  assert.equal(hashHref("/", origin), "#/");
+  assert.equal(hashHref("/import", origin), "#/import");
+  assert.equal(hashHref("https://github.com/theaakashb/Canary", origin), null);
+  assert.equal(hashHref("#/settings", origin), null);
+  assert.equal(hashHref("/api/v1/monitors", origin), null);
+  assert.equal(hashHref("/status", origin), null);
+});
+
+test("the site build swaps the import page for a stub and emits no WASM", () => {
+  assert.equal(siteResolveId("./import.tsx", "/repo/src/client/ui/app.tsx"), IMPORT_PAGE_STUB);
+  assert.equal(siteResolveId("sql.js/dist/sql-wasm.wasm?url", "/repo/src/client/ui/app.tsx"), NO_WASM);
+  assert.equal(siteResolveId("./import.tsx", "/repo/src/client/ui/other.tsx"), null);
+  assert.equal(siteResolveId("./other.tsx", "/repo/src/client/ui/app.tsx"), null);
+  const vite = join(ROOT, "node_modules", ".bin", "vite");
+  const result = spawnSync(vite, ["build", "--config", "vite.site.config.ts"], {
+    cwd: ROOT,
+    env: { ...process.env, SITE_URL: "https://example.com" },
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const files = readdirSync(join(ROOT, "dist-site"), { recursive: true, encoding: "utf8" }) as string[];
+  assert.equal(files.some((f) => f.endsWith(".wasm")), false, "a WASM file was built");
+  assert.equal(files.some((f) => f.includes("sql-wasm")), false, "the sql.js chunk was built");
+  const script = files.find((f) => f.startsWith("assets/site-") && f.endsWith(".js"));
+  assert.ok(script, "the site script was not built");
+  const text = readFileSync(join(ROOT, "dist-site", script), "utf8");
+  assert.equal(text.includes("sql-wasm"), false, "the site script contains sql.js");
+  assert.equal(text.includes("Uptime Kuma database (v1)"), false, "the import page is still in the site script");
+  assert.equal(text.includes("readKumaSnapshot"), false, "the import page code is still in the site script");
 });

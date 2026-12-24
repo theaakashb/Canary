@@ -373,6 +373,117 @@ class Checker:
         self.expect(page.evaluate("!!document.activeElement.closest('.st-guide')"), "keyboard 390: second Tab is not in the guide")
         context.close()
 
+    # ------------------------------------------------------------ Back and Forward
+
+    def history_nav(self, browser) -> None:
+        for entry in ("/", "/#demo", "/index.html"):
+            label = f"history {entry}"
+            start = self.base.rstrip("/") + entry
+
+            def open_start():
+                context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+                page = context.new_page()
+                errors, _ = self.watch(page, label)
+                page.goto(start, wait_until="networkidle")
+                page.wait_for_timeout(500)
+                self.wait_guide(page, "1 of 5")
+                return page, errors, context
+
+            # A monitor's sheet.
+            page, errors, context = open_start()
+            page.get_by_role("button", name="Open all").click()
+            page.wait_for_timeout(250)
+            page.locator("a[data-monitor]:visible").first.click()
+            page.wait_for_timeout(500)
+            self.expect(page.locator("dialog.cn-side").count() == 1, f"{label}: monitor sheet did not open")
+            page.go_back()
+            page.wait_for_timeout(600)
+            self.expect(page.locator("dialog.cn-side").count() == 0, f"{label}: Back did not close the monitor sheet")
+            self.expect(page.locator(".cn-headline").inner_text() == "Still singing", f"{label}: Back from a sheet did not return to the board")
+            page.go_forward()
+            page.wait_for_timeout(600)
+            self.expect(page.locator("dialog.cn-side").count() == 1, f"{label}: Forward did not reopen the monitor sheet")
+            if errors:
+                self.problem(f"{label}: {errors}")
+            context.close()
+
+            # Settings.
+            page, errors, context = open_start()
+            page.locator(".cn-nav a", has_text="Settings").click()
+            page.wait_for_timeout(400)
+            self.expect(page.locator("[data-app] h1").first.inner_text() == "Settings", f"{label}: Settings did not open")
+            page.go_back()
+            page.wait_for_timeout(600)
+            self.expect(page.locator(".cn-headline").inner_text() == "Still singing", f"{label}: Back did not leave Settings")
+            page.go_forward()
+            page.wait_for_timeout(600)
+            self.expect(page.locator("[data-app] h1").first.inner_text() == "Settings", f"{label}: Forward did not return to Settings")
+            if errors:
+                self.problem(f"{label}: {errors}")
+            context.close()
+
+            # Add monitor.
+            page, errors, context = open_start()
+            page.locator(".cn-nav .cn-btn-primary").click()
+            page.wait_for_timeout(400)
+            self.expect(page.locator("#f-name").count() == 1, f"{label}: Add monitor did not open")
+            page.go_back()
+            page.wait_for_timeout(600)
+            self.expect(page.locator(".cn-headline").inner_text() == "Still singing", f"{label}: Back did not leave Add monitor")
+            page.go_forward()
+            page.wait_for_timeout(600)
+            self.expect(page.locator("#f-name").count() == 1, f"{label}: Forward did not return to Add monitor")
+            if errors:
+                self.problem(f"{label}: {errors}")
+            context.close()
+
+            # A tour step (the form, step 2).
+            page, errors, context = open_start()
+            page.get_by_role("button", name="Start the tour").click()
+            self.wait_guide(page, "Press “Add monitor”")
+            page.locator("[data-ring]").click()
+            self.wait_guide(page, "We filled this in")
+            page.wait_for_timeout(400)
+            page.go_back()
+            page.wait_for_timeout(600)
+            self.expect(page.locator(".cn-headline").inner_text() == "Still singing", f"{label}: Back did not leave the tour form")
+            self.expect("Press “Add monitor”" in self.guide_text(page), f"{label}: Back from the tour form left the guide empty: {self.guide_text(page)}")
+            page.go_forward()
+            page.wait_for_timeout(600)
+            self.wait_guide(page, "We filled this in")
+            self.expect(page.locator("#f-name").count() == 1, f"{label}: Forward did not return to the tour form")
+            if errors:
+                self.problem(f"{label}: {errors}")
+            context.close()
+
+    # ------------------------------------------------------------ new tab links
+
+    def new_tab_links(self, browser) -> None:
+        label = "new tab monitor"
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+        page = context.new_page()
+        errors, _ = self.watch(page, label)
+        page.goto(self.base, wait_until="networkidle")
+        page.wait_for_timeout(500)
+        page.get_by_role("button", name="Open all").click()
+        page.wait_for_timeout(250)
+        link = page.locator("a[data-monitor]:visible").first
+        href = link.get_attribute("href") or ""
+        self.expect(href.startswith("#/monitors/"), f"{label}: monitor link is not a hash address: {href}")
+        tab = context.new_page()
+        tab_errors, _ = self.watch(tab, f"{label} tab")
+        tab.goto(self.base.rstrip("/") + href, wait_until="networkidle")
+        tab.wait_for_timeout(600)
+        self.expect(tab.locator("dialog.cn-side").count() == 1, f"{label}: the address did not open the monitor sheet")
+        self.expect(tab.evaluate("document.fonts.check('400 16px Geist')"), f"{label}: styles and fonts did not load in the new tab")
+        self.expect(tab.evaluate("document.documentElement.scrollWidth - innerWidth") <= 0, f"{label}: new tab is wider than its window")
+        if tab_errors:
+            self.problem(f"{label} tab: {tab_errors}")
+        tab.close()
+        if errors:
+            self.problem(f"{label}: {errors}")
+        context.close()
+
     # ------------------------------------------------------------ prefill keeps typing
 
     def prefill_keeps_typing(self, browser) -> None:
@@ -680,6 +791,16 @@ class Checker:
         page.goto(self.base + "import", wait_until="networkidle")
         page.wait_for_timeout(500)
         self.expect(page.locator("[data-app] h1").first.inner_text() == "Still singing", f"{label}: /import did not lead back to the board")
+        page.goto(self.base + "#/import/", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("[data-app] h1").first.inner_text() == "Still singing", f"{label}: #/import/ did not lead back to the board")
+        page.goto(self.base + "#/import//", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("[data-app] h1").first.inner_text() == "Still singing", f"{label}: #/import// did not lead back to the board")
+        page.goto(self.base + "#/nonsense", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("[data-app] h1").first.inner_text() == "Not found", f"{label}: an unknown hash path left the demo empty")
+        self.expect("There is no page at this address." in page.locator("[data-app]").inner_text(), f"{label}: unknown hash path has no message")
         # Reload inside a monitor's side page and edit form.
         page.goto(self.base + "#/monitors/shop", wait_until="networkidle")
         page.wait_for_timeout(500)
@@ -1082,6 +1203,8 @@ def main() -> int:
                 check.full_tour(browser, 390, 844, "dark", True)
                 check.full_tour(browser, 390, 844, "light", True)
                 check.keyboard_tour(browser)
+                check.history_nav(browser)
+                check.new_tab_links(browser)
                 check.prefill_keeps_typing(browser)
                 check.step1_add(browser)
                 check.off_path(browser)
