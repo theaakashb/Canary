@@ -576,6 +576,49 @@ both("a rebuild that stops right after its claim is taken over once the claim ru
   assert.deepEqual(names(answer), ["Public 0 - Example", "Public 1 - Example"]);
 });
 
+both("a build that finishes late does not overwrite a newer snapshot", async (backend) => {
+  await seedLarge(backend, 1, 1);
+  await setVisibility(backend.adapter, "status");
+  const T = MIDNIGHT + 3_600_000;
+  let reachedWrite: () => void = () => {};
+  const atWrite = new Promise<void>((resolve) => (reachedWrite = resolve));
+  let releaseWrite: () => void = () => {};
+  const held = new Promise<void>((resolve) => (releaseWrite = resolve));
+  let heldOnce = false;
+  const racing: DbAdapter = {
+    prepare(query: string): DbStatement {
+      const statement = backend.adapter.prepare(query);
+      if (heldOnce || !/^UPDATE settings SET value = \?/.test(query)) return statement;
+      heldOnce = true;
+      const wrap = (inner: DbStatement): DbStatement => ({
+        bind: (...values: unknown[]) => wrap(inner.bind(...values)),
+        first: inner.first.bind(inner) as DbStatement["first"],
+        all: inner.all.bind(inner) as DbStatement["all"],
+        run: (async () => {
+          reachedWrite();
+          await held;
+          return inner.run();
+        }) as DbStatement["run"],
+      });
+      return wrap(statement);
+    },
+    batch: (statements) => backend.adapter.batch(statements),
+  };
+  const older = new PublicStatusCache({ now: () => T }).get(racing, { sharePending: false });
+  await atWrite;
+  // The monitor changes and the claim runs out; a newer build stores the new state.
+  await backend.adapter.prepare("UPDATE monitors SET state = 'down'").run();
+  const newer = await new PublicStatusCache({ now: () => T + PUBLIC_CLAIM_MS }).get(backend.adapter, {
+    sharePending: false,
+  });
+  assert.equal(newer.kind === "ok" && (newer.payload.monitors[0] as { state: string }).state, "down");
+  releaseWrite();
+  await older;
+  const row = await stored(backend.adapter);
+  assert.equal(row?.built_at, T + PUBLIC_CLAIM_MS, "the newer snapshot is kept");
+  assert.equal((row?.monitors[0] as { state: string } | undefined)?.state, "down", "the late older build did not overwrite it");
+});
+
 both("the endpoint runs its read, claim and rebuild under the request's waitUntil", async (backend) => {
   await seedLarge(backend, 2, 2);
   await setVisibility(backend.adapter, "status");
