@@ -100,6 +100,8 @@ interface Scenarios {
   toggle: { id: string; offAt: number; copyOff: Window; onAt: number; fail: Failure };
   /** Point 5 bound: after a recovery the backup told, short failures with the main back. */
   shortFlaps: { id: string; outage: Window; flaps: Failure[] };
+  /** Point 5 end: after a told recovery, a sender already flapping as the main returns, for 90 minutes. */
+  returnFlap: { id: string; outage: Window; until: number };
 }
 
 interface World {
@@ -252,14 +254,26 @@ function buildWorld(seed: number): World {
   const shortFlaps: Failure[] = [30, 45, 60].map((offset) => ({ from: shortAt + offset, until: shortAt + offset + 5 }));
   shortSender.extraFailures = [...(shortSender.extraFailures ?? []), { from: shortAt + 3, until: shortAt + 9 }, ...shortFlaps];
 
+  // Point 5 end: the same sender fails and recovers while the main is away
+  // again (the backup tells both), then is down 5 minutes and up 2 from just
+  // before the main returns, for 90 minutes. Every repeat ends 4 x H after
+  // the return.
+  const flapAt = shortAt + 75;
+  const returnOutage: Window = { from: flapAt + 2, to: flapAt + 14 };
+  mainOutages.push(returnOutage);
+  const returnFlaps: Failure[] = [{ from: flapAt + 3, until: flapAt + 9 }];
+  for (let from = flapAt + 12; from < flapAt + 102; from += 7) returnFlaps.push({ from, until: from + 5 });
+  shortSender.extraFailures = [...(shortSender.extraFailures ?? []), ...returnFlaps];
+
   const scenarios: Scenarios = {
     flap: { id: flapSender.id, first: flapFirst, second: flapSecond, outage: flapOutage },
     replace: { id: replaceSite.id, at: replaceAt, confirmAt: replaceAt + 2, cut: replaceCut, fail: replaceFail },
     toggle: { id: toggleSite.id, offAt: toggleAt, copyOff: toggleCopyOff, onAt: toggleAt + 20, fail: toggleFail },
     shortFlaps: { id: shortSender.id, outage: shortOutage, flaps: shortFlaps },
+    returnFlap: { id: shortSender.id, outage: returnOutage, until: flapAt + 102 },
   };
   const all = [...mainOutages, ...backupOutages, ...syncCuts];
-  const scenarioEnd = shortAt + 75;
+  const scenarioEnd = flapAt + 110;
   const runEnd = Math.max(RUN_MINUTES, ...all.map((w) => w.to), scenarioEnd);
   return { seed, senders, sites, mainOutages, backupOutages, syncCuts, edits, scenarios, runEnd, totalMinutes: runEnd + SETTLE_MINUTES };
 }
@@ -759,7 +773,8 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
   // there for long before it and until the message. The main tells those
   // itself. Windows where doubles are accepted are left out: a copy waiting
   // for or just after confirmation, and the copy switched off on the backup.
-  const QUIET_MIN = 20;
+  // Longer than 4 x H for any monitor here (a web check every 2 minutes: 30 minutes).
+  const QUIET_MIN = 31;
   const mainThere = (from: number, to: number): boolean => {
     if (from < 0) return false;
     for (let m = from; m <= to; m += 1) if (inWindow(world.mainOutages, m)) return false;
@@ -777,6 +792,19 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       if (accepted(changed) || accepted(d.minute)) continue;
       if (mainThere(changed - QUIET_MIN, d.minute)) {
         violations.push(`seed ${world.seed}: backup repeated a failure of ${d.monitor} at minute ${d.minute} with the main there`);
+      }
+    }
+  }
+  // A sender flapping as the main returns: the backup may repeat its
+  // failures only until 4 x H after the return (22 minutes for a push
+  // monitor here), and never after.
+  const returnEnd = sc.returnFlap.outage.to + 22 + 1;
+  for (const d of translated) {
+    if (d.side !== "backup" || d.monitor !== sc.returnFlap.id) continue;
+    for (const alert of d.alerts) {
+      const changed = Math.floor((alert.at - H) / MIN);
+      if (alert.to !== "up" && changed >= returnEnd && changed <= sc.returnFlap.until) {
+        violations.push(`seed ${world.seed}: backup repeated a failure of ${d.monitor} at minute ${d.minute}, ${changed - sc.returnFlap.outage.to} minutes after the main returned`);
       }
     }
   }

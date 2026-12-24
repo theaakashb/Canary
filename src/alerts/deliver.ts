@@ -523,6 +523,49 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const heldDrops: DbStatement[] = [];
   const heldQueues = new Set<Queue>();
   let darkWaiting = 0;
+  // Backup mode decides every queue first. A told recovery whose last `up`
+  // before a failure is neither waiting nor `up_since` needs one read of
+  // `events`: all of them go in one batch for the whole tick, through each
+  // monitor's events index, and those queues are decided again.
+  const decisions = new Map<Queue, HoldDecision>();
+  if (view !== null) {
+    const inputOf = (queue: Queue) => ({
+      view,
+      hold,
+      monitor: queue.monitor,
+      rows: queue.rows,
+      open: queue.open,
+      sentState: queue.state?.sent_state ?? null,
+      aliveSince,
+      now,
+      darkAnnounced: darkOK,
+    });
+    const lookups: { queue: Queue; id: number; created_at: number }[] = [];
+    for (const queue of queues) {
+      if (queue.destination === null) continue;
+      const decision = holdDecision(inputOf(queue));
+      decisions.set(queue, decision);
+      for (const lookup of decision.lookups ?? []) lookups.push({ queue, ...lookup });
+    }
+    if (lookups.length > 0) {
+      const found = await adapter.batch<{ at: number }>(
+        lookups.map((lookup) =>
+          adapter
+            .prepare(
+              "SELECT created_at AS at FROM events WHERE monitor_id = ? AND created_at <= ? AND to_state = 'up' ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(lookup.queue.monitor.id, lookup.created_at),
+        ),
+      );
+      const byQueue = new Map<Queue, Map<number, number | null>>();
+      lookups.forEach((lookup, index) => {
+        const map = byQueue.get(lookup.queue) ?? new Map<number, number | null>();
+        map.set(lookup.id, found[index]?.results[0]?.at ?? null);
+        byQueue.set(lookup.queue, map);
+      });
+      for (const [queue, eventUps] of byQueue) decisions.set(queue, holdDecision({ ...inputOf(queue), eventUps }));
+    }
+  }
   for (const queue of queues) {
     if (queue.older > 0) {
       finishOf(queue).dropTo = queue.trimTo;
@@ -534,37 +577,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       report.disabled += queue.rows.length + queue.older;
       continue;
     }
-    const holdInput = view === null
-      ? null
-      : {
-          view,
-          hold,
-          monitor: queue.monitor,
-          rows: queue.rows,
-          open: queue.open,
-          sentState: queue.state?.sent_state ?? null,
-          aliveSince,
-          now,
-          darkAnnounced: darkOK,
-        };
-    let decision: HoldDecision = holdInput === null ? { send: true, dropIds: [], dark: false } : holdDecision(holdInput);
-    if (holdInput !== null && decision.lookups !== undefined && decision.lookups.length > 0) {
-      // Rare: the backup told a recovery, and the last `up` before a failure
-      // is neither waiting nor `up_since`. One read through the monitor's
-      // events index for each such failure, in one batch.
-      const found = await adapter.batch<{ at: number }>(
-        decision.lookups.map((lookup) =>
-          adapter
-            .prepare(
-              "SELECT created_at AS at FROM events WHERE monitor_id = ? AND created_at <= ? AND to_state = 'up' ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(queue.monitor.id, lookup.created_at),
-        ),
-      );
-      const eventUps = new Map<number, number | null>();
-      decision.lookups.forEach((lookup, index) => eventUps.set(lookup.id, found[index]?.results[0]?.at ?? null));
-      decision = holdDecision({ ...holdInput, eventUps });
-    }
+    const decision = decisions.get(queue) ?? { send: true, dropIds: [], dark: false };
     if (!decision.send) {
       if (decision.dropIds.length > 0) {
         report.heldDropped += decision.dropIds.length;

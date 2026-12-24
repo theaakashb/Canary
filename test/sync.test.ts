@@ -2867,21 +2867,36 @@ test("the told-recovery rule: still failing, the up in the queue, and an up_sinc
 
   // An up_since later than the failure is not used: events give the last up.
   const rows = [
-    { id: 1, created_at: H + 40 * MIN, to_state: "down" as const },
+    { id: 1, created_at: H + 25 * MIN, to_state: "down" as const },
     { id: 2, created_at: now - MIN, to_state: "up" as const },
   ];
   const first = decide(job("up", now - MIN), rows);
-  assert.deepEqual(first.lookups, [{ id: 1, created_at: H + 40 * MIN }], "up_since (59:00) is later than the failure (40:00)");
+  assert.deepEqual(first.lookups, [{ id: 1, created_at: H + 25 * MIN }], "up_since (59:00) is later than the failure (25:00)");
   assert.deepEqual(first.dropIds, []);
-  // The last up was at 20:00, so the failure at 40:00 came H or more after it: deleted, and the told recovery is cleared.
-  const second = decide(job("up", now - MIN), rows, new Map([[1, H + 20 * MIN]]));
+  // The last up was at 15:00, so the failure at 25:00 came H or more after it: deleted, and the told recovery is cleared.
+  const second = decide(job("up", now - MIN), rows, new Map([[1, H + 15 * MIN]]));
   assert.deepEqual(second.dropIds, [1]);
   assert.equal(second.clearToldUp, true);
-  // A last up at 38:00 is less than H before the failure: deleted, but the told recovery stands.
-  const third = decide(job("up", now - MIN), rows, new Map([[1, H + 38 * MIN]]));
+  // A last up at 22:00 is less than H before the failure: deleted, but the told recovery stands.
+  const third = decide(job("up", now - MIN), rows, new Map([[1, H + 22 * MIN]]));
   assert.deepEqual(third.dropIds, [1]);
   assert.equal(third.clearToldUp, undefined);
-  assert.ok(H + 40 * MIN < H + 38 * MIN + HOLD);
+  assert.ok(H + 25 * MIN < H + 22 * MIN + HOLD);
+  // 4 x H after the main's return (10:00 + 22:00) the last up no longer counts: no read, and the told recovery is cleared.
+  const late = decide(job("up", now - MIN), [
+    { id: 1, created_at: H + 10 * MIN + 4 * HOLD, to_state: "down" },
+    { id: 2, created_at: now - MIN, to_state: "up" },
+  ]);
+  assert.equal(late.lookups, undefined);
+  assert.deepEqual(late.dropIds, [1]);
+  assert.equal(late.clearToldUp, true);
+  // An up with nothing newer waiting clears the told recovery even inside the window.
+  const lastUp = decide(job("up", H + 20 * MIN), [
+    { id: 1, created_at: H + 18 * MIN, to_state: "down" },
+    { id: 2, created_at: H + 20 * MIN, to_state: "up" },
+  ], new Map([[1, H + 9 * MIN]]));
+  assert.deepEqual(lastUp.dropIds, [1, 2]);
+  assert.equal(lastUp.clearToldUp, true);
 });
 
 test("a failure after a recovery the backup told is sent, whichever side of the main's return it falls", () => {
@@ -3000,6 +3015,99 @@ both("after a told recovery, the last up before a failure is found in events onc
   assert.equal(after.at(-1)?.at(-1)?.[1], "down", `the last word is down: ${JSON.stringify(told())}`);
   const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string }>();
   assert.equal(state?.sent_state, "down");
+});
+
+both("after a told recovery, a monitor flapping as the main Canary returns stops repeating 4 x H after the return", async (backend) => {
+  const { minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20 (alive since 19:40; 4 x H is 22 minutes, so 41:40).
+  // From 21, job is down 4 minutes and up 2, for 330 minutes.
+  const down = (m: number) => m >= 21 && (m - 21) % 6 < 4;
+  for (let m = 20; m <= 350; m++) await minute(m, { main: true, job: down(m) ? "down" : "up" });
+  const after = told().slice(2).flat();
+  assert.ok(after.length > 0, "failures near the return are still sent");
+  const lastFailure = Math.max(...after.filter(([, to]) => to === "down").map(([at]) => Number(at)));
+  assert.ok(lastFailure < 42, `no failure from 4 x H after the return: ${JSON.stringify(after)}`);
+  assert.ok(Math.max(...after.map(([at]) => Number(at))) < 52, `nothing more than one round later: ${JSON.stringify(after)}`);
+});
+
+both("after a told recovery, a long failure with short recoveries stops repeating too", async (backend) => {
+  const { minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20; from 21, job is down 8 minutes (longer than H) and up 2.
+  const down = (m: number) => m >= 21 && (m - 21) % 10 < 8;
+  for (let m = 20; m <= 140; m++) await minute(m, { main: true, job: down(m) ? "down" : "up" });
+  const after = told().slice(2).flat();
+  assert.ok(after.some(([, to]) => to === "down"), "the failure as the main returns is sent");
+  const lastFailure = Math.max(...after.filter(([, to]) => to === "down").map(([at]) => Number(at)));
+  assert.ok(lastFailure < 42, `no failure from 4 x H after the return: ${JSON.stringify(after)}`);
+  assert.ok(Math.max(...after.map(([at]) => Number(at))) < 60, `ends with the recovery of the last one: ${JSON.stringify(after)}`);
+});
+
+both("after a told recovery, the events read takes only an up at or before the failure", async (backend) => {
+  const { db, minute, told } = await toldRecoveryBackup(backend);
+  // Main back from 20; job up until 29:45 is down, up at 32:45, down again
+  // at 34:45. At 36 the queue is down 29:45, up 32:45 and a down still held.
+  // The last up before 29:45 is 14:45 in events: the main one saw job up
+  // for H, so the failure is deleted and the told recovery cleared. An up
+  // after the failure, or the failure's own event, must not count.
+  const job = (m: number): "up" | "down" => (m <= 29 || m === 33 || m === 34 ? "up" : "down");
+  for (let m = 20; m <= 36; m++) await minute(m, { main: true, job: job(m) });
+  assert.equal(told().length, 2, JSON.stringify(told()));
+  const state = await db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string | null }>();
+  assert.equal(state?.sent_state, null);
+});
+
+both("after a told recovery, an up with nothing newer waiting clears it once deleted", async (backend) => {
+  const { db, minute } = await toldRecoveryBackup(backend);
+  // Main back from 20; job down at 20:45, up at 22:45 and up since. The
+  // failure is deleted at 27 with the told recovery standing; the up is
+  // deleted at 29, nothing newer waiting, and clears it.
+  for (let m = 20; m <= 27; m++) await minute(m, { main: true, job: m === 21 || m === 22 ? "down" : "up" });
+  const state = () => db.prepare("SELECT sent_state FROM alert_status WHERE monitor_id = 'job'").first<{ sent_state: string | null }>();
+  assert.equal((await state())?.sent_state, "up");
+  for (let m = 28; m <= 30; m++) await minute(m, { main: true, job: "up" });
+  assert.equal((await state())?.sent_state, null);
+});
+
+both("the events reads for many monitors go in one batch", async (backend) => {
+  const db = backend.adapter;
+  await insertMonitor(db, {
+    id: "home", name: "Home Canary - Example", type: "push", interval_seconds: 60, grace_seconds: 240,
+    push_token: "home-token-00000001", notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+    state: "up", last_state: "up", own_state: "up", own_at: H - 20_000, deadline_at: H + 280_000, up_since: H - 10 * MIN,
+  });
+  await setStandbyForStatement(db, "home").run();
+  await syncInStatement(db, {
+    main_id: "main-1", allow_empty: false, last_attempt_at: H, last_success_at: H, last_success_fingerprint: "fp",
+    last_error: null, last_copy: { monitors: 50, windows: 0, skipped: [], unheard_push: [], keep: [] },
+    pending_confirm: null, confirmed_awaiting_copy: null,
+  }).run();
+  // 50 copied monitors, each with a told recovery and a matured failure
+  // whose last up is only in events: up again since after the failure.
+  for (let i = 0; i < 50; i++) {
+    const id = `job-${i}`;
+    await insertMonitor(db, {
+      id, name: `Copied job ${i} - Example`, type: "push", interval_seconds: 60, grace_seconds: 60,
+      push_token: `push-token-many-${String(i).padStart(4, "0")}`, copied_from: `main-${i}`, sync_alerts: 1,
+      notify_type: "webhook", notify_webhook_url: fake.url("/hook/home"),
+      state: "up", last_state: "up", own_state: "up", own_at: H - 30_000, deadline_at: H + 90_000, up_since: H - MIN,
+    });
+    await db.batch([
+      db.prepare("INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'down', 'up', NULL, ?)").bind(id, H - 20 * MIN),
+      db.prepare("INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'up', 'down', NULL, ?)").bind(id, H - 7 * MIN),
+      db.prepare("INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'down', 'up', NULL, ?)").bind(id, H - MIN),
+      db.prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, sent_at, attempts, next_attempt_at) VALUES (?, 'up', 'down', 'msg', ?, NULL, 0, ?)").bind(id, H - 7 * MIN, H - 7 * MIN),
+      db.prepare("INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state) VALUES (?, 0, 0, NULL, NULL, NULL, 0, 'up')").bind(id),
+    ]);
+  }
+  const recorder = recordingAdapter(db);
+  const report = await deliverAlerts(recorder.adapter, {
+    limits: { ...NODE_ALERT_LIMITS, timeoutMs: 500 },
+    now: H,
+    copyOn: true,
+    log: () => undefined,
+  });
+  assert.equal(report.heldDropped, 50, "every failure deleted: the main one saw each up for H");
+  assert.ok(recorder.batchCount() + recorder.readCount() <= 6, `queries: ${recorder.batchCount()} batches, ${recorder.readCount()} reads`);
 });
 
 both("after a told recovery, a failure as the main Canary returns is still sent", async (backend) => {

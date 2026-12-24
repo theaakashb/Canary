@@ -41,8 +41,9 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
  *   than the failure, otherwise the newest `up` in `events` at or before it
  *   (one read, only in that case). When held alerts are deleted because the
  *   main one was there, a `sent_state` of `up` is cleared only if a deleted
- *   alert is an `up` with nothing newer waiting, or a failure H or more
- *   after the later of `aliveSince` and the last `up` before it.
+ *   alert is an `up` with nothing newer waiting, or a failure at or after
+ *   the same moment (`toldUpSeenAt`). That moment is never later than
+ *   4 x H after `aliveSince`, so every repeat ends by then.
  * - The main-watching monitor's own alerts are never held.
  *
  * RULE 2, dark. Home is dark when the main one missed its deadline, no other
@@ -253,6 +254,19 @@ export interface HoldDecision {
 
 const SEND: HoldDecision = { send: true, dropIds: [], dark: false };
 
+/** How many H after `aliveSince` a told recovery stops counting. */
+export const TOLD_UP_LIMIT = 4;
+
+/**
+ * When the main one has seen the recovery this backup told, for a failure
+ * whose last `up` before it was at `upBefore` (null when none is known): H
+ * after the later of that `up` and `aliveSince`, and never later than
+ * 4 x H after `aliveSince`, so every repeat ends.
+ */
+export function toldUpSeenAt(upBefore: number | null, aliveSince: number, hold: number): number {
+  return Math.min(Math.max(upBefore ?? Number.NEGATIVE_INFINITY, aliveSince) + hold, aliveSince + TOLD_UP_LIMIT * hold);
+}
+
 /**
  * Whether one monitor's waiting alerts are held, and which are deleted now.
  * The caller handles an open batch itself, never calling this for one.
@@ -295,14 +309,15 @@ export function holdDecision(input: HoldInput): HoldDecision {
       let seenAt = Number.NEGATIVE_INFINITY; // when the main one has seen the last `up` before this failure
       if (toldUp && failure) {
         let upBefore: number | null = before ?? (upSince !== null && upSince <= row.created_at ? upSince : null);
-        if (upBefore === null) {
+        // From 4 x H after `aliveSince` the last `up` no longer matters: no read.
+        if (upBefore === null && row.created_at < aliveSince + TOLD_UP_LIMIT * hold) {
           if (input.eventUps === undefined || !input.eventUps.has(row.id)) {
             lookups.push({ id: row.id, created_at: row.created_at });
             continue;
           }
           upBefore = input.eventUps.get(row.id) ?? null;
         }
-        seenAt = Math.max(upBefore ?? Number.NEGATIVE_INFINITY, aliveSince) + hold;
+        seenAt = toldUpSeenAt(upBefore, aliveSince, hold);
         if (failing && row.created_at < seenAt) return SEND;
       }
       if (row.created_at >= aliveSince) {
@@ -316,8 +331,8 @@ export function holdDecision(input: HoldInput): HoldDecision {
         dropIds.push(row.id);
       }
       // The main one has seen the recovery this backup told once it deletes
-      // an `up` with nothing newer waiting, or a failure H or more after
-      // the later of `aliveSince` and the last `up` before it.
+      // an `up` with nothing newer waiting, or a failure at or after
+      // `toldUpSeenAt`.
       if (toldUp && dropIds[dropIds.length - 1] === row.id) {
         if (failure ? row.created_at >= seenAt : index === rows.length - 1) clearToldUp = true;
       }
