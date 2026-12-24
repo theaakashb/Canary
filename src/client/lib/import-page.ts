@@ -8,6 +8,7 @@ import { buildPreview, type ImportTarget, type KumaPreview, type RawSnapshot } f
 import {
   allImported,
   applyCorrection,
+  blockedPairsFromMatches,
   cloneRun,
   createImportRun,
   defaultSelection,
@@ -15,7 +16,6 @@ import {
   joinablePairs,
   matchFileMonitors,
   matchUnknownMonitor,
-  pairsWithExistingMain,
   planImport,
   previewKey,
   runImport,
@@ -45,6 +45,8 @@ export interface PreviewSnapshot {
   plan: ImportPlanView;
   views: MonitorView[];
   differences: string[];
+  /** The whole-file-to-Canary matches this preview was made with. */
+  matched: Map<string, ApiMonitor>;
 }
 
 export interface ImportControllerDeps {
@@ -100,18 +102,31 @@ export class ImportController {
     this.notify();
   }
 
-  private matchedFile(): Map<string, ApiMonitor> {
+  private computeMatched(): Map<string, ApiMonitor> {
     if (!this.preview) return new Map();
     const keys = this.preview.monitors.map(previewKey).filter((k): k is FileMonitorKey => k !== null);
     return matchFileMonitors(keys, this.existing);
   }
 
+  private matchedFile(): Map<string, ApiMonitor> {
+    if (this.frozen !== undefined) return this.frozen.matched;
+    return this.computeMatched();
+  }
+
   private healthOfMatchedMain(): Set<string> {
     if (!this.preview) return new Set();
-    const blocked = pairsWithExistingMain(this.preview, this.existing);
+    const blocked = blockedPairsFromMatches(this.preview, this.matchedFile());
     const health = new Set<string>();
     for (const pair of this.preview.pairSuggestions) if (blocked.has(pair.id)) health.add(pair.healthSourceId);
     return health;
+  }
+
+  /** One guard for every action that sends requests: ignored while one is under way. */
+  private beginAction(): boolean {
+    if (this.busy) return false;
+    this.busy = true;
+    this.notify();
+    return true;
   }
 
   /**
@@ -304,8 +319,9 @@ export class ImportController {
 
   private live(): PreviewSnapshot | undefined {
     if (!this.preview) return undefined;
+    const matched = this.computeMatched();
     const plan = planImport(this.preview, this.existing, this.selected, this.joined, { noRedirect: this.noRedirect });
-    const joinable = joinablePairs(this.preview, this.selected);
+    const joinable = joinablePairs(this.preview, this.selected, this.existing);
     const { views } = buildMonitorViews(this.preview, {
       target: this.target,
       includeSecrets: this.includeSecrets,
@@ -314,6 +330,7 @@ export class ImportController {
       noRedirect: this.noRedirect,
       joined: this.joined,
       joinable,
+      matched,
     });
     const differences = differencesFor(this.preview, {
       target: this.target,
@@ -322,7 +339,7 @@ export class ImportController {
       noRedirect: this.noRedirect,
       joined: this.joined,
     });
-    return { preview: this.preview, plan, views, differences };
+    return { preview: this.preview, plan, views, differences, matched };
   }
 
   /** The preview shown now: frozen from Import until the run ends, else worked out from the choices. */
@@ -405,9 +422,8 @@ export class ImportController {
 
   /** Start the import from the current choices, freezing the preview as it was. */
   async start(): Promise<void> {
-    if (this.run !== undefined || this.busy) return;
-    this.busy = true;
-    this.notify();
+    if (this.run !== undefined) return;
+    if (!this.beginAction()) return;
     // Read the list right before the start and leave out anything already there.
     try {
       const latest = await this.deps.api.list();
@@ -436,40 +452,49 @@ export class ImportController {
 
   /** Read the list and continue what was left after a stop. */
   async continueRun(): Promise<boolean> {
-    if (!this.run || this.busy) return false;
+    if (!this.run) return false;
+    if (!this.beginAction()) return false;
     await this.execute(cloneRun(this.run));
     return true;
   }
 
   /** After signing in again, carry on with the same run. */
   async onSignIn(): Promise<boolean> {
-    if (!this.run || this.busy || this.run.stop?.kind !== "session") return false;
+    if (!this.run || this.run.stop?.kind !== "session") return false;
+    if (!this.beginAction()) return false;
     await this.execute(cloneRun(this.run));
     return true;
   }
 
   async retryOutcome(index: number, correction?: Correction): Promise<void> {
-    if (!this.run || this.busy) return;
+    if (!this.run) return;
+    if (!this.beginAction()) return;
     const working = cloneRun(this.run);
     if (correction !== undefined) working.requests[index]!.body = applyCorrection(working.requests[index]!.body, correction);
     await this.execute(working, [index]);
   }
 
   skipOutcome(index: number): void {
-    if (!this.run || this.busy) return;
-    this.run = skipRunOutcome(this.run, index);
-    if (allImported(this.run)) {
-      this.deps.onRefresh?.();
-      this.deps.onInstallation?.();
+    if (!this.run) return;
+    if (!this.beginAction()) return;
+    try {
+      this.run = skipRunOutcome(this.run, index);
+      if (allImported(this.run)) {
+        this.deps.onRefresh?.();
+        this.deps.onInstallation?.();
+      }
+    } finally {
+      this.busy = false;
+      this.notify();
     }
-    this.notify();
   }
 
   /** Skip the unknown monitor that stopped the run, after reading the list once more. */
   async skipStopped(): Promise<boolean> {
-    if (!this.run || this.busy) return false;
+    if (!this.run) return false;
     const index = this.run.outcomes.findIndex((o) => o.status === "unknown");
     if (index < 0) return false;
+    if (!this.beginAction()) return false;
     let current: ApiMonitor[];
     try {
       current = await this.deps.api.list();
@@ -482,6 +507,7 @@ export class ImportController {
             ? { kind: "connection", message: "Canary could not be reached. Check the connection and try again." }
             : { kind: "server", message: problemText(error) };
       this.run = working;
+      this.busy = false;
       this.notify();
       return false;
     }

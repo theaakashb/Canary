@@ -5,10 +5,10 @@
 import { every } from "./format.ts";
 import {
   alertDestination,
+  blockedPairsFromMatches,
   duplicateText,
   matchFileMonitors,
   monitorBudgetWeight,
-  pairsWithExistingMain,
   previewKey,
   type FileMonitorKey,
   type ImportPlanView,
@@ -69,6 +69,8 @@ export interface ViewContext {
   noRedirect: ReadonlySet<string>;
   joined: ReadonlySet<string>;
   joinable: ReadonlySet<string>;
+  /** The file-to-Canary matches stored when the preview was made; worked out from existing when absent. */
+  matched?: ReadonlyMap<string, ApiMonitor>;
 }
 
 function stripFields(text: string): string {
@@ -186,7 +188,8 @@ export function isAlertGap(gap: string): boolean {
     gap.startsWith("Only one alert channel") ||
     gap.startsWith("Certificate expiry alerts") ||
     gap.startsWith("Domain expiry alerts") ||
-    gap.startsWith("Repeat alerts after every")
+    gap.startsWith("Repeat alerts after every") ||
+    gap.startsWith("resend_interval could not be read")
   );
 }
 
@@ -851,8 +854,8 @@ export function senderRows(run: ImportRun, origin: string): SenderRow[] {
  */
 export function buildMonitorViews(preview: KumaPreview, ctx: ViewContext): { views: MonitorView[]; commonNotes: string[] } {
   const fileKeys = preview.monitors.map(previewKey).filter((k): k is FileMonitorKey => k !== null);
-  const matches = matchFileMonitors(fileKeys, ctx.existing);
-  const blockedPairs = pairsWithExistingMain(preview, ctx.existing);
+  const matches = ctx.matched ?? matchFileMonitors(fileKeys, ctx.existing);
+  const blockedPairs = blockedPairsFromMatches(preview, matches);
   const views: MonitorView[] = preview.monitors.map((monitor) => {
     const key = previewKey(monitor);
     const matched = matches.get(monitor.sourceId);
@@ -1133,6 +1136,7 @@ const ALERTING_NOTES: Readonly<Record<string, string>> = {
   "gap-certificate-expiry": "Certificate expiry alerts not imported",
   "gap-domain-expiry": "Domain expiry alerts not imported",
   "gap-repeat-alerts": "Repeated alerts not imported",
+  "gap-resend-unreadable": "Repeated alerts setting could not be read",
   "page-pair-alert-dropped": "",
   "page-alert-loss": "",
   "page-certificate-expiry": "",

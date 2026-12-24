@@ -65,6 +65,7 @@ export interface FileMonitorKey {
   name: string;
   type: "pull" | "push";
   url?: string | null;
+  pushToken?: string | null;
 }
 
 /** The key a file monitor is matched by. */
@@ -75,6 +76,7 @@ export function previewKey(monitor: MonitorPreview): FileMonitorKey | null {
     name: monitor.draft.name,
     type: monitor.draft.type,
     url: monitor.draft.url ?? null,
+    pushToken: monitor.draft.push_token ?? null,
   };
 }
 
@@ -84,19 +86,19 @@ export function requestKey(request: PlannedRequest): FileMonitorKey {
     name: request.body.name,
     type: request.body.type,
     url: request.body.url ?? null,
+    pushToken: request.body.push_token ?? null,
   };
 }
 
-function keysMatch(file: FileMonitorKey, monitor: ApiMonitor): boolean {
-  if (monitor.name.trim().toLowerCase() === file.name.trim().toLowerCase()) return true;
-  return file.type === "pull" && monitor.type === "pull" && (monitor.url ?? "").trim() === (file.url ?? "").trim();
+function sameName(file: FileMonitorKey, monitor: ApiMonitor): boolean {
+  return monitor.name.trim().toLowerCase() === file.name.trim().toLowerCase();
 }
 
 /**
- * What "Already in Canary" means, in one place: match file monitors against
- * Canary monitors this run did not create, each Canary monitor at most once.
- * Two monitors of the same name in the file against one in Canary gives one
- * match and one new monitor.
+ * What "Already in Canary" means, in one place. File monitors are matched
+ * against the given Canary monitors one to one: exact name and type for all
+ * rows first, then the kept push token, then the same name, then the address.
+ * Each Canary monitor is used at most once.
  */
 export function matchFileMonitors(
   file: readonly FileMonitorKey[],
@@ -106,14 +108,30 @@ export function matchFileMonitors(
   const available = existing.filter((m) => !excludeIds.has(m.id));
   const used = new Set<string>();
   const matches = new Map<string, ApiMonitor>();
-  for (const key of file) {
-    const match = available.find((m) => !used.has(m.id) && keysMatch(key, m));
-    if (match !== undefined) {
-      used.add(match.id);
-      matches.set(key.sourceId, match);
+  const pass = (fits: (key: FileMonitorKey, monitor: ApiMonitor) => boolean): void => {
+    for (const key of file) {
+      if (matches.has(key.sourceId)) continue;
+      const match = available.find((m) => !used.has(m.id) && fits(key, m));
+      if (match !== undefined) {
+        used.add(match.id);
+        matches.set(key.sourceId, match);
+      }
     }
-  }
+  };
+  pass((key, m) => sameName(key, m) && m.type === key.type);
+  pass((key, m) => key.pushToken !== null && key.pushToken !== undefined && key.pushToken !== "" && m.type === "push" && m.push_token === key.pushToken);
+  pass((key, m) => sameName(key, m));
+  pass((key, m) => key.type === "pull" && m.type === "pull" && (m.url ?? "").trim() === (key.url ?? "").trim());
   return matches;
+}
+
+/** Pairs whose main half is in the given match map. */
+export function blockedPairsFromMatches(preview: KumaPreview, matches: ReadonlyMap<string, ApiMonitor>): Set<string> {
+  const blocked = new Set<string>();
+  for (const pair of preview.pairSuggestions) {
+    if (matches.has(pair.mainSourceId)) blocked.add(pair.id);
+  }
+  return blocked;
 }
 
 export function duplicateText(key: FileMonitorKey, match: ApiMonitor): string {
@@ -135,11 +153,7 @@ export function duplicateReason(monitor: MonitorPreview, existing: readonly ApiM
 export function pairsWithExistingMain(preview: KumaPreview, existing: readonly ApiMonitor[], excludeIds: ReadonlySet<string> = new Set()): Set<string> {
   const keys = preview.monitors.map(previewKey).filter((k): k is FileMonitorKey => k !== null);
   const matches = matchFileMonitors(keys, existing, excludeIds);
-  const blocked = new Set<string>();
-  for (const pair of preview.pairSuggestions) {
-    if (matches.has(pair.mainSourceId)) blocked.add(pair.id);
-  }
-  return blocked;
+  return blockedPairsFromMatches(preview, matches);
 }
 
 /** Every create monitor that is not a duplicate is ticked when a file is read; the Health half of a matched main is not. */
@@ -518,7 +532,8 @@ async function prepareRun(run: ImportRun, api: ImportApi): Promise<boolean> {
     if (status === "pending" || status === "refused") waiting.push(i);
   }
   const keys = waiting.map((i) => requestKey(run.requests[i]!));
-  const matches = matchFileMonitors(keys, current, run.createdIds);
+  const exclude = new Set([...run.baselineIds, ...run.createdIds]);
+  const matches = matchFileMonitors(keys, current, exclude);
   for (const i of waiting) {
     const outcome = run.outcomes[i]!;
     const request = run.requests[i]!;
@@ -544,7 +559,7 @@ function alreadyThere(run: ImportRun, current: readonly ApiMonitor[]): Map<strin
     if (status === "pending" || status === "refused") waiting.push(i);
   }
   const keys = waiting.map((i) => requestKey(run.requests[i]!));
-  return matchFileMonitors(keys, current, run.createdIds);
+  return matchFileMonitors(keys, current, new Set([...run.baselineIds, ...run.createdIds]));
 }
 
 async function pauseOutcome(run: ImportRun, index: number, api: ImportApi): Promise<ImportStop | undefined> {
