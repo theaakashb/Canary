@@ -1955,6 +1955,9 @@ test("keywords: keyword monitors import, inverted ones do not, and the 200-chara
   assert.equal(fivePlan.budget.overRateText, "5");
   assert.equal(fivePlan.budget.keywordAfter, 5);
   assert.equal(fivePlan.budget.keywordLimit, 4);
+  // Four a minute and one a day is 4.000694: shown as 4.01, never 4.00.
+  const fourAndDaily = backupPreview([...keywordBackup(4), keywordMonitor(5, "K daily", "ok", { interval: 86_400 })]);
+  assert.equal(planImport(fourAndDaily, [], defaultSelection(fourAndDaily, []), new Set()).budget.overRateText, "4.01");
   const four = backupPreview(keywordBackup(4));
   assert.equal(planImport(four, [], defaultSelection(four, []), new Set()).budget.ok, true);
   const existingKeyword = existingMonitor({ id: "ek", name: "Existing K", type: "pull", url: "https://existing-k.example.test/", interval_seconds: 60, keyword: "ok" });

@@ -69,6 +69,7 @@ import {
   refreshUnauthorized,
   signedOut,
 } from "../src/client/lib/session.ts";
+import { shortBudgetRate } from "../src/budget.ts";
 import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, toMsAmount, addressProblem, PUSH_UNITS, TIMEOUT_UNITS } from "../src/client/lib/form.ts";
 import { ago, duration, every, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
@@ -592,13 +593,13 @@ test("keyword: sent exactly, cleared as null, validated at the field, and only s
     ),
     "This would take keyword checks to 4.2 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
   );
-  // A rate barely over the limit keeps its extra digits instead of printing "4.00" against "at most 4".
+  // A rate barely over the limit is rounded up to two decimals instead of printing "4.00" against "at most 4".
   assert.equal(
     saveProblem(
       "over_budget",
       "Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run 4.000694 per minute.",
     ),
-    "This would take keyword checks to 4.000694 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
+    "This would take keyword checks to 4.01 a minute. Canary allows 4. Check less often, or remove the keyword from another web monitor.",
   );
   // A full but allowed budget is not shown as over.
   assert.deepEqual(meter(4, 4), { text: "4 of 4", share: 1, over: false });
@@ -702,12 +703,23 @@ test("refused saves go to the field the API names, otherwise to the notice", () 
   assert.match(unknown.text, /Canary answered/);
 });
 
+test("budget rates for people have at most two decimals, rounded up", () => {
+  assert.equal(shortBudgetRate(41), "41");
+  assert.equal(shortBudgetRate(4.2), "4.2");
+  assert.equal(shortBudgetRate(50.5), "50.5");
+  assert.equal(shortBudgetRate(4.000694), "4.01", "just over 4 never reads as 4");
+  assert.equal(shortBudgetRate(40.142857), "40.15");
+  assert.equal(shortBudgetRate(4.000000000000001), "4", "floating-point noise is not a hundredth");
+  assert.equal(shortBudgetRate(60 / 31_536_000), "0.01");
+});
+
 test("refused saves are said in the page's words", () => {
   assert.equal(
     saveProblem("over_budget", "Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run 41 per minute."),
     "This would take web checks to 41 a minute. Cloudflare Free allows 40. Check less often, or pause another web monitor.",
   );
-  assert.match(saveProblem("over_budget", "Configuration is over the Cloudflare budget: at most 50 results per minute (pull and push) are allowed, but this configuration would need 50.50 per minute."), /to 50\.50 a minute\. Cloudflare Free allows 50\./);
+  assert.match(saveProblem("over_budget", "Configuration is over the Cloudflare budget: at most 50 results per minute (pull and push) are allowed, but this configuration would need 50.50 per minute."), /to 50\.5 a minute\. Cloudflare Free allows 50\./);
+  assert.match(saveProblem("over_budget", "Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run 40.142857 per minute."), /to 40\.15 a minute\. Cloudflare Free allows 40\./);
   assert.match(saveProblem("push_token_in_use", "push_token is already in use"), /Another monitor/);
   assert.equal(saveProblem("invalid_request", "name must be 1 to 200 characters"), "Canary answered: name must be 1 to 200 characters");
 });

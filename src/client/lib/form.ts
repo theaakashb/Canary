@@ -7,6 +7,7 @@
 // longer allows (after moving to Cloudflare, say) blocks saving only when the
 // person changes that field.
 
+import { shortBudgetRate } from "../../budget.ts";
 import { every } from "./format.ts";
 import type { ApiInstallation, ApiMonitor } from "./types.ts";
 
@@ -374,15 +375,15 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
 export function saveProblem(code: string, message: string): string {
   const pull = message.match(/at most (\d+) pull checks per minute are allowed, but this configuration would run ([\d.]+) per minute/);
   if (code === "over_budget" && pull) {
-    return `This would take web checks to ${pull[2]} a minute. Cloudflare Free allows ${pull[1]}. Check less often, or pause another web monitor.`;
+    return `This would take web checks to ${shortBudgetRate(Number(pull[2]))} a minute. Cloudflare Free allows ${pull[1]}. Check less often, or pause another web monitor.`;
   }
   const total = message.match(/at most (\d+) results per minute \(pull and push\) are allowed, but this configuration would need ([\d.]+) per minute/);
   if (code === "over_budget" && total) {
-    return `This would take checks and pushes to ${total[2]} a minute. Cloudflare Free allows ${total[1]}. Check or expect pushes less often, or pause another monitor.`;
+    return `This would take checks and pushes to ${shortBudgetRate(Number(total[2]))} a minute. Cloudflare Free allows ${total[1]}. Check or expect pushes less often, or pause another monitor.`;
   }
   const keyword = message.match(/at most (\d+) keyword checks per minute are allowed, but this configuration would run ([\d.]+) per minute/);
   if (code === "over_budget" && keyword) {
-    return `This would take keyword checks to ${keyword[2]} a minute. Canary allows ${keyword[1]}. Check less often, or remove the keyword from another web monitor.`;
+    return `This would take keyword checks to ${shortBudgetRate(Number(keyword[2]))} a minute. Canary allows ${keyword[1]}. Check less often, or remove the keyword from another web monitor.`;
   }
   if (code === "push_token_in_use") return "Another monitor already uses this push token. Type a different one, or leave it empty.";
   return message ? `Canary answered: ${message}` : "Canary did not save it. Try again.";

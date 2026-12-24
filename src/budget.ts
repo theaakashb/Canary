@@ -74,6 +74,15 @@ export function formatBudgetRate(numerator: bigint, denominator: bigint): string
   return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(6)));
 }
 
+/**
+ * A rate as people read it: at most two decimals, rounded up, so a rate just
+ * over a whole-number limit (4.000694 against 4) reads 4.01, never 4.00.
+ */
+export function shortBudgetRate(value: number): string {
+  // Through 6 decimals first: 4.2 x 100 is 420.00000000000006 in floating point, which must not round up to 4.21.
+  return String(Math.ceil(Number((value * 100).toFixed(6))) / 100);
+}
+
 /** Monitors that run: open-ended pauses free their place, timed pauses do not. */
 export function activeBudgetMonitors(monitors: readonly BudgetMonitor[]): BudgetMonitor[] {
   return monitors.filter(

@@ -1303,6 +1303,15 @@ test("budget warning matches the API: paused, joined halves and exact rates", as
     }
   });
   const exactPreview = await parseKumaDatabase(exact, options());
+  // 40 a minute and one every 7 minutes is 40.142857: the warning says 40.15.
+  const fraction = buildDatabase(false, (db) => {
+    for (let i = 0; i < 40; i++) {
+      insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Minute ${i}`, type: "http", url: `https://minute-${i}.example.test/`, interval: 60, maxredirects: 0 }));
+    }
+    insertRow(db, "monitor", monitorRow({ id: 41, name: "Seven", type: "http", url: "https://seven.example.test/", interval: 420, maxredirects: 0 }));
+  });
+  const fractionWarnings = (await parseKumaDatabase(fraction, options())).warnings;
+  assert.ok(fractionWarnings.some((warning) => warning.includes("would run 40.15 pull checks a minute")), fractionWarnings.join("\n"));
   assert.ok(!exactPreview.warnings.some((warning) => warning.includes("a minute on Cloudflare")), "exactly 40 a minute is allowed");
 
   const paused = buildDatabase(false, (db) => {

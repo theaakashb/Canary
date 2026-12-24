@@ -30,7 +30,7 @@ import {
 } from "./kuma-types.ts";
 import type { RawMonitor, RawNotification, RawSnapshot } from "./kuma-parse.ts";
 import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
-import { budgetRate, formatBudgetRate } from "../budget.ts";
+import { budgetRate, shortBudgetRate } from "../budget.ts";
 import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
 
 /** Copy a draft's notification settings onto another draft (pair joining). */
@@ -1110,17 +1110,17 @@ function budgetWarnings(
   const warnings: string[] = [];
   if (pull.numerator > BigInt(limits.maxPullPerMinute) * pull.denominator) {
     warnings.push(
-      `${scope} would run ${formatBudgetRate(pull.numerator, pull.denominator)} pull checks a minute on Cloudflare; the budget is ${limits.maxPullPerMinute} and the API refuses configurations over it.`,
+      `${scope} would run ${shortBudgetRate(Number(pull.numerator) / Number(pull.denominator))} pull checks a minute on Cloudflare; the budget is ${limits.maxPullPerMinute} and the API refuses configurations over it.`,
     );
   }
   if (total.numerator > BigInt(limits.maxTotalPerMinute) * total.denominator) {
     warnings.push(
-      `${scope} would need ${formatBudgetRate(total.numerator, total.denominator)} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
+      `${scope} would need ${shortBudgetRate(Number(total.numerator) / Number(total.denominator))} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
     );
   }
   if (limits.maxKeywordPerMinute !== null && keyword.numerator > BigInt(limits.maxKeywordPerMinute) * keyword.denominator) {
     warnings.push(
-      `${scope} would run ${formatBudgetRate(keyword.numerator, keyword.denominator)} keyword checks a minute on Cloudflare; the budget is ${limits.maxKeywordPerMinute} and the API refuses configurations over it.`,
+      `${scope} would run ${shortBudgetRate(Number(keyword.numerator) / Number(keyword.denominator))} keyword checks a minute on Cloudflare; the budget is ${limits.maxKeywordPerMinute} and the API refuses configurations over it.`,
     );
   }
   return warnings;

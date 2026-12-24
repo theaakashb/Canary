@@ -10,7 +10,7 @@ import {
   budgetUsage,
   budgetWeight,
   checkCheckBudget,
-  formatBudgetRate,
+  shortBudgetRate,
   type BudgetMonitor,
 } from "../../budget.ts";
 import {
@@ -343,7 +343,7 @@ export function planImport(
   // Keep the exact rate text for the page's one top warning.
   if (!check.ok) {
     const rate = over === "pull" ? exactPull : over === "keyword" ? exactKeyword : exactTotal;
-    budget.overRateText = formatBudgetRate(rate.numerator, rate.denominator);
+    budget.overRateText = shortBudgetRate(Number(rate.numerator) / Number(rate.denominator));
   }
   return { requests, joinedPairs: includedPairs, skipped: plan.skipped, notSelected, budget };
 }
