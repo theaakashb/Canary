@@ -225,7 +225,8 @@ function checkConfigChanged(existing: MonitorRecord, payload: SyncMonitorPayload
     existing.expected_status !== payload.expected_status ||
     existing.timeout_ms !== payload.timeout_ms ||
     existing.latency_threshold_ms !== payload.latency_threshold_ms ||
-    existing.follow_redirects !== (payload.follow_redirects ? 1 : 0)
+    existing.follow_redirects !== (payload.follow_redirects ? 1 : 0) ||
+    (existing.keyword ?? null) !== payload.keyword
   );
 }
 
@@ -243,11 +244,11 @@ function insertMonitorStatement(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         group_name, copied_from, sync_alerts, push_token,
+         keyword, group_name, copied_from, sync_alerts, push_token,
          notify_type, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, paused_until, pause_reason, push_limit_per_hour, rev, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -261,6 +262,7 @@ function insertMonitorStatement(
       m.timeout_ms,
       m.latency_threshold_ms,
       m.follow_redirects ? 1 : 0,
+      m.keyword,
       m.group,
       m.id,
       m.alerts ? 1 : 0,
@@ -296,7 +298,7 @@ function configUpdateStatement(
       `UPDATE monitors SET
          name = ?, type = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?, latency_threshold_ms = ?,
-         follow_redirects = ?, group_name = ?, copied_from = ?, sync_alerts = ?, push_token = ?,
+         follow_redirects = ?, keyword = ?, group_name = ?, copied_from = ?, sync_alerts = ?, push_token = ?,
          notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -314,6 +316,7 @@ function configUpdateStatement(
       m.timeout_ms,
       m.latency_threshold_ms,
       m.follow_redirects ? 1 : 0,
+      m.keyword,
       m.group,
       m.id,
       m.alerts ? 1 : 0,
@@ -422,6 +425,7 @@ export async function applySync(
         type: row.type,
         interval_seconds: row.interval_seconds,
         follow_redirects: row.follow_redirects !== 0,
+        keyword: row.keyword ?? null,
         paused: row.paused !== 0,
         paused_until: row.paused_until ?? null,
       })),
@@ -429,6 +433,7 @@ export async function applySync(
         type: monitor.type,
         interval_seconds: monitor.interval_seconds,
         follow_redirects: monitor.follow_redirects,
+        keyword: monitor.keyword,
         paused: monitor.paused,
         paused_until: monitor.paused_until,
       })),
@@ -505,6 +510,7 @@ export async function applySync(
         current.timeout_ms !== m.timeout_ms ||
         current.latency_threshold_ms !== m.latency_threshold_ms ||
         current.follow_redirects !== (m.follow_redirects ? 1 : 0) ||
+        (current.keyword ?? null) !== m.keyword ||
         (current.group_name ?? null) !== m.group ||
         current.push_token !== m.push_token ||
         current.push_limit_per_hour !== m.push_limit_per_hour ||
@@ -534,6 +540,7 @@ export async function applySync(
           timeout_ms: m.timeout_ms,
           latency_threshold_ms: m.latency_threshold_ms,
           follow_redirects: m.follow_redirects ? 1 : 0,
+          keyword: m.keyword,
           group_name: m.group,
           copied_from: m.id,
           sync_alerts: m.alerts ? 1 : 0,

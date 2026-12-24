@@ -147,7 +147,7 @@ The main Canary sends its monitors and maintenance windows to the backup over HT
 
 8. **If the main Canary is replaced or emptied,** for example after a dead SD card, the backup sees a different main id or an empty copy and refuses it. Its Settings screen shows **Copy waiting for confirmation** with a button. Press it only when you mean to replace or remove the copied monitors; monitors made by hand on the backup are never removed.
 
-The copy is adjusted to the backup's limits: checks at least every 60 seconds, timeouts at most 8 seconds, push limits at most 120 an hour. The whole copy must fit the backup's check budget together with its hand-made monitors, or it is refused whole and the last copy stays. It runs inside the existing scheduler tick, only when the settings changed or once a day, with no new timer. An unchanged daily copy writes 2 rows on a Cloudflare backup; changed rows add about 2 rows each. The write budget in [the spec](SPEC.md) includes these rows.
+The copy is adjusted to the backup's limits: checks at least every 60 seconds, timeouts at most 8 seconds, push limits at most 120 an hour. Keyword checks are copied too and count against the backup's keyword limit. The whole copy must fit the backup's check budget together with its hand-made monitors, or it is refused whole and the last copy stays. It runs inside the existing scheduler tick, only when the settings changed or once a day, with no new timer. An unchanged daily copy writes 2 rows on a Cloudflare backup; changed rows add about 2 rows each. The write budget in [the spec](SPEC.md) includes these rows.
 
 ## Everything on one device
 

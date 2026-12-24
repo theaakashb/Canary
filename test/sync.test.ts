@@ -184,6 +184,7 @@ both("copy marks monitors, keeps hand-made rows, maps windows and skips unreacha
     url: "https://example.com/health",
     interval_seconds: 10,
     timeout_ms: 30_000,
+    keyword: "Example page",
   });
   await insertMonitor(db, { id: "m-local", name: "Home router - Example", type: "pull", url: "http://127.0.0.1:8080/", interval_seconds: 60 });
   await insertMonitor(db, { id: "m-dns", name: "Home box - Example", type: "pull", url: "https://home.example.test/", interval_seconds: 60 });
@@ -249,6 +250,7 @@ both("copy marks monitors, keeps hand-made rows, maps windows and skips unreacha
   assert.ok(!JSON.stringify(rows).includes(MAIN_TOKEN_SECRET));
   const copiedPublic = byMain.get("m-public")!;
   assert.equal(copiedPublic.type, "pull");
+  assert.equal(copiedPublic.keyword, "Example page");
   // Hand-made rows are untouched.
   assert.equal(rows.find((r) => r.id === "hand-m")?.copied_from, null);
   assert.equal(rows.find((r) => r.id === "home")?.copied_from, null);
@@ -483,6 +485,20 @@ both("unknown formats, fields, over-budget copies and token clashes keep the las
   const budget = await applySync(backup, { ...payload, monitors: many }, { target: "cloudflare", now: H + 4 * MIN });
   assert.equal(budget.status, 400);
   assert.equal(budget.body.error, "over_budget");
+  // Keyword checks are bounded too: 5 a minute is over Cloudflare's 4.
+  const keywords = Array.from({ length: 5 }, (_, i) => ({
+    ...payload.monitors[0],
+    id: `k${i}`,
+    name: `Keyword ${i} - Example`,
+    type: "pull" as const,
+    url: "https://example.com/",
+    keyword: "ready",
+    push_token: null,
+    alerts: false,
+  }));
+  const keywordBudget = await applySync(backup, { ...payload, monitors: keywords }, { target: "cloudflare", now: H + 4 * MIN });
+  assert.equal(keywordBudget.status, 400);
+  assert.equal(keywordBudget.body.error, "over_budget");
   // None of the refusals changed the copy.
   const after = await getMonitor(backup, copied.id);
   assert.equal(after.name, "Job - Example");
