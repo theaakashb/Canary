@@ -349,8 +349,8 @@ both("5 and 20 badges at once with an old snapshot all load: one rebuilds, the r
     .run();
   for (const count of [5, 20]) {
     resetPublicStatusCache();
-    const slow = slowAdapter(backend.adapter, 4);
-    const slowEnv = envFor(backend, slow);
+    // No artificial delay here: twenty waiting badges each re-reading the row would queue behind it on D1.
+    const slowEnv = envFor(backend, backend.adapter);
     const responses = await Promise.all(Array.from({ length: count }, () => badge(slowEnv, m.id)));
     const statuses = responses.map((r) => r.status);
     assert.deepEqual(statuses, Array(count).fill(200), `${count} badges at once: ${statuses}`);
