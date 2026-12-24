@@ -20,6 +20,7 @@ registerHooks({
 });
 
 let focused: string | undefined;
+const page = { activeElement: null as El | null, body: null as El | null };
 
 class El {
   childNodes: El[] = [];
@@ -78,6 +79,7 @@ class El {
   }
   focus(): void {
     focused = this.text;
+    page.activeElement = this;
   }
   get text(): string {
     return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.text).join("");
@@ -88,14 +90,15 @@ class El {
 }
 
 const stored = new Map<string, string>();
+page.body = new El("body");
 Object.assign(globalThis, {
-  document: {
+  document: Object.assign(page, {
     createElement: (name: string) => new El(name),
     createElementNS: (_ns: string, name: string) => new El(name),
     createTextNode: (data: string) => new El("#text", data),
     documentElement: Object.assign(new El("html"), { dataset: {} }),
     querySelector: () => null,
-  },
+  }),
   localStorage: { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => void stored.set(k, v) },
   requestAnimationFrame: (run: () => void) => setTimeout(run, 0),
   cancelAnimationFrame: clearTimeout,
@@ -168,6 +171,7 @@ async function open(start: Partial<Settings> = {}, copy: object = {}) {
   return {
     server,
     seen,
+    radio: (name: string, value: string) => radios(name).find((el) => el.value === value)!,
     text: () => root.text,
     // Text, never the node: a failed assert would print Preact's whole render tree and run out of memory.
     alert: (): string | undefined => root.all((el) => el.attr("role") === "alert")[0]?.text,
@@ -346,4 +350,22 @@ test("the status page link follows what is saved, not what is chosen", async () 
     await page.save();
     assert.match(page.text(), /Open the status page/);
   });
+});
+
+test("after a save, focus goes back to the control that had it, unless the person moved on", async () => {
+  for (const movedOn of [false, true]) {
+    await onPage(async (view) => {
+      const from = view.radio("vis", "status");
+      const elsewhere = new El("a");
+      await view.pick("vis", "status");
+      from.focus();
+      view.server.next = "held";
+      await view.save();
+      // What a browser does when the focused control is disabled.
+      page.activeElement = movedOn ? elsewhere : page.body;
+      view.server.release();
+      await settle();
+      assert.ok(page.activeElement === (movedOn ? elsewhere : from));
+    });
+  }
 });

@@ -31,12 +31,16 @@ export async function saveSettingsForm(form: Partial<SavedSettings>, marked: Rea
   }
 }
 
+// Canary's 5xx refusals are sent before it writes. Any other 5xx can follow a stored change.
+const REFUSALS = new Set(["admin_disabled", "database_unavailable"]);
+
 /** A failed Settings save in the page's words. */
 export function saveFailure(error: unknown): { lead: string; text: string } {
   if (error instanceof SettingsUnread) return { lead: "Could not read the settings.", text: problemText(error.reason) };
   if (error instanceof ApiError && error.message === "standby_for must be the id of a push monitor, or null") {
     return { lead: "Not saved.", text: "That monitor no longer exists. Choose another, or Off." };
   }
-  const failed = anyFailure(error);
+  const unclearStatus = error instanceof ApiError && error.status >= 500 && !REFUSALS.has(error.code);
+  const failed = anyFailure(unclearStatus ? new ApiError(0, "offline", "") : error);
   return failed.lead === "Not saved." ? failed : { lead: failed.lead, text: "Reload this page to see what Canary has now." };
 }
