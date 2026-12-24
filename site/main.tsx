@@ -23,7 +23,8 @@ try {
   // No query string is fine.
 }
 
-// The demo's router: the dashboard's addresses live in the hash.
+// The demo's router: the dashboard's addresses live in the hash. The page keeps its own tab title.
+const PAGE_TITLE = document.title;
 const baseDir = location.pathname.endsWith("/") ? location.pathname : location.pathname.replace(/[^/]*$/, "");
 const APP_PATH = /^\/(?:monitors\/[^/]+(?:\/edit)?|add|alerts|settings|maintenance(?:\/new|\/[^/]+\/edit)?)?$/;
 
@@ -67,6 +68,9 @@ setRouter({
   },
   owns(url) {
     return url.origin === location.origin && !url.pathname.startsWith("/api");
+  },
+  title() {
+    return PAGE_TITLE;
   },
 });
 

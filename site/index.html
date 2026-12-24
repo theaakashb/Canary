@@ -51,8 +51,10 @@
 cd Canary
 npm ci
 npm run build
-ADMIN_TOKEN=canary-demo-token-0123456789abcdef npm start</pre>
-    <p class="cn-hint">The last command sets the admin token. Open <code>http://localhost:3000</code> and sign in with <code>canary-demo-token-0123456789abcdef</code>.</p>
+export ADMIN_TOKEN=$(node -p "crypto.randomUUID()")
+echo "$ADMIN_TOKEN"
+npm start</pre>
+    <p class="cn-hint">The <code>export</code> and <code>echo</code> lines make a random admin token and print it. Keep that token: running them again makes a new one. Open <code>http://localhost:3000</code> and sign in with the printed token.</p>
   </div>
 </section>
 

@@ -8,7 +8,7 @@ import { AppController, type AppData } from "../lib/app-state.ts";
 import type { Mood } from "../lib/bird.ts";
 import { hero } from "../lib/monitor.ts";
 import { href, parseRoute, section, type Route } from "../lib/route.ts";
-import { currentLocation, ownsLocation, pushLocation } from "../lib/router.ts";
+import { currentLocation, ownsLocation, pushLocation, routeTitle } from "../lib/router.ts";
 import { adminDisabled, dialogCancelled, dialogSignedIn, type SessionState } from "../lib/session.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import { AlertsPage, SettingsPage } from "./pages.tsx";
@@ -190,7 +190,8 @@ export function App() {
       "maintenance-edit": "Edit window",
       missing: "Not found",
     };
-    document.title = session.auth === "out" || session.auth === "unset" ? "Sign in · Canary" : `${titles[route.page]} · Canary`;
+    const title = session.auth === "out" || session.auth === "unset" ? "Sign in · Canary" : `${titles[route.page]} · Canary`;
+    document.title = routeTitle(title);
   }, [route, session.auth]);
 
   if (session.auth === "out" || session.auth === "unset") {

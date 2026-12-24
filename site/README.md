@@ -25,6 +25,17 @@ node site/serve.mjs
 It serves `dist-site/` at http://127.0.0.1:4173/ with the headers from
 `dist-site/_headers`, including the Content-Security-Policy.
 
+## Check it
+
+With Playwright for Python installed:
+
+```sh
+python site/verify.py
+```
+
+It drives the built page in headless Chromium, fails on any request that is
+not one of the page's own files, and writes pictures to `site-shots/`.
+
 ## Deploy
 
 The page is its own static-assets Worker, named `canary-site`, configured in

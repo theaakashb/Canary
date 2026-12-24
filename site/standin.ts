@@ -7,6 +7,7 @@ import { sharesFromTime } from "../src/client/lib/format.ts";
 import type { ApiFigure, ApiInstallation, ApiMonitor, ApiResult, ApiShares, ApiState, ApiSubCheck, ApiUptime, Visibility } from "../src/client/lib/types.ts";
 
 const STORAGE_KEY = "canary.demo.v1";
+const STATE_VERSION = 2;
 const DAY_MS = 86_400_000;
 
 export interface StoredAlert {
@@ -90,7 +91,7 @@ interface StoredMonitor {
 }
 
 interface DemoState {
-  v: 1;
+  v: number;
   seeded_at: number;
   next_id: number;
   next_alert_id: number;
@@ -313,7 +314,7 @@ function seedState(now: number): DemoState {
     updated_at: starts_at,
   };
   return {
-    v: 1,
+    v: STATE_VERSION,
     seeded_at: now,
     next_id: 19,
     next_alert_id: 1,
@@ -456,6 +457,117 @@ function publicWindow(w: MaintenanceWindow, now: number): MaintenanceWindow {
 
 // ------------------------------------------------------------ the store
 
+interface Failure {
+  status: number;
+  error: string;
+  message: string;
+}
+
+function apiFailure(status: number, error: string, message: string): Failure {
+  return { status, error, message };
+}
+
+const TOUR_STEPS: readonly TourStep[] = ["1", "2", "2b", "3", "4", "5", "done"];
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function isNum(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+function isNumOrNull(v: unknown): v is number | null {
+  return v === null || isNum(v);
+}
+function isStr(v: unknown): v is string {
+  return typeof v === "string";
+}
+function isStrOrNull(v: unknown): v is string | null {
+  return v === null || isStr(v);
+}
+function isBool(v: unknown): v is boolean {
+  return typeof v === "boolean";
+}
+function isState(v: unknown): v is ApiState {
+  return v === "up" || v === "degraded" || v === "down";
+}
+function isStateOrNull(v: unknown): v is ApiState | null {
+  return v === null || isState(v);
+}
+function isAlert(v: unknown): v is StoredAlert {
+  if (!isObj(v)) return false;
+  if (!isNum(v.id) || !isStateOrNull(v.from_state) || !isState(v.to_state) || !isNum(v.created_at)) return false;
+  if (v.spell === undefined || v.spell === null) return true;
+  return isObj(v.spell) && isNum(v.spell.ms) && Array.isArray(v.spell.states) && v.spell.states.every(isState);
+}
+function isResult(v: unknown): v is ApiResult {
+  return isObj(v) && isNum(v.at) && isState(v.status) && isStr(v.message) && isNumOrNull(v.latency_ms);
+}
+function isFigure(v: unknown): v is ApiFigure {
+  return isObj(v) && isNum(v.up_ms) && isNum(v.degraded_ms) && isNum(v.down_ms);
+}
+function isSubCheck(v: unknown): v is ApiSubCheck {
+  return (
+    isObj(v) &&
+    isStr(v.name) &&
+    isState(v.state) &&
+    isStr(v.message) &&
+    isNum(v.updated_at) &&
+    isNumOrNull(v.ttl_seconds) &&
+    isNumOrNull(v.expires_at)
+  );
+}
+function isStoredMonitor(v: unknown): v is StoredMonitor {
+  if (!isObj(v)) return false;
+  if (!isStr(v.id) || !isStr(v.name)) return false;
+  if (v.type !== "pull" && v.type !== "push") return false;
+  if (!isStrOrNull(v.group) || !isStrOrNull(v.url) || !isStr(v.method)) return false;
+  if (!isNumOrNull(v.expected_status) || !isNum(v.timeout_ms) || !isNumOrNull(v.latency_threshold_ms)) return false;
+  if (!isBool(v.follow_redirects) || !isBool(v.ignore_tls) || !isStrOrNull(v.push_token)) return false;
+  if (!(v.notify_type === null || v.notify_type === "telegram" || v.notify_type === "webhook")) return false;
+  if (!isBool(v.notify_webhook_url_set) || !isBool(v.notify_telegram_bot_token_set)) return false;
+  if (!isStrOrNull(v.notify_telegram_chat_id) || !isStrOrNull(v.notify_telegram_thread_id) || !isBool(v.notify_telegram_silent)) return false;
+  if (!isNum(v.interval_seconds) || !isNum(v.grace_seconds) || !isNum(v.push_limit_per_hour) || !isNum(v.created_at)) return false;
+  if (!Array.isArray(v.results) || !v.results.every(isResult)) return false;
+  if (!Array.isArray(v.days) || v.days.length !== 30 || !v.days.every((d) => d === null || isFigure(d))) return false;
+  if (!isNum(v.days_start) || !isStateOrNull(v.own_state) || !isStrOrNull(v.own_message) || !isNumOrNull(v.own_at)) return false;
+  if (!Array.isArray(v.subchecks) || !v.subchecks.every(isSubCheck)) return false;
+  if (!isStateOrNull(v.state) || v.alert_failure !== null) return false;
+  if (!isNum(v.base_ms) || !isBool(v.manual_paused) || !isNumOrNull(v.manual_paused_until)) return false;
+  if (!isNumOrNull(v.paused_by_window_until) || !isBool(v.forced_down)) return false;
+  if (!Array.isArray(v.scripted) || !v.scripted.every((s) => isObj(s) && isNum(s.at) && isState(s.status))) return false;
+  if (!isNumOrNull(v.next_check_at) || !Array.isArray(v.alerts) || !v.alerts.every(isAlert)) return false;
+  if (!isNumOrNull(v.last_credit_at) || !isNumOrNull(v.down_since)) return false;
+  return true;
+}
+function isWindow(v: unknown): v is MaintenanceWindow {
+  if (!isObj(v)) return false;
+  if (!isStr(v.id) || !isStr(v.name)) return false;
+  if (!(v.monitor_ids === null || (Array.isArray(v.monitor_ids) && v.monitor_ids.every(isStr)))) return false;
+  if (v.mode !== "once" && v.mode !== "repeating") return false;
+  if (!isNumOrNull(v.starts_at) || !isNumOrNull(v.ends_at)) return false;
+  if (!(v.weekdays === null || (Array.isArray(v.weekdays) && v.weekdays.every(isNum)))) return false;
+  if (!isStrOrNull(v.local_start) || !isNumOrNull(v.duration_seconds) || !isStrOrNull(v.timezone)) return false;
+  if (!(v.current === null || (isObj(v.current) && isNum(v.current.starts_at) && isNum(v.current.ends_at)))) return false;
+  if (!isNum(v.created_at) || !isNum(v.updated_at)) return false;
+  if (v._ended_at !== undefined && !isNum(v._ended_at)) return false;
+  return true;
+}
+function isTour(v: unknown): v is TourState {
+  if (!isObj(v) || typeof v.step !== "string" || !TOUR_STEPS.includes(v.step as TourStep)) return false;
+  if (v.monitorId !== undefined && !isStr(v.monitorId)) return false;
+  if (v.closeSide !== undefined && !isBool(v.closeSide)) return false;
+  return true;
+}
+function isDemoState(v: unknown): v is DemoState {
+  if (!isObj(v) || v.v !== STATE_VERSION) return false;
+  if (!isNum(v.seeded_at) || !isNum(v.next_id) || !isNum(v.next_alert_id)) return false;
+  if (!Array.isArray(v.monitors) || !v.monitors.every(isStoredMonitor)) return false;
+  if (!Array.isArray(v.windows) || !v.windows.every(isWindow)) return false;
+  if (v.visibility !== "off" && v.visibility !== "status" && v.visibility !== "details") return false;
+  if (!isTour(v.tour) || !isStrOrNull(v.last_created_id)) return false;
+  return true;
+}
+
 export interface Standin {
   request(url: string, init: RequestInit): Promise<Response>;
   start(): void;
@@ -490,10 +602,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
     try {
       const raw = storage.getItem(STORAGE_KEY);
       if (!raw) return null;
-      const parsed = JSON.parse(raw) as Partial<DemoState> | null;
-      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.monitors) || !Array.isArray(parsed.windows) || !parsed.tour) return null;
-      if (typeof parsed.next_id !== "number" || typeof parsed.next_alert_id !== "number") return null;
-      return parsed as DemoState;
+      const parsed: unknown = JSON.parse(raw);
+      return isDemoState(parsed) ? parsed : null;
     } catch {
       return null;
     }
@@ -616,8 +726,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
         // The first result: count the time since the monitor was added in its new state.
         m.last_credit_at = m.created_at;
       }
-      if (old !== null && next !== null) {
-        const spell = next === "up" && old !== "up" ? { ms: Math.max(0, at - (m.down_since ?? at)), states: [old] } : null;
+      if (next !== null && (old !== null || next === "down")) {
+        const spell = old !== null && next === "up" && old !== "up" ? { ms: Math.max(0, at - (m.down_since ?? at)), states: [old] } : null;
         m.alerts.push({ id: state.next_alert_id++, from_state: old, to_state: next, created_at: at, spell });
         if (m.alerts.length > 20) m.alerts = m.alerts.slice(-20);
       }
@@ -740,13 +850,57 @@ export function createStandin(options: StandinOptions = {}): Standin {
     return state.monitors.find((m) => m.id === id);
   }
 
+  function canonicalGroup(name: string | null, excludeId?: string): string | null {
+    if (!name) return null;
+    const key = name.toLowerCase();
+    const existing = state.monitors.find((m) => m.id !== excludeId && m.group !== null && m.group.toLowerCase() === key);
+    return existing?.group ?? name;
+  }
+
+  function budgetProblem(monitors: readonly StoredMonitor[]): Failure | null {
+    const now = nowFn();
+    let pull = 0;
+    let total = 0;
+    for (const m of monitors) {
+      const win = activeWindow(m.id, state.windows, now);
+      const paused = m.manual_paused || win !== null;
+      const pausedUntil = win ? win.ends_at : m.manual_paused ? m.manual_paused_until : null;
+      // Open-ended pauses free their place; timed pauses still count.
+      if (paused && pausedUntil === null) continue;
+      const weight = m.type === "pull" && m.follow_redirects ? 4 : 1;
+      const rate = (60 * weight) / m.interval_seconds;
+      total += rate;
+      if (m.type === "pull") pull += rate;
+    }
+    const rateText = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+    if (pull > 40) {
+      return apiFailure(
+        400,
+        "over_budget",
+        `Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run ${rateText(pull)} per minute.`,
+      );
+    }
+    if (total > 50) {
+      return apiFailure(
+        400,
+        "over_budget",
+        `Configuration is over the Cloudflare budget: at most 50 results per minute (pull and push) are allowed, but this configuration would need ${rateText(total)} per minute.`,
+      );
+    }
+    return null;
+  }
+
   function installation(): ApiInstallation {
     const now = nowFn();
     let web = 0;
     let total = 0;
     for (const m of state.monitors) {
-      if (m.manual_paused || activeWindow(m.id, state.windows, now)) continue;
-      const rate = 60 / m.interval_seconds;
+      const win = activeWindow(m.id, state.windows, now);
+      const paused = m.manual_paused || win !== null;
+      const pausedUntil = win ? win.ends_at : m.manual_paused ? m.manual_paused_until : null;
+      if (paused && pausedUntil === null) continue;
+      const weight = m.type === "pull" && m.follow_redirects ? 4 : 1;
+      const rate = (60 * weight) / m.interval_seconds;
       total += rate;
       if (m.type === "pull") web += rate;
     }
@@ -800,22 +954,26 @@ export function createStandin(options: StandinOptions = {}): Standin {
     }
   }
 
-  function createMonitor(body: Record<string, unknown>, now: number): StoredMonitor | string {
+  function createMonitor(body: Record<string, unknown>, now: number): StoredMonitor | Failure {
     const type = body.type === "push" ? "push" : body.type === "pull" ? "pull" : null;
-    if (!type) return "type must be pull or push";
+    if (!type) return apiFailure(400, "invalid_request", "type must be pull or push");
     const name = typeof body.name === "string" ? body.name.trim() : "";
-    if (!name) return "name must not be empty";
-    if (name.length > 200) return "name must be at most 200 characters";
+    if (!name) return apiFailure(400, "invalid_request", "name must not be empty");
+    if (name.length > 200) return apiFailure(400, "invalid_request", "name must be at most 200 characters");
     const interval = typeof body.interval_seconds === "number" ? body.interval_seconds : NaN;
-    if (!Number.isFinite(interval) || interval < 60) return "interval_seconds must be at least 60";
-    if (interval > 31_536_000) return "interval_seconds must be at most 31536000";
+    if (!Number.isFinite(interval) || interval < 60) return apiFailure(400, "invalid_request", "interval_seconds must be at least 60");
+    if (interval > 31_536_000) return apiFailure(400, "invalid_request", "interval_seconds must be at most 31536000");
     let url: string | null = null;
     if (type === "pull") {
-      if (typeof body.url !== "string" || !/^https?:\/\//i.test(body.url)) return "url must start with http:// or https://";
+      if (typeof body.url !== "string" || !/^https?:\/\//i.test(body.url)) return apiFailure(400, "invalid_request", "url must start with http:// or https://");
       url = body.url;
     }
+    if (type === "push" && typeof body.push_token === "string" && body.push_token !== "" && state.monitors.some((m) => m.push_token === body.push_token)) {
+      return apiFailure(409, "push_token_in_use", "Another monitor already uses this push token. Type a different one, or leave it empty.");
+    }
     const id = `m${state.next_id++}`;
-    const group = typeof body.group === "string" && body.group.trim() ? body.group.trim().slice(0, 64) : null;
+    const rawGroup = typeof body.group === "string" && body.group.trim() ? body.group.trim().slice(0, 64) : null;
+    const group = canonicalGroup(rawGroup);
     const notify = body.notify_type === "telegram" || body.notify_type === "webhook" ? body.notify_type : null;
     const monitor: StoredMonitor = {
       id,
@@ -861,12 +1019,14 @@ export function createStandin(options: StandinOptions = {}): Standin {
       last_credit_at: null,
       down_since: null,
     };
+    const over = budgetProblem([...state.monitors, monitor]);
+    if (over) return over;
     state.monitors.push(monitor);
     state.last_created_id = id;
     return monitor;
   }
 
-  function updateMonitor(m: StoredMonitor, body: Record<string, unknown>, now: number): string | null {
+  function updateMonitor(m: StoredMonitor, body: Record<string, unknown>, now: number): Failure | null {
     const text = (key: string, max: number): string | null | undefined => {
       if (!(key in body)) return undefined;
       const value = body[key];
@@ -877,10 +1037,10 @@ export function createStandin(options: StandinOptions = {}): Standin {
       return trimmed.slice(0, max);
     };
     const name = text("name", 200);
-    if (name === null) return "name must not be empty";
+    if (name === null) return apiFailure(400, "invalid_request", "name must not be empty");
     if (name !== undefined) m.name = name;
     const group = text("group", 64);
-    if (group !== undefined) m.group = group;
+    if (group !== undefined) m.group = canonicalGroup(group, m.id);
     if (typeof body.url === "string" && m.type === "pull") m.url = body.url;
     if (typeof body.interval_seconds === "number" && Number.isFinite(body.interval_seconds)) m.interval_seconds = body.interval_seconds;
     if (typeof body.grace_seconds === "number" && Number.isFinite(body.grace_seconds)) m.grace_seconds = body.grace_seconds;
@@ -910,6 +1070,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
       m.notify_webhook_url_set = true;
     }
     void now;
+    const over = budgetProblem(state.monitors);
+    if (over) return over;
     return null;
   }
 
@@ -989,7 +1151,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       const body = parseBody(init);
       if (!body) return fail(400, "invalid_request", "The request body is not valid JSON.");
       const created = createMonitor(body, now);
-      if (typeof created === "string") return fail(400, "invalid_request", created);
+      if ("status" in created) return fail(created.status, created.error, created.message);
       save();
       emit();
       return json(toApi(created, now), 201);
@@ -1061,6 +1223,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       if (parts.length === 1 && method === "PATCH") {
         const body = parseBody(init);
         if (!body) return fail(400, "invalid_request", "The request body is not valid JSON.");
+        const snapshot = JSON.parse(JSON.stringify(m)) as StoredMonitor;
         if (typeof body.paused === "boolean") {
           credit(m, now, activeWindow(m.id, state.windows, now));
           m.manual_paused = body.paused;
@@ -1068,7 +1231,10 @@ export function createStandin(options: StandinOptions = {}): Standin {
           if (!body.paused) m.next_check_at = now + 800;
         }
         const problem = updateMonitor(m, body, now);
-        if (problem) return fail(400, "invalid_request", problem);
+        if (problem) {
+          Object.assign(m, snapshot);
+          return fail(problem.status, problem.error, problem.message);
+        }
         save();
         emit();
         return json(toApi(m, now));
@@ -1093,6 +1259,9 @@ export function createStandin(options: StandinOptions = {}): Standin {
         return json(toApi(m, now));
       }
       if (parts.length === 2 && parts[1] === "resume" && method === "POST") {
+        const resumed = state.monitors.map((x) => (x.id === m.id ? { ...x, manual_paused: false, manual_paused_until: null } : x));
+        const over = budgetProblem(resumed);
+        if (over) return fail(over.status, over.error, over.message);
         credit(m, now, activeWindow(m.id, state.windows, now));
         m.manual_paused = false;
         m.manual_paused_until = null;
@@ -1112,8 +1281,27 @@ export function createStandin(options: StandinOptions = {}): Standin {
     return fail(404, "not_found", `No stand-in route for ${method} ${path}.`);
   }
 
-  state = load() ?? seedState(nowFn());
-  tick(nowFn());
+  function boot(): void {
+    const now = nowFn();
+    try {
+      const loaded = load();
+      if (loaded) {
+        state = loaded;
+        tick(now);
+        return;
+      }
+    } catch {
+      // Broken or unexpected saved state: start fresh below.
+    }
+    state = seedState(now);
+    try {
+      tick(now);
+    } catch {
+      state = seedState(now);
+    }
+    save();
+  }
+  boot();
 
   return {
     request,
@@ -1171,6 +1359,11 @@ export function createStandin(options: StandinOptions = {}): Standin {
       if (!m) return;
       const now = nowFn();
       tick(now);
+      if (m.manual_paused) {
+        credit(m, now, activeWindow(m.id, state.windows, now));
+        m.manual_paused = false;
+        m.manual_paused_until = null;
+      }
       m.forced_down = true;
       m.scripted = [
         { at: now + 800, status: "down" },
@@ -1185,6 +1378,11 @@ export function createStandin(options: StandinOptions = {}): Standin {
       if (!m) return;
       const now = nowFn();
       tick(now);
+      if (m.manual_paused) {
+        credit(m, now, activeWindow(m.id, state.windows, now));
+        m.manual_paused = false;
+        m.manual_paused_until = null;
+      }
       m.forced_down = false;
       m.scripted = [{ at: now + 800, status: "up" }];
       m.next_check_at = null;

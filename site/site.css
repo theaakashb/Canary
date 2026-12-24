@@ -14,8 +14,10 @@ html { scroll-padding-top: 12px; }
 
 /* ---------- The frame: a dotted line says "this part is a sample" ---------- */
 .st-demo { display: flex; flex-direction: column; max-width: calc(var(--page-max) + 100px); margin: 0 auto; border: 2px dotted var(--dot); border-radius: 40px; }
-.st-app { min-width: 0; }
+.st-app { min-width: 0; min-height: 759px; }
 .st-app .cn-page { padding-top: 16px; padding-bottom: 20px; }
+/* The demo has no public status page and no sign-in; leave both links out. */
+.st-app a[href="/status"], .st-app .cn-form-actions > button.cn-btn-outline { display: none; }
 .st-note { padding: 0 72px 22px; }
 
 /* ---------- The guide: the frame's own top band, not a box of its own. Stays in view, covers nothing. ---------- */
@@ -59,6 +61,8 @@ tr[data-ring] { outline-offset: 6px; border-radius: 14px; }
   .st-say { font-size: 28px; }
   .st-demo { border-width: 2px 0; border-radius: 0; }
   .st-note { padding: 0 16px 16px; }
+  .st-app { min-height: 1010px; }
+  .st-guide:empty { min-height: 144px; }
   .st-guide { order: 2; top: auto; bottom: 8px; display: grid; grid-template-columns: auto 1fr; gap: 6px 4px; min-height: 0; margin: 0 8px 8px; padding: 12px 14px 10px; border: 1px solid var(--edge); border-radius: 22px; }
   .st-count, .st-step, .st-msgs { grid-column: 1 / -1; }
   .st-count { padding-left: 4px; }

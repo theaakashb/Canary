@@ -9,8 +9,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { alertContent } from "../src/alerts/format.ts";
 import { api, ApiError, setRequest } from "../src/client/lib/api.ts";
+import { browserRouter, currentLocation, ownsLocation, pushLocation, routeTitle, setRouter, type Router } from "../src/client/lib/router.ts";
+import { parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiUptime } from "../src/client/lib/types.ts";
 import { createStandin, type MaintenanceWindow, type StorageLike } from "../site/standin.ts";
+import { advanceTour, guideView } from "../site/tour-steps.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const START = new Date(2026, 11, 23, 10, 0, 0).getTime();
@@ -374,7 +377,7 @@ test("the page's sources keep their strict CSP, relative addresses and notices",
   for (const directive of [
     "default-src 'none'",
     "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
+    "style-src 'self'",
     "img-src 'self'",
     "font-src 'self'",
     "connect-src 'none'",
@@ -389,6 +392,9 @@ test("the page's sources keep their strict CSP, relative addresses and notices",
   assert.ok(!html.includes("https://canary."), "a real domain is in the page");
   assert.equal((html.match(/https:\/\/YOUR-DOMAIN/g) ?? []).length, 2, "og:image and og:url keep the placeholder");
   assert.ok(html.includes('name="twitter:card" content="summary_large_image"'));
+  assert.ok(html.includes('export ADMIN_TOKEN=$(node -p "crypto.randomUUID()")'));
+  assert.ok(!html.includes("canary-demo-token"), "a fixed admin token is published on the page");
+  assert.ok(html.includes("Keep that token"));
   assert.ok(html.includes('name="twitter:image:alt" content="Canary: a green bird'));
   for (const url of [...html.matchAll(/<script[^>]+src="([^"]+)"/g), ...html.matchAll(/<link[^>]+href="([^"]+)"/g)]) {
     assert.ok(!url[1].startsWith("/") && !url[1].includes("://"), `absolute asset address ${url[1]}`);
@@ -417,6 +423,10 @@ test("the page's sources keep their strict CSP, relative addresses and notices",
   assert.ok(readFileSync(join(ROOT, "cloudflare.config.ts"), "utf8").includes('name: "canary"'));
   const dockerignore = readFileSync(join(ROOT, ".dockerignore"), "utf8").split(/\r?\n/);
   assert.ok(dockerignore.includes("site") && dockerignore.includes("dist-site"));
+  assert.ok(!headers.includes("unsafe-inline"), "the CSP allows inline styles");
+  const css = readFileSync(join(ROOT, "site/site.css"), "utf8");
+  assert.ok(css.includes('a[href="/status"]'), "the demo does not hide the status page link");
+  assert.ok(css.includes(".st-app { min-width: 0; min-height:"), "the demo does not reserve its height");
 });
 
 test("the site build refuses to run without SITE_URL and says why", () => {
@@ -427,4 +437,287 @@ test("the site build refuses to run without SITE_URL and says why", () => {
   assert.notEqual(result.status, 0);
   const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
   assert.match(output, /SITE_URL is required for the site build/);
+});
+
+
+test("saved state with the wrong version, a missing field or a broken shape starts fresh", () => {
+  const cases: [string, (raw: string) => string][] = [
+    ["missing field", (raw) => {
+      const s = JSON.parse(raw);
+      delete s.monitors[0].scripted;
+      return JSON.stringify(s);
+    }],
+    ["null monitor", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors[0] = null;
+      return JSON.stringify(s);
+    }],
+    ["null window", (raw) => {
+      const s = JSON.parse(raw);
+      s.windows[0] = null;
+      return JSON.stringify(s);
+    }],
+    ["missing results", (raw) => {
+      const s = JSON.parse(raw);
+      delete s.monitors[0].results;
+      return JSON.stringify(s);
+    }],
+    ["missing alert failure field", (raw) => {
+      const s = JSON.parse(raw);
+      delete s.monitors[0].alert_failure;
+      return JSON.stringify(s);
+    }],
+    ["unknown tour step", (raw) => {
+      const s = JSON.parse(raw);
+      s.tour.step = "6";
+      return JSON.stringify(s);
+    }],
+    ["old format", (raw) => {
+      const s = JSON.parse(raw);
+      s.v = 1;
+      return JSON.stringify(s);
+    }],
+    ["wrong days length", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors[0].days = [];
+      return JSON.stringify(s);
+    }],
+    ["invalid visibility", (raw) => {
+      const s = JSON.parse(raw);
+      s.visibility = "public";
+      return JSON.stringify(s);
+    }],
+    ["broken JSON", () => "{not json"],
+    ["wrong root shape", () => "[]"],
+  ];
+  for (const [name, mutate] of cases) {
+    const storage = new MemoryStorage();
+    createStandin({ storage, now: () => START, autoTick: false });
+    const raw = storage.getItem("canary.demo.v1");
+    assert.ok(raw, name);
+    storage.setItem("canary.demo.v1", mutate(raw));
+    const fresh = createStandin({ storage, now: () => START, autoTick: false });
+    assert.equal(fresh.listMonitors().length, 18, name);
+    assert.deepEqual(fresh.getTour(), { step: "1" }, name);
+    const saved = JSON.parse(storage.getItem("canary.demo.v1") ?? "{}") as { v?: number; monitors?: unknown[] };
+    assert.equal(saved.v, 2, name);
+    assert.equal(saved.monitors?.length, 18, name);
+  }
+});
+
+test("tour steps follow the stand-in, including failures, recovery, pause, channel and deletion", async () => {
+  const env = setup();
+  const route = (path: string) => parseRoute(path, "");
+  // Step 2 opens the form; leaving it shows the way back to Add monitor.
+  assert.deepEqual(advanceTour({ step: "2" }, route("/add"), undefined, null), { tour: { step: "2b" }, changed: true, deleted: false });
+  assert.equal(guideView({ step: "2b" }, route("/"), undefined, []).text, "Press “Add monitor”.");
+  assert.equal(guideView({ step: "2b" }, route("/add"), undefined, []).text, "We filled this in for you. Press “Save”. The demo won’t contact the address.");
+
+  // Save: step 3, waiting, then up.
+  const created = (await env.call("POST", "/monitors", {
+    name: "My site",
+    type: "pull",
+    url: "https://my-site.example.com/",
+    interval_seconds: 60,
+    notify_type: "telegram",
+    notify_telegram_bot_token: "123456789:invented-token-for-demo",
+    notify_telegram_chat_id: "-1000000000000",
+  })).data as unknown as ApiMonitor;
+  const saved = advanceTour({ step: "2b" }, route("/monitors/" + created.id), undefined, created.id);
+  assert.deepEqual(saved, { tour: { step: "3", monitorId: created.id, closeSide: true }, changed: true, deleted: false });
+  let monitor = env.standin.getMonitor(created.id)!;
+  assert.equal(guideView(saved.tour, route("/"), monitor, []).text, "Waiting for the first check of My site.");
+  env.advance(1200);
+  monitor = env.standin.getMonitor(created.id)!;
+  assert.equal(monitor.state, "up");
+  const upView = guideView(saved.tour, route("/"), monitor, []);
+  assert.equal(upView.text, "My site is up. Take it down to see what Canary does.");
+  assert.equal(upView.action?.label, "Take it down");
+
+  // Two failures: step 3 to 4, with the message Canary would send.
+  env.standin.takeDown(created.id);
+  env.advance(800);
+  assert.equal(env.standin.getMonitor(created.id)!.state, "up", "the first failure changes nothing");
+  env.advance(1000);
+  monitor = env.standin.getMonitor(created.id)!;
+  assert.equal(monitor.state, "down");
+  const at4 = advanceTour(saved.tour, route("/"), monitor, null);
+  assert.deepEqual(at4.tour, { step: "4", monitorId: created.id, closeSide: true });
+  const downView = guideView(at4.tour, route("/"), monitor, env.standin.getAlerts(created.id));
+  assert.match(downView.text, /^My site failed two checks in a row\. Canary would send you this on Telegram:$/);
+  assert.match(downView.message ?? "", /^My site\nup to down, \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/);
+  assert.equal(downView.messageLabel, "Telegram message");
+
+  // Recovery: step 4 to 5, with the recovery message.
+  env.standin.bringBack(created.id);
+  env.advance(800);
+  monitor = env.standin.getMonitor(created.id)!;
+  assert.equal(monitor.state, "up");
+  const at5 = advanceTour(at4.tour, route("/"), monitor, null);
+  assert.equal(at5.tour.step, "5");
+  const backView = guideView(at5.tour, route("/"), monitor, env.standin.getAlerts(created.id));
+  assert.match(backView.text, /^My site is back up\. You’d get this message, and a ring marks today in its history:$/);
+  assert.match(backView.message ?? "", /recovered \(down to up\), \d+ s after it went down/);
+
+  // Deleting the monitor ends the tour and says so.
+  assert.equal((await env.call("DELETE", `/monitors/${created.id}`)).status, 204);
+  const gone = advanceTour(at5.tour, route("/"), env.standin.getMonitor(created.id), null);
+  assert.equal(gone.deleted, true);
+  assert.equal(gone.tour.step, "done");
+  assert.equal(guideView(gone.tour, route("/"), undefined, [], gone.deleted).text, "Your monitor was deleted. That’s the tour. The demo is yours to play with.");
+});
+
+test("pausing, editing the channel or using a push monitor changes the guide's words and keeps the way forward", async () => {
+  const env = setup();
+  const route = parseRoute("/", "");
+  const created = (await env.call("POST", "/monitors", {
+    name: "My site",
+    type: "pull",
+    url: "https://my-site.example.com/",
+    interval_seconds: 60,
+    notify_type: "telegram",
+    notify_telegram_bot_token: "123456789:invented-token-for-demo",
+    notify_telegram_chat_id: "-1000000000000",
+  })).data as unknown as ApiMonitor;
+  env.advance(1200);
+  const tour = { step: "3" as const, monitorId: created.id };
+
+  // Pause at step 3: the guide says so and Take it down still works (it resumes first).
+  await env.call("POST", `/monitors/${created.id}/pause`, { duration_seconds: 3600 });
+  let monitor = env.standin.getMonitor(created.id)!;
+  assert.equal(monitor.paused, true);
+  const pausedUp = guideView(tour, route, monitor, []);
+  assert.equal(pausedUp.text, "My site is paused. Take it down to see what Canary does.");
+  assert.equal(pausedUp.action?.label, "Take it down");
+  env.standin.takeDown(created.id);
+  assert.equal(env.standin.getMonitor(created.id)!.paused, false, "Take it down resumes the monitor");
+  env.advance(1800);
+  monitor = env.standin.getMonitor(created.id)!;
+  assert.equal(monitor.state, "down");
+  const at4 = advanceTour(tour, route, monitor, null).tour;
+  assert.equal(at4.step, "4");
+
+  // Pause at step 4: the guide says so, hides the message, and Bring it back still works.
+  await env.call("POST", `/monitors/${created.id}/pause`, { duration_seconds: 3600 });
+  monitor = env.standin.getMonitor(created.id)!;
+  assert.equal(monitor.paused, true);
+  const pausedDown = guideView(at4, route, monitor, env.standin.getAlerts(created.id));
+  assert.equal(pausedDown.text, "My site is paused. Bring it back to continue the tour.");
+  assert.equal(pausedDown.message, undefined);
+  assert.equal(pausedDown.action?.label, "Bring it back");
+  env.standin.bringBack(created.id);
+  assert.equal(env.standin.getMonitor(created.id)!.paused, false, "Bring it back resumes the monitor");
+  env.advance(800);
+  assert.equal(env.standin.getMonitor(created.id)!.state, "up");
+
+  // Channel None: no Telegram claim and no bubble.
+  await env.call("PATCH", `/monitors/${created.id}`, { notify_type: null });
+  env.standin.takeDown(created.id);
+  env.advance(1800);
+  monitor = env.standin.getMonitor(created.id)!;
+  const noneView = guideView(at4, route, monitor, env.standin.getAlerts(created.id));
+  assert.equal(noneView.text, "My site failed two checks in a row. It has no alert channel, so nobody is told.");
+  assert.equal(noneView.message, undefined);
+  // Webhook: says webhook and keeps the message.
+  await env.call("PATCH", `/monitors/${created.id}`, { notify_type: "webhook", notify_webhook_url: "https://hooks.example.com/canary" });
+  monitor = env.standin.getMonitor(created.id)!;
+  const hookView = guideView(at4, route, monitor, env.standin.getAlerts(created.id));
+  assert.equal(hookView.text, "My site failed two checks in a row. Canary would send this to your webhook:");
+  assert.ok(hookView.message);
+
+  // A push monitor goes down on a missed deadline, and the guide says that.
+  const push = (await env.call("POST", "/monitors", { name: "Night job", type: "push", interval_seconds: 3600 })).data as unknown as ApiMonitor;
+  env.advance(1200);
+  env.standin.takeDown(push.id);
+  env.advance(1800);
+  const pushMonitor = env.standin.getMonitor(push.id)!;
+  assert.equal(pushMonitor.state, "down");
+  const pushView = guideView({ step: "4", monitorId: push.id }, route, pushMonitor, env.standin.getAlerts(push.id));
+  assert.equal(pushView.text, "Night job missed its deadline. It has no alert channel, so nobody is told.");
+});
+
+test("paused time does not count for uptime", async () => {
+  const env = setup();
+  const created = (await env.call("POST", "/monitors", { name: "My site", type: "pull", url: "https://my-site.example.com/", interval_seconds: 60 })).data as unknown as ApiMonitor;
+  env.advance(1200);
+  env.advance(10_000);
+  const before = env.standin.getMonitor(created.id)!.days![29]!.up_ms;
+  await env.call("POST", `/monitors/${created.id}/pause`, { duration_seconds: 60_000 });
+  env.advance(60_000);
+  await env.call("POST", `/monitors/${created.id}/resume`);
+  env.advance(10_000);
+  const after = env.standin.getMonitor(created.id)!.days![29]!.up_ms;
+  const added = after - before;
+  assert.ok(added > 8_000 && added < 15_000, `paused minute was counted: added ${added} ms`);
+});
+
+test("router: push and replace, the /status rule and the title hook", () => {
+  const calls: string[] = [];
+  const g = globalThis as unknown as {
+    location?: { pathname: string; search: string };
+    history?: { pushState(...args: unknown[]): void; replaceState(...args: unknown[]): void };
+  };
+  const oldLocation = g.location;
+  const oldHistory = g.history;
+  g.location = { pathname: "/settings", search: "?from=test" };
+  g.history = {
+    pushState: (...args: unknown[]) => calls.push(`push:${String(args[2])}`),
+    replaceState: (...args: unknown[]) => calls.push(`replace:${String(args[2])}`),
+  };
+  try {
+    setRouter(browserRouter);
+    assert.deepEqual(currentLocation(), { pathname: "/settings", search: "?from=test" });
+    pushLocation("/alerts");
+    pushLocation("/monitors/x", true);
+    assert.deepEqual(calls, ["push:/alerts", "replace:/monitors/x"]);
+    assert.equal(ownsLocation(new URL("https://example.com/status")), false);
+    assert.equal(ownsLocation(new URL("https://example.com/status/app.js")), false);
+    assert.equal(ownsLocation(new URL("https://example.com/api/v1/monitors")), false);
+    assert.equal(ownsLocation(new URL("https://example.com/alerts")), true);
+    assert.equal(routeTitle("Monitors · Canary"), "Monitors · Canary");
+    const demo: Router = {
+      current: () => ({ pathname: "/", search: "" }),
+      push() {},
+      owns: (url) => url.pathname !== "/api",
+      title: () => "Canary: an uptime monitor you run yourself",
+    };
+    setRouter(demo);
+    assert.equal(ownsLocation(new URL("https://example.com/status")), true);
+    assert.equal(routeTitle("Monitors · Canary"), "Canary: an uptime monitor you run yourself");
+  } finally {
+    setRouter(browserRouter);
+    g.location = oldLocation;
+    g.history = oldHistory;
+  }
+});
+
+test("groups join ignoring case, push tokens cannot repeat, and the Cloudflare budget is enforced", async () => {
+  const env = setup();
+  const lower = (await env.call("POST", "/monitors", { name: "Lower", type: "pull", url: "https://lower.example.com/", interval_seconds: 3600, group: "websites" })).data as unknown as ApiMonitor;
+  assert.equal(lower.group, "Websites");
+  const renamed = (await env.call("PATCH", "/monitors/docs", { group: "websites" })).data as unknown as ApiMonitor;
+  assert.equal(renamed.group, "Websites");
+
+  const token = "same-token-123";
+  const firstPush = await env.call("POST", "/monitors", { name: "Push one", type: "push", interval_seconds: 3600, push_token: token });
+  assert.equal(firstPush.status, 201);
+  const secondPush = await env.call("POST", "/monitors", { name: "Push two", type: "push", interval_seconds: 3600, push_token: token });
+  assert.equal(secondPush.status, 409);
+  assert.equal(secondPush.data.error, "push_token_in_use");
+
+  // One-minute pull monitors are refused once the Cloudflare budget of 40 a minute is full.
+  let refused: { status: number; data: Record<string, unknown> } | undefined;
+  for (let i = 0; i < 60; i++) {
+    const added = await env.call("POST", "/monitors", { name: `Budget ${i}`, type: "pull", url: "https://budget.example.com/", interval_seconds: 60 });
+    if (added.status !== 201) {
+      refused = added;
+      break;
+    }
+  }
+  assert.ok(refused, "the budget never refused a monitor");
+  assert.equal(refused.status, 400);
+  assert.equal(refused.data.error, "over_budget");
+  assert.match(String(refused.data.message), /at most 40 pull checks per minute are allowed, but this configuration would run [\d.]+ per minute/);
+  const inst = (await env.call("GET", "/installation")).data as unknown as ApiInstallation;
+  assert.ok((inst.web_checks_per_minute?.used ?? 0) <= 40);
 });

@@ -4,7 +4,7 @@
 Run from the repository root after building the site:
 
     SITE_URL=https://example.com npm run build:site
-    /home/agents/.venvs/playwright/bin/python site/verify.py
+    python site/verify.py          (with Playwright for Python installed)
 
 It serves dist-site/ with site/serve.mjs (so the _headers Content-Security-Policy
 is applied) and fails on:
@@ -222,6 +222,8 @@ class Checker:
         if shots:
             self.shot(page, f"step3-{theme}-{width}")
 
+        self.expect(page.title() == "Canary: an uptime monitor you run yourself", f"{label}: tab title changed to {page.title()!r}")
+
         # Step 4: two failures
         page.get_by_role("button", name="Take it down").click()
         self.wait_guide(page, "failed two checks", timeout=10000)
@@ -409,9 +411,9 @@ class Checker:
         page.wait_for_timeout(300)
         page.get_by_role("link", name="Cancel").click()
         page.wait_for_timeout(300)
-        self.expect("We filled this in" in self.guide_text(page), f"{label}: Cancel changed the step")
-        self.expect(page.locator("[data-ring]").count() == 0, f"{label}: ring stayed after leaving the form")
-        page.locator(".cn-nav .cn-btn-primary").click()
+        self.expect("Press “Add monitor”" in self.guide_text(page), f"{label}: leaving the form did not show the way back: {self.guide_text(page)}")
+        self.expect(page.locator("[data-ring]").count() == 1, f"{label}: Add monitor ring missing after leaving the form")
+        page.locator("[data-ring]").click()
         self.wait_guide(page, "We filled this in")
         page.wait_for_timeout(500)
         self.expect(page.locator("#f-name").input_value() == "My site", f"{label}: form not prefilled after returning")
@@ -429,7 +431,7 @@ class Checker:
         self.expect(ring.count() == 1 and ring.is_visible(), f"{label}: new row in a group not opened/ringed")
         self.expect("Shop watch" in ring.inner_text(), f"{label}: new row is not the saved one")
 
-        # Pause the monitor in step 3: the guide stays and the button waits; resume brings it back.
+        # Pause the monitor in step 3: the guide says so and Take it down still works.
         self.wait_guide(page, "Shop watch is up")
         page.wait_for_timeout(300)
         ring.locator("a.cn-monitor").click()
@@ -441,16 +443,9 @@ class Checker:
         page.locator("dialog.cn-side [data-close]").click()
         page.wait_for_timeout(400)
         self.expect("3 of 5" in self.guide_text(page), f"{label}: pausing changed step 3")
-        self.expect(page.get_by_role("button", name="Take it down").is_disabled(), f"{label}: Take it down enabled while paused")
+        self.expect("Shop watch is paused. Take it down to see what Canary does." in self.guide_text(page), f"{label}: paused step 3 words: {self.guide_text(page)}")
+        self.expect(page.get_by_role("button", name="Take it down").is_enabled(), f"{label}: Take it down disabled while paused")
         self.expect(page.locator("[data-ring]").count() == 1, f"{label}: ring lost while paused")
-        # resume through the side page
-        page.locator("[data-ring] a.cn-monitor").click()
-        page.wait_for_timeout(400)
-        page.locator("dialog.cn-side button", has_text="Resume").click()
-        page.wait_for_timeout(400)
-        page.locator("dialog.cn-side [data-close]").click()
-        page.wait_for_timeout(400)
-        self.expect(page.get_by_role("button", name="Take it down").is_enabled(), f"{label}: Take it down still disabled after Resume")
 
         # Navigate away in step 3 and come back: the ring returns.
         page.locator(".cn-nav a", has_text="Alerts").click()
@@ -460,25 +455,26 @@ class Checker:
         page.wait_for_timeout(400)
         self.expect(page.locator("[data-ring]").count() == 1, f"{label}: ring did not return in step 3")
 
-        # Step 4: pause from the top button, then resume; Bring it back waits while paused.
+        # Step 4: Take it down resumes the paused monitor, then fails twice.
         page.get_by_role("button", name="Take it down").click()
         self.wait_guide(page, "failed two checks", timeout=10000)
         page.wait_for_timeout(300)
+
+        # Pause at step 4 from the top button: the guide says so, hides the message,
+        # and Bring it back stays enabled (it resumes first).
         page.get_by_role("button", name="Pause it for 1 hour").click()
         page.wait_for_timeout(250)
         page.locator("dialog.cn-dialog button", has_text="Pause").click()
         page.wait_for_timeout(500)
-        self.expect("failed two checks" in self.guide_text(page), f"{label}: pausing changed step 4")
-        self.expect(page.get_by_role("button", name="Bring it back").is_disabled(), f"{label}: Bring it back enabled while paused")
-        page.locator("tr:has-text('Shop watch') a.cn-monitor").first.click()
+        self.expect("Shop watch is paused. Bring it back to continue the tour." in self.guide_text(page), f"{label}: paused step 4 words: {self.guide_text(page)}")
+        self.expect(page.locator(".st-msg").count() == 0, f"{label}: message shown while paused")
+        self.expect(page.get_by_role("button", name="Bring it back").is_enabled(), f"{label}: Bring it back disabled while paused")
+        page.get_by_role("button", name="Bring it back").click()
+        self.wait_guide(page, "is back up", timeout=8000)
         page.wait_for_timeout(400)
-        page.locator("dialog.cn-side button", has_text="Resume").click()
-        page.wait_for_timeout(400)
-        page.locator("dialog.cn-side [data-close]").click()
-        page.wait_for_timeout(400)
-        self.expect(page.get_by_role("button", name="Bring it back").is_enabled(), f"{label}: Bring it back still disabled after Resume")
+        self.expect(page.locator(".cn-headline").inner_text() == "Still singing", f"{label}: not back up after paused step 4")
 
-        # Delete in step 4: the step cannot happen, so the last state shows.
+        # Delete in step 5: the guide says what happened and offers the next step.
         page.locator("tr:has-text('Shop watch') a.cn-monitor").first.click()
         page.wait_for_timeout(400)
         page.locator("dialog.cn-side a", has_text="Edit").click()
@@ -487,7 +483,7 @@ class Checker:
         page.wait_for_timeout(250)
         page.locator("dialog.cn-dialog button", has_text="Delete monitor").click()
         page.wait_for_timeout(500)
-        self.wait_guide(page, "That’s the tour")
+        self.wait_guide(page, "Your monitor was deleted. That’s the tour.")
         self.expect("Run your own" in self.guide_text(page), f"{label}: last state after deleting the tour monitor")
 
         # Skip from the middle goes to the last state.
@@ -704,6 +700,15 @@ class Checker:
         page.locator("button", has_text="Send test").first.click()
         page.wait_for_timeout(300)
         self.expect("Test sent" in page.locator("main").inner_text(), f"{label}: Alerts-page test alert failed")
+        # The demo hides the public status page link and the sign-out button.
+        page.locator(".cn-nav a", has_text="Settings").click()
+        page.wait_for_timeout(500)
+        page.locator('input[name="vis"][value="status"]').click()
+        page.locator("button", has_text="Save").first.click()
+        page.wait_for_timeout(400)
+        self.expect(not page.locator('a[href="/status"]').is_visible(), f"{label}: the status page link is visible in the demo")
+        self.expect(not page.get_by_role("button", name="Sign out").is_visible(), f"{label}: the sign out button is visible in the demo")
+
         # The CSP itself blocks a network fetch if anything ever tried one.
         probe = context.new_page()
         probe_requests: list[str] = []
@@ -786,6 +791,39 @@ class Checker:
             self.problem(f"{label}: {errors}")
         context.close()
 
+    # ------------------------------------------------------------ new pictures
+
+    def new_pictures(self, browser) -> None:
+        for width, height in ((1440, 900), (390, 844)):
+            for theme in ("dark", "light"):
+                label = f"picture {width} {theme}"
+                context = browser.new_context(viewport={"width": width, "height": height}, reduced_motion="reduce")
+                page = context.new_page()
+                errors, _ = self.watch(page, label)
+                page.goto(f"{self.base}?theme={theme}", wait_until="networkidle")
+                page.evaluate("localStorage.clear()")
+                page.reload(wait_until="networkidle")
+                page.wait_for_timeout(500)
+                self.reach(page, "4")
+                page.wait_for_timeout(400)
+                page.get_by_role("button", name="Pause it for 1 hour").click()
+                page.wait_for_timeout(250)
+                page.locator("dialog.cn-dialog button", has_text="Pause").click()
+                self.wait_guide(page, "is paused")
+                page.wait_for_timeout(450)
+                self.check_layout(page, f"{label} step4 paused", width <= 720)
+                page.screenshot(path=str(SHOTS / f"step4-paused-{theme}-{width}.png"))
+                page.get_by_role("button", name="Skip the tour").click()
+                self.wait_guide(page, "That’s the tour")
+                page.get_by_role("link", name="Run your own").click()
+                page.wait_for_timeout(450)
+                page.locator("#run").scroll_into_view_if_needed()
+                page.wait_for_timeout(300)
+                page.screenshot(path=str(SHOTS / f"run-your-own-{theme}-{width}.png"))
+                if errors:
+                    self.problem(f"{label}: {errors}")
+                context.close()
+
     # ------------------------------------------------------------ static checks
 
     def static_checks(self) -> None:
@@ -798,6 +836,7 @@ class Checker:
         self.expect('name="twitter:card" content="summary_large_image"' in index, "twitter:card missing")
         self.expect('name="twitter:image:alt"' in index, "twitter:image:alt missing")
         self.expect("connect-src 'none'" in headers and "default-src 'none'" in headers, "_headers CSP is not strict")
+        self.expect("unsafe-inline" not in headers, "_headers CSP still allows inline styles")
         for src in re.findall(r'<script[^>]+src="([^"]+)"', index) + re.findall(r'<link[^>]+href="([^"]+)"', index):
             self.expect(not src.startswith("/") and "://" not in src, f"index has an absolute asset address: {src}")
         for url in re.findall(r'url\(([^)]+)\)', css):
@@ -863,6 +902,7 @@ def main() -> int:
                 check.no_network(browser)
                 check.widths(browser)
                 check.reduced_motion(browser)
+                check.new_pictures(browser)
             finally:
                 browser.close()
     finally:

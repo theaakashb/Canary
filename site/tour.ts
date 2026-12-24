@@ -4,23 +4,12 @@
 // does something else, the tour waits on its step, and if the step can no
 // longer happen it shows the last state.
 
-import { alertContent } from "../src/alerts/format.ts";
 import { parseRoute, type Route } from "../src/client/lib/route.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
-import type { Standin, StoredAlert, TourState } from "./standin.ts";
+import type { Standin, TourState } from "./standin.ts";
+import { advanceTour, guideView, type GuideActionLabel, type GuideView } from "./tour-steps.ts";
 
 const COUNT = 5;
-
-const WORDS = {
-  step1: "This is Canary’s real dashboard with made-up monitors. Try adding your own.",
-  step2: "Press “Add monitor”.",
-  step2b: "We filled this in for you. Press “Save”. The demo won’t contact the address.",
-  waiting: (name: string) => `Waiting for the first check of ${name}.`,
-  up: (name: string) => `${name} is up. Take it down to see what Canary does.`,
-  down: (name: string) => `${name} failed two checks in a row. Canary would send you this on Telegram:`,
-  recovered: (name: string) => `${name} is back up. You’d get this message, and a ring marks today in its history:`,
-  done: "That’s the tour. The demo is yours to play with.",
-} as const;
 
 const PREFILL = {
   name: "My site",
@@ -42,15 +31,6 @@ export interface TourOptions {
 export interface Tour {
   sync(): void;
   destroy(): void;
-}
-
-interface GuideModel {
-  n: number;
-  text: string;
-  message?: string;
-  action?: { label: string; kind: "primary" | "outline"; disabled?: boolean; run: () => void };
-  runOwn?: boolean;
-  skip: "skip" | "restart";
 }
 
 function reducedMotion(): boolean {
@@ -96,6 +76,7 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
 
   const msgs = document.createElement("div");
   msgs.className = "st-msgs";
+  msgs.setAttribute("role", "status");
   msgs.setAttribute("aria-label", "Telegram message");
   msgs.hidden = true;
 
@@ -118,12 +99,14 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
 
   let currentAction: (() => void) | undefined;
   action.addEventListener("click", () => {
-    if (!action.disabled) currentAction?.();
+    currentAction?.();
   });
+  let deletedMonitor = false;
   skip.addEventListener("click", () => {
     const tour = standin.getTour();
     if (tour.step === "done") startOver();
     else {
+      deletedMonitor = false;
       standin.setTour({ ...tour, step: "done" });
       scheduleSync();
     }
@@ -155,6 +138,7 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     openedGroups.clear();
     pendingDown = false;
     pendingBack = false;
+    deletedMonitor = false;
     if (scrollTimer) clearTimeout(scrollTimer);
     scrollTimer = undefined;
     lastScrollKey = "";
@@ -165,20 +149,6 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     const top = demo.getBoundingClientRect().top + scrollY - 12;
     scrollTo({ top: Math.max(0, top), behavior: behavior() });
     scheduleSync();
-  }
-
-  function alertFor(alerts: readonly StoredAlert[], step: "4" | "5"): StoredAlert | undefined {
-    for (let i = alerts.length - 1; i >= 0; i--) {
-      const a = alerts[i];
-      if (step === "4" && a.to_state === "down") return a;
-      if (step === "5" && a.to_state === "up" && a.from_state !== null) return a;
-    }
-    return undefined;
-  }
-
-  function messageText(monitor: ApiMonitor, alert: StoredAlert | undefined): string | undefined {
-    if (!alert) return undefined;
-    return alertContent({ id: monitor.id, name: monitor.name }, [alert], 0).text;
   }
 
   function renderMessage(text: string | undefined): void {
@@ -203,8 +173,37 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     msgs.hidden = false;
   }
 
-  function renderGuide(model: GuideModel): void {
-    const sig = `${model.n}|${model.text}|${model.message ?? ""}|${model.action ? `${model.action.label}:${model.action.kind}:${model.action.disabled ? 1 : 0}` : ""}|${model.runOwn ? 1 : 0}|${model.skip}`;
+  function runAction(label: GuideActionLabel): void {
+    const tour = standin.getTour();
+    const monitor = tour.monitorId ? standin.getMonitor(tour.monitorId) : undefined;
+    switch (label) {
+      case "Start the tour":
+        standin.clearLastCreated();
+        standin.setTour({ step: "2" });
+        scheduleSync();
+        break;
+      case "Take it down":
+        if (!monitor || pendingDown) return;
+        pendingDown = true;
+        goToMonitors();
+        standin.takeDown(monitor.id);
+        break;
+      case "Bring it back":
+        if (!monitor || pendingBack) return;
+        pendingBack = true;
+        goToMonitors();
+        standin.bringBack(monitor.id);
+        break;
+      case "Finish the tour":
+        deletedMonitor = false;
+        standin.setTour({ step: "done" });
+        scheduleSync();
+        break;
+    }
+  }
+
+  function renderGuide(model: GuideView): void {
+    const sig = `${model.n}|${model.text}|${model.message ?? ""}|${model.messageLabel}|${model.action ? `${model.action.label}:${model.action.kind}` : ""}|${model.runOwn ? 1 : 0}|${model.skip}`;
     if (sig === lastGuideSig) return;
     lastGuideSig = sig;
 
@@ -218,14 +217,16 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
       count.hidden = true;
     }
     stepText.textContent = model.text;
+    msgs.setAttribute("aria-label", model.messageLabel);
     renderMessage(model.message);
 
     if (model.action) {
       action.hidden = false;
       action.textContent = model.action.label;
       action.className = `cn-btn ${model.action.kind === "primary" ? "cn-btn-primary" : "cn-btn-outline"}`;
-      action.disabled = model.action.disabled === true;
-      currentAction = model.action.run;
+      action.disabled = false;
+      const label = model.action.label;
+      currentAction = () => runAction(label);
     } else {
       action.hidden = true;
       action.disabled = false;
@@ -233,90 +234,6 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     }
     runOwn.hidden = model.runOwn !== true;
     skip.textContent = model.skip === "restart" ? "Start over" : "Skip the tour";
-  }
-
-  function guideModel(tour: TourState, monitor: ApiMonitor | undefined): GuideModel {
-    switch (tour.step) {
-      case "1":
-        return {
-          n: 1,
-          text: WORDS.step1,
-          action: {
-            label: "Start the tour",
-            kind: "primary",
-            run: () => {
-              standin.clearLastCreated();
-              standin.setTour({ step: "2" });
-              scheduleSync();
-            },
-          },
-          skip: "skip",
-        };
-      case "2":
-        return { n: 2, text: WORDS.step2, skip: "skip" };
-      case "2b":
-        return { n: 2, text: WORDS.step2b, skip: "skip" };
-      case "3": {
-        if (!monitor) return { n: 3, text: WORDS.waiting("My site"), skip: "skip" };
-        const up = monitor.state === "up" || monitor.state === "degraded";
-        if (!up) return { n: 3, text: WORDS.waiting(monitor.name), skip: "skip" };
-        return {
-          n: 3,
-          text: WORDS.up(monitor.name),
-          action: {
-            label: "Take it down",
-            kind: "primary",
-            disabled: monitor.paused,
-            run: () => {
-              if (monitor.paused || pendingDown) return;
-              pendingDown = true;
-              goToMonitors();
-              standin.takeDown(monitor.id);
-            },
-          },
-          skip: "skip",
-        };
-      }
-      case "4": {
-        if (!monitor) return { n: 4, text: WORDS.down("My site"), skip: "skip" };
-        return {
-          n: 4,
-          text: WORDS.down(monitor.name),
-          message: messageText(monitor, alertFor(standin.getAlerts(monitor.id), "4")),
-          action: {
-            label: "Bring it back",
-            kind: "primary",
-            disabled: monitor.paused,
-            run: () => {
-              if (monitor.paused || pendingBack) return;
-              pendingBack = true;
-              goToMonitors();
-              standin.bringBack(monitor.id);
-            },
-          },
-          skip: "skip",
-        };
-      }
-      case "5": {
-        if (!monitor) return { n: 5, text: WORDS.recovered("My site"), skip: "skip" };
-        return {
-          n: 5,
-          text: WORDS.recovered(monitor.name),
-          message: messageText(monitor, alertFor(standin.getAlerts(monitor.id), "5")),
-          action: {
-            label: "Finish the tour",
-            kind: "primary",
-            run: () => {
-              standin.setTour({ step: "done" });
-              scheduleSync();
-            },
-          },
-          skip: "skip",
-        };
-      }
-      case "done":
-        return { n: 0, text: WORDS.done, runOwn: true, skip: "restart" };
-    }
   }
 
   function goToMonitors(): void {
@@ -335,7 +252,7 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
 
   function ringTarget(tour: TourState, route: Route): HTMLElement | null {
     if (tour.step === "2") return visible(".cn-head .cn-btn-primary");
-    if (tour.step === "2b") return route.page === "add" ? visible(".cn-form-actions .cn-btn-primary") : null;
+    if (tour.step === "2b") return route.page === "add" ? visible(".cn-form-actions .cn-btn-primary") : visible(".cn-head .cn-btn-primary");
     if (tour.step === "3" && tour.monitorId) {
       const anchor = visible(`[data-monitor="${CSS.escape(tour.monitorId)}"]`);
       if (!anchor) return null;
@@ -401,7 +318,7 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
       key = "2";
       kind = "ring";
     } else if (tour.step === "2b") {
-      if (!ring || route.page !== "add") return;
+      if (!ring) return;
       key = `2b:${routePath}`;
       kind = "ring";
     } else if (tour.step === "3") {
@@ -474,36 +391,25 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     }
     let tour = standin.getTour();
     let changed = false;
-    const update = (patch: Partial<TourState>) => {
-      tour = { ...tour, ...patch };
+
+    const created = standin.getLastCreated();
+    const createdId = created && standin.getMonitor(created) ? created : null;
+    const advance = advanceTour(tour, route, tour.monitorId ? standin.getMonitor(tour.monitorId) : undefined, createdId);
+    if (createdId) standin.clearLastCreated();
+    if (advance.deleted) deletedMonitor = true;
+    if (advance.changed) {
+      tour = advance.tour;
       changed = true;
-    };
-
-    if (tour.step === "2" && route.page === "add") update({ step: "2b" });
-
-    if (tour.step === "2b") {
-      if (route.page === "add") {
-        const form = app.querySelector<HTMLFormElement>("form.cn-form");
-        if (form && !prefilled.has(form)) {
-          prefilled.add(form);
-          void prefillForm(form);
-        }
-      }
-      const created = standin.getLastCreated();
-      if (created && standin.getMonitor(created)) {
-        update({ step: "3", monitorId: created, closeSide: true });
-        standin.clearLastCreated();
-      }
     }
-
-    if (tour.step === "3" || tour.step === "4" || tour.step === "5") {
-      const monitor = tour.monitorId ? standin.getMonitor(tour.monitorId) : undefined;
-      if (!monitor) update({ step: "done", monitorId: undefined });
-      else if (tour.step === "3" && monitor.state === "down") update({ step: "4" });
-      else if (tour.step === "4" && monitor.state === "up") update({ step: "5" });
-    }
-
     if (changed) standin.setTour(tour);
+
+    if (tour.step === "2b" && route.page === "add") {
+      const form = app.querySelector<HTMLFormElement>("form.cn-form");
+      if (form && !prefilled.has(form)) {
+        prefilled.add(form);
+        void prefillForm(form);
+      }
+    }
     if (tour.step !== "3") pendingDown = false;
     if (tour.step !== "4") pendingBack = false;
 
@@ -525,7 +431,7 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
 
     maybeOpenGroup(tour, monitor);
     const ring = ringTarget(tour, route);
-    renderGuide(guideModel(tour, monitor));
+    renderGuide(guideView(tour, route, monitor, monitor ? standin.getAlerts(monitor.id) : [], deletedMonitor));
     applyRing(ring);
     scrollFor(tour, route, routePath, ring);
     firstSync = false;
