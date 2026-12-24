@@ -1,11 +1,21 @@
 // The import page's logic, separate from drawing: duplicates against what
-// Canary already has, the plan for the ticked monitors, the one-at-a-time
-// runner with retry that never duplicates, and the size guard before reading.
+// Canary already has, the plan for the ticked monitors with the API's own
+// budget check, and the one-at-a-time runner where a refused monitor does not
+// block the rest and a lost answer stays unknown until the list is read again.
 
 import { ApiError, problemText } from "./problem.ts";
 import type { ApiMonitor } from "./types.ts";
 import {
+  budgetRate,
+  budgetUsage,
+  budgetWeight,
+  checkCheckBudget,
+  formatBudgetRate,
+  type BudgetMonitor,
+} from "../../budget.ts";
+import {
   buildCreateRequests,
+  importLimitsFor,
   KUMA_SHRINK_GUIDANCE,
   MAX_DATABASE_BYTES,
   MAX_JSON_BYTES,
@@ -90,6 +100,22 @@ export interface NotImported {
   reason: string;
 }
 
+export interface BudgetSummary {
+  ok: boolean;
+  /** Which limit was exceeded, when it is over. */
+  over: "pull" | "total" | null;
+  pullUsed: number;
+  totalUsed: number;
+  pullAfter: number;
+  totalAfter: number;
+  pullLimit: number | null;
+  totalLimit: number | null;
+  /** Active web monitors in this import that follow redirects. */
+  redirecting: number;
+  /** The exact rate that went over, formatted for the page. */
+  overRateText?: string;
+}
+
 export interface ImportPlanView {
   requests: PlannedRequest[];
   joinedPairs: JoinedPairSummary[];
@@ -97,23 +123,54 @@ export interface ImportPlanView {
   skipped: NotImported[];
   /** Monitors that could be created but were not chosen or not joined. */
   notSelected: NotImported[];
+  budget: BudgetSummary;
+}
+
+export interface PlanOptions {
+  /** Ticked web monitors whose redirects should not be followed, to save budget. */
+  noRedirect?: ReadonlySet<string>;
+  /** Current use from /installation, when the page has it. */
+  currentUsage?: { pull?: number; total?: number };
+}
+
+function toBudgetMonitor(monitor: ApiMonitor): BudgetMonitor {
+  return {
+    type: monitor.type,
+    interval_seconds: monitor.interval_seconds,
+    paused: monitor.paused,
+    paused_until: monitor.paused_until,
+    follow_redirects: monitor.follow_redirects,
+  };
+}
+
+function applyNoRedirect(request: PlannedRequest, preview: KumaPreview, noRedirect: ReadonlySet<string>): PlannedRequest {
+  if (request.body.type !== "pull" || request.body.follow_redirects !== true) return request;
+  const pullSource = request.sourceIds.find((id) => preview.monitors.find((m) => m.sourceId === id)?.draft?.type === "pull");
+  if (pullSource === undefined || !noRedirect.has(pullSource)) return request;
+  return { ...request, body: { ...request.body, follow_redirects: false } };
 }
 
 /**
  * Turn the preview, the ticked monitors and the confirmed pair joins into the
  * exact requests to send. A pair is joined only when it was confirmed and both
- * halves are ticked; nothing is ever merged by default.
+ * halves are ticked; nothing is ever merged by default. Redirects are turned
+ * off only where the person chose it. The budget is the API's own check over
+ * what is already running plus what this import would create.
  */
 export function planImport(
   preview: KumaPreview,
   existing: readonly ApiMonitor[],
   selected: ReadonlySet<string>,
   joinedPairs: ReadonlySet<string>,
+  options: PlanOptions = {},
 ): ImportPlanView {
   const joinable = joinablePairs(preview, selected);
   const confirmed = [...joinedPairs].filter((id) => joinable.has(id));
   const plan = buildCreateRequests(preview, { joinPairs: confirmed });
-  const requests = plan.requests.filter((request) => request.sourceIds.every((id) => selected.has(id)));
+  const noRedirect = options.noRedirect ?? new Set<string>();
+  const requests = plan.requests
+    .filter((request) => request.sourceIds.every((id) => selected.has(id)))
+    .map((request) => applyNoRedirect(request, preview, noRedirect));
   const includedPairs = plan.joinedPairs.filter(
     (pair) => confirmed.includes(pair.id) && selected.has(pair.mainSourceId) && selected.has(pair.healthSourceId),
   );
@@ -127,28 +184,80 @@ export function planImport(
         duplicateReason(m, existing) ??
         (selected.has(m.sourceId) ? "Not imported because its suggested pair was not joined." : "Not chosen in the preview."),
     }));
-  return { requests, joinedPairs: includedPairs, skipped: plan.skipped, notSelected };
+
+  const limits = importLimitsFor(preview.target);
+  const existingBudget = existing.map(toBudgetMonitor);
+  const candidateBudget: BudgetMonitor[] = requests
+    .filter((request) => !request.paused)
+    .map((request) => ({
+      type: request.body.type,
+      interval_seconds: request.body.interval_seconds,
+      paused: false,
+      follow_redirects: request.body.follow_redirects,
+    }));
+  const combined = [...existingBudget, ...candidateBudget];
+  const check = checkCheckBudget(combined, limits);
+  const exactPull = budgetRate(combined, "pull");
+  const exactTotal = budgetRate(combined, "total");
+  const used = budgetUsage(existingBudget);
+  const over: BudgetSummary["over"] =
+    check.ok || limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null
+      ? null
+      : exactPull.numerator > BigInt(limits.maxPullPerMinute) * exactPull.denominator
+        ? "pull"
+        : "total";
+  const redirecting = requests.filter(
+    (request) => !request.paused && request.body.type === "pull" && request.body.follow_redirects === true,
+  ).length;
+  const budget: BudgetSummary = {
+    ok: check.ok,
+    over,
+    pullUsed: options.currentUsage?.pull ?? used.pull,
+    totalUsed: options.currentUsage?.total ?? used.total,
+    pullAfter: Number(exactPull.numerator) / Number(exactPull.denominator),
+    totalAfter: Number(exactTotal.numerator) / Number(exactTotal.denominator),
+    pullLimit: limits.maxPullPerMinute,
+    totalLimit: limits.maxTotalPerMinute,
+    redirecting,
+  };
+  // Keep the exact rate text for the page's one top warning.
+  if (!check.ok) {
+    const rate = over === "pull" ? exactPull : exactTotal;
+    budget.overRateText = formatBudgetRate(rate.numerator, rate.denominator);
+  }
+  return { requests, joinedPairs: includedPairs, skipped: plan.skipped, notSelected, budget };
 }
+
+export type OutcomeStatus = "pending" | "created" | "refused" | "skipped" | "unknown";
 
 export interface ImportOutcome {
   sourceIds: string[];
   name: string;
-  status: "pending" | "created" | "failed";
+  status: OutcomeStatus;
   monitor?: ApiMonitor;
   pausedRequired: boolean;
   paused: boolean;
   pauseError?: string;
   pauseErrorStatus?: number;
+  /** A plain message for the page. */
   error?: string;
+  errorCode?: string;
   errorStatus?: number;
+  skipReason?: string;
   /** Created on the server even though the first attempt reported an error. */
   recovered?: boolean;
+}
+
+export interface ImportStop {
+  kind: "session" | "connection" | "server";
+  message: string;
 }
 
 export interface ImportRun {
   requests: PlannedRequest[];
   outcomes: ImportOutcome[];
   baselineIds: Set<string>;
+  stop?: ImportStop;
 }
 
 export interface ImportApi {
@@ -164,7 +273,7 @@ function outcomeName(request: PlannedRequest): string {
 
 export function createImportRun(requests: readonly PlannedRequest[], baseline: readonly ApiMonitor[]): ImportRun {
   return {
-    requests: [...requests],
+    requests: requests.map((request) => ({ ...request, body: { ...request.body }, sourceIds: [...request.sourceIds] })),
     outcomes: requests.map((request) => ({
       sourceIds: [...request.sourceIds],
       name: outcomeName(request),
@@ -173,6 +282,15 @@ export function createImportRun(requests: readonly PlannedRequest[], baseline: r
       paused: false,
     })),
     baselineIds: new Set(baseline.map((m) => m.id)),
+  };
+}
+
+export function cloneRun(run: ImportRun): ImportRun {
+  return {
+    requests: run.requests.map((request) => ({ ...request, body: { ...request.body }, sourceIds: [...request.sourceIds] })),
+    outcomes: run.outcomes.map((outcome) => ({ ...outcome, sourceIds: [...outcome.sourceIds] })),
+    baselineIds: new Set(run.baselineIds),
+    stop: run.stop ? { ...run.stop } : undefined,
   };
 }
 
@@ -185,111 +303,322 @@ function sameCreatedMonitor(request: CreateMonitorRequest, monitor: ApiMonitor):
 }
 
 export function remainingCount(run: ImportRun): number {
-  return run.outcomes.filter(
-    (outcome, i) => outcome.status !== "created" || (run.requests[i]!.paused && !outcome.paused),
-  ).length;
+  return run.outcomes.filter((outcome) => outcome.status === "pending" || outcome.status === "unknown").length;
 }
 
-export function allImported(run: ImportRun): boolean {
-  return remainingCount(run) === 0;
+export function refusedCount(run: ImportRun): number {
+  return run.outcomes.filter((outcome) => outcome.status === "refused").length;
 }
+
+export function createdCount(run: ImportRun): number {
+  return run.outcomes.filter((outcome) => outcome.status === "created").length;
+}
+
+export function skippedCount(run: ImportRun): number {
+  return run.outcomes.filter((outcome) => outcome.status === "skipped").length;
+}
+
+/** Every outcome is terminal (created, refused or skipped) and the run did not stop. */
+export function allImported(run: ImportRun): boolean {
+  return run.stop === undefined && run.outcomes.every((outcome) => outcome.status === "created" || outcome.status === "refused" || outcome.status === "skipped");
+}
+
+export type ImportPhase = "idle" | "running" | "finished" | "finished-refused" | "stopped";
+
+export function importPhase(run: ImportRun | undefined, busy: boolean): ImportPhase {
+  if (busy) return "running";
+  if (!run) return "idle";
+  if (run.stop !== undefined) return "stopped";
+  if (run.outcomes.some((outcome) => outcome.status === "pending" || outcome.status === "unknown")) return "stopped";
+  if (run.outcomes.some((outcome) => outcome.status === "refused")) return "finished-refused";
+  return "finished";
+}
+
+export const PHASE_TEXT: Readonly<Record<ImportPhase, string>> = {
+  idle: "Ready to import",
+  running: "Importing…",
+  finished: "Import finished",
+  "finished-refused": "Import finished with some refused",
+  stopped: "Import stopped",
+};
 
 function errorStatus(error: unknown): number {
   return error instanceof ApiError ? error.status : 0;
 }
 
-async function pauseOutcome(run: ImportRun, index: number, api: ImportApi, onUpdate?: (run: ImportRun) => void): Promise<void> {
+function errorCode(error: unknown): string {
+  return error instanceof ApiError ? error.code : "error";
+}
+
+function stopFor(error: unknown): ImportStop {
+  const status = errorStatus(error);
+  if (status === 401) return { kind: "session", message: "Your session ended. Sign in again to continue." };
+  if (status === 0) return { kind: "connection", message: "Canary could not be reached. Check the connection and try again." };
+  return { kind: "server", message: `Canary had a problem (${status}). Try again in a moment.` };
+}
+
+/**
+ * Read the monitor list before starting or retrying. A lost answer becomes
+ * "created" when the list has the monitor and "pending" when it does not; a
+ * monitor another tab created since the file was read is skipped instead of
+ * created twice. Returns false and sets `run.stop` when the list cannot be read.
+ */
+async function prepareRun(run: ImportRun, api: ImportApi): Promise<boolean> {
+  let current: ApiMonitor[];
+  try {
+    current = await api.list();
+  } catch (error) {
+    run.stop = stopFor(error);
+    return false;
+  }
+  const ownIds = new Set(run.outcomes.filter((o) => o.status === "created" && o.monitor !== undefined).map((o) => o.monitor!.id));
+  for (let i = 0; i < run.outcomes.length; i++) {
+    const outcome = run.outcomes[i]!;
+    const request = run.requests[i]!;
+    if (outcome.status !== "unknown" && outcome.status !== "pending" && outcome.status !== "refused") continue;
+    const match = current.find((m) => !run.baselineIds.has(m.id) && !ownIds.has(m.id) && sameCreatedMonitor(request.body, m));
+    if (outcome.status === "unknown") {
+      if (match !== undefined) {
+        outcome.status = "created";
+        outcome.monitor = match;
+        outcome.error = undefined;
+        outcome.errorCode = undefined;
+        outcome.errorStatus = undefined;
+        outcome.recovered = true;
+        ownIds.add(match.id);
+      } else {
+        // The list has been read: it was not created, so it can be tried again.
+        outcome.status = "pending";
+        outcome.error = undefined;
+        outcome.errorCode = undefined;
+        outcome.errorStatus = undefined;
+      }
+      continue;
+    }
+    if (match !== undefined) {
+      outcome.status = "skipped";
+      outcome.skipReason = "Already in Canary: another tab or import created it.";
+      outcome.error = undefined;
+      outcome.errorCode = undefined;
+      outcome.errorStatus = undefined;
+    }
+  }
+  return true;
+}
+
+async function pauseOutcome(run: ImportRun, index: number, api: ImportApi): Promise<ImportStop | undefined> {
   const outcome = run.outcomes[index]!;
-  if (outcome.monitor === undefined) return;
+  if (outcome.monitor === undefined) return undefined;
   try {
     const paused = await api.pause(outcome.monitor.id);
     outcome.monitor = paused;
     outcome.paused = true;
     outcome.pauseError = undefined;
     outcome.pauseErrorStatus = undefined;
+    return undefined;
   } catch (error) {
     outcome.paused = false;
     outcome.pauseError = problemText(error);
     outcome.pauseErrorStatus = errorStatus(error);
+    const status = errorStatus(error);
+    if (status === 401 || status === 0 || status >= 500) return stopFor(error);
+    return undefined;
   }
-  onUpdate?.(run);
+}
+
+export interface RunOptions {
+  /** Only these outcome indexes; default is every pending or unknown one. */
+  only?: readonly number[];
+  onUpdate?: (run: ImportRun) => void;
 }
 
 /**
- * Run the pending requests one at a time, in plan order (paused monitors
- * first). On a create failure the run stops and keeps exactly which monitors
- * were and were not created. Calling it again retries only what is left: a
- * monitor already created is never created twice, and a failed request is
- * checked against the monitor list first, in case the server created it and
- * only the answer was lost.
+ * Read the list, then run the chosen outcomes one at a time. A definite 4xx
+ * refusal (other than 401) is recorded and the run carries on. A lost
+ * connection, an ended session or a 5xx stops the run and keeps every outcome
+ * exactly as it is, so calling this again continues from there. A monitor
+ * already created is never created twice.
  */
-export async function runImport(
-  run: ImportRun,
-  api: ImportApi,
-  onUpdate?: (run: ImportRun) => void,
-): Promise<ImportRun> {
-  // Before retrying any failed create, find out whether it was created after
-  // all. If the list cannot be read, refuse to retry rather than risk a duplicate.
-  if (run.outcomes.some((outcome) => outcome.status === "failed")) {
-    let current: ApiMonitor[];
-    try {
-      current = await api.list();
-    } catch (error) {
-      const text = problemText(error);
-      for (const outcome of run.outcomes) {
-        if (outcome.status === "failed") outcome.error = `${text} Canary could not check whether it was created, so it was not retried.`;
-      }
-      onUpdate?.(run);
-      return run;
-    }
-    for (let i = 0; i < run.outcomes.length; i++) {
-      const outcome = run.outcomes[i]!;
-      const request = run.requests[i]!;
-      if (outcome.status !== "failed") continue;
-      const match = current.find((m) => !run.baselineIds.has(m.id) && sameCreatedMonitor(request.body, m));
-      if (match !== undefined) {
-        outcome.status = "created";
-        outcome.monitor = match;
-        outcome.error = undefined;
-        outcome.errorStatus = undefined;
-        outcome.recovered = true;
-        // It exists now: make sure it is in the baseline so no later check confuses it.
-        run.baselineIds.add(match.id);
-      }
-    }
-    onUpdate?.(run);
+export async function runImport(run: ImportRun, api: ImportApi, options: RunOptions = {}): Promise<ImportRun> {
+  run.stop = undefined;
+  if (!(await prepareRun(run, api))) {
+    options.onUpdate?.(run);
+    return run;
   }
-
-  for (let i = 0; i < run.outcomes.length; i++) {
+  options.onUpdate?.(run);
+  const indices =
+    options.only !== undefined
+      ? [...options.only]
+      : run.outcomes
+          .map((outcome, i) => ({ outcome, i }))
+          .filter(
+            ({ outcome, i }) =>
+              outcome.status === "pending" ||
+              outcome.status === "unknown" ||
+              (outcome.status === "created" && run.requests[i]!.paused && !outcome.paused) ||
+              // A 5xx stopped the run; continuing tries that request again, while
+              // a definite 4xx refusal stays for the person to change or skip.
+              (outcome.status === "refused" && (outcome.errorStatus ?? 0) >= 500),
+          )
+          .map(({ i }) => i);
+  for (const i of indices) {
     const outcome = run.outcomes[i]!;
     const request = run.requests[i]!;
     if (outcome.status === "created") {
       if (outcome.pausedRequired && !outcome.paused) {
-        await pauseOutcome(run, i, api, onUpdate);
-        if (outcome.pauseErrorStatus === 401) return run;
+        const stop = await pauseOutcome(run, i, api);
+        if (stop !== undefined) {
+          run.stop = stop;
+          options.onUpdate?.(run);
+          return run;
+        }
       }
       continue;
     }
+    if (outcome.status === "skipped") continue;
+    outcome.status = "pending";
+    outcome.error = undefined;
+    outcome.errorCode = undefined;
+    outcome.errorStatus = undefined;
+    options.onUpdate?.(run);
     try {
       const monitor = await api.create(request.body);
       outcome.status = "created";
       outcome.monitor = monitor;
-      outcome.error = undefined;
-      outcome.errorStatus = undefined;
       run.baselineIds.add(monitor.id);
-      onUpdate?.(run);
+      options.onUpdate?.(run);
     } catch (error) {
-      outcome.status = "failed";
-      outcome.error = problemText(error);
-      outcome.errorStatus = errorStatus(error);
-      onUpdate?.(run);
-      // Stop at the first create failure: what follows was not tried.
-      return run;
+      const status = errorStatus(error);
+      const message = problemText(error);
+      if (status === 401) {
+        outcome.status = "pending";
+        run.stop = stopFor(error);
+        options.onUpdate?.(run);
+        return run;
+      }
+      if (status === 0) {
+        outcome.status = "unknown";
+        outcome.error = message;
+        outcome.errorCode = errorCode(error);
+        outcome.errorStatus = 0;
+        run.stop = stopFor(error);
+        options.onUpdate?.(run);
+        return run;
+      }
+      outcome.status = "refused";
+      outcome.error = message;
+      outcome.errorCode = errorCode(error);
+      outcome.errorStatus = status;
+      if (status >= 500) {
+        run.stop = stopFor(error);
+        options.onUpdate?.(run);
+        return run;
+      }
+      // A definite refusal (4xx): record it and carry on with the rest.
+      options.onUpdate?.(run);
+      continue;
     }
     if (outcome.pausedRequired) {
-      await pauseOutcome(run, i, api, onUpdate);
-      if (outcome.pauseErrorStatus === 401) return run;
+      const stop = await pauseOutcome(run, i, api);
+      if (stop !== undefined) {
+        run.stop = stop;
+        options.onUpdate?.(run);
+        return run;
+      }
+    }
+    options.onUpdate?.(run);
+  }
+  options.onUpdate?.(run);
+  return run;
+}
+
+/** Skip one refused outcome (the person chose not to import it). */
+export function skipOutcome(run: ImportRun, index: number): ImportRun {
+  const next = cloneRun(run);
+  const outcome = next.outcomes[index];
+  if (outcome !== undefined && outcome.status !== "created") {
+    outcome.status = "skipped";
+    outcome.skipReason = "Skipped by you.";
+    outcome.error = undefined;
+    outcome.errorCode = undefined;
+    outcome.errorStatus = undefined;
+  }
+  return next;
+}
+
+export interface Correction {
+  interval_seconds?: number;
+  follow_redirects?: boolean;
+  keep_alert?: boolean;
+  bot_token?: string;
+  chat_id?: string;
+  webhook_url?: string;
+  new_push_token?: boolean;
+}
+
+/** Change a refused request before trying it again. */
+export function applyCorrection(body: CreateMonitorRequest, correction: Correction): CreateMonitorRequest {
+  const next: CreateMonitorRequest = { ...body };
+  if (correction.interval_seconds !== undefined && Number.isInteger(correction.interval_seconds) && correction.interval_seconds > 0) {
+    next.interval_seconds = correction.interval_seconds;
+  }
+  if (correction.follow_redirects !== undefined && next.type === "pull") next.follow_redirects = correction.follow_redirects;
+  if (correction.keep_alert === false) {
+    delete next.notify_type;
+    delete next.notify_webhook_url;
+    delete next.notify_telegram_bot_token;
+    delete next.notify_telegram_chat_id;
+    delete next.notify_telegram_thread_id;
+    delete next.notify_telegram_silent;
+  } else if (next.notify_type === "telegram") {
+    if (correction.bot_token !== undefined && correction.bot_token.trim() !== "") next.notify_telegram_bot_token = correction.bot_token.trim();
+    if (correction.chat_id !== undefined && correction.chat_id.trim() !== "") next.notify_telegram_chat_id = correction.chat_id.trim();
+  } else if (next.notify_type === "webhook") {
+    if (correction.webhook_url !== undefined && correction.webhook_url.trim() !== "") next.notify_webhook_url = correction.webhook_url.trim();
+  }
+  if (correction.new_push_token === true) delete next.push_token;
+  return next;
+}
+
+/** One plain sentence about an outcome, used in the progress and result lists. */
+export function describeOutcome(outcome: ImportOutcome): string {
+  switch (outcome.status) {
+    case "created":
+      return outcome.recovered
+        ? `Created ${outcome.name} (found on Canary after the error; not created twice).`
+        : `Created ${outcome.name}.`;
+    case "refused":
+      return `Refused: ${outcome.name}. ${outcome.error ?? "Canary refused it."}`;
+    case "skipped":
+      return `Not imported: ${outcome.name}. ${outcome.skipReason ?? "Skipped."}`;
+    case "unknown":
+      return `Unknown: ${outcome.name}. Canary did not answer, so it is not known yet whether it was created.`;
+    case "pending":
+      return `Not tried yet: ${outcome.name}.`;
+  }
+}
+
+/** The alert destination that will be imported, without any secret. */
+export function alertDestination(body: CreateMonitorRequest): string | null {
+  if (body.notify_type === "telegram") {
+    const parts = ["Telegram"];
+    if (body.notify_telegram_chat_id !== undefined) parts.push(`chat ${body.notify_telegram_chat_id}`);
+    if (body.notify_telegram_thread_id !== undefined) parts.push(`topic ${body.notify_telegram_thread_id}`);
+    if (body.notify_telegram_silent === true) parts.push("silent");
+    return parts.join(" · ");
+  }
+  if (body.notify_type === "webhook" && body.notify_webhook_url !== undefined) {
+    try {
+      const url = new URL(body.notify_webhook_url);
+      return `Webhook · ${url.host}`;
+    } catch {
+      return "Webhook";
     }
   }
-  return run;
+  return null;
+}
+
+/** Which limit each active monitor adds to, for the per-monitor Details. */
+export function monitorBudgetWeight(body: CreateMonitorRequest): number {
+  return budgetWeight({ type: body.type, interval_seconds: body.interval_seconds, follow_redirects: body.follow_redirects });
 }

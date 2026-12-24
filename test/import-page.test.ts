@@ -8,24 +8,35 @@ import { after, before, test } from "node:test";
 import initSqlJs from "sql.js";
 import { ApiError } from "../src/client/lib/problem.ts";
 import {
+  PHASE_TEXT,
+  alertDestination,
   allImported,
+  applyCorrection,
   createImportRun,
+  createdCount,
   defaultSelection,
+  describeOutcome,
   duplicateReason,
   fileSizeProblem,
+  importPhase,
   joinablePairs,
   planImport,
-  remainingCount,
+  refusedCount,
   runImport,
+  skipOutcome,
   startsWithSqliteHeader,
   type ImportApi,
 } from "../src/client/lib/import.ts";
+import { buildMonitorViews, fileNotes } from "../src/client/lib/import-view.ts";
+import { checkCheckBudget } from "../src/budget.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import {
   buildPreview,
   importLimitsFor,
   KUMA_SHRINK_GUIDANCE,
+  parseKumaBackupJson,
   readKumaSnapshot,
+  type CreateMonitorRequest,
   type KumaImportOptions,
   type KumaPreview,
   type SqlJsStatic,
@@ -420,30 +431,274 @@ test("installation limits are applied in the preview: interval, timeout, private
     active: true,
   }));
   const big = buildPreview(await readKumaSnapshot(JSON.stringify({ version: "1", monitorList: many }), options()), options());
-  assert.ok(big.warnings.some((w) => w.includes("41 pull checks a minute") && w.includes("budget is 40")));
+  // Redirects are followed by default: 41 web monitors weigh 4 each, so 164 a minute.
+  assert.ok(big.warnings.some((w) => w.includes("164 pull checks a minute") && w.includes("budget is 40")));
 });
 
-test("partial failure says what was and was not created, and retry creates only the rest", async () => {
-  const preview = await previewFor(false);
-  const selection = new Set(
-    ["Example Web", "Private Example", "Self Signed Example"].map((name) => monitor(preview, name).sourceId),
+function backupPreview(monitors: Record<string, unknown>[], overrides: Partial<KumaImportOptions> = {}): KumaPreview {
+  return parseKumaBackupJson(JSON.stringify({ version: "1", monitorList: monitors }), options(overrides));
+}
+
+function httpBackup(id: number, name: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id,
+    name,
+    type: "http",
+    interval: 60,
+    url: `https://site-${id}.example.test/`,
+    timeout: 10,
+    maxredirects: 10,
+    accepted_statuscodes: ["200-299"],
+    maxretries: 0,
+    ignoreTls: false,
+    upsideDown: false,
+    active: true,
+    ...overrides,
+  };
+}
+
+function pushBackup(id: number, name: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { id, name, type: "push", interval: 60, maxretries: 0, active: true, ...overrides };
+}
+
+test("budget preview counts redirects and current use exactly as the API does", () => {
+  const monitors = [...Array.from({ length: 11 }, (_, i) => httpBackup(i + 1, `Site ${i + 1}`)), pushBackup(12, "Push Example")];
+  const preview = backupPreview(monitors);
+  const selected = defaultSelection(preview, []);
+  const plan = planImport(preview, [], selected, new Set());
+  assert.equal(plan.requests.length, 12);
+  assert.equal(plan.budget.ok, false, "11 redirecting web monitors plus a push is over 40 web checks");
+  assert.equal(plan.budget.over, "pull");
+  assert.equal(plan.budget.overRateText, "44");
+  assert.equal(plan.budget.redirecting, 11);
+  // The same shared check the API runs says the same.
+  const combined = plan.requests
+    .filter((r) => !r.paused)
+    .map((r) => ({ type: r.body.type, interval_seconds: r.body.interval_seconds, follow_redirects: r.body.follow_redirects }));
+  assert.equal(checkCheckBudget(combined, importLimitsFor("cloudflare")).ok, false);
+
+  // The two ways out: fewer monitors, or stop following redirects (only when chosen).
+  const pullIds = new Set(preview.monitors.filter((m) => m.draft?.type === "pull").map((m) => m.sourceId));
+  const fixed = planImport(preview, [], selected, new Set(), { noRedirect: pullIds });
+  assert.equal(fixed.budget.ok, true);
+  assert.equal(fixed.budget.redirecting, 0);
+  assert.ok(fixed.requests.filter((r) => r.body.type === "pull").every((r) => r.body.follow_redirects === false));
+  assert.ok(plan.requests.filter((r) => r.body.type === "pull").every((r) => r.body.follow_redirects === true), "redirects are never changed silently");
+  const fewer = new Set(selected);
+  fewer.delete(preview.monitors[10]!.sourceId);
+  assert.equal(planImport(preview, [], fewer, new Set()).budget.ok, true, "10 redirecting web monitors are exactly 40");
+
+  // Existing use counts, open-ended pauses free their place, timed pauses do not.
+  const nineExisting = Array.from({ length: 9 }, (_, i) =>
+    existingMonitor({ id: `e${i}`, name: `Existing ${i}`, type: "pull", url: `https://existing-${i}.example.test/`, interval_seconds: 60, follow_redirects: true }),
   );
-  const plan = planImport(preview, EXISTING, selection, new Set());
-  assert.equal(plan.requests.length, 3);
-  const server: ApiMonitor[] = [];
-  let createCalls = 0;
-  let failName = plan.requests[1]!.body.name;
+  const two = backupPreview([httpBackup(1, "One"), httpBackup(2, "Two")]);
+  const twoSelected = defaultSelection(two, []);
+  const withExisting = planImport(two, nineExisting, twoSelected, new Set(), { currentUsage: { pull: 36, total: 36 } });
+  assert.equal(withExisting.budget.pullUsed, 36);
+  assert.equal(withExisting.budget.over, "pull");
+  assert.equal(withExisting.budget.overRateText, "44");
+  assert.equal(withExisting.budget.totalAfter, 44);
+  const existingBudget = nineExisting.map((m) => ({
+    type: m.type,
+    interval_seconds: m.interval_seconds,
+    paused: m.paused,
+    paused_until: m.paused_until,
+    follow_redirects: m.follow_redirects,
+  }));
+  assert.equal(
+    checkCheckBudget(
+      [...existingBudget, ...withExisting.requests.map((r) => ({ type: r.body.type, interval_seconds: r.body.interval_seconds, follow_redirects: r.body.follow_redirects }))],
+      importLimitsFor("cloudflare"),
+    ).ok,
+    false,
+  );
+  const pausedOpen = [existingMonitor({ id: "p1", name: "Paused", type: "pull", interval_seconds: 60, follow_redirects: true, paused: true, paused_until: null })];
+  assert.equal(planImport(two, pausedOpen, twoSelected, new Set()).budget.ok, true, "an open-ended pause frees its place");
+  assert.equal(planImport(two, pausedOpen, twoSelected, new Set()).budget.pullAfter, 8);
+  const pausedTimed = [existingMonitor({ id: "p2", name: "Paused timed", type: "pull", interval_seconds: 60, follow_redirects: true, paused: true, paused_until: Date.now() + 60_000 })];
+  assert.equal(planImport(two, pausedTimed, twoSelected, new Set()).budget.pullAfter, 12, "a timed pause still counts");
+});
+
+function fakeApi(initial: ApiMonitor[] = []): {
+  api: ImportApi;
+  server: ApiMonitor[];
+  calls: { create: number; pause: number; list: number };
+  setCreateFail: (fn: (body: CreateMonitorRequest, call: number) => void) => void;
+  setPauseFail: (fn: (id: string, call: number) => void) => void;
+  setListFail: (fn: (call: number) => void) => void;
+} {
+  const server = [...initial];
+  const calls = { create: 0, pause: 0, list: 0 };
+  let createFail: (body: CreateMonitorRequest, call: number) => void = () => undefined;
+  let pauseFail: (id: string, call: number) => void = () => undefined;
+  let listFail: (call: number) => void = () => undefined;
   const api: ImportApi = {
     async create(body) {
-      createCalls += 1;
-      if (body.name === failName) throw new ApiError(400, "over_budget", "over budget");
+      calls.create += 1;
+      createFail(body, calls.create);
       const created = existingMonitor({
-        id: `created-${server.length + 1}`,
+        id: `created-${calls.create}`,
         name: body.name,
         type: body.type,
         url: body.url ?? null,
         push_token: body.push_token ?? null,
       });
+      server.push(created);
+      return created;
+    },
+    async pause(id) {
+      calls.pause += 1;
+      pauseFail(id, calls.pause);
+      const found = server.find((m) => m.id === id);
+      assert.ok(found);
+      return { ...found, paused: true };
+    },
+    async list() {
+      calls.list += 1;
+      listFail(calls.list);
+      return [...server];
+    },
+  };
+  return {
+    api,
+    server,
+    calls,
+    setCreateFail: (fn) => {
+      createFail = fn;
+    },
+    setPauseFail: (fn) => {
+      pauseFail = fn;
+    },
+    setListFail: (fn) => {
+      listFail = fn;
+    },
+  };
+}
+
+function threePushPlan(includePushTokens = true) {
+  const preview = backupPreview(
+    [pushBackup(1, "First Push", { pushToken: "first-token" }), pushBackupFix(2, "Second Push"), pushBackup(3, "Third Push", { pushToken: "third-token" })],
+    { includePushTokens },
+  );
+  const selected = defaultSelection(preview, []);
+  return { preview, selected, plan: planImport(preview, [], selected, new Set()) };
+}
+
+function pushBackupFix(id: number, name: string): Record<string, unknown> {
+  return pushBackup(id, name, { pushToken: "second-token" });
+}
+
+test("a refused monitor does not block the rest, and can be corrected, skipped or retried", async () => {
+  const { plan } = threePushPlan();
+  const fake = fakeApi();
+  let refuseSecond = true;
+  fake.setCreateFail((body) => {
+    if (body.name === "Second Push" && refuseSecond) throw new ApiError(409, "push_token_in_use", "push_token is already in use");
+  });
+  const run = createImportRun(plan.requests, []);
+  await runImport(run, fake.api);
+  assert.deepEqual(run.outcomes.map((o) => o.status), ["created", "refused", "created"]);
+  assert.equal(allImported(run), true, "a 4xx refusal is terminal, not a stopped run");
+  assert.equal(refusedCount(run), 1);
+  assert.equal(createdCount(run), 2);
+  assert.equal(run.stop, undefined);
+  assert.equal(importPhase(run, false), "finished-refused");
+  assert.equal(PHASE_TEXT["finished-refused"], "Import finished with some refused");
+  assert.ok(describeOutcome(run.outcomes[1]!).startsWith("Refused: Second Push."));
+  assert.equal(fake.calls.create, 3, "the third monitor was still tried after the second was refused");
+
+  // Correct the refused one: use a new push token, then retry only it.
+  refuseSecond = false;
+  const corrected = applyCorrection(run.requests[1]!.body, { new_push_token: true });
+  assert.equal(corrected.push_token, undefined);
+  assert.equal(corrected.name, "Second Push");
+  run.requests[1]!.body = corrected;
+  await runImport(run, fake.api, { only: [1] });
+  assert.equal(run.outcomes[1]!.status, "created");
+  assert.equal(importPhase(run, false), "finished");
+  assert.equal(fake.calls.create, 4, "only the refused one was tried again");
+  assert.deepEqual(fake.server.map((m) => m.name).sort(), ["First Push", "Second Push", "Third Push"]);
+
+  // Skipping a refused one finishes cleanly and never creates it.
+  const { plan: plan2 } = threePushPlan();
+  const fake2 = fakeApi();
+  fake2.setCreateFail((body) => {
+    if (body.name === "Second Push") throw new ApiError(409, "push_token_in_use", "push_token is already in use");
+  });
+  const run2 = createImportRun(plan2.requests, []);
+  await runImport(run2, fake2.api);
+  const skipped = skipOutcome(run2, 1);
+  assert.equal(skipped.outcomes[1]!.status, "skipped");
+  assert.equal(importPhase(skipped, false), "finished");
+  assert.equal(skipped.outcomes[1]!.skipReason, "Skipped by you.");
+  assert.equal(fake2.calls.create, 3);
+});
+
+test("a lost connection, an ended session or a 5xx stops the run, and continuing keeps the state", async () => {
+  // 401: stops, the refused monitor stays pending, and after signing in it continues.
+  const { plan } = threePushPlan();
+  const fake = fakeApi();
+  let unauthorized = true;
+  fake.setCreateFail((body) => {
+    if (body.name === "Second Push" && unauthorized) throw new ApiError(401, "unauthorized", "sign in");
+  });
+  const run = createImportRun(plan.requests, []);
+  await runImport(run, fake.api);
+  assert.deepEqual(run.outcomes.map((o) => o.status), ["created", "pending", "pending"]);
+  assert.equal(run.stop?.kind, "session");
+  assert.equal(importPhase(run, false), "stopped");
+  assert.equal(importPhase(run, true), "running", "while working it says running, never stopped");
+  assert.equal(PHASE_TEXT.stopped, "Import stopped");
+  assert.equal(fake.calls.create, 2);
+  unauthorized = false;
+  await runImport(run, fake.api);
+  assert.equal(run.stop, undefined);
+  assert.equal(importPhase(run, false), "finished");
+  assert.deepEqual(fake.server.map((m) => m.name).sort(), ["First Push", "Second Push", "Third Push"]);
+  assert.equal(fake.calls.create, 4, "the first monitor was not created again");
+
+  // 5xx: stops; continuing retries the stopped request and the rest.
+  const { plan: plan5 } = threePushPlan();
+  const fake5 = fakeApi();
+  let serverError = true;
+  fake5.setCreateFail((body) => {
+    if (body.name === "Second Push" && serverError) throw new ApiError(503, "unavailable", "database busy");
+  });
+  const run5 = createImportRun(plan5.requests, []);
+  await runImport(run5, fake5.api);
+  assert.equal(run5.outcomes[1]!.status, "refused");
+  assert.equal(run5.outcomes[2]!.status, "pending");
+  assert.equal(run5.stop?.kind, "server");
+  assert.equal(importPhase(run5, false), "stopped");
+  serverError = false;
+  await runImport(run5, fake5.api);
+  assert.equal(importPhase(run5, false), "finished");
+  assert.deepEqual(fake5.server.map((m) => m.name).sort(), ["First Push", "Second Push", "Third Push"]);
+  assert.equal(fake5.calls.create, 4);
+});
+
+test("a lost answer is unknown until the monitor list is read again, then resolved without a duplicate", async () => {
+  const { plan } = threePushPlan();
+  const fake = fakeApi();
+  let loseAnswer = true;
+  // The server creates it, then the answer is lost.
+  fake.setCreateFail((body) => {
+    if (body.name === "First Push" && loseAnswer) {
+      // fakeApi pushes after createFail, so throw from list? Instead simulate by wrapping create.
+    }
+  });
+  const server: ApiMonitor[] = [];
+  let createCalls = 0;
+  const api: ImportApi = {
+    async create(body) {
+      createCalls += 1;
+      if (body.name === "Second Push" && loseAnswer) {
+        server.push(existingMonitor({ id: "lost-1", name: body.name, type: body.type, push_token: body.push_token ?? null }));
+        loseAnswer = false;
+        throw new ApiError(0, "offline", "Canary could not be reached.");
+      }
+      const created = existingMonitor({ id: `created-${createCalls}`, name: body.name, type: body.type, push_token: body.push_token ?? null });
       server.push(created);
       return created;
     },
@@ -456,131 +711,237 @@ test("partial failure says what was and was not created, and retry creates only 
       return [...server];
     },
   };
-  const run = createImportRun(plan.requests, EXISTING);
+  const run = createImportRun(plan.requests, []);
   await runImport(run, api);
   assert.equal(run.outcomes[0]!.status, "created");
-  assert.equal(run.outcomes[1]!.status, "failed");
-  assert.match(run.outcomes[1]!.error ?? "", /over budget/);
+  assert.equal(run.outcomes[1]!.status, "unknown");
   assert.equal(run.outcomes[2]!.status, "pending");
-  assert.equal(remainingCount(run), 2);
-  assert.equal(allImported(run), false);
-  assert.equal(server.length, 1);
+  assert.equal(run.stop?.kind, "connection");
+  assert.equal(importPhase(run, false), "stopped");
+  const unknownLine = describeOutcome(run.outcomes[1]!);
+  assert.ok(unknownLine.startsWith("Unknown: Second Push."), unknownLine);
+  assert.ok(unknownLine.includes("not known yet whether it was created"), "does not claim it was not created");
+  assert.ok(!unknownLine.includes("Not created"));
   assert.equal(createCalls, 2);
-
-  // Retry: the failed one now succeeds; only the failed and the untried are created.
-  failName = "";
   await runImport(run, api);
-  assert.equal(allImported(run), true);
-  assert.deepEqual(server.map((m) => m.name).sort(), plan.requests.map((r) => r.body.name).sort());
-  assert.equal(createCalls, 4, "first attempt: 2 calls; retry: 2 calls; nothing created twice");
-  assert.equal(new Set(server.map((m) => m.name)).size, 3);
-});
+  assert.equal(run.outcomes[1]!.status, "created");
+  assert.equal(run.outcomes[1]!.recovered, true);
+  assert.equal(run.outcomes[2]!.status, "created");
+  assert.equal(createCalls, 3, "the lost answer was found in the list, not created twice");
+  assert.deepEqual(server.map((m) => m.name).sort(), ["First Push", "Second Push", "Third Push"]);
 
-test("a lost answer is reconciled on retry and never creates a duplicate", async () => {
-  const preview = await previewFor(false);
-  const selection = new Set([monitor(preview, "Private Example").sourceId]);
-  const plan = planImport(preview, EXISTING, selection, new Set());
-  const server: ApiMonitor[] = [];
-  let createCalls = 0;
-  let loseAnswer = true;
-  const api: ImportApi = {
+  // If the list cannot be read before the retry, the unknown stays unknown and nothing is created.
+  const { plan: plan2 } = threePushPlan();
+  let calls2 = 0;
+  let lists2 = 0;
+  const api2: ImportApi = {
     async create(body) {
-      createCalls += 1;
-      const created = existingMonitor({ id: "created-1", name: body.name, type: body.type, url: body.url ?? null });
-      server.push(created);
-      if (loseAnswer) {
-        loseAnswer = false;
-        throw new ApiError(0, "offline", "Canary could not be reached.");
-      }
-      return created;
+      calls2 += 1;
+      if (body.name === "First Push") throw new ApiError(0, "offline", "Canary could not be reached.");
+      return existingMonitor({ id: `x-${calls2}`, name: body.name, type: body.type });
     },
     async pause() {
       throw new Error("not used");
     },
     async list() {
-      return [...server];
+      lists2 += 1;
+      if (lists2 > 1) throw new ApiError(503, "unavailable", "database busy");
+      return [];
     },
   };
-  const run = createImportRun(plan.requests, EXISTING);
-  await runImport(run, api);
-  assert.equal(run.outcomes[0]!.status, "failed");
-  assert.equal(server.length, 1);
-  await runImport(run, api);
-  assert.equal(run.outcomes[0]!.status, "created");
-  assert.equal(run.outcomes[0]!.recovered, true);
-  assert.equal(createCalls, 1, "the retry found the monitor instead of creating it again");
-  assert.equal(server.length, 1);
+  const run2 = createImportRun(plan2.requests, []);
+  await runImport(run2, api2);
+  assert.equal(run2.outcomes[0]!.status, "unknown");
+  await runImport(run2, api2);
+  assert.equal(run2.outcomes[0]!.status, "unknown");
+  assert.equal(run2.stop?.kind, "server");
+  assert.equal(calls2, 1);
 });
 
-test("if Canary cannot be listed before a retry, the retry refuses instead of risking a duplicate", async () => {
-  const preview = await previewFor(false);
-  const plan = planImport(preview, EXISTING, new Set([monitor(preview, "Private Example").sourceId]), new Set());
-  let createCalls = 0;
-  const api: ImportApi = {
-    async create(body) {
-      createCalls += 1;
-      if (createCalls === 1) throw new ApiError(0, "offline", "Canary could not be reached.");
-      return existingMonitor({ id: "created-1", name: body.name, type: body.type, url: body.url ?? null });
-    },
-    async pause() {
-      throw new Error("not used");
-    },
-    async list() {
-      throw new ApiError(500, "http_error", "database unavailable");
-    },
-  };
-  const run = createImportRun(plan.requests, EXISTING);
-  await runImport(run, api);
-  await runImport(run, api);
-  assert.equal(createCalls, 1);
-  assert.equal(run.outcomes[0]!.status, "failed");
-  assert.match(run.outcomes[0]!.error ?? "", /could not check whether it was created/);
+test("reading the list before importing skips a monitor another tab already created", async () => {
+  const preview = backupPreview([pushBackup(1, "First Push", { pushToken: "first-token" }), pushBackup(2, "Second Push", { pushToken: "second-token" })], {
+    includePushTokens: true,
+  });
+  const selected = defaultSelection(preview, []);
+  const plan = planImport(preview, [], selected, new Set());
+  // The other tab created First Push after this tab read its empty list.
+  const otherTab = existingMonitor({ id: "other-tab", name: "First Push", type: "push", push_token: "first-token" });
+  const fake = fakeApi([otherTab]);
+  const run = createImportRun(plan.requests, []);
+  await runImport(run, fake.api);
+  assert.equal(run.outcomes[0]!.status, "skipped");
+  assert.match(run.outcomes[0]!.skipReason ?? "", /Already in Canary/);
+  assert.equal(run.outcomes[1]!.status, "created");
+  assert.equal(fake.calls.create, 1, "the monitor another tab created was not created again");
+  assert.equal(fake.server.filter((m) => m.name === "First Push").length, 1);
+  assert.equal(importPhase(run, false), "finished");
 });
 
 test("a monitor created but not paused is paused on retry, not created again", async () => {
-  const db = new SQL.Database();
-  db.exec(schemaSql(false));
-  insertRow(db as unknown as ExecDb, "monitor", monitorRow({ id: 1, name: "Paused Example", active: 0, push_token: "paused-token" }));
-  const bytes = (db as unknown as { export(): Uint8Array }).export();
-  db.close();
-  const preview = buildPreview(await readKumaSnapshot(bytes, options()), options());
-  const plan = planImport(preview, EXISTING, new Set([preview.monitors[0]!.sourceId]), new Set());
+  const preview = backupPreview([pushBackup(1, "Paused Example", { active: false, pushToken: "paused-token" })], { includePushTokens: true });
+  const plan = planImport(preview, [], defaultSelection(preview, []), new Set());
   assert.equal(plan.requests[0]!.paused, true);
-  const server: ApiMonitor[] = [];
-  let createCalls = 0;
-  let pauseCalls = 0;
+  const fake = fakeApi();
   let failPause = true;
-  const api: ImportApi = {
-    async create(body) {
-      createCalls += 1;
-      const created = existingMonitor({ id: "created-1", name: body.name, type: body.type });
-      server.push(created);
-      return created;
-    },
-    async pause(id) {
-      pauseCalls += 1;
-      if (failPause) {
-        failPause = false;
-        throw new ApiError(503, "conflict", "monitor was changed concurrently");
-      }
-      const found = server.find((m) => m.id === id)!;
-      return { ...found, paused: true };
-    },
-    async list() {
-      return [...server];
-    },
-  };
-  const run = createImportRun(plan.requests, EXISTING);
-  await runImport(run, api);
+  fake.setPauseFail(() => {
+    if (failPause) {
+      failPause = false;
+      throw new ApiError(503, "conflict", "monitor was changed concurrently");
+    }
+  });
+  const run = createImportRun(plan.requests, []);
+  await runImport(run, fake.api);
   assert.equal(run.outcomes[0]!.status, "created");
   assert.equal(run.outcomes[0]!.paused, false);
-  assert.match(run.outcomes[0]!.pauseError ?? "", /concurrently/);
-  assert.equal(remainingCount(run), 1);
-  await runImport(run, api);
-  assert.equal(allImported(run), true);
+  assert.equal(run.stop?.kind, "server");
+  assert.equal(importPhase(run, false), "stopped");
+  await runImport(run, fake.api);
+  assert.equal(importPhase(run, false), "finished");
   assert.equal(run.outcomes[0]!.paused, true);
-  assert.equal(createCalls, 1);
-  assert.equal(pauseCalls, 2);
+  assert.equal(fake.calls.create, 1);
+  assert.equal(fake.calls.pause, 2);
+});
+
+test("alert destinations are shown without secrets, and the preview words stay plain", async () => {
+  const preview = await previewFor(false, { includeSecrets: true, includePushTokens: true });
+  const selected = defaultSelection(preview, EXISTING);
+  const joined = new Set<string>();
+  const ctx = {
+    target: "cloudflare" as const,
+    includeSecrets: true,
+    keepPushTokens: true,
+    existing: EXISTING,
+    noRedirect: new Set<string>(),
+    joined,
+    joinable: joinablePairs(preview, selected),
+  };
+  const { views, commonNotes } = buildMonitorViews(preview, ctx);
+  const notes = fileNotes(preview, commonNotes);
+  const view = (name: string) => views.find((v) => v.monitor.name === name)!;
+  assert.equal(view("DNS Example").group, "cant");
+  assert.equal(view("Duplicate Example").group, "look");
+  assert.equal(view("Private Example").group, "look");
+  assert.equal(view("Self Signed Example").group, "look");
+  assert.equal(view("Example Web").group, "ready");
+  assert.equal(view("Example Web").note, "Every minute instead of 20 s");
+  assert.equal(view("Private Example").note, "Private address not reachable");
+  assert.equal(view("Self Signed Example").note, "Certificate check stays on");
+  assert.equal(view("DNS Example").note, "Not supported");
+  assert.ok(view("Example Web").what.includes("Telegram · chat 100200300"));
+  assert.ok(view("Example Web").what.includes("https://example.test/health?…"));
+  assert.ok(!view("Example Web").what.includes("query-secret-value"));
+  assert.ok(view("Watchdog - Example").what.includes("Webhook · hooks.example.test"));
+  const details = view("Example Web").details.map((d) => `${d.label}: ${d.text}`).join("\n");
+  assert.ok(details.includes("Telegram · chat 100200300"));
+  assert.ok(details.includes("Checks every minute instead of every 20 s"));
+  assert.ok(details.includes("Gives up after 8 s instead of 48 s"));
+  assert.ok(details.includes("Each check counts as 4 towards the Cloudflare limit"));
+  assert.ok(details.includes("custom Telegram message template") || details.includes("Telegram message template"));
+  const shown = views.map((v) => ({
+    group: v.group,
+    duplicate: v.duplicate,
+    what: v.what,
+    note: v.note,
+    alert: v.alert,
+    details: v.details,
+    pair: v.pair ? { mainName: v.pair.mainName, healthName: v.pair.healthName } : null,
+  }));
+  const allText = JSON.stringify({ shown, commonNotes, notes });
+  for (const secret of ["synthetic-bot-token-1", "synthetic-webhook-secret", "query-secret-value", "synthetic-main-token-1"]) {
+    assert.ok(!allText.includes(secret), `no secret in preview words: ${secret}`);
+  }
+  for (const banned of ["ignore_tls", "maxretries", "plan marks", "opted in", "create API", "48000 ms", "maxredirects", "expiry_notification", "basic_auth"]) {
+    assert.ok(!allText.includes(banned), `no internal word in preview: ${banned}`);
+  }
+  assert.ok(commonNotes.some((n) => n.includes("two failed checks in a row")), "repeated retry note is said once");
+  assert.equal(commonNotes.filter((n) => n.includes("two failed checks in a row")).length, 1);
+  assert.ok(commonNotes.some((n) => n.includes("A push monitor shows no data until its sender pushes once.")));
+  assert.ok(notes.includes("Monitor history is not imported."));
+  assert.ok(notes.some((n) => n.includes("Example Group")));
+  assert.ok(notes.some((n) => n.includes("URL paths are imported as written")));
+  assert.equal(notes.filter((n) => n === "Monitor history is not imported.").length, 1);
+
+  // A paused monitor starts paused and says so in plain words.
+  const pausedPreview = backupPreview([pushBackup(1, "Paused Example", { active: false })]);
+  const pausedView = buildMonitorViews(pausedPreview, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: [],
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  }).views[0]!;
+  assert.equal(pausedView.group, "ready");
+  assert.equal(pausedView.note, "Starts paused");
+  const pausedText = JSON.stringify({ what: pausedView.what, note: pausedView.note, details: pausedView.details });
+  assert.ok(pausedText.includes("Starts paused, as it is in Uptime Kuma."));
+  assert.ok(!pausedText.includes("plan marks"));
+  assert.ok(!pausedText.includes("create API"));
+
+  // Alert destination helper: host only for webhooks, chat for Telegram, never a secret.
+  assert.equal(alertDestination({ name: "x", type: "push", interval_seconds: 60, grace_seconds: 0 }), null);
+  assert.equal(
+    alertDestination({
+      name: "x",
+      type: "push",
+      interval_seconds: 60,
+      grace_seconds: 0,
+      notify_type: "webhook",
+      notify_webhook_url: "https://hooks.example.test/secret-path?token=abc",
+    }),
+    "Webhook · hooks.example.test",
+  );
+  assert.equal(
+    alertDestination({
+      name: "x",
+      type: "push",
+      interval_seconds: 60,
+      grace_seconds: 0,
+      notify_type: "telegram",
+      notify_telegram_chat_id: "100200300",
+      notify_telegram_thread_id: "7",
+      notify_telegram_silent: true,
+    }),
+    "Telegram · chat 100200300 · topic 7 · silent",
+  );
+});
+
+test("applyCorrection changes only what the person chose", () => {
+  const base: CreateMonitorRequest = {
+    name: "Example",
+    type: "pull",
+    interval_seconds: 60,
+    grace_seconds: 0,
+    url: "https://example.test/",
+    follow_redirects: true,
+    notify_type: "telegram",
+    notify_telegram_bot_token: "old-token",
+    notify_telegram_chat_id: "100",
+  };
+  assert.deepEqual(applyCorrection(base, { interval_seconds: 120, follow_redirects: false }), {
+    ...base,
+    interval_seconds: 120,
+    follow_redirects: false,
+  });
+  assert.equal(applyCorrection(base, { keep_alert: false }).notify_type, undefined);
+  const tg = applyCorrection(base, { bot_token: "new-token", chat_id: "200" });
+  assert.equal(tg.notify_telegram_bot_token, "new-token");
+  assert.equal(tg.notify_telegram_chat_id, "200");
+  const hook = applyCorrection({ ...base, notify_type: "webhook", notify_webhook_url: "https://old.example.test/" }, { webhook_url: "https://new.example.test/" });
+  assert.equal(hook.notify_webhook_url, "https://new.example.test/");
+  const push: CreateMonitorRequest = { name: "P", type: "push", interval_seconds: 60, grace_seconds: 0, push_token: "t" };
+  assert.equal(applyCorrection(push, { new_push_token: true }).push_token, undefined);
+  assert.equal(applyCorrection(push, {}).push_token, "t");
+});
+
+test("long names are cut between characters, never inside an emoji", async () => {
+  const name = `${"A".repeat(199)}😀tail`;
+  const preview = backupPreview([pushBackup(1, name)]);
+  const cut = preview.monitors[0]!.draft?.name ?? "";
+  assert.equal(cut.length, 199);
+  assert.equal(cut, "A".repeat(199));
+  assert.ok(!/[\uD800-\uDFFF]/.test(cut), "no lone surrogate");
 });
 
 test("a very large file is refused before reading, with shrink guidance", () => {

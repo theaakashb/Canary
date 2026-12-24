@@ -30,6 +30,7 @@ import {
 } from "./kuma-types.ts";
 import type { RawMonitor, RawNotification, RawSnapshot } from "./kuma-parse.ts";
 import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
+import { budgetRate, formatBudgetRate } from "../budget.ts";
 
 /** Copy a draft's notification settings onto another draft (pair joining). */
 function copyNotificationFields(target: CreateMonitorRequest, source: CreateMonitorRequest): void {
@@ -490,16 +491,16 @@ function applyNotifications(
 function reportCommonDroppedSettings(raw: RawMonitor, gaps: string[]): void {
   if (raw.maintenanceTitles.length > 0) {
     gaps.push(
-      `Maintenance windows are not imported (${raw.maintenanceTitles.join(", ")}); Canary has none, so alerts will fire during them.`,
+      `Maintenance windows are not imported (${raw.maintenanceTitles.join(", ")}); add them under Maintenance in Canary, or alerts will fire during them.`,
     );
   } else if (raw.underMaintenance) {
-    gaps.push("This monitor was under maintenance when the backup was made; maintenance windows are not imported, so alerts will fire during them.");
+    gaps.push("This monitor was under maintenance when the backup was made; maintenance windows are not imported, so alerts will fire during them. Add them under Maintenance in Canary.");
   }
   if (raw.groupNames.length > 0) {
-    gaps.push(`Status-page groups not imported: ${raw.groupNames.join(", ")}.`);
+    gaps.push(`Status-page groups not imported: ${raw.groupNames.join(", ")}; Canary monitor groups are set on each monitor's edit page.`);
   }
   if (raw.parent !== null && raw.parent !== undefined) {
-    gaps.push("Monitor group membership (parent) is not imported.");
+    gaps.push("Monitor group membership is not imported; set a group on the monitor's edit page in Canary.");
   }
   const resend = raw.resendInterval;
   if (typeof resend === "number" && Number.isFinite(resend) && resend > 0) {
@@ -728,7 +729,9 @@ function buildMonitorPreview(
   }
   let name = raw.name.trim();
   if (name.length > MAX_NAME_LENGTH) {
-    const truncated = name.slice(0, MAX_NAME_LENGTH);
+    // Cut between characters, never inside a surrogate pair (an emoji).
+    const code = name.charCodeAt(MAX_NAME_LENGTH - 1);
+    const truncated = name.slice(0, code >= 0xd800 && code <= 0xdbff ? MAX_NAME_LENGTH - 1 : MAX_NAME_LENGTH);
     changes.push({
       field: "name",
       from: name.length,
@@ -1054,40 +1057,11 @@ function suggestPairs(monitors: MonitorPreview[], warnings: string[]): PairSugge
   return suggestions;
 }
 
-function gcd(a: bigint, b: bigint): bigint {
-  let x = a < 0n ? -a : a;
-  let y = b < 0n ? -b : b;
-  while (y !== 0n) {
-    const next = x % y;
-    x = y;
-    y = next;
-  }
-  return x === 0n ? 1n : x;
-}
-
-/** Exact sum of 60 / interval, as the API's own budget check computes it. */
-function checksPerMinute(intervals: readonly number[]): { numerator: bigint; denominator: bigint } {
-  let numerator = 0n;
-  let denominator = 1n;
-  for (const interval of intervals) {
-    const nextNumerator = numerator * BigInt(interval) + 60n * denominator;
-    const nextDenominator = denominator * BigInt(interval);
-    const divisor = gcd(nextNumerator, nextDenominator);
-    numerator = nextNumerator / divisor;
-    denominator = nextDenominator / divisor;
-  }
-  return { numerator, denominator };
-}
-
-function formatRate(numerator: bigint, denominator: bigint): string {
-  const value = Number(numerator) / Number(denominator);
-  return Number.isInteger(value) ? String(value) : value.toFixed(2);
-}
-
 /**
  * Warn when the monitors that will run exceed the Cloudflare budget. Paused
  * monitors do not run (the plan pauses them right after creating them), and
- * the Health half of a joined pair is not created.
+ * the Health half of a joined pair is not created. The weight and rate come
+ * from the API's own budget code (src/budget.ts).
  */
 function budgetWarnings(
   running: readonly CreateMonitorRequest[],
@@ -1095,17 +1069,22 @@ function budgetWarnings(
   scope: string,
 ): string[] {
   if (limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null) return [];
-  const pull = checksPerMinute(running.filter((body) => body.type === "pull").map((body) => body.interval_seconds));
-  const total = checksPerMinute(running.map((body) => body.interval_seconds));
+  const budgets = running.map((body) => ({
+    type: body.type,
+    interval_seconds: body.interval_seconds,
+    follow_redirects: body.follow_redirects,
+  }));
+  const pull = budgetRate(budgets, "pull");
+  const total = budgetRate(budgets, "total");
   const warnings: string[] = [];
   if (pull.numerator > BigInt(limits.maxPullPerMinute) * pull.denominator) {
     warnings.push(
-      `${scope} would run ${formatRate(pull.numerator, pull.denominator)} pull checks a minute on Cloudflare; the budget is ${limits.maxPullPerMinute} and the API refuses configurations over it.`,
+      `${scope} would run ${formatBudgetRate(pull.numerator, pull.denominator)} pull checks a minute on Cloudflare; the budget is ${limits.maxPullPerMinute} and the API refuses configurations over it.`,
     );
   }
   if (total.numerator > BigInt(limits.maxTotalPerMinute) * total.denominator) {
     warnings.push(
-      `${scope} would need ${formatRate(total.numerator, total.denominator)} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
+      `${scope} would need ${formatBudgetRate(total.numerator, total.denominator)} results a minute on Cloudflare (pull and push); the budget is ${limits.maxTotalPerMinute} and the API refuses configurations over it.`,
     );
   }
   return warnings;
@@ -1124,7 +1103,7 @@ export function buildPreview(snapshot: RawSnapshot, options: KumaImportOptions):
   const warnings: string[] = ["Monitor history is not imported."];
   const gaps: string[] = [];
   if (snapshot.groupNames.length > 0) {
-    gaps.push(`Status-page groups are not imported: ${snapshot.groupNames.join(", ")}.`);
+    gaps.push(`Status-page groups are not imported: ${snapshot.groupNames.join(", ")}; Canary monitor groups are set on each monitor's edit page.`);
   }
   const monitors = snapshot.monitors.map((raw) => buildMonitorPreview(raw, snapshot, options, limits));
   const pairSuggestions = suggestPairs(monitors, warnings);

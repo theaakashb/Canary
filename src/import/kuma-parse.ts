@@ -487,13 +487,19 @@ export async function readDatabase(
         "SELECT mm.monitor_id AS monitor_id, m.title AS title FROM monitor_maintenance mm " +
           "JOIN maintenance m ON m.id = mm.maintenance_id ORDER BY m.id ASC",
       );
+      const seenTitles = new Map<string, Set<string>>();
       for (const row of rows) {
         const monitorId = lenientId(row.monitor_id);
         if (monitorId === null) continue;
         const title = typeof row.title === "string" && row.title.trim().length > 0 ? row.title.trim() : "untitled";
-        const list = maintenanceByMonitor.get(monitorId);
-        if (list === undefined) maintenanceByMonitor.set(monitorId, [title]);
-        else if (!list.includes(title)) list.push(title);
+        const seen = seenTitles.get(monitorId);
+        if (seen === undefined) {
+          seenTitles.set(monitorId, new Set([title]));
+          maintenanceByMonitor.set(monitorId, [title]);
+        } else if (!seen.has(title)) {
+          seen.add(title);
+          maintenanceByMonitor.get(monitorId)!.push(title);
+        }
       }
     }
 
@@ -519,6 +525,7 @@ export async function readDatabase(
     // (Monitor.isUnderMaintenance walks the parents at 1.23.16 and 2.2.0).
     for (const monitor of monitors) {
       const titles = [...(maintenanceByMonitor.get(monitor.id) ?? [])];
+      const titleSet = new Set(titles);
       const seen = new Set<string>();
       let parentId = lenientId(monitor.parent);
       while (parentId !== null && !seen.has(parentId) && seen.size < 100) {
@@ -528,7 +535,10 @@ export async function readDatabase(
         const groupName = typeof parent.name === "string" && parent.name.trim().length > 0 ? parent.name.trim() : `id ${parentId}`;
         for (const title of maintenanceByMonitor.get(parentId) ?? []) {
           const label = `${title} (on group "${groupName}")`;
-          if (!titles.includes(label)) titles.push(label);
+          if (!titleSet.has(label)) {
+            titleSet.add(label);
+            titles.push(label);
+          }
         }
         parentId = lenientId(parent.parent);
       }

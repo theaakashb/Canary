@@ -209,6 +209,8 @@ A first layer in front of everything except push and, while public visibility is
 - Telegram settings come from `notification.config`: bot token (secret opt-in), chat, thread and silent mode. Custom templates and status-page groups (`monitor_group`) have no equivalent in v1 and are listed as not imported.
 - The `sql.js` WASM loads only on the import page and must be served as `application/wasm`. The admin page's CSP carries `'wasm-unsafe-eval'` for it (the admin app is one document, so every admin path has the same policy); the public status page's CSP does not.
 - Monitor types Canary does not support are listed as skipped, with the reason. History is not imported **(default)**.
+- The preview checks the Cloudflare budget with the API's shared budget code (`src/budget.ts`), including the redirect weight and what is already in use; when the choice does not fit it offers fewer monitors or not following redirects, and never changes redirects silently.
+- A refused monitor (4xx other than 401) is recorded and the rest carry on; at the end it can be corrected, skipped or retried. A lost connection, an ended session or a 5xx stops the run, and signing in again continues it. A lost answer is reported as unknown until the monitor list has been read again. The list is read again right before the import starts and before each retry, so another tab does not create duplicates where that check can prevent it.
 
 ## Not in v1
 
