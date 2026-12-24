@@ -6,7 +6,7 @@ import "../styles/canary.css";
 import { BIRD_LABELS, draw, type Mood } from "../lib/bird.ts";
 import { clock, every, isAre, pct, sharesLabel, type Shares } from "../lib/format.ts";
 import { applyTheme } from "../lib/prefs.ts";
-import { PUBLIC_MIN_WAIT_MS, loadPublicStatus, publicRefreshLoop, readPublicAnswer, type ReadAnswer } from "../lib/public-status.ts";
+import { startPublicPage, type PublicPageView } from "../lib/public-status.ts";
 import type { ApiShares, PublicMonitor } from "../lib/types.ts";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -74,7 +74,6 @@ function headline(list: PublicMonitor[]): { mood: Mood; title: string; lead: str
 
 const root = document.getElementById("status")!;
 const brand = document.getElementById("brand")!;
-let last: ReadAnswer | undefined;
 
 function sideLine(text: string, warn = false): HTMLElement {
   return el("p", { class: `cn-data ${warn ? "cn-is-down" : "cn-soft"}` }, text);
@@ -121,54 +120,37 @@ function show(nodes: HTMLElement[]): void {
   root.setAttribute("aria-busy", "false");
 }
 
-let loadSeq = 0;
-
-/** Ask once and show the result; resolves to how long to wait before asking again. */
-async function load(): Promise<number> {
-  // A newer load replaces an older one: a slow answer that arrives later is ignored.
-  const mine = ++loadSeq;
-  let wait = PUBLIC_MIN_WAIT_MS;
-  try {
-    const result = await loadPublicStatus((input, init) => fetch(input, init));
-    if (mine !== loadSeq) return wait;
-    if (result.kind === "no-status") {
-      last = undefined;
-      show([hero("nodata", "No status", "This Canary does not publish a status page.", [], "Grey outline of a canary: no status")]);
-      return wait;
-    }
-    const answer = readPublicAnswer(result.body, result.serverDate, Date.now());
-    last = answer;
-    wait = answer.waitMs;
-    const h = headline(answer.monitors);
-    const side = [
-      sideLine(`Updated ${clock(answer.updatedAt)}`),
-      answer.outOfDate
-        ? sideLine(`Out of date: it should refresh every ${every(answer.refreshSeconds)}`, true)
-        : sideLine(`Refreshes every ${every(answer.refreshSeconds)}`),
-    ];
-    show([hero(h.mood, h.title, h.lead, side), ...(answer.monitors.length ? [table(answer.monitors, answer.outOfDate)] : [])]);
-  } catch {
-    showFailure(mine);
+function render(view: PublicPageView): void {
+  if (view.kind === "no-status") {
+    show([hero("nodata", "No status", "This Canary does not publish a status page.", [], "Grey outline of a canary: no status")]);
+    return;
   }
-  return wait;
-}
-
-/** A failed load: say so, keep the last answer dimmed, and try again in a minute. */
-function showFailure(mine: number): void {
-  if (mine !== loadSeq) return;
-  show([
-    hero("nodata", "No status", "The status could not be loaded. This page tries again every minute.", last ? [sideLine(`Last update ${clock(last.updatedAt)}`)] : [], "Grey outline of a canary: no status"),
-    ...(last?.monitors.length ? [table(last.monitors, true)] : []),
-  ]);
+  if (view.kind === "failed") {
+    const last = view.last;
+    show([
+      hero("nodata", "No status", "The status could not be loaded. This page tries again every minute.", last ? [sideLine(`Last update ${clock(last.updatedAt)}`)] : [], "Grey outline of a canary: no status"),
+      ...(last?.monitors.length ? [table(last.monitors, true)] : []),
+    ]);
+    return;
+  }
+  const { answer, outOfDate } = view;
+  const h = headline(answer.monitors);
+  const side = [
+    sideLine(`Updated ${clock(answer.updatedAt)}`),
+    outOfDate
+      ? sideLine(`Out of date: it should refresh every ${every(answer.refreshSeconds)}`, true)
+      : sideLine(`Refreshes every ${every(answer.refreshSeconds)}`),
+  ];
+  show([hero(h.mood, h.title, h.lead, side), ...(answer.monitors.length ? [table(answer.monitors, outOfDate)] : [])]);
 }
 
 applyTheme();
-const loop = publicRefreshLoop({
-  load,
+startPublicPage({
+  fetch: (input, init) => fetch(input, init),
+  show: render,
   setTimer: (run, ms) => setTimeout(run, ms),
   clearTimer: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
   now: () => Date.now(),
-  hidden: () => document.hidden,
+  mono: () => performance.now(),
+  doc: document,
 });
-loop.start();
-document.addEventListener("visibilitychange", () => loop.visibilityChanged());

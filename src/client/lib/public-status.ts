@@ -59,52 +59,111 @@ export function readPublicAnswer(
   };
 }
 
-export interface RefreshLoopDeps {
-  /** Ask once and show the result; resolves to how long to wait before the next ask. Never rejects. */
-  load(): Promise<number>;
+/** What the page shows. `outOfDate` may turn true later, at a look, without a new answer. */
+export type PublicPageView =
+  | { kind: "no-status" }
+  | { kind: "answer"; answer: ReadAnswer; outOfDate: boolean }
+  | { kind: "failed"; last: ReadAnswer | undefined };
+
+export interface PublicPageDeps {
+  /** One request for GET /api/status (the page passes `fetch`). */
+  fetch: Fetcher;
+  show(view: PublicPageView): void;
   setTimer(run: () => void, ms: number): unknown;
   clearTimer(id: unknown): void;
+  /** The device's wall clock, `Date.now()`. */
   now(): number;
-  hidden(): boolean;
+  /** A clock that only moves forward, `performance.now()`. */
+  mono(): number;
+  doc: { readonly hidden: boolean; addEventListener(type: "visibilitychange", listener: () => void): void };
 }
 
 /**
- * The page's one timer. After each load it waits what the load returned; a
- * hidden page asks nothing, and when shown again asks at once if its answer is
- * due, otherwise waits for the rest. Only one load runs at a time.
+ * The public page's loading and its one timer. After an answer it waits
+ * the rest of the setting (at least a minute); after a failed load or "no
+ * status", a minute. While visible it looks at least every minute, and
+ * whenever it is shown, whether that wait has passed on either the wall clock
+ * or the monotonic clock: a clock set back or forward, or a sleep that pauses
+ * timers, cannot hold the page on an old answer. A look costs no request and
+ * also marks the shown answer out of date when it has grown too old. A hidden
+ * page asks nothing. One request at a time.
  */
-export function publicRefreshLoop(deps: RefreshLoopDeps): { start(): void; visibilityChanged(): void } {
+export function startPublicPage(deps: PublicPageDeps): void {
   let timer: unknown;
-  let dueAt: number | undefined;
   let loading = false;
+  let loadSeq = 0;
+  // When the last load ended, on both clocks, and how long to wait from then.
+  let since: { wall: number; mono: number; waitMs: number } | undefined;
+  let shown: { answer: ReadAnswer; outOfDate: boolean } | undefined;
+  let last: ReadAnswer | undefined;
+
   const clear = (): void => {
     if (timer !== undefined) deps.clearTimer(timer);
     timer = undefined;
   };
+  // The longer of the two clocks' elapsed time: a clock set back or a paused clock cannot shorten it.
+  const elapsed = (): number => (since === undefined ? 0 : Math.max(deps.now() - since.wall, deps.mono() - since.mono));
   const arm = (): void => {
     clear();
-    if (deps.hidden() || dueAt === undefined) return;
-    timer = deps.setTimer(run, Math.max(0, dueAt - deps.now()));
+    if (deps.doc.hidden || loading || since === undefined) return;
+    const left = since.waitMs - elapsed();
+    timer = deps.setTimer(look, Math.min(PUBLIC_MIN_WAIT_MS, Math.max(0, left)));
   };
-  function run(): void {
+
+  async function load(): Promise<void> {
+    // A newer load replaces an older one: a slow answer that arrives later is ignored.
+    const mine = ++loadSeq;
+    let waitMs = PUBLIC_MIN_WAIT_MS;
+    try {
+      const result = await loadPublicStatus(deps.fetch);
+      if (mine !== loadSeq) return;
+      if (result.kind === "no-status") {
+        last = undefined;
+        shown = undefined;
+        deps.show({ kind: "no-status" });
+      } else {
+        const answer = readPublicAnswer(result.body, result.serverDate, deps.now());
+        last = answer;
+        shown = { answer, outOfDate: answer.outOfDate };
+        waitMs = answer.waitMs;
+        deps.show({ kind: "answer", answer, outOfDate: answer.outOfDate });
+      }
+    } catch {
+      if (mine !== loadSeq) return;
+      shown = undefined;
+      deps.show({ kind: "failed", last });
+    }
+    since = { wall: deps.now(), mono: deps.mono(), waitMs };
+  }
+
+  function ask(): void {
     clear();
-    if (loading) return;
+    if (loading || deps.doc.hidden) return;
     loading = true;
-    void deps.load().then((waitMs) => {
+    void load().finally(() => {
       loading = false;
-      dueAt = deps.now() + waitMs;
       arm();
     });
   }
-  return {
-    start: run,
-    visibilityChanged() {
-      clear();
-      if (deps.hidden() || loading) return;
-      if (dueAt === undefined || deps.now() >= dueAt) run();
-      else arm();
-    },
-  };
+
+  function look(): void {
+    timer = undefined;
+    if (deps.doc.hidden || loading) return;
+    if (since === undefined) return ask();
+    const gone = elapsed();
+    if (shown && !shown.outOfDate && shown.answer.ageMs + gone > shown.answer.refreshSeconds * 1000 + PUBLIC_ANSWER_TOLERANCE_MS) {
+      shown = { ...shown, outOfDate: true };
+      deps.show({ kind: "answer", answer: shown.answer, outOfDate: true });
+    }
+    if (gone >= since.waitMs) ask();
+    else arm();
+  }
+
+  deps.doc.addEventListener("visibilitychange", () => {
+    clear();
+    look();
+  });
+  ask();
 }
 
 type Fetcher = (input: string, init: RequestInit) => Promise<Response>;
