@@ -103,7 +103,9 @@ export class AppController {
       this.data = { ...this.data, monitors, updatedAt: Date.now(), error: undefined };
       this.notify();
     } catch (error) {
+      // A request that was cancelled (signing out) is not an error to show; nor is any answer from before a sign-out.
       if (!answerAccepted(this.model, startedAt)) return;
+      if (error instanceof ApiError && error.code === "aborted") return;
       if (error instanceof ApiError && error.status === 401) {
         // A refresh never replaces an open form: sign in again in a dialog over
         // it. On any address opened or reloaded while signed out, show the sign-in page.

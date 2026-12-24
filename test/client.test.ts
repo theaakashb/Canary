@@ -27,10 +27,18 @@ import {
   saveWindowRequest,
   changeWindowForm,
   nextBoundary,
+  nextRefreshDelay,
+  planWindowSave,
+  autoReadFailure,
   lengthPhrase,
 } from "../src/client/lib/maintenance.ts";
 import { AppController } from "../src/client/lib/app-state.ts";
-import { ApiError } from "../src/client/lib/api.ts";
+import { badgeUrl, historyBarHeight, historyBars, historyKeyScroll, historySummary, historyView, showsBadge } from "../src/client/lib/history.ts";
+import { ApiError, api, saveFailure, serverNow, serverSkew } from "../src/client/lib/api.ts";
+import { loadPublicStatus } from "../src/client/lib/public-status.ts";
+import { wellFormed } from "../src/client/lib/form.ts";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import {
   INITIAL_MODEL,
   INITIAL_SESSION,
@@ -1436,4 +1444,504 @@ test("the page controller drops stale lists, clears data on sign-out, queues ref
   await old;
   assert.equal(c5.model.state.auth, "in");
   assert.equal(c5.data.monitors?.[0].id, "m2");
+});
+
+
+test("the client needs nothing newer than Safari 16.4: no AbortSignal.any or timeout, no newer helpers", () => {
+  const root = join(import.meta.dirname, "..", "src", "client");
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else if (/\.(ts|tsx)$/.test(name)) files.push(path);
+    }
+  };
+  walk(root);
+  const banned = ["AbortSignal.any", "AbortSignal.timeout", "Object.groupBy", "Map.groupBy", "Promise.withResolvers", "URL.canParse", "isWellFormed", "toSorted", "toReversed", "toSpliced"];
+  for (const file of files) {
+    const text = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    for (const name of banned) assert.ok(!text.includes(name), `${file} uses ${name}`);
+  }
+  // The API call carries its own timeout and cancel through one AbortController.
+  assert.ok(files.some((f) => f.endsWith("lib/api.ts")));
+});
+
+test("the API call's 20-second limit and cancel cover the whole answer, body included", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalAny = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  const originalTimeout = Object.getOwnPropertyDescriptor(AbortSignal, "timeout");
+  Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+  Object.defineProperty(AbortSignal, "timeout", { value: undefined, configurable: true });
+  const hanging = () => new Response(new ReadableStream({ start() {} }), { status: 200, headers: { "content-type": "application/json" } });
+  try {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    // 1. A response whose headers arrive and whose body never ends is reported offline at 20 s.
+    (globalThis as unknown as { fetch: unknown }).fetch = async () => hanging();
+    const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+    const settled = async (p: Promise<unknown>): Promise<"pending" | "ok" | unknown> => {
+      let state: "pending" | "ok" | unknown = "pending";
+      p.then(() => { state = "ok"; }, (e: unknown) => { state = e; });
+      await flush();
+      return state;
+    };
+    const p1 = api.monitors();
+    await flush();
+    assert.equal(await settled(p1), "pending", "not settled before the limit");
+    t.mock.timers.tick(20_000);
+    const r1 = await settled(p1);
+    assert.ok(r1 instanceof ApiError && r1.code === "offline", "a hanging body is offline at 20 s");
+    // 2. A request that never answers at all is reported offline at 20 s.
+    (globalThis as unknown as { fetch: unknown }).fetch = () => new Promise(() => {});
+    const p2 = api.monitors();
+    t.mock.timers.tick(20_000);
+    const r2 = await settled(p2);
+    assert.ok(r2 instanceof ApiError && r2.code === "offline", "a request that never answers is offline at 20 s");
+    // 3. A body cut off by the network is a lost connection, never an empty answer.
+    (globalThis as unknown as { fetch: unknown }).fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"monitors": ['));
+            controller.error(new Error("network stopped"));
+          },
+        }),
+        { status: 200 },
+      );
+    await assert.rejects(api.monitors(), (error: unknown) => error instanceof ApiError && error.code === "offline");
+    // 3b. A refusal whose reason body stops halfway is still a refusal (its status), never an uncertain save.
+    (globalThis as unknown as { fetch: unknown }).fetch = async () => new Response(new ReadableStream({ start() {} }), { status: 400 });
+    const p3b = api.monitors();
+    await flush();
+    t.mock.timers.tick(20_000);
+    const r3b = await settled(p3b);
+    assert.ok(r3b instanceof ApiError && r3b.status === 400 && r3b.code === "http_error", "a refusal whose body is lost is still a refusal");
+    // 4. Cancelling aborts at once, without waiting for the limit, even while the body is being read.
+    (globalThis as unknown as { fetch: unknown }).fetch = async () => hanging();
+    const cancel = new AbortController();
+    const p3 = api.monitors(cancel.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+    cancel.abort();
+    await assert.rejects(p3, (error: unknown) => error instanceof ApiError && error.code === "aborted");
+  } finally {
+    t.mock.timers.reset();
+    (globalThis as unknown as { fetch: unknown }).fetch = originalFetch;
+    if (originalAny) Object.defineProperty(AbortSignal, "any", originalAny);
+    if (originalTimeout) Object.defineProperty(AbortSignal, "timeout", originalTimeout);
+  }
+});
+
+test("clock skew has the right sign, ignores a wrong or old Date header, and automatic read failures stay quiet", () => {
+  // Server clock 5 minutes behind this device: skew is negative and the server's now is 5 minutes earlier.
+  const client = Date.UTC(2027, 0, 12, 12, 0);
+  const skew = serverSkew(client - 300_000, client);
+  assert.equal(skew, -300_000);
+  assert.equal(serverNow(client, skew), client - 300_000);
+  // Server clock ahead: positive.
+  assert.equal(serverNow(client, serverSkew(client + 120_000, client)), client + 120_000);
+  // Missing, unreadable or more than 5 minutes off: ignored, the device clock is used unchanged.
+  assert.equal(serverSkew(null, client), 0);
+  assert.equal(serverSkew(client + 10 * 60_000, client), 0);
+  assert.equal(serverSkew(client - 10 * 60_000, client), 0);
+  assert.equal(serverNow(client, 0), client);
+  // Automatic reads of the windows: an ended session goes through the quiet refresh; other errors are load problems.
+  assert.equal(autoReadFailure({ status: 401 }), "refresh");
+  assert.equal(autoReadFailure({ status: 500 }), "problem");
+  assert.equal(autoReadFailure(new Error("offline")), "problem");
+  assert.equal(autoReadFailure(null), "problem");
+  // Copy badge only while public status is on.
+  assert.equal(showsBadge("status"), true);
+  assert.equal(showsBadge("details"), true);
+  assert.equal(showsBadge("off"), false);
+  assert.equal(showsBadge(undefined), false);
+});
+
+test("the maintenance page and the side page wire the tested helpers in place", () => {
+  const root = join(import.meta.dirname, "..", "src", "client", "ui");
+  const maintenance = readFileSync(join(root, "maintenance.tsx"), "utf8");
+  // The list reads the windows again when the next start or end passes, on the server's clock.
+  assert.ok(maintenance.includes("nextRefreshDelay(windows, serverNow(Date.now(), skew))"), "boundary refresh scheduled");
+  assert.ok(maintenance.includes("setTimeout(again,"), "the scheduled read is started");
+  // Save passes the values the form opened with.
+  assert.ok(maintenance.includes("planWindowSave(v!, isEdit ? initial : null, existing ?? undefined, monitors)"), "opened values passed to Save");
+  // Automatic reads keep a cancelled sign-in dialog closed.
+  assert.ok(maintenance.includes('autoReadFailure(error) === "refresh"'), "automatic 401 uses the quiet refresh");
+  const side = readFileSync(join(root, "side.tsx"), "utf8");
+  assert.ok(side.includes("showsBadge(visibility)"), "Copy badge follows public visibility");
+  assert.ok(side.includes('historyView("hours", { ...history.value, created_at: m.created_at }'), "hourly strip gets the history data");
+  assert.ok(side.includes('historyView("days", { ...history.value, created_at: m.created_at }'), "daily strip gets the history data");
+});
+
+test("window edits use the stored exact end when only Starts changes; save plans and refresh delays", () => {
+  // Stored 12:00:10 to 12:01:50, shown as 12:00 to 12:01. Setting Starts to 12:01 is valid against 12:01:50.
+  const stored = windowOf({ mode: "once", starts_at: Date.UTC(2027, 0, 12, 12, 0, 10), ends_at: Date.UTC(2027, 0, 12, 12, 1, 50), weekdays: null, local_start: null, duration_seconds: null, timezone: null });
+  const form = windowFormFrom(stored, "UTC");
+  const ok = buildWindowBody({ ...form, starts: "2027-01-12T12:01" }, { initial: form, existing: stored });
+  assert.deepEqual(ok, { body: { starts_at: Date.UTC(2027, 0, 12, 12, 1) } });
+  const bad = buildWindowBody({ ...form, starts: "2027-01-12T12:02" }, { initial: form, existing: stored });
+  assert.ok("problems" in bad && bad.problems.ends === "Ends must be after it starts.");
+  // The save plan gets the opened values: renaming sends the name only; without them it would be a create.
+  const rename = planWindowSave({ ...form, name: "Renamed" }, form, stored, []);
+  assert.deepEqual(rename, { request: "update", body: { name: "Renamed" }, refreshMonitors: true });
+  const fresh = planWindowSave(form, null, undefined, []);
+  assert.ok("request" in fresh && fresh.request === "create");
+  // The list reads again when the next start or end passes.
+  const now = T0;
+  const startsIn5s = windowOf({ mode: "once", starts_at: now + 5000, ends_at: now + 60_000 });
+  assert.equal(nextRefreshDelay([startsIn5s], now), 5050);
+  const running = windowOf({ current: { starts_at: now - 1000, ends_at: now + 2000 } });
+  assert.equal(nextRefreshDelay([running], now), 2050);
+  assert.equal(nextRefreshDelay([windowOf({ mode: "once", starts_at: now - 60_000, ends_at: now - 1000 })], now), null);
+  // A length just over a day is exact, not rounded.
+  assert.equal(lengthPhrase(86_461), `1${NBSP}d 1${NBSP}min 1${NBSP}s`);
+  assert.equal(lengthPhrase(86_401), `1${NBSP}d 1${NBSP}s`);
+  assert.equal(lengthPhrase(86_460), `1${NBSP}d 1${NBSP}min`);
+  assert.equal(lengthPhrase(90_061), `1${NBSP}d 1${NBSP}h 1${NBSP}min 1${NBSP}s`);
+  assert.equal(lengthPhrase(5400), `1${NBSP}h 30${NBSP}min`);
+  assert.equal(lengthPhrase(86_400), `24${NBSP}h`);
+  // A fast device clock does not make a once window read Ended before it has ended.
+  const soon = windowOf({ mode: "once", starts_at: T0 + 5000, ends_at: T0 + 3_600_000 });
+  assert.equal(describeStatus(soon, T0).text, "Next · today 10:13");
+  assert.equal(describeStatus(soon, T0 + 8000).kind, "running");
+  assert.equal(describeStatus(soon, T0 + 3_600_001).text, "Ended");
+});
+
+test("controller: a cancelled request is not an error, a good read clears the error, and an old request cannot release the new one", async () => {
+  const deferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const m1 = monitor({ id: "m1", name: "One" });
+  // A failed read is reported; the next good read clears the error.
+  let fail = true;
+  const c = new AppController({
+    monitors: async () => {
+      if (fail) throw new ApiError(0, "offline", "Canary could not be reached.");
+      return [m1];
+    },
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  await c.refresh();
+  assert.equal(c.data.error?.code, "offline");
+  fail = false;
+  await c.refresh();
+  assert.equal(c.data.error, undefined);
+  assert.equal(c.data.monitors?.[0].id, "m1");
+  // A cancelled request (sign-out abort) leaves no error behind.
+  const hung = deferred<ApiMonitor[]>();
+  let signal: AbortSignal | undefined;
+  const c2 = new AppController({
+    monitors: (s) => {
+      signal = s;
+      return hung.promise;
+    },
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  const old = c2.refresh();
+  await c2.signOut();
+  hung.reject(new ApiError(0, "aborted", "The request was cancelled."));
+  await old;
+  assert.equal(c2.data.error, undefined);
+  assert.deepEqual(c2.data, {});
+  assert.equal(signal?.aborted, true);
+  // An old request finishing while the new one is still running must not release the new one's busy flag.
+  const first = deferred<ApiMonitor[]>();
+  const second = deferred<ApiMonitor[]>();
+  let n = 0;
+  const c3 = new AppController({
+    monitors: async () => {
+      n++;
+      return n === 1 ? first.promise : n === 2 ? second.promise : [m1];
+    },
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  const p1 = c3.refresh();
+  await c3.signOut();
+  c3.applySession(dialogSignedIn());
+  const p2 = c3.refresh();
+  assert.equal(n, 2);
+  first.reject(new ApiError(0, "aborted", "The request was cancelled."));
+  await p1;
+  await c3.refresh(); // queued: the second refresh is still running
+  assert.equal(n, 2, "no third request while the second is still running");
+  second.resolve([m1]);
+  await p2;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(n, 3, "the queued refresh ran after the second finished");
+  assert.equal(c3.data.monitors?.[0].id, "m1");
+  assert.equal(c3.model.state.auth, "in");
+});
+
+
+test("history bars: failures and time in words, no data said as such, never No failures without data", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const slow = { up_ms: 3_000_000, degraded_ms: 600_000, down_ms: 0 };
+  const bad = { up_ms: 3_000_000, degraded_ms: 0, down_ms: 600_000 };
+  assert.deepEqual(historyBars([null, up, slow, bad, { up_ms: 0, degraded_ms: 1, down_ms: 1 }]), ["none", "up", "degraded", "down", "down"]);
+  assert.equal(historyBarHeight("up"), "50%");
+  assert.equal(historyBarHeight("degraded"), "50%");
+  assert.equal(historyBarHeight("down"), undefined);
+  assert.equal(historyBarHeight("none"), undefined);
+  // A short failure does not read as the whole hour or day down: 10 days with a 42-second failure each.
+  const brief = { up_ms: 86_400_000 - 42_000, degraded_ms: 0, down_ms: 42_000 };
+  const tenDays = [...Array(355).fill(up), ...Array(10).fill(brief)];
+  assert.equal(historySummary("days", tenDays), `10 days with a failure, 7${NBSP}min down in all.`);
+  const twoHours = [...Array(166).fill(up), bad, bad];
+  assert.equal(historySummary("hours", twoHours), `2 hours with a failure, 20${NBSP}min down in all.`);
+  // With degraded and no-data bars too.
+  const mixedHours = [...Array(162).fill(up), bad, bad, slow, null, null, null];
+  assert.equal(historySummary("hours", mixedHours), `2 hours with a failure, 20${NBSP}min down in all, 1 hour degraded and 3 hours without data.`);
+  const mixedDays = [...Array(362).fill(up), brief, null, null];
+  assert.equal(historySummary("days", mixedDays), `1 day with a failure, 42${NBSP}s down in all and 2 days without data.`);
+  // Good data only: No failures is allowed.
+  assert.equal(historySummary("hours", Array(168).fill(up)), "No failures in the last 7 days.");
+  assert.equal(historySummary("days", Array(365).fill(up)), "No failures in the last year.");
+  assert.equal(historySummary("hours", [...Array(165).fill(up), null, null, null]), "No failures in the last 7 days. 3 hours without data.");
+  // Nothing recorded at all (a monitor that never reported): says so and never "No failures".
+  assert.equal(historySummary("hours", Array(168).fill(null)), "Nothing recorded yet.");
+  assert.equal(historySummary("days", Array(365).fill(null)), "Nothing recorded yet.");
+  // The view: hours in the reader's zone with the read time, days as UTC days and said so.
+  const start = Date.UTC(2026, 11, 20, 0, 0);
+  const hours = [...Array(162).fill(up), bad, bad, slow, null, null, null];
+  const hv = historyView("hours", { hours_start: start, hours, days_start: 0, days: [] }, T0, "Europe/Berlin", T0);
+  assert.equal(hv.bars.length, 168);
+  assert.match(hv.label, /^Last 7 days, one bar per hour\. From Sun 20 Dec 00:00 to Sat 26 Dec 23:00\. 2 hours with a failure/);
+  assert.match(hv.hint, /One bar per hour, oldest left\. 2 hours with a failure, 20.min down in all, 1 hour degraded and 3 hours without data\. Times are in Europe\/Berlin\. Read at 10:13\./);
+  const dStart = Date.UTC(2025, 11, 26, 0, 0);
+  const dv = historyView("days", { hours_start: 0, hours: [], days_start: dStart, days: tenDays }, T0, "UTC");
+  assert.equal(dv.bars.length, 365);
+  assert.match(dv.label, /^Last year, one bar per UTC day\. From 26 Dec 2025 to 25 Dec 2026, UTC days\. 10 days with a failure, 7.min down in all\./);
+  assert.match(dv.hint, /One bar per UTC day, oldest left\. 10 days with a failure, 7.min down in all\. Days are UTC days\./);
+  // Every bar empty: the view says nothing is recorded, and never No failures.
+  const emptyHours = historyView("hours", { hours_start: start, hours: Array(168).fill(null), days_start: 0, days: [] }, T0, "UTC");
+  assert.equal(emptyHours.summary, "Nothing recorded yet.");
+  assert.ok(emptyHours.hint.startsWith("Nothing recorded yet.") && !emptyHours.hint.includes("No failures"));
+  assert.ok(!emptyHours.label.includes("No failures"));
+  const emptyDays = historyView("days", { hours_start: 0, hours: [], days_start: dStart, days: Array(365).fill(null) }, T0, "UTC");
+  assert.ok(emptyDays.hint.includes("Days are UTC days.") && !emptyDays.hint.includes("No failures"));
+  assert.equal(historyView("hours", { hours: [], days: [] }, T0, "UTC").label, "No history yet.");
+  // The badge address.
+  assert.equal(badgeUrl("https://canary.example", "abc-123"), "https://canary.example/api/badge/abc-123.svg");
+});
+
+
+test("history words for short failures, new monitors and gaps; keyboard paging across a strip", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  // Under a second of failure: no "0 s down in all".
+  const blip = { up_ms: 86_399_600, degraded_ms: 0, down_ms: 400 };
+  assert.equal(historySummary("days", [...Array(364).fill(up), blip]), "1 day with a failure.");
+  assert.equal(historySummary("hours", [...Array(167).fill(up), blip]), "1 hour with a failure.");
+  // A monitor added today: empty days before it was added are named as such, and it is not "No failures in the last year".
+  const day0 = Date.UTC(2025, 11, 26);
+  const newDays = [...Array(364).fill(null), up];
+  assert.equal(historySummary("days", newDays, { createdAt: day0 + 364 * 86_400_000 + 1000, first: day0 }), "No failures since it was added. 364 days without data before it was added.");
+  const hour0 = T0 - 167 * 3_600_000;
+  const newHours = [...Array(167).fill(null), up];
+  assert.equal(historySummary("hours", newHours, { createdAt: hour0 + 167 * 3_600_000 + 1000, first: hour0 }), "No failures since it was added. 167 hours without data before it was added.");
+  // Empty time before it was added plus a failure after.
+  const brief = { up_ms: 86_358_000, degraded_ms: 0, down_ms: 42_000 };
+  assert.equal(
+    historySummary("days", [...Array(100).fill(null), ...Array(264).fill(up), brief], { createdAt: day0 + 100 * 86_400_000 + 1000, first: day0 }),
+    "1 day with a failure, 42\u00a0s down in all and 100 days without data before it was added.",
+  );
+  // Gaps inside the recorded time are "without data", not "before it was added".
+  assert.equal(
+    historySummary("days", [...Array(362).fill(up), brief, null, null]),
+    "1 day with a failure, 42\u00a0s down in all and 2 days without data.",
+  );
+  // Keyboard: Right and Left move by most of the visible width, Home and End go to the ends.
+  const view = { scrollLeft: 0, clientWidth: 326, scrollWidth: 2190 };
+  const page = Math.round(326 * 0.8);
+  assert.equal(historyKeyScroll("ArrowRight", view), page);
+  assert.equal(historyKeyScroll("ArrowLeft", { ...view, scrollLeft: page }), 0);
+  let at = 0;
+  let presses = 0;
+  while (at < view.scrollWidth - view.clientWidth) {
+    const next = historyKeyScroll("ArrowRight", { ...view, scrollLeft: at });
+    assert.ok(next !== null && next > at);
+    at = next;
+    presses++;
+  }
+  assert.ok(presses <= 10, `the year is crossed in ${presses} presses, not 46`);
+  assert.equal(historyKeyScroll("End", view), 2190 - 326);
+  assert.equal(historyKeyScroll("Home", { ...view, scrollLeft: 1200 }), 0);
+  assert.equal(historyKeyScroll("ArrowUp", view), null);
+  assert.equal(historyKeyScroll("a", view), null);
+});
+
+test("the public page's 20-second limit covers the whole answer, body included", async (t) => {
+  const hanging = () => new Response(new ReadableStream({ start() {} }), { status: 200, headers: { "content-type": "application/json" } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+    const settled = async (p: Promise<unknown>): Promise<"pending" | "ok" | unknown> => {
+      let state: "pending" | "ok" | unknown = "pending";
+      p.then(() => { state = "ok"; }, (e: unknown) => { state = e; });
+      await flush();
+      return state;
+    };
+    // 1. Headers arrive, body never ends: an error at 20 s, not an empty answer.
+    const p1 = loadPublicStatus(async () => hanging());
+    await flush();
+    t.mock.timers.tick(19_999);
+    assert.equal(await settled(p1), "pending", "not settled before 20 s");
+    t.mock.timers.tick(1);
+    const r1 = await settled(p1);
+    assert.ok(r1 !== "pending" && r1 !== "ok", "settled with an error at 20 s");
+    // 2. A fetch that never answers: an error at 20 s.
+    const p2 = loadPublicStatus(() => new Promise(() => {}));
+    t.mock.timers.tick(20_000);
+    const r2 = await settled(p2);
+    assert.ok(r2 !== "pending" && r2 !== "ok", "a fetch that never answers errors at 20 s");
+    // 3. A body cut off by the network: an error, never ok.
+    const p3 = loadPublicStatus(async () =>
+      new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{")); c.error(new Error("network")); } }), { status: 200 }),
+    );
+    await assert.rejects(p3);
+    // 4. A good answer and a 404.
+    const good = await loadPublicStatus(async () => new Response(JSON.stringify({ monitors: [{ name: "Example" }] }), { status: 200 }));
+    assert.equal(good.kind, "ok");
+    const gone = await loadPublicStatus(async () => new Response("Not Found", { status: 404 }));
+    assert.equal(gone.kind, "no-status");
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("a save that got no answer says it could not be told, never Not saved; a real refusal keeps Not saved", () => {
+  const offline = saveFailure(new ApiError(0, "offline", "Canary could not be reached."));
+  assert.deepEqual(offline, { lead: "We couldn't tell if this was saved.", text: "Check the list before you try again." });
+  const refused = saveFailure(new ApiError(400, "invalid_request", "name is required"));
+  assert.equal(refused.lead, "Not saved.");
+  assert.ok(refused.text.includes("name is required"));
+  const notFound = saveFailure(new ApiError(404, "not_found", "monitor not found"));
+  assert.equal(notFound.lead, "Not saved.");
+  const other = saveFailure(new Error("boom"));
+  assert.equal(other.lead, "Not saved.");
+  // Cancelled by signing out is not an uncertain save.
+  const aborted = saveFailure(new ApiError(0, "aborted", "The request was cancelled."));
+  assert.equal(aborted.lead, "Not saved.");
+});
+
+test("wellFormed rejects lone high and low surrogates and accepts valid pairs", () => {
+  assert.equal(wellFormed("plain text"), true);
+  assert.equal(wellFormed(""), true);
+  assert.equal(wellFormed("emoji 😀 ok"), true);
+  assert.equal(wellFormed("\uD83D\uDE00"), true);
+  assert.equal(wellFormed("a\uD800"), false, "lone high surrogate");
+  assert.equal(wellFormed("\uD800b"), false, "lone high surrogate first");
+  assert.equal(wellFormed("\uDC00"), false, "lone low surrogate");
+  assert.equal(wellFormed("a\uDC00b"), false, "lone low surrogate inside");
+  assert.equal(wellFormed("\uDE00\uD83D"), false, "low before high");
+  assert.equal(wellFormed("\uD800\uD800\uDC00"), false, "lone high before a valid pair");
+});
+
+test("the side page and public page wire the tested helpers in place", () => {
+  const ui = join(import.meta.dirname, "..", "src", "client", "ui");
+  const side = readFileSync(join(ui, "side.tsx"), "utf8");
+  assert.ok(side.includes("el.scrollLeft = el.scrollWidth"), "the strips open at the newest end");
+  assert.ok(side.includes("historyKeyScroll(e.key,"), "the strips page with the keyboard");
+  const status = readFileSync(join(import.meta.dirname, "..", "src", "client", "status", "main.ts"), "utf8");
+  assert.ok(status.includes("loadPublicStatus("), "the public page uses the tested 20-second load");
+  assert.ok(status.includes("if (mine !== loadSeq) return;"), "a slow old answer is ignored");
+  const routes = readFileSync(join(import.meta.dirname, "..", "src", "api", "routes.ts"), "utf8");
+  assert.ok(routes.includes("publicStatusCache.badge(c.env.DB!, { waitUntil: workersWaitUntil(c) })"), "a badge rebuild is kept alive with waitUntil");
+  const edit = readFileSync(join(ui, "edit.tsx"), "utf8");
+  const maint = readFileSync(join(ui, "maintenance.tsx"), "utf8");
+  const pages = readFileSync(join(ui, "pages.tsx"), "utf8");
+  assert.ok(edit.includes("saveFailure(error)") && maint.includes("saveFailure(error)") && pages.includes("saveFailure(error)"), "saves that got no answer use the uncertain wording");
+});
+
+
+test("history words: since it was added only when created_at lies inside the period shown; gaps stay gaps", () => {
+  const up = { up_ms: 3_600_000, degraded_ms: 0, down_ms: 0 };
+  const downHour = { up_ms: 0, degraded_ms: 0, down_ms: 3_600_000 };
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  // The review's case: added on day 1, down for an hour on day 1, paused days 2 to 5, resumed day 6, opened day 10.
+  const day10 = Date.UTC(2026, 11, 10);
+  const yearStart = day10 - 364 * DAY;
+  const createdDay1 = yearStart + 355 * DAY; // day 1 is 9 days before day 10
+  const yearFigures: (typeof up | null)[] = Array(365).fill(up);
+  yearFigures[355] = downHour;
+  for (const i of [356, 357, 358, 359]) yearFigures[i] = null;
+  // The 7-day strip starts on day 4, after the monitor was added: its empty hours are a pause, not "before it was added".
+  const weekStart = day10 - 6 * DAY;
+  const weekHours: (typeof up | null)[] = Array(168).fill(up);
+  for (let i = 0; i < 48; i++) weekHours[i] = null; // paused from day 4 00:00 to day 6 00:00
+  const weekView = historyView("hours", { hours_start: weekStart, hours: weekHours, days_start: 0, days: [], created_at: createdDay1 }, day10, "UTC");
+  assert.equal(weekView.summary, "No failures in the recorded time. 48 hours without data.");
+  assert.ok(!weekView.hint.includes("since it was added") && !weekView.hint.includes("before it was added"));
+  const yearView = historyView("days", { hours_start: 0, hours: [], days_start: yearStart, days: yearFigures, created_at: createdDay1 }, day10, "UTC");
+  assert.equal(yearView.summary, `1 day with a failure, 1${NBSP}h down in all and 4 days without data.`);
+  assert.ok(!yearView.hint.includes("before it was added"));
+  // A monitor added today: its empty bars before today are before it was added.
+  const addedToday = day10 + 12 * HOUR;
+  const newYear: (typeof up | null)[] = [...Array(364).fill(null), up];
+  assert.equal(
+    historySummary("days", newYear, { createdAt: addedToday, first: day10 - 364 * DAY }),
+    "No failures since it was added. 364 days without data before it was added.",
+  );
+  // Added two hours ago on the hourly strip, with one empty hour after it was added (a gap).
+  const hourNow = day10 + 12 * HOUR;
+  const hoursStart = hourNow - 167 * HOUR;
+  const newHours: (typeof up | null)[] = Array(168).fill(up);
+  newHours[0] = null; // before it was added
+  newHours[1] = null; // before it was added
+  newHours[2] = null; // a gap after it was added
+  assert.equal(
+    historySummary("hours", newHours, { createdAt: hourNow - 165 * HOUR, first: hoursStart }),
+    "No failures since it was added. 1 hour without data and 2 hours without data before it was added.",
+  );
+  // Added long ago with a pause at the start of the strip: a gap, never "since it was added".
+  const oldCreated = hoursStart - 10 * DAY;
+  const pausedHours: (typeof up | null)[] = [...Array(48).fill(null), ...Array(120).fill(up)];
+  assert.equal(historySummary("hours", pausedHours, { createdAt: oldCreated, first: hoursStart }), "No failures in the recorded time. 48 hours without data.");
+  const pausedDays: (typeof up | null)[] = [...Array(7).fill(null), ...Array(358).fill(up)];
+  assert.equal(historySummary("days", pausedDays, { createdAt: yearStart - 35 * DAY, first: yearStart }), "No failures in the recorded time. 7 days without data.");
+  const oldView = historyView("hours", { hours_start: hoursStart, hours: pausedHours, days_start: 0, days: [], created_at: oldCreated }, hourNow, "UTC");
+  assert.ok(oldView.label.includes("No failures in the recorded time.") && !oldView.label.includes("since it was added"));
+  // created_at before the strip and no gap: the whole strip is recorded.
+  assert.equal(historySummary("hours", Array(168).fill(up), { createdAt: oldCreated, first: hoursStart }), "No failures in the last 7 days.");
+  // Without created_at, a leading gap is a gap.
+  assert.equal(historySummary("hours", pausedHours), "No failures in the recorded time. 48 hours without data.");
+});
+
+test("history strips react only to plain Left, Right, Home and End, never with Alt, Ctrl, Meta or Shift", () => {
+  const view = { scrollLeft: 500, clientWidth: 326, scrollWidth: 2190 };
+  for (const key of ["ArrowLeft", "ArrowRight", "Home", "End"]) {
+    assert.notEqual(historyKeyScroll(key, view), null, `${key} plain works`);
+    for (const mod of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { shiftKey: true }]) {
+      assert.equal(historyKeyScroll(key, view, mod), null, `${key} with ${Object.keys(mod)[0]} is left alone`);
+    }
+    assert.equal(historyKeyScroll(key, view, { altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }), historyKeyScroll(key, view));
+  }
+  assert.equal(historyKeyScroll("ArrowLeft", view, { altKey: true }), null, "Alt+Left keeps browser back");
+  assert.equal(historyKeyScroll("ArrowRight", view, { altKey: true }), null, "Alt+Right keeps browser forward");
+  assert.equal(historyKeyScroll("End", view, { shiftKey: true }), null, "Shift+End is not taken");
+  assert.equal(historyKeyScroll("Home", view, { ctrlKey: true }), null, "Ctrl+Home is not taken");
+});
+
+test("save wording wiring: the forms show the uncertain lead from saveFailure, and Settings its own notice", () => {
+  const ui = join(import.meta.dirname, "..", "src", "client", "ui");
+  const edit = readFileSync(join(ui, "edit.tsx"), "utf8");
+  const maint = readFileSync(join(ui, "maintenance.tsx"), "utf8");
+  const pages = readFileSync(join(ui, "pages.tsx"), "utf8");
+  // Removing setFormLead(failed.lead) would leave the monitor form always saying "Not saved.".
+  assert.ok(edit.includes("setFormLead(failed.lead)") && edit.includes("lead={formLead}"), "monitor form uses the uncertain lead");
+  assert.ok(maint.includes("setFormLead(failed.lead)") && maint.includes("lead={formLead}"), "window form uses the uncertain lead");
+  // Removing the lead in Settings would leave it always saying "Not saved.".
+  assert.ok(pages.includes("setProblem(saveFailure(error))") && pages.includes("lead={problem.lead}"), "Settings uses the uncertain lead");
+  const side = readFileSync(join(ui, "side.tsx"), "utf8");
+  assert.ok(side.includes("historyKeyScroll(e.key,") && side.includes(", e)"), "the strips pass the key modifiers");
+  assert.ok(side.includes("created_at: m.created_at"), "the strips get the monitor's creation time");
 });

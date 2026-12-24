@@ -106,6 +106,15 @@ export interface ApiMaintenanceWindow {
   updated_at: number;
 }
 
+export interface ApiHistory {
+  hours_start: number;
+  /** 168 clock hours, oldest first; null where there was no data. */
+  hours: (ApiFigure | null)[];
+  days_start: number;
+  /** 365 UTC days, oldest first; null where there was no data. */
+  days: (ApiFigure | null)[];
+}
+
 export interface ApiChange {
   at: number;
   from: ApiState | null;

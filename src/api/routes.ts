@@ -73,6 +73,7 @@ import {
   type MonitorDays,
 } from "./history.ts";
 import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts";
+import { badgeHeaders, badgeNotFound, badgeSvg, badgeUnknownSvg } from "./badge.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
 import { confirmSyncHandler, getSyncStatusHandler, syncCopyHandler } from "./sync.ts";
 import { propagateStandbyChannel } from "../sync/channel.ts";
@@ -857,10 +858,42 @@ async function publicStatus(c: Context<ApiEnv>): Promise<Response> {
   }
 }
 
+const BADGE_PATH = /^\/api\/badge\/([A-Za-z0-9_-]{1,64})\.svg$/;
+
+/**
+ * GET /api/badge/<id>.svg: the monitor's status badge, from the same stored
+ * public snapshot and cache as /api/status. Public visibility off answers the
+ * same 404 as an unknown id.
+ */
+async function publicBadge(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  // The exact shape on the raw path: no percent-encoding, trailing slash or other spelling.
+  const match = BADGE_PATH.exec(new URL(c.req.url).pathname);
+  if (!match) return badgeNotFound();
+  try {
+    const answer = await publicStatusCache.badge(c.env.DB!, { waitUntil: workersWaitUntil(c) });
+    // The grey badge, 200 with no name, when the state cannot be known: never a broken image, never an old state.
+    if (answer.kind === "unknown") return new Response(badgeUnknownSvg(), { status: 200, headers: badgeHeaders("no-store") });
+    if (answer.kind === "off") return badgeNotFound();
+    const monitor = answer.monitors.find((entry) => entry.id === match[1]);
+    if (monitor === undefined) return badgeNotFound();
+    return new Response(badgeSvg(monitor), { status: 200, headers: badgeHeaders(publicStatusCache.cacheControl(answer)) });
+  } catch (error) {
+    const retryAfter = error instanceof PublicUnavailable ? error.retryAfterSeconds : 5;
+    return c.json(
+      { error: "unavailable", message: "Public status is temporarily unavailable" },
+      503,
+      { "Cache-Control": "no-store", "Retry-After": String(retryAfter) },
+    );
+  }
+}
+
 /** Mount the API routes on the shared app. */
 export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => number } = {}): void {
   const now = options.now ?? Date.now;
   app.get("/api/status", publicStatus);
+  app.get("/api/badge/:file", publicBadge);
 
   const v1 = new Hono<ApiEnv>();
   // Sign-in validates the token itself, so it is registered before the
