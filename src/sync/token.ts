@@ -21,11 +21,9 @@ export function checkSyncToken(raw: string | undefined): SyncTokenCheck {
 }
 
 export function syncTokenProblemMessage(reason: "missing" | "too_short" | "invalid"): string {
-  if (reason === "missing") return "SYNC_TOKEN is not set; the settings copy is off";
-  if (reason === "too_short") {
-    return `SYNC_TOKEN is shorter than ${SYNC_TOKEN_MIN_LENGTH} characters; the settings copy is off`;
-  }
-  return "SYNC_TOKEN contains whitespace; the settings copy is off";
+  if (reason === "missing") return "SYNC_TOKEN is not set";
+  if (reason === "too_short") return `SYNC_TOKEN is too short (at least ${SYNC_TOKEN_MIN_LENGTH} characters)`;
+  return "SYNC_TOKEN contains whitespace";
 }
 
 /** Whether a request's Bearer token matches the configured sync token, in constant time. */

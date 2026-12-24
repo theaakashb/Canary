@@ -9,6 +9,7 @@ import { resetPublicStatusCache } from "./public-cache.ts";
 import { applySync } from "../sync/apply.ts";
 import { syncStale } from "../sync/client.ts";
 import { authorizeSyncRequest, checkSyncToken, syncTokenProblemMessage } from "../sync/token.ts";
+import { checkSyncUrl, hasSyncUrl, syncUrlProblemMessage } from "../sync/url.ts";
 import {
   acquireSyncLock,
   readSyncIn,
@@ -28,6 +29,14 @@ function errorResponse(c: Context<ApiEnv>, status: number, code: string, message
 
 /** POST /api/v1/sync: one settings snapshot from the main Canary. */
 export async function syncCopyHandler(c: Context<ApiEnv>, now = Date.now()): Promise<Response> {
+  if (hasSyncUrl(c.env.SYNC_URL)) {
+    return errorResponse(
+      c,
+      409,
+      "sync_url_set",
+      "This Canary has SYNC_URL set, so it sends copies and does not accept them. Remove SYNC_URL here if it should be a backup.",
+    );
+  }
   const configured = checkSyncToken(c.env.SYNC_TOKEN);
   if (!configured.ok) {
     return errorResponse(c, 503, "sync_disabled", syncTokenProblemMessage(configured.reason));
@@ -55,6 +64,7 @@ export async function syncCopyHandler(c: Context<ApiEnv>, now = Date.now()): Pro
 export interface SyncStatus {
   configured: boolean;
   token_problem: string | null;
+  url_problem: string | null;
   role: "main" | "backup";
   last_copy_at: number | null;
   last_attempt_at: number | null;
@@ -76,11 +86,12 @@ export async function buildSyncStatus(
   now: number,
 ): Promise<SyncStatus> {
   const token = checkSyncToken(env.SYNC_TOKEN);
+  const url = checkSyncUrl(env.SYNC_URL);
+  const role: "main" | "backup" = hasSyncUrl(env.SYNC_URL) ? "main" : "backup";
+  const tokenProblem = token.ok ? null : syncTokenProblemMessage(token.reason);
+  const urlProblem = role === "main" && !url.ok ? syncUrlProblemMessage(url.reason) : null;
+  const configured = token.ok && (role === "backup" || url.ok);
   const [standbyFor, out, incoming] = await Promise.all([getStandbyFor(db), readSyncOut(db), readSyncIn(db)]);
-  const role: "main" | "backup" =
-    standbyFor !== null || incoming.main_id !== null || incoming.pending_confirm !== null
-      ? "backup"
-      : "main";
   if (role === "backup") {
     const [alerting, standbyChannel] = await Promise.all([
       db.prepare("SELECT COUNT(*) AS n FROM monitors WHERE copied_from IS NOT NULL AND sync_alerts = 1").first<{ n: number }>(),
@@ -91,8 +102,9 @@ export async function buildSyncStatus(
         ? "Choose the monitor that watches your main Canary, and give it alerts, first."
         : null;
     return {
-      configured: token.ok,
-      token_problem: token.ok ? null : syncTokenProblemMessage(token.reason),
+      configured,
+      token_problem: tokenProblem,
+      url_problem: null,
       role,
       last_copy_at: incoming.last_success_at,
       last_attempt_at: incoming.last_attempt_at,
@@ -107,8 +119,9 @@ export async function buildSyncStatus(
     };
   }
   return {
-    configured: token.ok,
-    token_problem: token.ok ? null : syncTokenProblemMessage(token.reason),
+    configured,
+    token_problem: tokenProblem,
+    url_problem: urlProblem,
     role,
     last_copy_at: out?.last_success_at ?? null,
     last_attempt_at: out?.last_attempt_at ?? null,

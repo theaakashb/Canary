@@ -93,9 +93,10 @@ to it after each tick whose database write succeeded. See
 [Configuration](configuration.md). To have another Canary watch this one, and
 take over its alerts, see [Two Canaries](two-canaries.md).
 
-`SYNC_TOKEN` is optional too. On a backup Canary, set the same 32+ character
-secret as on the main Canary to let it copy its monitors and maintenance
-windows here. The main's address must be in `ALLOWED_CLIENTS`. See
+`SYNC_TOKEN` and `SYNC_URL` are optional too. Set the same 32+ character
+`SYNC_TOKEN` on both Canaries, and set `SYNC_URL` to this backup's address on
+the main Canary only. A Canary with `SYNC_URL` set never accepts copies. The
+main's address must be in `ALLOWED_CLIENTS`. See
 [Two Canaries](two-canaries.md).
 
 ## Next steps

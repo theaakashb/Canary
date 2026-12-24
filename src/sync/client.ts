@@ -7,15 +7,14 @@
 
 import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "../scheduler/http-check.ts";
-import { getStandbyFor } from "../api/settings.ts";
-import { checkTarget } from "../scheduler/target.ts";
 import { checkSyncToken } from "./token.ts";
+import { checkSyncUrl, originOf } from "./url.ts";
 import { buildSnapshot, payloadOf, type BuiltSnapshot, type ResolveHost, type SyncPayload } from "./snapshot.ts";
 import {
   emptySyncOut,
-  readSyncIn,
   readSyncOut,
   syncOutStatement,
+  type SkippedMonitor,
   type SyncError,
   type SyncOutState,
 } from "./state.ts";
@@ -29,6 +28,8 @@ export const SYNC_STALE_MS = 2 * 24 * 60 * 60 * 1000;
 
 export interface SyncOptions {
   token?: string;
+  /** The backup's address on the main Canary; unset means this Canary never sends. */
+  syncUrl?: string;
   heartbeatUrl?: string;
   fetch: FetchLike;
   now: number;
@@ -46,7 +47,6 @@ export interface PreparedSync {
   mainId: string;
   snapshot?: BuiltSnapshot;
   targetUrl?: string;
-  targetError?: SyncError;
 }
 
 /** Remove any secret value from a message before it is stored, logged or shown. */
@@ -65,42 +65,16 @@ export function syncStale(state: SyncOutState | null, now: number): boolean {
   return since !== null && now - since >= SYNC_STALE_MS;
 }
 
-function targetFrom(heartbeatUrl: string | undefined, allowPrivateTargets: boolean): { url?: string; origin?: string; error?: SyncError } {
-  const raw = heartbeatUrl?.trim() ?? "";
-  if (raw === "") {
-    return { error: { code: "no_backup_address", message: "Set HEARTBEAT_URL to the backup's address so settings can be copied." } };
-  }
-  let origin: string;
-  try {
-    origin = new URL(raw).origin;
-  } catch {
-    return { error: { code: "bad_backup_address", message: "HEARTBEAT_URL is not a valid address, so settings cannot be copied." } };
-  }
-  if (origin === "null") {
-    return { error: { code: "bad_backup_address", message: "HEARTBEAT_URL is not a valid address, so settings cannot be copied." } };
-  }
-  const target = checkTarget(`${origin}/api/v1/sync`, allowPrivateTargets);
-  if (!target.ok) {
-    return { error: { code: "bad_backup_address", message: `The backup address cannot be used: ${target.reason}.` } };
-  }
-  return { url: target.url.href, origin };
-}
-
 /**
  * Read the state and build the snapshot, and decide whether a copy is due.
- * No write and no request happen here.
+ * A Canary sends only when both SYNC_URL and SYNC_TOKEN are set. No write and
+ * no request happen here.
  */
 export async function prepareSync(adapter: DbAdapter, options: SyncOptions): Promise<PreparedSync> {
   const token = checkSyncToken(options.token);
   if (!token.ok) return { configured: false, due: false, state: null, mainId: "" };
-  // A backup receives copies; only a Canary that is not a backup sends them.
-  if ((await getStandbyFor(adapter)) !== null) {
-    return { configured: false, due: false, state: null, mainId: "" };
-  }
-  const incoming = await readSyncIn(adapter);
-  if (incoming.main_id !== null || incoming.pending_confirm !== null) {
-    return { configured: false, due: false, state: null, mainId: "" };
-  }
+  const url = checkSyncUrl(options.syncUrl);
+  if (!url.ok) return { configured: false, due: false, state: null, mainId: "" };
   const state = await readSyncOut(adapter);
   const mainId = state?.main_id ?? crypto.randomUUID();
   // A failed attempt waits a minute before the next one: no need to build the
@@ -108,15 +82,20 @@ export async function prepareSync(adapter: DbAdapter, options: SyncOptions): Pro
   if (state !== null && state.last_error !== null && options.now - (state.last_attempt_at ?? 0) < SYNC_RETRY_MS) {
     return { configured: true, due: false, state, mainId };
   }
-  const target = targetFrom(options.heartbeatUrl, options.allowPrivateTargets);
-  const snapshot = await buildSnapshot(adapter, mainId, { resolveHost: options.resolveHost, backupOrigin: target.origin });
+  const heartbeatOrigin = originOf(options.heartbeatUrl);
+  const snapshot = await buildSnapshot(adapter, mainId, {
+    resolveHost: options.resolveHost,
+    backupOrigins: [url.origin, heartbeatOrigin],
+  });
   const changed = state?.last_success_fingerprint !== snapshot.fingerprint;
   const daily =
     state?.last_success_at === null || state === null
       ? (state?.last_attempt_at ?? null) === null
       : options.now - state.last_success_at >= SYNC_DAILY_MS;
-  const due = changed || daily;
-  return { configured: true, due, state, mainId, snapshot, targetUrl: target.url, targetError: target.error };
+  const keepPending =
+    state !== null && (state.last_copy?.keep.length ?? 0) > 0 && options.now - (state.last_attempt_at ?? 0) >= SYNC_RETRY_MS;
+  const due = changed || daily || keepPending;
+  return { configured: true, due, state, mainId, snapshot, targetUrl: `${url.origin}/api/v1/sync` };
 }
 
 function parseSafeError(body: unknown, status: number): SyncError {
@@ -132,15 +111,32 @@ function parseSafeError(body: unknown, status: number): SyncError {
   return { code: `http_${status}`, message: `The backup answered HTTP ${status}.` };
 }
 
+function summarySkipped(value: unknown, fallback: SkippedMonitor[]): SkippedMonitor[] {
+  if (!Array.isArray(value)) return fallback;
+  const out: SkippedMonitor[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as { name?: unknown; reason?: unknown };
+    if (typeof record.name !== "string") continue;
+    if (record.reason !== "home" && record.reason !== "self-signed" && record.reason !== "backup" && record.reason !== "unknown") continue;
+    out.push({ name: record.name.slice(0, 200), reason: record.reason });
+  }
+  return out;
+}
+
 function copySummaryFrom(response: Record<string, unknown>, payload: SyncPayload) {
   const unheard = Array.isArray(response.unheard_push)
     ? response.unheard_push.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
     : [];
+  const keep = Array.isArray(response.keep)
+    ? response.keep.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
+    : payload.keep.map((entry) => entry.name);
   return {
     monitors: typeof response.monitors === "number" ? response.monitors : payload.monitors.length,
     windows: typeof response.windows === "number" ? response.windows : payload.windows.length,
-    skipped: payload.skipped,
+    skipped: summarySkipped(response.skipped, payload.skipped),
     unheard_push: unheard,
+    keep,
   };
 }
 
@@ -170,15 +166,6 @@ export async function runPreparedSync(
     options.log?.(`settings copy failed: ${safe.message}`);
     return next;
   };
-  if (prepared.targetError !== undefined) {
-    // A configuration error (no usable backup address) stays as it is until
-    // the address changes: do not write the same row every minute.
-    const previous = base.last_error;
-    if (previous !== null && previous.code === prepared.targetError.code && previous.message === prepared.targetError.message) {
-      return base;
-    }
-    return failed(prepared.targetError);
-  }
   const payload = payloadOf(prepared.snapshot);
   const secrets = [options.token, ...payload.monitors.map((monitor) => monitor.push_token)];
   const controller = new AbortController();

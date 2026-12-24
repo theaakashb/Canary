@@ -33,6 +33,7 @@ import {
 } from "../state/maintenance.ts";
 import { reconcileMaintenance } from "../api/maintenance.ts";
 import { parseSyncPayload, type SyncMonitorPayload, type SyncPayload, type SyncWindowPayload } from "./snapshot.ts";
+import { safeLine } from "../alerts/format.ts";
 import {
   acquireSyncLock,
   readSyncIn,
@@ -155,8 +156,12 @@ function targetWindowsFor(
   payload: SyncPayload,
   localIdByMain: ReadonlyMap<string, string>,
   existingCopied: readonly MaintenanceWindow[],
+  keepLocalIds: readonly string[],
 ): TargetWindow[] {
-  const allCopied = payload.monitors.map((monitor) => localIdByMain.get(monitor.id)!);
+  const allCopied = [
+    ...payload.monitors.map((monitor) => localIdByMain.get(monitor.id)!),
+    ...keepLocalIds,
+  ];
   const out: TargetWindow[] = [];
   for (const window of payload.windows) {
     let mapped: string[];
@@ -422,7 +427,7 @@ export async function applySync(
 
     // A new main, or an empty copy while copies exist, needs the owner's yes.
     const newMain = state.main_id !== payload.main_id && copied.length > 0;
-    const empty = payload.monitors.length === 0 && copied.length > 0 && !state.allow_empty;
+    const empty = payload.monitors.length === 0 && payload.keep.length === 0 && copied.length > 0 && !state.allow_empty;
     if (newMain || empty) {
       const message = newMain
         ? "A different main Canary wants to copy its settings. Confirm it on the backup Canary."
@@ -460,6 +465,12 @@ export async function applySync(
     for (const monitor of payload.monitors) {
       localIdByMain.set(monitor.id, existingByMain.get(monitor.id)?.id ?? crypto.randomUUID());
     }
+    const keepExisting = payload.keep.flatMap((entry) => {
+      const row = existingByMain.get(entry.id);
+      if (row !== undefined) localIdByMain.set(entry.id, row.id);
+      return row === undefined ? [] : [row];
+    });
+    const keepLocalIds = keepExisting.map((row) => row.id);
 
     // Push tokens must be unique among hand-made and copied monitors, because
     // senders use the same token on both Canaries.
@@ -469,7 +480,9 @@ export async function applySync(
     for (const monitor of payload.monitors) {
       if (monitor.type !== "push" || monitor.push_token === null) continue;
       if (handTokens.has(monitor.push_token)) {
-        const message = "A copied push token is already used by a monitor made on this backup. Change that monitor first.";
+        const owner = handMade.find((row) => row.push_token === monitor.push_token);
+        const ownerName = owner === undefined ? "a monitor" : `the monitor "${safeLine(owner.name, 128)}"`;
+        const message = `A copied push token is already used by ${ownerName} made on this backup. Delete that monitor first.`;
         await adapter.batch([
           syncInStatement(adapter, errorState(state, now, { code: "push_token_in_use", message })),
           releaseSyncLockStatement(adapter, lockId),
@@ -505,6 +518,14 @@ export async function applySync(
         paused: monitor.paused,
         paused_until: monitor.paused_until,
       })),
+      ...keepExisting.map((row) => ({
+        type: row.type,
+        interval_seconds: row.interval_seconds,
+        follow_redirects: row.follow_redirects !== 0,
+        keyword: row.keyword ?? null,
+        paused: row.paused !== 0,
+        paused_until: row.paused_until ?? null,
+      })),
     ];
     const budget = checkCheckBudget(budgetMonitors, limits);
     if (!budget.ok) {
@@ -516,7 +537,7 @@ export async function applySync(
       return refusal(400, "over_budget", message);
     }
 
-    const targetWindows = targetWindowsFor(payload, localIdByMain, copiedWindows);
+    const targetWindows = targetWindowsFor(payload, localIdByMain, copiedWindows, keepLocalIds);
     const allWindows = targetWindows.length + handWindows.length;
     const upcoming = targetWindows.filter((w) => w.payload.mode === "repeating" || (w.payload.ends_at ?? 0) > now).length +
       handWindows.filter((w) => w.mode === "repeating" || (w.endsAt ?? 0) > now).length;
@@ -548,7 +569,7 @@ export async function applySync(
     let changed = false;
 
     // Delete copies the main no longer has. Hand-made rows never match.
-    const wanted = new Set(payload.monitors.map((monitor) => monitor.id));
+    const wanted = new Set([...payload.monitors.map((monitor) => monitor.id), ...payload.keep.map((entry) => entry.id)]);
     for (const row of copied) {
       if (row.copied_from !== null && !wanted.has(row.copied_from)) {
         statements.push(
@@ -729,6 +750,11 @@ export async function applySync(
       .filter((monitor) => monitor.type === "push" && (existingByMain.get(monitor.id)?.own_at ?? null) === null)
       .map((monitor) => monitor.name);
 
+    const missingKeep = payload.keep.filter((entry) => !existingByMain.has(entry.id));
+    const skippedOut = [
+      ...payload.skipped,
+      ...missingKeep.map((entry) => ({ name: entry.name, reason: "unknown" as const })),
+    ];
     const next: SyncInState = {
       main_id: payload.main_id,
       allow_empty: false,
@@ -739,8 +765,9 @@ export async function applySync(
       last_copy: {
         monitors: payload.monitors.length,
         windows: targetWindows.length,
-        skipped: payload.skipped,
+        skipped: skippedOut,
         unheard_push: unheardPush,
+        keep: payload.keep.map((entry) => entry.name),
       },
       pending_confirm: null,
     };
@@ -780,8 +807,9 @@ export async function applySync(
         at: now,
         monitors: payload.monitors.length,
         windows: targetWindows.length,
-        skipped: payload.skipped,
+        skipped: skippedOut,
         unheard_push: unheardPush,
+        keep: payload.keep.map((entry) => entry.name),
         changed,
       },
     };

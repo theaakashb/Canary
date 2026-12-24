@@ -135,12 +135,13 @@ export interface ApiInstallation {
 
 export interface ApiSyncSkipped {
   name: string;
-  reason: "home" | "self-signed" | "backup";
+  reason: "home" | "self-signed" | "backup" | "unknown";
 }
 
 export interface ApiSyncStatus {
   configured: boolean;
   token_problem: string | null;
+  url_problem?: string | null;
   role: "main" | "backup";
   last_copy_at: number | null;
   last_attempt_at: number | null;

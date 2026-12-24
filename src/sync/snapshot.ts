@@ -60,7 +60,12 @@ export interface SyncWindowPayload {
 
 export interface SkippedPayload {
   name: string;
-  reason: "home" | "self-signed" | "backup";
+  reason: "home" | "self-signed" | "backup" | "unknown";
+}
+
+export interface KeepPayload {
+  id: string;
+  name: string;
 }
 
 export interface SyncPayload {
@@ -69,6 +74,7 @@ export interface SyncPayload {
   fingerprint: string;
   monitors: SyncMonitorPayload[];
   windows: SyncWindowPayload[];
+  keep: KeepPayload[];
   skipped: SkippedPayload[];
 }
 
@@ -83,7 +89,7 @@ const WINDOW_FIELDS = new Set([
   "id", "name", "monitor_ids", "mode", "starts_at", "ends_at", "weekdays", "local_start",
   "duration_seconds", "timezone", "early_end_at",
 ]);
-const TOP_FIELDS = new Set(["version", "main_id", "fingerprint", "monitors", "windows", "skipped"]);
+const TOP_FIELDS = new Set(["version", "main_id", "fingerprint", "monitors", "windows", "keep", "skipped"]);
 const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 const LOCAL_START = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -91,11 +97,54 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Whether the backup can reach this pull monitor's address from Cloudflare. */
-export async function isHomeCheck(
-  row: Pick<MonitorRecord, "url">,
+/** How one pull check is classified for the copy. */
+export type PullClass = "copy" | "backup" | "home" | "self-signed" | "keep";
+
+/**
+ * Whether a pull check points at the backup's own address (the SYNC_URL
+ * origin or the HEARTBEAT_URL origin).
+ */
+function isBackupSelf(url: string | null, backupOrigins: readonly (string | null | undefined)[]): boolean {
+  if (url === null) return false;
+  let origin: string;
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    return false;
+  }
+  return backupOrigins.some((candidate) => candidate !== null && candidate !== undefined && origin === candidate);
+}
+
+/** Classify a pull check: copied, skipped for a reason, or kept because its name cannot be looked up. */
+export async function classifyPull(
+  row: Pick<MonitorRecord, "url" | "ignore_tls">,
   resolveHost?: ResolveHost,
-): Promise<boolean> {
+  backupOrigins: readonly (string | null | undefined)[] = [],
+): Promise<PullClass> {
+  if (row.url === null) return "copy";
+  if (isBackupSelf(row.url, backupOrigins)) return "backup";
+  const target = checkTarget(row.url, false);
+  if (!target.ok) return "home";
+  if (row.ignore_tls !== 0) return "self-signed";
+  const host = target.url.hostname.replace(/^\[|\]$/g, "");
+  if (parseAddress(host) !== null) return "copy";
+  if (resolveHost === undefined) return "copy";
+  try {
+    const addresses = await resolveHost(host);
+    if (addresses.length === 0) return "keep";
+    return addresses.some((text) => {
+      const address = parseAddress(text);
+      return address !== null && isRefusedAddress(address);
+    })
+      ? "home"
+      : "copy";
+  } catch {
+    return "keep";
+  }
+}
+
+/** Whether the backup can reach this pull monitor's address from Cloudflare. */
+export async function isHomeCheck(row: Pick<MonitorRecord, "url">, resolveHost?: ResolveHost): Promise<boolean> {
   if (row.url === null) return false;
   const target = checkTarget(row.url, false);
   if (!target.ok) return true;
@@ -104,9 +153,6 @@ export async function isHomeCheck(
   if (resolveHost === undefined) return false;
   try {
     const addresses = await resolveHost(host);
-    // A name with no answer now is skipped like a home address: never send an
-    // address to the backup that a short lookup fault could not clear.
-    if (addresses.length === 0) return true;
     return addresses.some((text) => {
       const address = parseAddress(text);
       return address !== null && isRefusedAddress(address);
@@ -116,20 +162,11 @@ export async function isHomeCheck(
   }
 }
 
-/** Whether a pull check points at the backup's own address. */
-function isBackupSelf(url: string | null, backupOrigin: string | null | undefined): boolean {
-  if (url === null || backupOrigin === null || backupOrigin === undefined) return false;
-  try {
-    return new URL(url).origin === backupOrigin;
-  } catch {
-    return false;
-  }
-}
-
 export interface BuiltSnapshot {
   mainId: string;
   monitors: SyncMonitorPayload[];
   windows: SyncWindowPayload[];
+  keep: KeepPayload[];
   skipped: SkippedPayload[];
   fingerprint: string;
 }
@@ -138,27 +175,29 @@ export interface BuiltSnapshot {
 export async function buildSnapshot(
   adapter: DbAdapter,
   mainId: string,
-  options: { resolveHost?: ResolveHost; backupOrigin?: string | null } = {},
+  options: { resolveHost?: ResolveHost; backupOrigins?: readonly (string | null | undefined)[] } = {},
 ): Promise<BuiltSnapshot> {
   const rows = await listMonitorRows(adapter);
   const windows = await readMaintenanceWindows(adapter);
   const monitors: SyncMonitorPayload[] = [];
+  const keep: KeepPayload[] = [];
   const skipped: SkippedPayload[] = [];
+  const origins = options.backupOrigins ?? [];
   // Resolve hostnames together, so a slow DNS answer does not add up per monitor.
   const checks = await Promise.all(
-    rows.map(async (row): Promise<"backup" | "home" | "self-signed" | null> => {
-      if (row.type !== "pull") return null;
-      if (isBackupSelf(row.url, options.backupOrigin)) return "backup";
-      if (await isHomeCheck(row, options.resolveHost)) return "home";
-      if (row.ignore_tls !== 0) return "self-signed";
-      return null;
-    }),
+    rows.map(async (row): Promise<PullClass> =>
+      row.type === "pull" ? classifyPull(row, options.resolveHost, origins) : "copy",
+    ),
   );
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index];
-    const skip = checks[index];
-    if (skip !== null) {
-      skipped.push({ name: row.name, reason: skip });
+    const check = checks[index];
+    if (check === "keep") {
+      keep.push({ id: row.id, name: row.name });
+      continue;
+    }
+    if (check !== "copy") {
+      skipped.push({ name: row.name, reason: check });
       continue;
     }
     monitors.push({
@@ -184,6 +223,7 @@ export async function buildSnapshot(
     });
   }
   monitors.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  keep.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const outWindows = windows
     .map(windowPayload)
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -192,10 +232,11 @@ export async function buildSnapshot(
     main_id: mainId,
     monitors,
     windows: outWindows,
+    keep,
     skipped,
   };
   const fingerprint = await fingerprintOf(withoutFingerprint);
-  return { mainId, monitors, windows: outWindows, skipped, fingerprint };
+  return { mainId, monitors, windows: outWindows, keep, skipped, fingerprint };
 }
 
 function windowPayload(window: MaintenanceWindow): SyncWindowPayload {
@@ -225,6 +266,7 @@ export function payloadOf(snapshot: BuiltSnapshot): SyncPayload {
     fingerprint: snapshot.fingerprint,
     monitors: snapshot.monitors,
     windows: snapshot.windows,
+    keep: snapshot.keep,
     skipped: snapshot.skipped,
   };
 }
@@ -391,6 +433,7 @@ export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseR
   }
   if (!Array.isArray(raw.monitors)) return fail("invalid_copy", "monitors must be an array.");
   if (!Array.isArray(raw.windows)) return fail("invalid_copy", "windows must be an array.");
+  if (!Array.isArray(raw.keep)) return fail("invalid_copy", "keep must be an array.");
   if (!Array.isArray(raw.skipped)) return fail("invalid_copy", "skipped must be an array.");
   const monitors: SyncMonitorPayload[] = [];
   const monitorIds = new Set<string>();
@@ -410,13 +453,32 @@ export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseR
     windowIds.add(parsed.value.id);
     windows.push(parsed.value);
   }
+  const keep: KeepPayload[] = [];
+  const keepIds = new Set<string>();
+  for (let index = 0; index < raw.keep.length; index += 1) {
+    const entry = raw.keep[index];
+    if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0 || entry.id.length > 128) {
+      return fail("invalid_copy", `keep ${index} is not valid.`);
+    }
+    if (typeof entry.name !== "string" || entry.name.trim().length === 0 || entry.name.length > NAME_MAX) {
+      return fail("invalid_copy", `keep ${index} is not valid.`);
+    }
+    const unknownKeep = unknownField(entry, new Set(["id", "name"]));
+    if (unknownKeep !== null) {
+      return fail("unsupported_field", `This backup does not understand the field: ${unknownKeep} (keep ${index}). Update the backup Canary first.`);
+    }
+    if (monitorIds.has(entry.id)) return fail("invalid_copy", `keep ${index} is also in monitors.`);
+    if (keepIds.has(entry.id)) return fail("invalid_copy", `keep ${index} has a duplicate id.`);
+    keepIds.add(entry.id);
+    keep.push({ id: entry.id, name: entry.name });
+  }
   const skipped: SkippedPayload[] = [];
   for (let index = 0; index < raw.skipped.length; index += 1) {
     const entry = raw.skipped[index];
     if (!isRecord(entry) || typeof entry.name !== "string" || entry.name.length === 0 || entry.name.length > NAME_MAX) {
       return fail("invalid_copy", `skipped ${index} is not valid.`);
     }
-    if (entry.reason !== "home" && entry.reason !== "self-signed" && entry.reason !== "backup") return fail("invalid_copy", `skipped ${index} has an invalid reason.`);
+    if (entry.reason !== "home" && entry.reason !== "self-signed" && entry.reason !== "backup" && entry.reason !== "unknown") return fail("invalid_copy", `skipped ${index} has an invalid reason.`);
     const unknownSkipped = unknownField(entry, new Set(["name", "reason"]));
     if (unknownSkipped !== null) {
       return fail("unsupported_field", `This backup does not understand the field: ${unknownSkipped} (skipped ${index}). Update the backup Canary first.`);
@@ -431,6 +493,7 @@ export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseR
       fingerprint: raw.fingerprint,
       monitors,
       windows,
+      keep,
       skipped,
     },
   };

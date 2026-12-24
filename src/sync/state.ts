@@ -17,7 +17,7 @@ export interface SyncError {
 
 export interface SkippedMonitor {
   name: string;
-  reason: "home" | "self-signed" | "backup";
+  reason: "home" | "self-signed" | "backup" | "unknown";
 }
 
 export interface SyncCopySummary {
@@ -26,6 +26,8 @@ export interface SyncCopySummary {
   skipped: SkippedMonitor[];
   /** Names of copied push monitors the backup has never received a push for. */
   unheard_push: string[];
+  /** Names of monitors whose address lookup failed and were kept or skipped. */
+  keep: string[];
 }
 
 export interface SyncOutState {
@@ -95,7 +97,7 @@ function parseSkipped(value: unknown): SkippedMonitor[] {
   return value.flatMap((entry) => {
     if (!isObject(entry)) return [];
     if (typeof entry.name !== "string") return [];
-    if (entry.reason !== "home" && entry.reason !== "self-signed" && entry.reason !== "backup") return [];
+    if (entry.reason !== "home" && entry.reason !== "self-signed" && entry.reason !== "backup" && entry.reason !== "unknown") return [];
     return [{ name: entry.name.slice(0, 200), reason: entry.reason }];
   });
 }
@@ -106,11 +108,15 @@ function parseCopySummary(value: unknown): SyncCopySummary | null {
   const unheard = Array.isArray(value.unheard_push)
     ? value.unheard_push.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
     : [];
+  const keep = Array.isArray(value.keep)
+    ? value.keep.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
+    : [];
   return {
     monitors: value.monitors,
     windows: value.windows,
     skipped: parseSkipped(value.skipped),
     unheard_push: unheard,
+    keep,
   };
 }
 

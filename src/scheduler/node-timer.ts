@@ -23,6 +23,8 @@ export interface NodeSchedulerOptions {
   heartbeatUrl?: string;
   /** The separate token for copying settings to the backup; unset means off. */
   syncToken?: string;
+  /** The backup's address on the main Canary; unset means this Canary never sends. */
+  syncUrl?: string;
   /** Resolves hostnames for deciding whether a pull check is at home. */
   resolveHost?: ResolveHost;
   telegramApi?: string;
@@ -57,6 +59,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       subrequestLimit: Number.POSITIVE_INFINITY,
       heartbeatUrl: options.heartbeatUrl,
       syncToken: options.syncToken,
+      syncUrl: options.syncUrl,
       resolveHost: options.resolveHost,
       telegramApi: options.telegramApi,
       fetch: options.fetch,

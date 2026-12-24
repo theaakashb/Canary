@@ -304,13 +304,18 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
         ) : !sync ? (
           <p class="cn-soft">Loading the copy's state…</p>
         ) : !sync.configured ? (
-          <p class="cn-soft">SYNC_TOKEN is not set. Add it to both Canaries to copy settings from the main one to the backup.</p>
+          <div class="cn-stack">
+            <Notice lead="Settings copy is off." problem>
+              {[sync.url_problem, sync.token_problem].filter(Boolean).join(". ")}
+            </Notice>
+            <p class="cn-hint">The main Canary sets SYNC_URL and SYNC_TOKEN. The backup sets SYNC_TOKEN only.</p>
+          </div>
         ) : (
           <div class="cn-stack">
             <p class="cn-soft">
               {sync.role === "main"
-                ? "This Canary sends its settings to the backup."
-                : "This Canary receives its settings from the main Canary. Copied monitors are read-only here: change them on the main Canary."}
+                ? "This Canary sends its settings to the backup at SYNC_URL. It does not accept copies."
+                : "This Canary receives its settings from the main Canary; no SYNC_URL is set here, so it never sends copies. Set standby_for to the monitor that watches the main Canary, and give that monitor alerts. Copied monitors are read-only here: change them on the main Canary."}
             </p>
             <dl class="cn-facts">
               <dt>Last copy</dt>
@@ -323,6 +328,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                   </dd>
                 </>
               ) : null}
+              <dt>Where to change it</dt>
+              <dd>{sync.role === "main" ? "SYNC_URL and SYNC_TOKEN, where Canary is installed" : "SYNC_TOKEN, where Canary is installed"}</dd>
               {sync.skipped.length > 0 ? (
                 <>
                   <dt>Not copied</dt>
@@ -337,6 +344,9 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                       sync.skipped.filter((s) => s.reason === "backup").length
                         ? `${sync.skipped.filter((s) => s.reason === "backup").length} is the backup itself`
                         : "",
+                      sync.skipped.filter((s) => s.reason === "unknown").length
+                        ? `${sync.skipped.filter((s) => s.reason === "unknown").length} couldn't be looked up`
+                        : "",
                     ].filter(Boolean).join(", ")}
                   </dd>
                 </>
@@ -345,7 +355,17 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             {sync.skipped.length > 0 ? (
               <p class="cn-hint">
                 {sync.skipped
-                  .map((s) => `${s.name} (${s.reason === "home" ? "at home" : s.reason === "self-signed" ? "unverified certificate" : "This is the backup itself"})`)
+                  .map((s) =>
+                    `${s.name} (${
+                      s.reason === "home"
+                        ? "at home"
+                        : s.reason === "self-signed"
+                          ? "unverified certificate"
+                          : s.reason === "backup"
+                            ? "This is the backup itself"
+                            : "Couldn't look up its address yet"
+                    })`,
+                  )
                   .join(", ")}
               </p>
             ) : null}

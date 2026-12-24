@@ -368,6 +368,7 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
       subrequestLimit: Number.POSITIVE_INFINITY,
       heartbeatUrl: heartbeat,
       syncToken: SYNC_TOKEN,
+      syncUrl: "https://backup.example",
       fetch: mainFetch,
       now: at,
       log: () => undefined,

@@ -26,6 +26,8 @@ export interface ScheduledTickOptions extends TickOptions {
   heartbeatUrl?: string | undefined;
   /** The separate token for copying settings to the backup; unset means off. */
   syncToken?: string | undefined;
+  /** The backup's address on the main Canary; unset means this Canary never sends. */
+  syncUrl?: string | undefined;
   /** Resolves hostnames for deciding whether a pull check is at home (Node). */
   resolveHost?: ResolveHost;
   telegramApi?: string;
@@ -67,6 +69,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
   try {
     prepared = await prepareSync(adapter, {
       token: options.syncToken,
+      syncUrl: options.syncUrl,
       heartbeatUrl,
       fetch: doFetch,
       now,
@@ -105,6 +108,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
     try {
       syncState = await runPreparedSync(adapter, prepared, {
         token: options.syncToken,
+        syncUrl: options.syncUrl,
         heartbeatUrl,
         fetch: doFetch,
         now,
