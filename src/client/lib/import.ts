@@ -94,11 +94,18 @@ function sameName(file: FileMonitorKey, monitor: ApiMonitor): boolean {
   return monitor.name.trim().toLowerCase() === file.name.trim().toLowerCase();
 }
 
+/** The same address (web) or the same kept push token (push); a push monitor without a kept token has none. */
+function sameTarget(file: FileMonitorKey, monitor: ApiMonitor): boolean {
+  if (file.type === "pull") return (monitor.url ?? "").trim() === (file.url ?? "").trim();
+  return file.pushToken !== null && file.pushToken !== undefined && file.pushToken !== "" && monitor.push_token === file.pushToken;
+}
+
 /**
  * What "Already in Canary" means, in one place. File monitors are matched
- * against the given Canary monitors one to one: exact name and type for all
- * rows first, then the kept push token, then the same name, then the address.
- * Each Canary monitor is used at most once.
+ * against the given Canary monitors one to one: name, type and address (web)
+ * or kept push token (push) for all rows first, then exact name and type,
+ * then the kept push token, then the same name, then the address. Each Canary
+ * monitor is used at most once.
  */
 export function matchFileMonitors(
   file: readonly FileMonitorKey[],
@@ -118,6 +125,7 @@ export function matchFileMonitors(
       }
     }
   };
+  pass((key, m) => sameName(key, m) && m.type === key.type && sameTarget(key, m));
   pass((key, m) => sameName(key, m) && m.type === key.type);
   pass((key, m) => key.pushToken !== null && key.pushToken !== undefined && key.pushToken !== "" && m.type === "push" && m.push_token === key.pushToken);
   pass((key, m) => sameName(key, m));
