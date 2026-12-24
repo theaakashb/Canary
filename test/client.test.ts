@@ -2263,6 +2263,73 @@ test("an error while drawing never makes the page ask before the next normal wai
   assert.equal(h.asked.length, 12, "one a minute, never a tight loop");
 });
 
+test("hiding and showing the page during a slow request keeps the out-of-date mark", async () => {
+  // At 60 the due request takes 15 s; the tab is hidden and shown 1 s in. The mark is due 5 s into the request.
+  const h = pageHarness([{ refresh: 60, age: 0 }, { refresh: 60, age: 0, latency: 15_000 }]);
+  await h.flush();
+  await h.advance(61_000);
+  assert.equal(h.asked.length, 2);
+  await h.setHidden(true);
+  await h.setHidden(false);
+  assert.deepEqual(marked(h), [], "not due yet when shown");
+  await h.advance(4_001);
+  assert.equal(marked(h).length, 1, "marked 5 s into the request");
+  assert.ok(marked(h)[0].at <= 65_001);
+
+  // The device sleeps 8 hours during a request that never finishes, then the page is shown: marked at once.
+  const s = pageHarness([{ refresh: 60, age: 0 }, { refresh: 60, age: 0, latency: 100 * 3_600_000 }]);
+  await s.flush();
+  await s.advance(61_000);
+  await s.setHidden(true);
+  s.sleep(8 * 3_600_000, true);
+  const woke = s.t;
+  await s.setHidden(false);
+  assert.equal(marked(s).length, 1, "the 8-hour-old answer is marked when shown");
+  assert.equal(marked(s)[0].at, woke);
+});
+
+test("an answer that cannot be drawn is a failed load, and the last good answer stays the one shown with it", async () => {
+  // The second answer (refresh 300) throws whenever it is drawn, as an answer or behind a failure.
+  const broken = (view: PublicPageView) =>
+    (view.kind === "answer" && view.answer.refreshSeconds === 300) || (view.kind === "failed" && view.last?.refreshSeconds === 300);
+  const h = pageHarness([{ refresh: 60, age: 0 }, { refresh: 300, age: 0 }, { refresh: 60, age: 0 }], { throwOn: broken });
+  await h.flush();
+  await h.advance(60_000);
+  const failed = lastView(h);
+  assert.equal(failed.kind, "failed", "the page says it could not be loaded");
+  assert.equal(failed.kind === "failed" ? failed.last?.refreshSeconds : undefined, 60, "with the last good answer, not the broken one");
+  await h.advance(60_000);
+  assert.equal(h.asked.length, 3, "and asks again a minute later");
+  assert.equal(lastView(h).kind, "answer");
+});
+
+test("an answer that arrives too old is drawn out of date once, and no status forgets the last answer", async () => {
+  // At 60 an answer 70 s old is past 60 + 5 s when it arrives: marked on arrival, and not drawn again
+  // before the next answer, also while the next request takes 10 s.
+  const h = pageHarness([{ refresh: 60, age: 70_000 }, { refresh: 60, age: 0, latency: 10_000 }]);
+  await h.flush();
+  assert.equal(h.views.length, 1);
+  const first = lastView(h);
+  assert.equal(first.kind === "answer" && first.outOfDate, true, "marked as it arrives");
+  await h.advance(69_000);
+  assert.equal(h.asked.length, 2);
+  assert.equal(h.views.length, 1, "the mark is not drawn a second time");
+  await h.advance(1_000);
+  assert.equal(h.views.length, 2);
+  const next = lastView(h);
+  assert.equal(next.kind === "answer" && next.outOfDate, false, "the new answer is not marked");
+
+  // A page switched off: the list it showed is not brought back by a later failure.
+  const off = pageHarness([{ refresh: 60, age: 0 }, "none", "fail"]);
+  await off.flush();
+  await off.advance(60_000);
+  assert.equal(lastView(off).kind, "no-status");
+  await off.advance(60_000);
+  const after = lastView(off);
+  assert.equal(after.kind, "failed");
+  assert.equal(after.kind === "failed" ? after.last : "not failed", undefined, "no last answer after no status");
+});
+
 test("the side page and public page wire the tested helpers in place", () => {
   const ui = join(import.meta.dirname, "..", "src", "client", "ui");
   const side = readFileSync(join(ui, "side.tsx"), "utf8");

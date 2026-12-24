@@ -147,10 +147,11 @@ export function startPublicPage(deps: PublicPageDeps): void {
         deps.show({ kind: "no-status" });
       } else {
         const answer = readPublicAnswer(result.body, result.serverDate, deps.now());
-        last = answer;
-        shown = { answer, outOfDate: answer.outOfDate };
         waitMs = answer.waitMs;
         deps.show({ kind: "answer", answer, outOfDate: answer.outOfDate });
+        // Kept only once drawn: an answer that cannot be drawn is a failed load, never the last good one.
+        last = answer;
+        shown = { answer, outOfDate: answer.outOfDate };
       }
     } catch {
       // A failed request, or an error while drawing its answer: show the failure, wait a minute.
@@ -162,16 +163,20 @@ export function startPublicPage(deps: PublicPageDeps): void {
     }
   }
 
-  function ask(): void {
-    clear();
-    if (loading) return;
-    loading = true;
-    // The one timer, while the request runs: mark the shown answer if the request takes too long.
+  // The one timer, while a request runs: mark the shown answer if the request takes too long.
+  const armMark = (): void => {
     const markIn = checkMark();
     if (Number.isFinite(markIn)) timer = deps.setTimer(() => {
       timer = undefined;
       if (loading) checkMark();
     }, markIn + 1);
+  };
+
+  function ask(): void {
+    clear();
+    if (loading) return;
+    loading = true;
+    armMark();
     void load().finally(() => {
       loading = false;
       arm();
@@ -190,6 +195,11 @@ export function startPublicPage(deps: PublicPageDeps): void {
 
   deps.doc.addEventListener("visibilitychange", () => {
     clear();
+    // Shown while a request runs: the mark is checked at once, and its timer set again if not due yet.
+    if (loading) {
+      if (!deps.doc.hidden) armMark();
+      return;
+    }
     look();
   });
   // The first load runs even in a background tab, so the page is not empty when shown; after that a hidden page asks nothing.
