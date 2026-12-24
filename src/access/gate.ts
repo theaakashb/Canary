@@ -47,6 +47,18 @@ export function isPublicStatusPath(pathname: string): boolean {
 }
 
 /**
+ * The status badge: one exact shape, `/api/badge/<id>.svg`, where the id is
+ * letters, digits, `_` or `-` (1 to 64) and the extension is lower-case `.svg`.
+ * It passes the gate only for GET and only while public visibility is not
+ * `off`; any other spelling, method, extension or deeper path stays behind it.
+ */
+export const PUBLIC_BADGE_PATH = /^\/api\/badge\/[A-Za-z0-9_-]{1,64}\.svg$/;
+
+export function isPublicBadgePath(pathname: string): boolean {
+  return PUBLIC_BADGE_PATH.test(pathname);
+}
+
+/**
  * The public page's own paths. They are served only from the public page's
  * own built files, and answer 404 when a file is missing, so the admin page is
  * never served at a path that passes the gate.
@@ -62,10 +74,11 @@ export function publicStatusPageNotFound(): Response {
   });
 }
 
-/** Whether a request is eligible for the public-status gate exemption. */
+/** Whether a request is eligible for the public-status gate exemption (the status endpoint, the page and its files, or a badge). */
 export function isPublicStatusRequest(request: Request): boolean {
   if (request.method !== "GET") return false;
-  return isPublicStatusPath(new URL(request.url).pathname);
+  const pathname = new URL(request.url).pathname;
+  return isPublicStatusPath(pathname) || isPublicBadgePath(pathname);
 }
 
 export type Refusal =

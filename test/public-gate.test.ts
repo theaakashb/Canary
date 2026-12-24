@@ -190,6 +190,7 @@ both("public status paths pass the gate only while visible, and only as exact GE
   const adapter = backend.adapter;
   const publicPaths = [
     "/api/status",
+    "/api/badge/some-id.svg",
     "/status",
     "/status/app.js",
     "/status/shared.js",
@@ -242,6 +243,14 @@ both("public status paths pass the gate only while visible, and only as exact GE
       const body = await response.text();
       assert.ok(!body.includes("<h1>Canary</h1>"), `${as} ${path} served the admin page`);
     }
+  }
+  // The status badge passes the gate for outsiders while visibility is on, by its exact shape only:
+  // an unknown id gets the badge's own 404 (never a 403), to outsiders and allowed clients alike.
+  for (const as of ["outsider", "allowed"] as const) {
+    const response = await callGate(backend, adapter, "/api/badge/some-id.svg", { as });
+    assert.equal(response.status, 404, `badge visible ${as}`);
+    assert.equal(await response.text(), "Not Found", `badge visible ${as} body`);
+    assert.equal(response.headers.get("cache-control"), "no-store");
   }
   // The admin page is still served to allowed clients elsewhere.
   const adminPage = await callGate(backend, adapter, "/", { as: "allowed" });
@@ -314,6 +323,17 @@ both("public status paths pass the gate only while visible, and only as exact GE
     "/status/shared.css",
     "/status.html",
     "/index.html",
+    "/api/badge/some-id.svg/",
+    "/api/badge/some-id.SVG",
+    "/api/badge/some-id.svg/extra",
+    "/api/badge/some-id.png",
+    "/api/badge/some-id",
+    "/api/badge/",
+    "/api/badge",
+    "/api/badge/%73ome-id.svg",
+    "/api/badge/some%2Did.svg",
+    "/api/badge/some-id.svg%2F",
+    "/api/badge/" + "a".repeat(65) + ".svg",
     "/api/status/",
     "/api/%73tatus",
     "/api/status%2F",
@@ -341,6 +361,8 @@ both("public status paths pass the gate only while visible, and only as exact GE
     ["DELETE", "/api/status"],
     ["POST", "/status"],
     ["HEAD", "/api/status"],
+    ["POST", "/api/badge/some-id.svg"],
+    ["HEAD", "/api/badge/some-id.svg"],
   ]) {
     const response = await callGate(backend, adapter, path, { method });
     assert.equal(response.status, 403, `${method} ${path}`);
@@ -523,7 +545,7 @@ test("the Cloudflare gate refuses public paths when the visibility check throws 
     },
     () => Promise.reject(new Error("database unavailable")),
   ]) {
-    for (const path of ["/api/status", "/status", "/status/app.js", "/status/app.css"]) {
+    for (const path of ["/api/status", "/status", "/status/app.js", "/status/app.css", "/api/badge/some-id.svg"]) {
       const refused = await cloudflareGate(
         new Request(`https://canary.example${path}`, { headers: { "CF-Connecting-IP": OUTSIDER } }),
         ALLOWED_CLIENT,

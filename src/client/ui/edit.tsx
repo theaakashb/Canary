@@ -1,7 +1,7 @@
 // Add and edit a monitor.
 
 import { useRef, useState } from "preact/hooks";
-import { api, ApiError, problemText } from "../lib/api.ts";
+import { api, ApiError, problemText, saveFailure } from "../lib/api.ts";
 import { every as everyText, sentence, when } from "../lib/format.ts";
 import {
   EVERY_UNITS,
@@ -33,6 +33,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   const [v, setV] = useState<FormValues>(initial);
   const [problems, setProblems] = useState<Problems>({});
   const [formProblem, setFormProblem] = useState<string>();
+  const [formLead, setFormLead] = useState("Not saved.");
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteProblem, setDeleteProblem] = useState<string>();
@@ -91,11 +92,15 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
           setFormProblem(undefined);
           showField(found.field);
         } else {
+          setFormLead("Not saved.");
           setFormProblem(found.text);
           requestAnimationFrame(() => notice.current?.focus());
         }
       } else {
-        setFormProblem(problemText(error));
+        // No answer came: the monitor may already be stored (or changed), so do not say "Not saved.".
+        const failed = saveFailure(error);
+        setFormLead(failed.lead);
+        setFormProblem(failed.text);
         requestAnimationFrame(() => notice.current?.focus());
       }
     } finally {
@@ -146,7 +151,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
 
       {formProblem ? (
         <div ref={notice} tabIndex={-1}>
-          <Notice lead="Not saved." problem alert>
+          <Notice lead={formLead} problem alert>
             {formProblem}
           </Notice>
         </div>
