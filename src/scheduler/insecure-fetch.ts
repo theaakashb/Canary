@@ -1,6 +1,9 @@
 // Node only: never import this from code bundled for Cloudflare.
 
+import type { IncomingMessage } from "node:http";
 import { request } from "node:https";
+import { Readable, pipeline, type Transform } from "node:stream";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { CONNECT_TIMEOUT_CODE } from "./failure.ts";
 import type { FetchLike } from "./http-check.ts";
 
@@ -23,9 +26,38 @@ function coded(message: string, code: string): Error {
  * that verified checks use. Nothing here changes process-wide TLS settings.
  *
  * It answers like `fetch` with `redirect: "manual"`: the response's status and
- * headers, with no body (the check never reads it). `init.signal` aborts it.
+ * headers, with no body unless `options.readBody` is true (a keyword check).
+ * Then the body streams through `fetch`-like decoding for gzip, deflate and
+ * brotli, since `node:https` does not decode content encodings itself; any
+ * other encoding is passed through as it came. `init.signal` aborts it.
  */
-export const insecureFetch: FetchLike = (input, init) =>
+function decodersFor(header: string | null): Transform[] {
+  if (header === null) return [];
+  const encodings = header
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0 && part !== "identity");
+  // A header listing a pile of encodings would otherwise create a stream per
+  // entry; fetch refuses such an answer, so do not spend time on it here.
+  if (encodings.length > 4) return [];
+  const decoders: Transform[] = [];
+  // Encodings are listed in the order they were applied, so undo them in reverse.
+  for (const encoding of encodings.reverse()) {
+    if (encoding === "gzip" || encoding === "x-gzip") decoders.push(createGunzip());
+    else if (encoding === "deflate") decoders.push(createInflate());
+    else if (encoding === "br") decoders.push(createBrotliDecompress());
+  }
+  return decoders;
+}
+
+function streamingBody(res: IncomingMessage, headers: Headers): ReadableStream<Uint8Array> {
+  const decoders = decodersFor(headers.get("content-encoding"));
+  const stages: Readable[] = [res, ...decoders];
+  if (decoders.length > 0) pipeline(stages, () => undefined);
+  return Readable.toWeb(stages[stages.length - 1] as Readable) as unknown as ReadableStream<Uint8Array>;
+}
+
+export const insecureFetch: FetchLike = (input, init, options) =>
   new Promise<Response>((resolve, reject) => {
     const url = new URL(input);
     if (url.protocol !== "https:") {
@@ -59,11 +91,17 @@ export const insecureFetch: FetchLike = (input, init) =>
           }
         }
         const status = res.statusCode ?? 0;
-        // Close the connection without reading the body.
-        res.destroy();
+        // Without a keyword the body is never read: close the connection now.
+        // HEAD answers and 204, 205 and 304 have no body either, and Response
+        // refuses a body stream for those statuses.
+        const method = (init.method ?? "GET").toUpperCase();
+        const nullBodyStatus = status === 204 || status === 205 || status === 304;
+        const wantsBody = options?.readBody === true && method !== "HEAD" && !nullBodyStatus;
+        if (!wantsBody) res.destroy();
         // fetch fails on a 407 when no proxy is configured; do the same, so
         // both paths store the same message.
         if (status === 407) {
+          res.destroy();
           // fetch's error for it has no message and no code; failure.ts
           // stores that shape as "HTTP 407".
           failed(new Error(""));
@@ -72,7 +110,8 @@ export const insecureFetch: FetchLike = (input, init) =>
         // Response refuses statuses outside 200-599, which fetch still reports
         // (Node's parser allows 100-999); keep the real one for the message.
         const inRange = status >= 200 && status <= 599;
-        const response = new Response(null, { status: inRange ? status : 200, headers: responseHeaders });
+        const body = wantsBody ? streamingBody(res, responseHeaders) : null;
+        const response = new Response(body, { status: inRange ? status : 200, headers: responseHeaders });
         if (!inRange) Object.defineProperty(response, "status", { value: status });
         resolve(response);
       },

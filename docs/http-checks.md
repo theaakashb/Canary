@@ -10,15 +10,17 @@ Each check sends one request to the monitor's URL and records a result:
 
 | Result | When |
 |---|---|
-| `up` | The response has a 2xx status, or exactly the expected status if the monitor sets one. |
+| `up` | The response has a 2xx status, or exactly the expected status if the monitor sets one, and, if the monitor sets a keyword, the body contains it. |
 | `degraded` | As `up`, but slower than the monitor's latency threshold. |
-| failure | Any other status, a timeout, a network error, or a target Canary refuses to check. |
+| failure | Any other status, a timeout, a network error, a missing keyword, or a target Canary refuses to check. |
 
 - One failure does not change the monitor's state, raises no event and sends
   no alert; it shows as a failed result. A second failure in a row makes the
   monitor `down`.
-- The latency is the time until the response headers arrive. Canary never reads
-  the response body, so a large or endless body costs nothing.
+- The latency is the time until the response headers arrive. Without a keyword
+  Canary never reads the response body, so a large or endless body costs
+  nothing. With a keyword, the body is read as a stream after the headers
+  arrive (see below); the latency still measures only up to the headers.
 - Checks are never answered from a cache: on Cloudflare each request bypasses
   Cloudflare's cache, so a dead target cannot look `up` from a cached copy.
 - If a monitor's URL or check settings change while it is being checked, that
@@ -46,6 +48,74 @@ Each check sends one request to the monitor's URL and records a result:
 - Certificates are verified. A self-signed, expired or wrongly named
   certificate is a failure, unless the monitor sets `ignore_tls` (Docker /
   Node only, see below).
+
+## Keyword checks
+
+A pull monitor may set an optional `keyword`: a text that must appear in the
+response body. The match is exact and case-sensitive, as in Uptime Kuma: no
+patterns or regular expressions, no "must not appear" and no JSON paths.
+Canary looks at the page's source, not at the page as a browser draws it, so
+text that scripts add later is not seen. Empty or null means no keyword; at
+most 200 characters; control characters are refused. A `HEAD` monitor cannot
+have a keyword: a `HEAD` answer has no body, so the API refuses the
+combination with 400.
+
+- The answer's status is judged as today. Only when the response would be `up`
+  or `degraded` is the body read; an unexpected status is reported as before
+  and its body is not read.
+- If the text is missing, the result is `down` with the message
+  `HTTP 200, keyword not found` (with the response's own status).
+- The body is read as a stream and reading stops at the first match. Cloudflare
+  reads at most **64 KB** of decoded body; Docker / Node reads at most **1 MB**.
+  If the limit is reached without a match, the result is `down` with the
+  message `HTTP 200, keyword not found in the first 64 KB` (or `first 1 MB` on
+  Docker / Node): Canary reports only what it verified and says how much it
+  read, so it does not call a monitor `up` on text it did not see. Match a
+  text that appears early in the page, or check an API that answers less.
+- On Cloudflare, Canary allows at most **4 keyword checks a minute** for the
+  whole installation, counted like web checks a minute: a monitor checked
+  every 5 minutes counts one fifth, and each keyword monitor counts one
+  keyword check per run (following redirects does not multiply it). This is
+  Canary's own limit, not a Cloudflare quota. The API refuses a create, change
+  or resume that raises the use over it with 400 `over_budget`, and the form
+  shows the reason at the keyword field; a change that does not raise the use
+  (a rename, a slower interval, removing a keyword) is still allowed when an
+  installation is already over a limit. The scheduler starts at most 4
+  keyword checks in one tick, after a gap too; it picks them by when they were
+  due, shorter interval first on a tie, and the rest wait for the next tick
+  without delaying monitors that have no keyword. Docker / Node has no
+  keyword budget.
+- The body is decoded as UTF-8, as a browser's `fetch` does. A match works
+  across chunk borders and inside multi-byte characters; invalid bytes become
+  `U+FFFD`. Only UTF-8 pages match letters beyond plain English ones (Workers
+  can decode only UTF-8), so a page in another charset may not match its
+  accented text.
+- `gzip` and `brotli` answers are decoded on both request paths, including
+  `ignore_tls` monitors. Node's `fetch` also decodes `deflate`; local workerd
+  did not decode `deflate`, so a `deflate` answer may not match on Cloudflare.
+  On the `ignore_tls` path, `deflate` must be zlib-wrapped. An empty body, a
+  `204`, `205` or `304` answer, or a `HEAD` answer contains no keyword.
+- Redirects behave as today: only the final response's body is read; the
+  bodies of redirect hops are discarded.
+- The timeout covers the whole check, the body read included. A server that
+  sends slowly or never ends its body is cut off at the timeout, and checks
+  still run in the same pool and within the tick's deadline, so it does not
+  hold up other monitors.
+- The body is never stored, logged or shown, and the message never quotes it
+  or the keyword. The admin API shows the keyword; the public status endpoint
+  never returns it. Monitors without a keyword send the same requests as
+  before and their bodies are not read.
+
+**CPU cost.** Real CPU time on Cloudflare is not measured. In local workerd
+(miniflare; workerd process CPU from `/proc/<pid>/schedstat`, 40 checks of
+64 KB with 6 at once, median of 5 runs), reading and scanning the bodies added
+about 11 to 18 ms over the same 40 checks without a keyword on a quiet
+machine; the independent review measured 25 to 68 ms on a busy machine. The
+scanner alone took about 56 µs per check; reading the body through `fetch` is
+most of the cost. That is why Cloudflare reads 64 KB and allows 4 keyword
+checks a minute and 4 a tick. On Docker / Node, 40 checks of 1 MB took about
+85 to 95 ms CPU in total in a local measurement. See [SPEC.md](SPEC.md) for
+the full method.
 
 ## Self-signed certificates (Docker / Node only)
 
