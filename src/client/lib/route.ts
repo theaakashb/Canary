@@ -7,6 +7,7 @@ export type Route =
   | { page: "edit"; id: string }
   | { page: "alerts" }
   | { page: "settings" }
+  | { page: "import" }
   | { page: "maintenance" }
   | { page: "maintenance-new" }
   | { page: "maintenance-edit"; id: string }
@@ -20,6 +21,7 @@ export function parseRoute(pathname: string, search = ""): Route {
   if (path === "/") return { page: "monitors" };
   if (path === "/alerts") return { page: "alerts" };
   if (path === "/settings") return { page: "settings" };
+  if (path === "/import") return { page: "import" };
   if (path === "/maintenance") return { page: "maintenance" };
   if (path === "/maintenance/new") return { page: "maintenance-new" };
   if (path === "/add") return { page: "add", kind: q.get("type") === "push" ? "push" : "pull" };
@@ -48,6 +50,8 @@ export function href(route: Route): string {
       return "/alerts";
     case "settings":
       return "/settings";
+    case "import":
+      return "/import";
     case "maintenance":
       return "/maintenance";
     case "maintenance-new":
@@ -61,7 +65,7 @@ export function href(route: Route): string {
 
 /** Screens that hold a form with typed changes: a refresh must not replace them. */
 export function isFormPage(route: Route): boolean {
-  return route.page === "add" || route.page === "edit" || route.page === "settings" || route.page === "maintenance-new" || route.page === "maintenance-edit";
+  return route.page === "add" || route.page === "edit" || route.page === "settings" || route.page === "import" || route.page === "maintenance-new" || route.page === "maintenance-edit";
 }
 
 export type SessionAction = "sign-in-page" | "sign-in-dialog";

@@ -12,7 +12,8 @@
 // resumed monitor gets a fresh deadline and no false missed push.
 
 import type { DbAdapter, DbStatement } from "../db/types.ts";
-import { checkCheckBudget, limitsFor, type BudgetMonitor } from "../api/limits.ts";
+import { limitsFor } from "../api/limits.ts";
+import { checkCheckBudget, type BudgetMonitor } from "../budget.ts";
 import type { ApiTarget } from "../api/types.ts";
 import { listMonitorRows } from "../api/monitors.ts";
 import { getStandbyFor } from "../api/settings.ts";
