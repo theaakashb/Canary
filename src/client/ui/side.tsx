@@ -511,7 +511,7 @@ function CopyBadge({ id }: { id: string }) {
     requestAnimationFrame(() => copyButton.current?.focus());
   }
   return (
-    <section class="cn-section" ref={section}>
+    <section class="cn-section cn-badge" ref={section}>
       <h3 class="cn-caption">Status badge</h3>
       <div class="cn-row-actions">
         <button type="button" class="cn-btn cn-btn-outline" ref={copyButton} onClick={() => void copy()}>

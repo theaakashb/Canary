@@ -373,6 +373,46 @@ class Checker:
         self.expect(page.evaluate("!!document.activeElement.closest('.st-guide')"), "keyboard 390: second Tab is not in the guide")
         context.close()
 
+    # ------------------------------------------------------------ history strips
+
+    def history_strips(self, browser) -> None:
+        for width, height in ((1440, 900), (390, 844)):
+            for theme in ("dark", "light"):
+                label = f"history {width} {theme}"
+                context = browser.new_context(viewport={"width": width, "height": height}, reduced_motion="reduce")
+                page = context.new_page()
+                errors, _ = self.watch(page, label)
+                page.goto(f"{self.base}?theme={theme}", wait_until="networkidle")
+                page.evaluate("localStorage.clear()")
+                page.reload(wait_until="networkidle")
+                page.wait_for_timeout(400)
+                page.get_by_role("button", name="Skip the tour").click()
+                page.wait_for_timeout(300)
+                page.get_by_role("button", name="Open all").click()
+                page.wait_for_timeout(250)
+                page.locator("a[data-monitor]:visible", has_text="Shop front").first.click()
+                page.wait_for_timeout(900)
+                side = page.locator("dialog.cn-side")
+                self.expect("could not be loaded" not in side.inner_text(), f"{label}: history error shown")
+                strips = side.locator(".cn-bars-history")
+                self.expect(strips.count() == 2, f"{label}: expected two history strips, found {strips.count()}")
+                if strips.count() == 2:
+                    counts = [strips.nth(i).locator("i").count() for i in range(2)]
+                    self.expect(counts == [168, 365], f"{label}: strip bar counts are {counts}")
+                    for i in range(2):
+                        strip = strips.nth(i)
+                        strip.scroll_into_view_if_needed()
+                        page.wait_for_timeout(150)
+                        data_bars = strip.locator("i:not(.cn-bar-none)").count()
+                        self.expect(data_bars > 0, f"{label}: strip {i} has no data bars")
+                        box = strip.bounding_box()
+                        self.expect(box is not None and box["height"] > 0 and box["width"] > 0, f"{label}: strip {i} is not visible")
+                    self.expect("Nothing recorded yet" not in side.inner_text(), f"{label}: a recorded monitor says nothing is recorded")
+                self.check_layout(page, f"{label}", width <= 720)
+                if errors:
+                    self.problem(f"{label}: {errors}")
+                context.close()
+
     # ------------------------------------------------------------ Back and Forward
 
     def history_nav(self, browser) -> None:
@@ -937,6 +977,18 @@ class Checker:
         self.expect(not page.locator('a[href="/status"]').is_visible(), f"{label}: the status page link is visible in the demo")
         self.expect(not page.get_by_role("button", name="Sign out").is_visible(), f"{label}: the sign out button is visible in the demo")
         self.expect(not page.locator('.cn-fieldset:has(a[href="/import"])').is_visible(), f"{label}: the import fieldset is visible in Settings")
+        page.locator(".cn-nav a", has_text="Monitors").click()
+        page.wait_for_timeout(400)
+        page.get_by_role("button", name="Open all").click()
+        page.wait_for_timeout(250)
+        page.locator("a[data-monitor]:visible").first.click()
+        page.wait_for_timeout(600)
+        self.expect(not page.locator(".cn-badge").is_visible(), f"{label}: the status badge section is visible in the demo")
+        self.expect(not page.get_by_role("button", name="Copy badge").is_visible(), f"{label}: Copy badge is visible in the demo")
+        page.locator("dialog.cn-side [data-close]").click()
+        page.wait_for_timeout(300)
+        page.locator(".cn-nav a", has_text="Settings").click()
+        page.wait_for_timeout(400)
 
         # The CSP itself blocks a network fetch if anything ever tried one.
         probe = context.new_page()
@@ -1203,6 +1255,7 @@ def main() -> int:
                 check.full_tour(browser, 390, 844, "dark", True)
                 check.full_tour(browser, 390, 844, "light", True)
                 check.keyboard_tour(browser)
+                check.history_strips(browser)
                 check.history_nav(browser)
                 check.new_tab_links(browser)
                 check.prefill_keeps_typing(browser)

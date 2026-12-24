@@ -3,9 +3,9 @@
 // browser's storage and survives a reload. The monitors, history, checks and
 // maintenance windows are invented.
 
-import { sharesFromTime } from "../src/client/lib/format.ts";
 import type {
   ApiFigure,
+  ApiHistory,
   ApiInstallation,
   ApiMaintenanceWindow,
   ApiMonitor,
@@ -19,11 +19,15 @@ import type {
 import { KEYWORD_MAX_LENGTH } from "../src/scheduler/keyword.ts";
 
 const STORAGE_KEY = "canary.demo.v1";
-const STATE_VERSION = 3;
+const STATE_VERSION = 4;
 
 /** A response shape with every optional field present, as this stand-in always answers. */
 type Complete<T> = { [K in keyof T]-?: Exclude<T[K], undefined> };
+const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
+const HOURS_SHOWN = 168;
+const HISTORY_DAYS = 365;
+const DAYS_SHOWN = 30;
 /** Upper limits when saved state is read, so a hand-made value cannot hang the page. */
 const MAX_SAVED_CHARS = 1_000_000;
 const MAX_SAVED_MONITORS = 200;
@@ -77,6 +81,8 @@ interface StoredMonitor {
   push_limit_per_hour: number;
   created_at: number;
   results: ApiResult[];
+  hours: (ApiFigure | null)[];
+  hours_start: number;
   days: (ApiFigure | null)[];
   days_start: number;
   own_state: ApiState | null;
@@ -163,8 +169,46 @@ const SEED: SeedMonitor[] = [
 ];
 
 function dayStart(t: number): number {
-  const d = new Date(t);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  return Math.floor(t / DAY_MS) * DAY_MS;
+}
+
+function hourStart(t: number): number {
+  return Math.floor(t / HOUR_MS) * HOUR_MS;
+}
+
+interface Interval {
+  start: number;
+  end: number;
+}
+
+/** Where a seed day's degraded and down time sits, centred on the monitor's check time of day. */
+function dayWindows(dayStartMs: number, figure: ApiFigure, timeOfDay: number): { degraded: Interval | null; down: Interval | null } {
+  const dayEnd = dayStartMs + DAY_MS;
+  const place = (length: number): Interval => {
+    const start = Math.max(dayStartMs, Math.min(dayStartMs + timeOfDay - Math.floor(length / 2), dayEnd - length));
+    return { start, end: start + length };
+  };
+  const down = figure.down_ms > 0 ? place(figure.down_ms) : null;
+  let degraded: Interval | null = null;
+  if (figure.degraded_ms > 0) {
+    if (down) {
+      if (down.start - figure.degraded_ms >= dayStartMs) degraded = { start: down.start - figure.degraded_ms, end: down.start };
+      else if (down.end + figure.degraded_ms <= dayEnd) degraded = { start: down.end, end: down.end + figure.degraded_ms };
+      else degraded = { start: dayEnd - figure.degraded_ms, end: dayEnd };
+    } else degraded = place(figure.degraded_ms);
+  }
+  return { degraded, down };
+}
+
+function overlap(aStart: number, aEnd: number, interval: Interval | null): number {
+  if (!interval) return 0;
+  return Math.max(0, Math.min(aEnd, interval.end) - Math.max(aStart, interval.start));
+}
+
+function addFigure(day: ApiFigure, status: ApiState, ms: number): void {
+  if (status === "up") day.up_ms += ms;
+  else if (status === "degraded") day.degraded_ms += ms;
+  else day.down_ms += ms;
 }
 
 function sharesOf(days: readonly (ApiFigure | null)[]): ApiShares | null {
@@ -198,37 +242,92 @@ function seededRandom(text: string): () => number {
 }
 
 function seedDays(seed: SeedMonitor, now: number): (ApiFigure | null)[] {
-  const start = dayStart(now) - 29 * DAY_MS;
-  const days: (ApiFigure | null)[] = Array.from({ length: 30 }, () => null);
+  const daysStart = dayStart(now) - (HISTORY_DAYS - 1) * DAY_MS;
+  const days: (ApiFigure | null)[] = Array.from({ length: HISTORY_DAYS }, () => null);
   if (!seed.shares) return days;
-  for (let i = 0; i < 30; i++) days[i] = { up_ms: DAY_MS, degraded_ms: 0, down_ms: 0 };
-  const total = 30 * DAY_MS;
+  // The older 335 days are up; the last 30 days carry the invented shares, with today elapsed so far.
+  for (let i = 0; i < HISTORY_DAYS - DAYS_SHOWN; i++) days[i] = { up_ms: DAY_MS, degraded_ms: 0, down_ms: 0 };
+  const elapsed = Math.max(1, now - dayStart(now));
+  const total = 29 * DAY_MS + elapsed;
+  for (let i = 0; i < 29; i++) days[HISTORY_DAYS - DAYS_SHOWN + i] = { up_ms: DAY_MS, degraded_ms: 0, down_ms: 0 };
+  days[HISTORY_DAYS - 1] = { up_ms: elapsed, degraded_ms: 0, down_ms: 0 };
   const [, degradedPct, downPct] = seed.shares;
   let downLeft = Math.round((downPct / 100) * total);
   const downDays = seed.past;
+  const base = HISTORY_DAYS - DAYS_SHOWN;
   if (downDays.length && downLeft > 0) {
     for (let k = 0; k < downDays.length; k++) {
-      const index = downDays[k];
-      const amount = k === downDays.length - 1 ? downLeft : Math.floor(downLeft / (downDays.length - k));
+      const day = days[base + downDays[k]];
+      if (!day) continue;
+      const amount = Math.min(day.up_ms, k === downDays.length - 1 ? downLeft : Math.floor(downLeft / (downDays.length - k)));
       downLeft -= amount;
-      const day = days[index];
-      if (day) {
-        day.down_ms += amount;
-        day.up_ms -= amount;
-      }
+      day.down_ms += amount;
+      day.up_ms -= amount;
     }
   }
   const degradedLeft = Math.round((degradedPct / 100) * total);
   if (degradedLeft > 0) {
-    const target = downDays.length ? downDays[downDays.length - 1] : 29;
+    const target = downDays.length ? base + downDays[downDays.length - 1] : HISTORY_DAYS - 2;
     const day = days[target];
     if (day) {
-      day.degraded_ms += degradedLeft;
-      day.up_ms -= degradedLeft;
+      const amount = Math.min(day.up_ms, degradedLeft);
+      day.degraded_ms += amount;
+      day.up_ms -= amount;
     }
   }
-  void start;
+  void daysStart;
   return days;
+}
+
+function seedHours(days: readonly (ApiFigure | null)[], daysStart: number, now: number, timeOfDay: number): { hours: (ApiFigure | null)[]; hoursStart: number } {
+  const hoursStart = hourStart(now) - (HOURS_SHOWN - 1) * HOUR_MS;
+  const hours: (ApiFigure | null)[] = [];
+  for (let i = 0; i < HOURS_SHOWN; i++) {
+    const hs = hoursStart + i * HOUR_MS;
+    const he = Math.min(hs + HOUR_MS, now);
+    if (he <= hs) {
+      hours.push(null);
+      continue;
+    }
+    const ds = dayStart(hs);
+    const day = days[Math.floor((ds - daysStart) / DAY_MS)];
+    if (!day) {
+      hours.push(null);
+      continue;
+    }
+    const windows = dayWindows(ds, day, timeOfDay);
+    const down = overlap(hs, he, windows.down);
+    const degraded = overlap(hs, he, windows.degraded);
+    const up = Math.max(0, he - hs - down - degraded);
+    hours.push({ up_ms: up, degraded_ms: degraded, down_ms: down });
+  }
+  return { hours, hoursStart };
+}
+
+function seedAlerts(days: readonly (ApiFigure | null)[], daysStart: number, now: number, timeOfDay: number): StoredAlert[] {
+  const alerts: StoredAlert[] = [];
+  const first = Math.max(0, HISTORY_DAYS - 90);
+  for (let i = first; i < HISTORY_DAYS; i++) {
+    const day = days[i];
+    if (!day || (day.down_ms === 0 && day.degraded_ms === 0)) continue;
+    const ds = daysStart + i * DAY_MS;
+    const windows = dayWindows(ds, day, timeOfDay);
+    let current: ApiState = "up";
+    const push = (next: ApiState, at: number, spell: StoredAlert["spell"]) => {
+      if (next === current) return;
+      alerts.push({ id: 0, from_state: current, to_state: next, created_at: at, spell });
+      current = next;
+    };
+    if (windows.degraded) push("degraded", windows.degraded.start, null);
+    if (windows.down) {
+      push("down", windows.down.start, null);
+      push("up", windows.down.end, { ms: windows.down.end - windows.down.start, states: ["down"] });
+    } else if (windows.degraded) {
+      push("up", windows.degraded.end, { ms: windows.degraded.end - windows.degraded.start, states: ["degraded"] });
+    }
+  }
+  void now;
+  return alerts;
 }
 
 function seedMonitor(seed: SeedMonitor, index: number, now: number): StoredMonitor {
@@ -236,13 +335,34 @@ function seedMonitor(seed: SeedMonitor, index: number, now: number): StoredMonit
   const intervalMs = seed.every * 1000;
   const lastAt = now - 40_000 - (index % 7) * 1000;
   const nodata = seed.state === "nodata";
+  const created_at = now - (400 + index) * DAY_MS;
+  const days = seedDays(seed, now);
+  const daysStart = dayStart(now) - (HISTORY_DAYS - 1) * DAY_MS;
+  const timeOfDay = lastAt - dayStart(lastAt);
+  const { hours, hoursStart } = seedHours(days, daysStart, now, timeOfDay);
+  const alerts = seedAlerts(days, daysStart, now, timeOfDay);
   const results: ApiResult[] = [];
   if (!nodata) {
     const base = seed.base_ms ?? 120;
     for (let i = 0; i < 60; i++) {
       const at = lastAt - (60 - 1 - i) * intervalMs;
-      const latency = seed.type === "pull" ? Math.max(8, Math.round(base * (0.86 + 0.28 * random()))) : null;
-      results.push({ at, status: "up", message: "", latency_ms: latency });
+      const day = days[Math.floor((dayStart(at) - daysStart) / DAY_MS)];
+      let status: ApiState = "up";
+      if (day) {
+        const windows = dayWindows(dayStart(at), day, timeOfDay);
+        if (windows.down && at >= windows.down.start && at < windows.down.end) status = "down";
+        else if (windows.degraded && at >= windows.degraded.start && at < windows.degraded.end) status = "degraded";
+      }
+      const latency =
+        seed.type === "pull"
+          ? status === "down"
+            ? null
+            : status === "degraded"
+              ? 1200
+              : Math.max(8, Math.round(base * (0.86 + 0.28 * random())))
+          : null;
+      const message = status === "down" ? (seed.type === "push" ? "No push arrived" : "HTTP 503") : seed.type === "push" ? "OK" : "";
+      results.push({ at, status, message, latency_ms: latency });
     }
   }
   const subchecks: ApiSubCheck[] = (seed.subchecks ?? []).map((name) => ({
@@ -253,7 +373,6 @@ function seedMonitor(seed: SeedMonitor, index: number, now: number): StoredMonit
     ttl_seconds: null,
     expires_at: null,
   }));
-  const days = seedDays(seed, now);
   return {
     id: seed.id,
     name: seed.name,
@@ -277,10 +396,12 @@ function seedMonitor(seed: SeedMonitor, index: number, now: number): StoredMonit
     interval_seconds: seed.every,
     grace_seconds: seed.type === "push" ? 60 : 0,
     push_limit_per_hour: 120,
-    created_at: now - (40 + index) * DAY_MS,
+    created_at,
     results,
+    hours,
+    hours_start: hoursStart,
     days,
-    days_start: dayStart(now) - 29 * DAY_MS,
+    days_start: daysStart,
     own_state: nodata ? null : "up",
     own_message: null,
     own_at: nodata ? null : lastAt,
@@ -294,7 +415,7 @@ function seedMonitor(seed: SeedMonitor, index: number, now: number): StoredMonit
     forced_down: false,
     scripted: [],
     next_check_at: nodata ? null : lastAt + intervalMs,
-    alerts: [],
+    alerts,
     last_credit_at: nodata ? null : now,
     down_since: null,
   };
@@ -302,6 +423,10 @@ function seedMonitor(seed: SeedMonitor, index: number, now: number): StoredMonit
 
 function seedState(now: number): DemoState {
   const monitors = SEED.map((seed, index) => seedMonitor(seed, index, now));
+  let nextAlertId = 1;
+  for (const m of monitors) {
+    for (const a of m.alerts) a.id = nextAlertId++;
+  }
   // One running maintenance window for the monitor shown in maintenance, ending at 03:00.
   const d = new Date(now);
   const end = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 3, 0, 0, 0);
@@ -327,7 +452,7 @@ function seedState(now: number): DemoState {
     v: STATE_VERSION,
     seeded_at: now,
     next_id: 19,
-    next_alert_id: 1,
+    next_alert_id: nextAlertId,
     monitors,
     windows: [window],
     visibility: "off",
@@ -540,7 +665,9 @@ function isStoredMonitor(v: unknown): v is StoredMonitor {
   if (!isStrOrNull(v.notify_telegram_chat_id) || !isStrOrNull(v.notify_telegram_thread_id) || !isBool(v.notify_telegram_silent)) return false;
   if (!isNum(v.interval_seconds) || !isNum(v.grace_seconds) || !isNum(v.push_limit_per_hour) || !isNum(v.created_at)) return false;
   if (!Array.isArray(v.results) || v.results.length > 60 || !v.results.every(isResult)) return false;
-  if (!Array.isArray(v.days) || v.days.length !== 30 || !v.days.every((d) => d === null || isFigure(d))) return false;
+  if (!Array.isArray(v.hours) || v.hours.length !== HOURS_SHOWN || !v.hours.every((h) => h === null || isFigure(h))) return false;
+  if (!isNum(v.hours_start)) return false;
+  if (!Array.isArray(v.days) || v.days.length !== HISTORY_DAYS || !v.days.every((d) => d === null || isFigure(d))) return false;
   if (!isNum(v.days_start) || !isStateOrNull(v.own_state) || !isStrOrNull(v.own_message) || !isNumOrNull(v.own_at)) return false;
   if (!Array.isArray(v.subchecks) || v.subchecks.length > 20 || !v.subchecks.every(isSubCheck)) return false;
   if (!isStateOrNull(v.state) || v.alert_failure !== null) return false;
@@ -656,35 +783,52 @@ export function createStandin(options: StandinOptions = {}): Standin {
   // ---------------------------------------------------------- time and uptime
 
   function rollDays(m: StoredMonitor, now: number): void {
-    const start = dayStart(now) - 29 * DAY_MS;
+    const start = dayStart(now) - (HISTORY_DAYS - 1) * DAY_MS;
     if (typeof m.days_start !== "number") m.days_start = start;
     if (start > m.days_start) {
       const shift = Math.round((start - m.days_start) / DAY_MS);
-      if (shift >= 30) m.days = Array.from({ length: 30 }, () => null);
+      if (shift >= HISTORY_DAYS) m.days = Array.from({ length: HISTORY_DAYS }, () => null);
       else m.days = [...m.days.slice(shift), ...Array.from({ length: shift }, () => null)];
       m.days_start = start;
+    }
+  }
+
+  function rollHours(m: StoredMonitor, now: number): void {
+    const start = hourStart(now) - (HOURS_SHOWN - 1) * HOUR_MS;
+    if (typeof m.hours_start !== "number") m.hours_start = start;
+    if (start > m.hours_start) {
+      const shift = Math.round((start - m.hours_start) / HOUR_MS);
+      if (shift >= HOURS_SHOWN) m.hours = Array.from({ length: HOURS_SHOWN }, () => null);
+      else m.hours = [...m.hours.slice(shift), ...Array.from({ length: shift }, () => null)];
+      m.hours_start = start;
     }
   }
 
   function addTime(m: StoredMonitor, from: number, to: number, status: ApiState): void {
     let t = from;
     let guard = 0;
-    while (t < to && guard++ < 100) {
-      const d = new Date(t);
-      const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
-      const end = Math.min(to, next);
-      const midnight = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-      const index = Math.round((midnight - m.days_start) / DAY_MS);
-      if (index >= 0 && index < 30) {
-        let day = m.days[index];
+    while (t < to && guard++ < 20_000) {
+      const hs = hourStart(t);
+      const end = Math.min(to, hs + HOUR_MS);
+      const ms = end - t;
+      const hIndex = Math.round((hs - m.hours_start) / HOUR_MS);
+      if (hIndex >= 0 && hIndex < HOURS_SHOWN) {
+        let hour = m.hours[hIndex];
+        if (!hour) {
+          hour = { up_ms: 0, degraded_ms: 0, down_ms: 0 };
+          m.hours[hIndex] = hour;
+        }
+        addFigure(hour, status, ms);
+      }
+      const ds = dayStart(t);
+      const dIndex = Math.round((ds - m.days_start) / DAY_MS);
+      if (dIndex >= 0 && dIndex < HISTORY_DAYS) {
+        let day = m.days[dIndex];
         if (!day) {
           day = { up_ms: 0, degraded_ms: 0, down_ms: 0 };
-          m.days[index] = day;
+          m.days[dIndex] = day;
         }
-        const ms = end - t;
-        if (status === "up") day.up_ms += ms;
-        else if (status === "degraded") day.degraded_ms += ms;
-        else day.down_ms += ms;
+        addFigure(day, status, ms);
       }
       t = end;
     }
@@ -754,6 +898,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
     let credited = false;
     for (const m of state.monitors) {
       rollDays(m, now);
+      rollHours(m, now);
       const active = activeWindow(m.id, state.windows, now);
 
       // A running maintenance window: remember its end so the time inside it is not counted.
@@ -816,7 +961,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
   function toApi(m: StoredMonitor, now: number): Complete<ApiMonitor> {
     const active = activeWindow(m.id, state.windows, now);
     const paused = m.manual_paused || active !== null;
-    const days = m.days.map((d) => (d ? { up_ms: d.up_ms, degraded_ms: d.degraded_ms, down_ms: d.down_ms } : null));
+    const days = m.days.slice(-DAYS_SHOWN).map((d) => (d ? { up_ms: d.up_ms, degraded_ms: d.degraded_ms, down_ms: d.down_ms } : null));
     return {
       id: m.id,
       name: m.name,
@@ -851,9 +996,9 @@ export function createStandin(options: StandinOptions = {}): Standin {
       created_at: m.created_at,
       alert_failure: m.alert_failure,
       group: m.group,
-      days_start: m.days_start,
+      days_start: dayStart(now) - (DAYS_SHOWN - 1) * DAY_MS,
       days,
-      uptime_30d: sharesOf(m.days),
+      uptime_30d: sharesOf(m.days.slice(-DAYS_SHOWN)),
       pause_reason: active ? "maintenance" : m.manual_paused ? "manual" : null,
       maintenance: active ? { id: active.id, name: active.name, ends_at: active.ends_at } : null,
     };
@@ -939,10 +1084,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
   }
 
   function uptimeFor(m: StoredMonitor): Complete<ApiUptime> {
-    const days = m.days;
-    const sharesOfLast = (count: number): ApiShares | null => sharesOf(days.slice(30 - count));
-    const last = days[29];
-    const last24 = last ? sharesFromTime(last.up_ms, last.degraded_ms, last.down_ms) : null;
+    const last24 = sharesOf(m.hours.slice(-24));
     const changes = [...m.alerts]
       .reverse()
       .slice(0, 20)
@@ -955,11 +1097,24 @@ export function createStandin(options: StandinOptions = {}): Standin {
       }));
     return {
       uptime: {
-        "24h": last24 ? { up: last24[0] / 100, degraded: last24[1] / 100, down: last24[2] / 100 } : null,
-        "7d": sharesOfLast(7),
-        "30d": sharesOf(days),
+        "24h": last24,
+        "7d": sharesOf(m.days.slice(-7)),
+        "30d": sharesOf(m.days.slice(-DAYS_SHOWN)),
       },
       changes,
+    };
+  }
+
+  function copyFigures(figures: readonly (ApiFigure | null)[]): (ApiFigure | null)[] {
+    return figures.map((f) => (f ? { up_ms: f.up_ms, degraded_ms: f.degraded_ms, down_ms: f.down_ms } : null));
+  }
+
+  function historyFor(m: StoredMonitor): Complete<ApiHistory> {
+    return {
+      hours_start: m.hours_start,
+      hours: copyFigures(m.hours),
+      days_start: m.days_start,
+      days: copyFigures(m.days),
     };
   }
 
@@ -1038,8 +1193,10 @@ export function createStandin(options: StandinOptions = {}): Standin {
       push_limit_per_hour: 120,
       created_at: now,
       results: [],
-      days: Array.from({ length: 30 }, () => null),
-      days_start: dayStart(now) - 29 * DAY_MS,
+      hours: Array.from({ length: HOURS_SHOWN }, () => null),
+      hours_start: hourStart(now) - (HOURS_SHOWN - 1) * HOUR_MS,
+      days: Array.from({ length: HISTORY_DAYS }, () => null),
+      days_start: dayStart(now) - (HISTORY_DAYS - 1) * DAY_MS,
       own_state: null,
       own_message: null,
       own_at: null,
@@ -1330,6 +1487,9 @@ export function createStandin(options: StandinOptions = {}): Standin {
       }
       if (parts.length === 2 && parts[1] === "uptime" && method === "GET") {
         return json(uptimeFor(m));
+      }
+      if (parts.length === 2 && parts[1] === "history" && method === "GET") {
+        return json(historyFor(m));
       }
     }
     return fail(404, "not_found", `No stand-in route for ${method} ${path}.`);

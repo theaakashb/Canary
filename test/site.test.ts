@@ -11,7 +11,7 @@ import { alertContent } from "../src/alerts/format.ts";
 import { api, ApiError, setRequest } from "../src/client/lib/api.ts";
 import { browserRouter, currentLocation, ownsLocation, pushRoute, routeNotice, routeTitle, setRouter, type Router } from "../src/client/lib/router.ts";
 import { parseRoute } from "../src/client/lib/route.ts";
-import type { ApiInstallation, ApiMonitor, ApiUptime } from "../src/client/lib/types.ts";
+import type { ApiFigure, ApiHistory, ApiInstallation, ApiMonitor, ApiShares, ApiUptime } from "../src/client/lib/types.ts";
 import { createStandin, type MaintenanceWindow, type StorageLike } from "../site/standin.ts";
 import { boardOnly, fromHashString, hashHref, initialHash } from "../site/demo-route.ts";
 import { advanceTour, guideName, guideView, prefillPlan } from "../site/tour-steps.ts";
@@ -496,6 +496,11 @@ test("saved state with the wrong version, a missing field or a broken shape star
       s.v = 2;
       return JSON.stringify(s);
     }],
+    ["old format v3", (raw) => {
+      const s = JSON.parse(raw);
+      s.v = 3;
+      return JSON.stringify(s);
+    }],
     ["missing keyword field", (raw) => {
       const s = JSON.parse(raw);
       delete s.monitors[0].keyword;
@@ -592,7 +597,7 @@ test("saved state with the wrong version, a missing field or a broken shape star
     assert.deepEqual(fresh.getTour(), { step: "1" }, name);
     if (marked) assert.equal(fresh.listMonitors().some((m) => m.id === "marker"), false, `${name}: altered state was accepted`);
     const saved = JSON.parse(storage.getItem("canary.demo.v1") ?? "{}") as { v?: number; monitors?: unknown[] };
-    assert.equal(saved.v, 3, name);
+    assert.equal(saved.v, 4, name);
     assert.equal(saved.monitors?.length, 18, name);
   }
 });
@@ -1031,4 +1036,111 @@ test("the site build swaps the import page for a stub and emits no WASM", () => 
   assert.equal(text.includes("sql-wasm"), false, "the site script contains sql.js");
   assert.equal(text.includes("Uptime Kuma database (v1)"), false, "the import page is still in the site script");
   assert.equal(text.includes("readKumaSnapshot"), false, "the import page code is still in the site script");
+});
+
+
+test("history figures agree with the 60 results, days, uptime split and incidents", async () => {
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  const sharesOf = (figures: readonly (ApiFigure | null)[]): ApiShares | null => {
+    let up = 0;
+    let degraded = 0;
+    let down = 0;
+    for (const f of figures) {
+      if (!f) continue;
+      up += f.up_ms;
+      degraded += f.degraded_ms;
+      down += f.down_ms;
+    }
+    const total = up + degraded + down;
+    return total > 0 ? { up: up / total, degraded: degraded / total, down: down / total } : null;
+  };
+  const close = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+  const env = setup();
+  const monitors = (await env.call("GET", "/monitors")).data.monitors as ApiMonitor[];
+  for (const m of monitors) {
+    const history = (await env.call("GET", `/monitors/${m.id}/history`)).data as unknown as ApiHistory;
+    assert.equal(history.hours.length, 168, m.id);
+    assert.equal(history.days.length, 365, m.id);
+    assert.equal(history.hours_start, Math.floor(env.now / HOUR) * HOUR - 167 * HOUR, m.id);
+    assert.equal(history.days_start, Math.floor(env.now / DAY) * DAY - 364 * DAY, m.id);
+    assert.deepEqual(history.days.slice(-30), m.days, m.id);
+    const last30 = sharesOf(history.days.slice(-30));
+    if (m.uptime_30d === null) assert.equal(last30, null, m.id);
+    else {
+      assert.ok(last30, m.id);
+      assert.ok(close(last30.up, m.uptime_30d!.up) && close(last30.degraded, m.uptime_30d!.degraded) && close(last30.down, m.uptime_30d!.down), m.id);
+    }
+    // Every hour belongs to a day with data and never exceeds that day.
+    for (let i = 0; i < history.hours.length; i++) {
+      const hour = history.hours[i];
+      if (!hour) continue;
+      const ds = Math.floor((history.hours_start + i * HOUR) / DAY) * DAY;
+      const day = history.days[Math.round((ds - history.days_start) / DAY)];
+      assert.ok(day, `${m.id}: hour without a day`);
+      assert.ok(hour.up_ms <= day.up_ms && hour.degraded_ms <= day.degraded_ms && hour.down_ms <= day.down_ms, `${m.id}: hour exceeds day`);
+    }
+    // A day fully inside the 168-hour window adds up to its daily figure.
+    for (let d = 0; d < history.days.length; d++) {
+      const ds = history.days_start + d * DAY;
+      if (ds < history.hours_start || ds + DAY > env.now) continue;
+      const sum: ApiFigure = { up_ms: 0, degraded_ms: 0, down_ms: 0 };
+      for (let i = 0; i < history.hours.length; i++) {
+        const hs = history.hours_start + i * HOUR;
+        if (hs < ds || hs >= ds + DAY) continue;
+        const hour = history.hours[i];
+        if (hour) {
+          sum.up_ms += hour.up_ms;
+          sum.degraded_ms += hour.degraded_ms;
+          sum.down_ms += hour.down_ms;
+        }
+      }
+      assert.deepEqual(history.days[d] ?? { up_ms: 0, degraded_ms: 0, down_ms: 0 }, sum, `${m.id}: day ${d} does not match its hours`);
+    }
+    // The newest result and newest change agree with the monitor's state.
+    if (m.state !== null) {
+      assert.ok(m.results.length > 0, m.id);
+      assert.equal(m.results.at(-1)!.status, m.state, `${m.id}: last result`);
+      const alerts = env.standin.getAlerts(m.id);
+      if (alerts.length) assert.equal(alerts.at(-1)!.to_state, m.state, `${m.id}: last change`);
+    }
+  }
+  // Seed incidents appear in the history, the changes and the 60 results together.
+  const backupHistory = (await env.call("GET", "/monitors/backup/history")).data as unknown as ApiHistory;
+  assert.ok(backupHistory.days.some((d) => d && d.down_ms > 0));
+  assert.ok(env.standin.getAlerts("backup").some((a) => a.to_state === "down"));
+  assert.ok(env.standin.getAlerts("backup").some((a) => a.to_state === "up"));
+  assert.ok((monitors.find((m) => m.id === "backup")!.results ?? []).some((r) => r.status === "down"));
+  const watchdogHistory = (await env.call("GET", "/monitors/wd1/history")).data as unknown as ApiHistory;
+  assert.ok(watchdogHistory.hours.some((h) => h && h.down_ms > 0));
+
+  // A monitor added in the demo fills the same figures as it goes down and recovers.
+  const created = (await env.call("POST", "/monitors", { name: "My site", type: "pull", url: "https://my-site.example.com/", interval_seconds: 60 })).data as unknown as ApiMonitor;
+  env.advance(1200);
+  env.advance(5000);
+  let history = (await env.call("GET", `/monitors/${created.id}/history`)).data as unknown as ApiHistory;
+  assert.ok((history.hours.at(-1)?.up_ms ?? 0) > 0);
+  assert.ok((history.days.at(-1)?.up_ms ?? 0) > 0);
+  env.standin.takeDown(created.id);
+  env.advance(1800);
+  env.advance(2000);
+  history = (await env.call("GET", `/monitors/${created.id}/history`)).data as unknown as ApiHistory;
+  assert.ok((history.hours.at(-1)?.down_ms ?? 0) > 0);
+  assert.ok((history.days.at(-1)?.down_ms ?? 0) > 0);
+  const down = (await env.call("GET", `/monitors/${created.id}`)).data as unknown as ApiMonitor;
+  assert.equal(down.state, "down");
+  assert.ok((down.uptime_30d?.down ?? 0) > 0);
+  assert.equal(down.uptime_30d ? close(sharesOf(history.days.slice(-30))!.down, down.uptime_30d.down) : false, true);
+  env.standin.bringBack(created.id);
+  env.advance(800);
+  env.advance(2000);
+  history = (await env.call("GET", `/monitors/${created.id}/history`)).data as unknown as ApiHistory;
+  const up = (await env.call("GET", `/monitors/${created.id}`)).data as unknown as ApiMonitor;
+  assert.equal(up.state, "up");
+  assert.ok((history.days.at(-1)?.down_ms ?? 0) > 0 && (history.days.at(-1)?.up_ms ?? 0) > 0);
+  const uptime = (await env.call("GET", `/monitors/${created.id}/uptime`)).data as unknown as ApiUptime;
+  assert.equal(uptime.changes[0].to, "up");
+  assert.equal(uptime.changes[1].to, "down");
+  assert.ok(uptime.uptime["24h"] && uptime.uptime["7d"] && uptime.uptime["30d"]);
+  assert.equal(env.standin.getAlerts(created.id).at(-1)!.to_state, "up");
 });
