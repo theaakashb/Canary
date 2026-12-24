@@ -22,16 +22,21 @@ import {
   toShares,
   tone,
   where,
+  type Kind,
 } from "../lib/monitor.ts";
-import { badgeUrl, historyBarHeight, historyKeyScroll, historyView, showsBadge } from "../lib/history.ts";
+import { badgeUrl, historyBarHeight, historyKeyScroll, historyView, historyWordsState, showsBadge } from "../lib/history.ts";
 import { deviceTimeZone } from "../lib/maintenance.ts";
-import type { ApiHistory, ApiMonitor, ApiUptime, Visibility } from "../lib/types.ts";
+import type { ApiHistory, ApiMonitor, ApiState, ApiUptime, Visibility } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { PauseDialog } from "./dialogs.tsx";
 import { Bird, Chip, CloseIcon, Days, Notice, Split } from "./parts.tsx";
 
 type Loaded = { state: "loading" } | { state: "ok"; value: ApiUptime } | { state: "absent" } | { state: "failed"; text: string };
-type HistoryLoaded = { state: "loading" } | { state: "ok"; value: ApiHistory; at: number } | { state: "absent" } | { state: "failed" };
+type HistoryLoaded =
+  | { state: "loading" }
+  | { state: "ok"; value: ApiHistory; at: number; kind: Kind; latest?: ApiState }
+  | { state: "absent" }
+  | { state: "failed" };
 
 const CHANNEL = { telegram: "Telegram", webhook: "Webhook" } as const;
 
@@ -128,11 +133,16 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     };
   }, [m.id, data.updatedAt]);
 
-  // The longer history is read once when the side page opens: about 530 rows, so not on every refresh.
+  // The longer history is read when the side page opens and again when the monitor's
+  // state changes: about 530 rows a read, so not on every refresh. The strips keep the
+  // last answer, with the state it was read for, until the new one arrives; an answer
+  // for an earlier state or another monitor is ignored.
   useEffect(() => {
     let live = true;
+    const readKind = kind;
+    const readLatest = m.results.at(-1)?.status;
     api.history(m.id).then(
-      (value) => live && setHistory({ state: "ok", value, at: Date.now() }),
+      (value) => live && setHistory({ state: "ok", value, at: Date.now(), kind: readKind, latest: readLatest }),
       (error: unknown) => {
         if (!live) return;
         // An older Canary has no such route: leave the bars out.
@@ -143,7 +153,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     return () => {
       live = false;
     };
-  }, [m.id]);
+  }, [m.id, kind]);
 
   // Whether the public status page is on: the badge button is offered only then.
   useEffect(() => {
@@ -160,6 +170,10 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   const changes = extra.state === "ok" ? extra.value.changes : undefined;
   const last = m.results.at(-1);
   const lastPush = push ? m.own_at : null;
+  const historyWords =
+    history.state === "ok"
+      ? historyWordsState({ state: history.kind, latest: history.latest }, { state: kind, latest: last?.status })
+      : { state: kind, latest: last?.status };
 
   const notices: JSX.Element[] = [];
   const d = detail(m, kind, now, changes);
@@ -329,8 +343,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 
       {history.state === "ok" ? (
         <>
-          <HistoryBars caption="Last 7 days" view={historyView("hours", { ...history.value, created_at: m.created_at, state: kind, latest: last?.status }, now, deviceTimeZone(), history.at)} />
-          <HistoryBars caption="Last year" view={historyView("days", { ...history.value, created_at: m.created_at, state: kind, latest: last?.status }, now, deviceTimeZone(), history.at)} />
+          <HistoryBars caption="Last 7 days" view={historyView("hours", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }, now, deviceTimeZone(), history.at)} />
+          <HistoryBars caption="Last year" view={historyView("days", { ...history.value, created_at: m.created_at, state: historyWords.state, latest: historyWords.latest }, now, deviceTimeZone(), history.at)} />
         </>
       ) : history.state === "failed" ? (
         <p class="cn-hint">The longer history could not be loaded. Close and open this monitor to try again.</p>

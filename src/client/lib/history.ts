@@ -59,11 +59,11 @@ function listWords(parts: string[]): string {
  * any other empty bar is a gap. "No failures since it was added" is said only
  * when created_at lies inside the period shown; with a gap at the start of a
  * period the monitor predates, it says "No failures in the recorded time."
- * A monitor down now or with a failed latest result never gets "No failures":
- * its failure may not be recorded in the bars yet. A history with nothing in
- * the period says "Nothing recorded yet." only while the monitor was added
- * inside it; an older monitor gets "Nothing recorded in the last 7 days." (or
- * "the last year"), and never "No failures".
+ * A monitor down now starts with "Down now."; otherwise one whose latest
+ * result failed starts with "Latest result failed."; then the rest follows,
+ * on both strips. A history with nothing in the period says "Nothing recorded
+ * yet." only while the monitor was added inside it; an older monitor gets
+ * "Nothing recorded in the last 7 days." (or "the last year").
  */
 export function historySummary(
   kind: HistoryKind,
@@ -79,36 +79,57 @@ export function historySummary(
   // The monitor was added inside the period shown only when its creation time falls in it.
   const addedInside = createdAt !== undefined && first !== undefined && createdAt >= first && createdAt < first + n * step;
   const olderThanPeriod = createdAt !== undefined && first !== undefined && createdAt < first;
-  if (bars.every((b) => b === "none")) return olderThanPeriod ? `Nothing recorded in ${span}.` : "Nothing recorded yet.";
-  let beforeAdded = 0;
-  if (addedInside) {
-    for (let i = 0; i < n; i++) {
-      if (bars[i] === "none" && first! + i * step < createdAt!) beforeAdded++;
+  const lead = options.state === "down" ? "Down now." : options.latest === "down" ? "Latest result failed." : undefined;
+  let rest: string;
+  if (bars.every((b) => b === "none")) {
+    rest = olderThanPeriod ? `Nothing recorded in ${span}.` : "Nothing recorded yet.";
+  } else {
+    let beforeAdded = 0;
+    if (addedInside) {
+      for (let i = 0; i < n; i++) {
+        if (bars[i] === "none" && first! + i * step < createdAt!) beforeAdded++;
+      }
+    }
+    const firstData = bars.findIndex((b) => b !== "none");
+    const leading = firstData < 0 ? 0 : firstData;
+    const count = (k: HistoryBarKind) => bars.filter((b) => b === k).length;
+    const down = count("down");
+    const degraded = count("degraded");
+    const nodata = count("none");
+    const gaps = nodata - beforeAdded;
+    const downMs = figures.reduce((sum, f) => sum + (f === null ? 0 : Math.max(0, f.down_ms)), 0);
+    const unit = (n: number) => (kind === "hours" ? (n === 1 ? "hour" : "hours") : n === 1 ? "day" : "days");
+    const parts: string[] = [];
+    if (down) parts.push(`${down} ${unit(down)} with a failure${downMs >= 1000 ? `, ${duration(downMs)} down in all` : ""}`);
+    if (degraded) parts.push(`${degraded} ${unit(degraded)} degraded`);
+    if (gaps) parts.push(`${gaps} ${unit(gaps)} without data`);
+    if (beforeAdded) parts.push(`${beforeAdded} ${unit(beforeAdded)} without data before it was added`);
+    if (!down && !degraded && lead === undefined) {
+      const since = addedInside ? "since it was added" : leading > 0 ? "in the recorded time" : `in ${span}`;
+      rest = parts.length ? `No failures ${since}. ${listWords(parts)}.` : `No failures ${since}.`;
+    } else {
+      rest = parts.length ? `${listWords(parts)}.` : "";
     }
   }
-  const firstData = bars.findIndex((b) => b !== "none");
-  const leading = firstData < 0 ? 0 : firstData;
-  const count = (k: HistoryBarKind) => bars.filter((b) => b === k).length;
-  const down = count("down");
-  const degraded = count("degraded");
-  const nodata = count("none");
-  const gaps = nodata - beforeAdded;
-  const downMs = figures.reduce((sum, f) => sum + (f === null ? 0 : Math.max(0, f.down_ms)), 0);
-  const unit = (n: number) => (kind === "hours" ? (n === 1 ? "hour" : "hours") : n === 1 ? "day" : "days");
-  const parts: string[] = [];
-  if (down) parts.push(`${down} ${unit(down)} with a failure${downMs >= 1000 ? `, ${duration(downMs)} down in all` : ""}`);
-  if (degraded) parts.push(`${degraded} ${unit(degraded)} degraded`);
-  if (gaps) parts.push(`${gaps} ${unit(gaps)} without data`);
-  if (beforeAdded) parts.push(`${beforeAdded} ${unit(beforeAdded)} without data before it was added`);
-  if (!down && !degraded) {
-    if (options.state === "down" || options.latest === "down") {
-      const lead = options.state === "down" ? "Down now." : "Latest result failed.";
-      return parts.length ? `${lead} ${listWords(parts)}.` : lead;
-    }
-    const since = addedInside ? "since it was added" : leading > 0 ? "in the recorded time" : `in ${span}`;
-    return parts.length ? `No failures ${since}. ${listWords(parts)}.` : `No failures ${since}.`;
-  }
-  return `${listWords(parts)}.`;
+  if (lead === undefined) return rest;
+  return rest ? `${lead} ${rest}` : lead;
+}
+
+export interface HistoryState {
+  state?: Kind;
+  latest?: ApiState;
+}
+
+/**
+ * The state and latest result to word a history answer with while a newer read
+ * may be pending: a failing state now or when the history was read keeps its
+ * lead, so old history never meets a newer state to say "No failures".
+ */
+export function historyWordsState(read: HistoryState, live: HistoryState): HistoryState {
+  return {
+    state: live.state === "down" || read.state === "down" ? "down" : live.state,
+    latest: live.latest === "down" || read.latest === "down" ? "down" : live.latest,
+  };
 }
 
 export interface HistoryData {
