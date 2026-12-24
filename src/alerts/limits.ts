@@ -16,7 +16,9 @@ export interface AlertLimits {
  * D1 rows the sender writes for one monitor in one tick at most, beyond the
  * rows charged to its alerts: the claim before its one send, and either a
  * longer wait asked by the destination or the give-up record. A monitor is
- * sent at most once a tick.
+ * sent at most once a tick. With HEARTBEAT_URL set, a tick that gives up a
+ * batch writes two more rows: the pending mark in the batch, and the end of
+ * the degraded hour after the heartbeat (4 rows in such a tick).
  */
 export const ALERT_SEND_ROWS_PER_TICK = 2;
 

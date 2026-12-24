@@ -1,0 +1,712 @@
+// Applying one settings copy on the backup Canary.
+//
+// The whole snapshot is checked first: format, fields, the owner's
+// confirmation for a new or empty main, push-token clashes, the check budget
+// and the window limits. Only then is one batch written, so a copy is either
+// all there or not there at all, and the backup's last copy stays untouched
+// on any refusal. Only rows marked `copied_from` are changed or deleted;
+// a monitor or window made on the backup by hand is never touched. State,
+// events, alerts, delivery state and history of copied monitors stay as they
+// are, so a copy never restarts a hold, resends a told failure or loses a
+// recovery. Pause and interval changes go through the state engine so a
+// resumed monitor gets a fresh deadline and no false missed push.
+
+import type { DbAdapter, DbStatement } from "../db/types.ts";
+import { checkCheckBudget, limitsFor, type BudgetMonitor } from "../api/limits.ts";
+import type { ApiTarget } from "../api/types.ts";
+import { listMonitorRows } from "../api/monitors.ts";
+import { getStandbyFor } from "../api/settings.ts";
+import { markPublicSnapshotDirty } from "../api/public-cache.ts";
+import { readSchedulerContext } from "../scheduler/last-run.ts";
+import {
+  planOperation,
+  writeStatements,
+  type MonitorRecord,
+} from "../state/engine.ts";
+import {
+  MAX_MAINTENANCE_WINDOWS,
+  MAX_STORED_MAINTENANCE_WINDOWS,
+  activeMaintenanceFor,
+  maintenancePause,
+  readMaintenanceWindows,
+  type MaintenanceWindow,
+} from "../state/maintenance.ts";
+import { reconcileMaintenance } from "../api/maintenance.ts";
+import { parseSyncPayload, type SyncMonitorPayload, type SyncPayload, type SyncWindowPayload } from "./snapshot.ts";
+import {
+  acquireSyncLock,
+  readSyncIn,
+  releaseSyncLock,
+  releaseSyncLockStatement,
+  syncInStatement,
+  type SyncError,
+  type SyncInState,
+} from "./state.ts";
+
+export interface SyncApplyOptions {
+  target: ApiTarget;
+  now: number;
+}
+
+export interface SyncApplyResult {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+function refusal(status: number, code: string, message: string): SyncApplyResult {
+  return { status, body: { ok: false, error: code, message } };
+}
+
+function errorState(state: SyncInState, now: number, error: SyncError, pending: SyncInState["pending_confirm"] = null): SyncInState {
+  return { ...state, last_attempt_at: now, last_error: error, pending_confirm: pending };
+}
+
+async function recordRefusal(
+  adapter: DbAdapter,
+  now: number,
+  error: SyncError,
+  lockId: string | null,
+): Promise<void> {
+  try {
+    const state = await readSyncIn(adapter);
+    const statements = [syncInStatement(adapter, errorState(state, now, error))];
+    if (lockId !== null) statements.push(releaseSyncLockStatement(adapter, lockId));
+    await adapter.batch(statements);
+  } catch {
+    if (lockId !== null) await releaseSyncLock(adapter, lockId);
+  }
+}
+
+function sameIds(a: readonly string[] | null, b: readonly string[] | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
+function sameNumbers(a: readonly number[] | null, b: readonly number[] | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function localStartOf(window: MaintenanceWindow): string | null {
+  return window.localStart === null
+    ? null
+    : `${String(window.localStart.hour).padStart(2, "0")}:${String(window.localStart.minute).padStart(2, "0")}`;
+}
+
+interface TargetWindow {
+  payload: SyncWindowPayload;
+  localId: string;
+  mappedIds: string[];
+  existing: MaintenanceWindow | null;
+}
+
+function targetWindowsFor(
+  payload: SyncPayload,
+  localIdByMain: ReadonlyMap<string, string>,
+  existingCopied: readonly MaintenanceWindow[],
+): TargetWindow[] {
+  const allCopied = payload.monitors.map((monitor) => localIdByMain.get(monitor.id)!);
+  const out: TargetWindow[] = [];
+  for (const window of payload.windows) {
+    let mapped: string[];
+    if (window.monitor_ids === null) {
+      mapped = allCopied;
+    } else {
+      const seen = new Set<string>();
+      mapped = [];
+      for (const mainId of window.monitor_ids) {
+        const localId = localIdByMain.get(mainId);
+        if (localId !== undefined && !seen.has(localId)) {
+          seen.add(localId);
+          mapped.push(localId);
+        }
+      }
+    }
+    if (mapped.length === 0) continue;
+    const existing = existingCopied.find((row) => row.copiedFrom === window.id) ?? null;
+    out.push({ payload: window, localId: existing?.id ?? crypto.randomUUID(), mappedIds: mapped, existing });
+  }
+  return out;
+}
+
+function asMaintenanceWindow(target: TargetWindow, now: number): MaintenanceWindow {
+  const p = target.payload;
+  return {
+    id: target.localId,
+    name: p.name,
+    monitorIds: target.mappedIds,
+    mode: p.mode,
+    startsAt: p.starts_at,
+    endsAt: p.ends_at,
+    weekdays: p.weekdays,
+    localStart:
+      p.local_start === null
+        ? null
+        : { hour: Number(p.local_start.slice(0, 2)), minute: Number(p.local_start.slice(3, 5)) },
+    durationSeconds: p.duration_seconds,
+    timezone: p.timezone,
+    earlyEndAt: p.early_end_at,
+    createdAt: target.existing?.createdAt ?? now,
+    updatedAt: now,
+    copiedFrom: p.id,
+  };
+}
+
+interface DesiredPause {
+  paused: boolean;
+  until: number | null;
+  reason: "manual" | "maintenance" | null;
+  window: ReturnType<typeof activeMaintenanceFor>;
+}
+
+function desiredPauseFor(
+  monitor: SyncMonitorPayload,
+  localId: string,
+  windows: readonly MaintenanceWindow[],
+  now: number,
+): DesiredPause {
+  if (!monitor.paused) return { paused: false, until: null, reason: null, window: null };
+  if (monitor.pause_reason === "maintenance") {
+    const window = activeMaintenanceFor(windows, localId, now);
+    if (window !== null) {
+      return { paused: true, until: window.endsAt, reason: "maintenance", window };
+    }
+  }
+  if (monitor.paused_until !== null && monitor.paused_until <= now) {
+    return { paused: false, until: null, reason: null, window: null };
+  }
+  return { paused: true, until: monitor.paused_until, reason: "manual", window: null };
+}
+
+function channelFields(
+  alerts: boolean,
+  standby: MonitorRecord | undefined,
+): {
+  notify_type: "telegram" | "webhook" | null;
+  notify_webhook_url: string | null;
+  notify_telegram_bot_token: string | null;
+  notify_telegram_chat_id: string | null;
+  notify_telegram_thread_id: string | null;
+  notify_telegram_silent: number;
+} {
+  if (alerts && standby !== undefined && standby.notify_type !== null) {
+    return {
+      notify_type: standby.notify_type,
+      notify_webhook_url: standby.notify_webhook_url,
+      notify_telegram_bot_token: standby.notify_telegram_bot_token,
+      notify_telegram_chat_id: standby.notify_telegram_chat_id,
+      notify_telegram_thread_id: standby.notify_telegram_thread_id,
+      notify_telegram_silent: standby.notify_telegram_silent,
+    };
+  }
+  return {
+    notify_type: null,
+    notify_webhook_url: null,
+    notify_telegram_bot_token: null,
+    notify_telegram_chat_id: null,
+    notify_telegram_thread_id: null,
+    notify_telegram_silent: 0,
+  };
+}
+
+interface MonitorTarget {
+  payload: SyncMonitorPayload;
+  localId: string;
+  existing: MonitorRecord | null;
+  channel: ReturnType<typeof channelFields>;
+  desired: DesiredPause;
+}
+
+function checkConfigChanged(existing: MonitorRecord, payload: SyncMonitorPayload): boolean {
+  return (
+    existing.type !== payload.type ||
+    existing.url !== payload.url ||
+    existing.method !== payload.method ||
+    existing.expected_status !== payload.expected_status ||
+    existing.timeout_ms !== payload.timeout_ms ||
+    existing.latency_threshold_ms !== payload.latency_threshold_ms ||
+    existing.follow_redirects !== (payload.follow_redirects ? 1 : 0)
+  );
+}
+
+function insertMonitorStatement(
+  adapter: DbAdapter,
+  target: MonitorTarget,
+  now: number,
+): DbStatement {
+  const m = target.payload;
+  const channel = target.channel;
+  const paused = target.desired.paused ? 1 : 0;
+  const id = target.localId;
+  return adapter
+    .prepare(
+      `INSERT INTO monitors (
+         id, name, type, interval_seconds, grace_seconds,
+         url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
+         group_name, copied_from, sync_alerts, push_token,
+         notify_type, notify_webhook_url, notify_telegram_bot_token,
+         notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
+         visibility, paused, paused_until, pause_reason, push_limit_per_hour, rev, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      id,
+      m.name,
+      m.type,
+      m.interval_seconds,
+      m.grace_seconds,
+      m.url,
+      m.method,
+      m.expected_status,
+      m.timeout_ms,
+      m.latency_threshold_ms,
+      m.follow_redirects ? 1 : 0,
+      m.group,
+      m.id,
+      m.alerts ? 1 : 0,
+      m.push_token,
+      channel.notify_type,
+      channel.notify_webhook_url,
+      channel.notify_telegram_bot_token,
+      channel.notify_telegram_chat_id,
+      channel.notify_telegram_thread_id,
+      channel.notify_telegram_silent,
+      paused,
+      target.desired.until,
+      target.desired.reason,
+      m.push_limit_per_hour,
+      crypto.randomUUID(),
+      now,
+      now,
+    );
+}
+
+function configUpdateStatement(
+  adapter: DbAdapter,
+  target: MonitorTarget,
+  existing: MonitorRecord,
+  now: number,
+  rev: string,
+): DbStatement {
+  const m = target.payload;
+  const channel = target.channel;
+  const resetFailures = checkConfigChanged(existing, m) ? 1 : 0;
+  return adapter
+    .prepare(
+      `UPDATE monitors SET
+         name = ?, type = ?, interval_seconds = ?, grace_seconds = ?,
+         url = ?, method = ?, expected_status = ?, timeout_ms = ?, latency_threshold_ms = ?,
+         follow_redirects = ?, group_name = ?, copied_from = ?, sync_alerts = ?, push_token = ?,
+         notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
+         notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
+         push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
+         rev = ?, updated_at = ?
+       WHERE id = ? AND copied_from IS NOT NULL AND rev = ?`,
+    )
+    .bind(
+      m.name,
+      m.type,
+      m.interval_seconds,
+      m.grace_seconds,
+      m.url,
+      m.method,
+      m.expected_status,
+      m.timeout_ms,
+      m.latency_threshold_ms,
+      m.follow_redirects ? 1 : 0,
+      m.group,
+      m.id,
+      m.alerts ? 1 : 0,
+      m.push_token,
+      channel.notify_type,
+      channel.notify_webhook_url,
+      channel.notify_telegram_bot_token,
+      channel.notify_telegram_chat_id,
+      channel.notify_telegram_thread_id,
+      channel.notify_telegram_silent,
+      m.push_limit_per_hour,
+      resetFailures,
+      rev,
+      now,
+      existing.id,
+      existing.rev,
+    );
+}
+
+/**
+ * Apply a copy request. Returns the HTTP status and JSON body; the caller
+ * never adds a secret to either.
+ */
+export async function applySync(
+  adapter: DbAdapter,
+  rawBody: unknown,
+  options: SyncApplyOptions,
+): Promise<SyncApplyResult> {
+  const now = options.now;
+  const limits = limitsFor(options.target);
+  const parsed = parseSyncPayload(rawBody, limits);
+  if (!parsed.ok) {
+    await recordRefusal(adapter, now, { code: parsed.code, message: parsed.message }, null);
+    return refusal(400, parsed.code, parsed.message);
+  }
+  const payload = parsed.value;
+  const lockId = await acquireSyncLock(adapter, now);
+  if (lockId === null) {
+    return refusal(409, "busy", "A copy is already being applied. Try again shortly.");
+  }
+  try {
+    const state = await readSyncIn(adapter);
+    const standbyFor = await getStandbyFor(adapter);
+    const rows = await listMonitorRows(adapter);
+    const windows = await readMaintenanceWindows(adapter);
+    const copied = rows.filter((row) => row.copied_from !== null);
+    const handMade = rows.filter((row) => row.copied_from === null);
+    const copiedWindows = windows.filter((window) => window.copiedFrom !== null);
+    const handWindows = windows.filter((window) => window.copiedFrom === null);
+
+    // A new main, or an empty copy while copies exist, needs the owner's yes.
+    const newMain = state.main_id !== payload.main_id && copied.length > 0;
+    const empty = payload.monitors.length === 0 && copied.length > 0 && !state.allow_empty;
+    if (newMain || empty) {
+      const message = newMain
+        ? "A different main Canary wants to copy its settings. Confirm it on the backup Canary."
+        : "The main Canary sent an empty copy. Confirm it on the backup Canary to remove the copied monitors.";
+      const next = errorState(
+        state,
+        now,
+        { code: "confirmation_required", message },
+        { main_id: payload.main_id, empty: payload.monitors.length === 0, at: now },
+      );
+      await adapter.batch([syncInStatement(adapter, next), releaseSyncLockStatement(adapter, lockId)]);
+      return refusal(409, "confirmation_required", message);
+    }
+
+    const existingByMain = new Map<string, MonitorRecord>();
+    for (const row of copied) {
+      if (row.copied_from !== null) existingByMain.set(row.copied_from, row);
+    }
+    const localIdByMain = new Map<string, string>();
+    for (const monitor of payload.monitors) {
+      localIdByMain.set(monitor.id, existingByMain.get(monitor.id)?.id ?? crypto.randomUUID());
+    }
+
+    // Push tokens must be unique among hand-made and copied monitors, because
+    // senders use the same token on both Canaries.
+    const handTokens = new Set<string>();
+    for (const row of handMade) if (row.push_token !== null) handTokens.add(row.push_token);
+    const copiedTokens = new Set<string>();
+    for (const monitor of payload.monitors) {
+      if (monitor.type !== "push" || monitor.push_token === null) continue;
+      if (handTokens.has(monitor.push_token)) {
+        const message = "A copied push token is already used by a monitor made on this backup. Change that monitor first.";
+        await adapter.batch([
+          syncInStatement(adapter, errorState(state, now, { code: "push_token_in_use", message })),
+          releaseSyncLockStatement(adapter, lockId),
+        ]);
+        return refusal(400, "push_token_in_use", message);
+      }
+      if (copiedTokens.has(monitor.push_token)) {
+        const message = "Two copied push monitors share a push token. Give them different tokens on the main Canary.";
+        await adapter.batch([
+          syncInStatement(adapter, errorState(state, now, { code: "push_token_in_use", message })),
+          releaseSyncLockStatement(adapter, lockId),
+        ]);
+        return refusal(400, "push_token_in_use", message);
+      }
+      copiedTokens.add(monitor.push_token);
+    }
+
+    // The whole set the backup would run must fit its check budget.
+    const budgetMonitors: BudgetMonitor[] = [
+      ...handMade.map((row) => ({
+        type: row.type,
+        interval_seconds: row.interval_seconds,
+        follow_redirects: row.follow_redirects !== 0,
+        paused: row.paused !== 0,
+        paused_until: row.paused_until ?? null,
+      })),
+      ...payload.monitors.map((monitor) => ({
+        type: monitor.type,
+        interval_seconds: monitor.interval_seconds,
+        follow_redirects: monitor.follow_redirects,
+        paused: monitor.paused,
+        paused_until: monitor.paused_until,
+      })),
+    ];
+    const budget = checkCheckBudget(budgetMonitors, limits);
+    if (!budget.ok) {
+      const message = budget.message;
+      await adapter.batch([
+        syncInStatement(adapter, errorState(state, now, { code: "over_budget", message })),
+        releaseSyncLockStatement(adapter, lockId),
+      ]);
+      return refusal(400, "over_budget", message);
+    }
+
+    const targetWindows = targetWindowsFor(payload, localIdByMain, copiedWindows);
+    const allWindows = targetWindows.length + handWindows.length;
+    const upcoming = targetWindows.filter((w) => w.payload.mode === "repeating" || (w.payload.ends_at ?? 0) > now).length +
+      handWindows.filter((w) => w.mode === "repeating" || (w.endsAt ?? 0) > now).length;
+    if (allWindows > MAX_STORED_MAINTENANCE_WINDOWS || upcoming > MAX_MAINTENANCE_WINDOWS) {
+      const message = `The backup cannot hold these maintenance windows: at most ${MAX_MAINTENANCE_WINDOWS} active or upcoming and ${MAX_STORED_MAINTENANCE_WINDOWS} stored in all.`;
+      await adapter.batch([
+        syncInStatement(adapter, errorState(state, now, { code: "over_window_limit", message })),
+        releaseSyncLockStatement(adapter, lockId),
+      ]);
+      return refusal(400, "over_window_limit", message);
+    }
+
+    const targetMaintenance = targetWindows.map((target) => asMaintenanceWindow(target, now));
+    const standby = standbyFor === null ? undefined : rows.find((row) => row.id === standbyFor);
+    const context = await readSchedulerContext(adapter);
+
+    const targets: MonitorTarget[] = payload.monitors.map((monitor) => {
+      const localId = localIdByMain.get(monitor.id)!;
+      const existing = existingByMain.get(monitor.id) ?? null;
+      return {
+        payload: monitor,
+        localId,
+        existing,
+        channel: channelFields(monitor.alerts, standby),
+        desired: desiredPauseFor(monitor, localId, targetMaintenance, now),
+      };
+    });
+
+    const statements: DbStatement[] = [];
+    let changed = false;
+
+    // Delete copies the main no longer has. Hand-made rows never match.
+    const wanted = new Set(payload.monitors.map((monitor) => monitor.id));
+    for (const row of copied) {
+      if (row.copied_from !== null && !wanted.has(row.copied_from)) {
+        statements.push(
+          adapter.prepare("DELETE FROM monitors WHERE id = ? AND copied_from IS NOT NULL").bind(row.id),
+        );
+        changed = true;
+      }
+    }
+
+    for (const target of targets) {
+      const m = target.payload;
+      if (target.existing === null) {
+        statements.push(insertMonitorStatement(adapter, target, now));
+        changed = true;
+        continue;
+      }
+      let current: MonitorRecord = target.existing;
+      const configChanged =
+        current.name !== m.name ||
+        current.type !== m.type ||
+        current.interval_seconds !== m.interval_seconds ||
+        current.grace_seconds !== m.grace_seconds ||
+        current.url !== m.url ||
+        current.method !== m.method ||
+        current.expected_status !== m.expected_status ||
+        current.timeout_ms !== m.timeout_ms ||
+        current.latency_threshold_ms !== m.latency_threshold_ms ||
+        current.follow_redirects !== (m.follow_redirects ? 1 : 0) ||
+        (current.group_name ?? null) !== m.group ||
+        current.push_token !== m.push_token ||
+        current.push_limit_per_hour !== m.push_limit_per_hour ||
+        current.sync_alerts !== (m.alerts ? 1 : 0) ||
+        current.copied_from !== m.id ||
+        current.notify_type !== target.channel.notify_type ||
+        current.notify_webhook_url !== target.channel.notify_webhook_url ||
+        current.notify_telegram_bot_token !== target.channel.notify_telegram_bot_token ||
+        current.notify_telegram_chat_id !== target.channel.notify_telegram_chat_id ||
+        current.notify_telegram_thread_id !== target.channel.notify_telegram_thread_id ||
+        current.notify_telegram_silent !== target.channel.notify_telegram_silent;
+      const oldInterval = current.interval_seconds;
+      const oldGrace = current.grace_seconds;
+      if (configChanged) {
+        const nextRev = crypto.randomUUID();
+        statements.push(configUpdateStatement(adapter, target, current, now, nextRev));
+        const resetFailures = checkConfigChanged(current, m) ? 0 : current.fail_count;
+        current = {
+          ...current,
+          name: m.name,
+          type: m.type,
+          interval_seconds: m.interval_seconds,
+          grace_seconds: m.grace_seconds,
+          url: m.url,
+          method: m.method,
+          expected_status: m.expected_status,
+          timeout_ms: m.timeout_ms,
+          latency_threshold_ms: m.latency_threshold_ms,
+          follow_redirects: m.follow_redirects ? 1 : 0,
+          group_name: m.group,
+          copied_from: m.id,
+          sync_alerts: m.alerts ? 1 : 0,
+          push_token: m.push_token,
+          notify_type: target.channel.notify_type,
+          notify_webhook_url: target.channel.notify_webhook_url,
+          notify_telegram_bot_token: target.channel.notify_telegram_bot_token,
+          notify_telegram_chat_id: target.channel.notify_telegram_chat_id,
+          notify_telegram_thread_id: target.channel.notify_telegram_thread_id,
+          notify_telegram_silent: target.channel.notify_telegram_silent,
+          push_limit_per_hour: m.push_limit_per_hour,
+          fail_count: resetFailures,
+          rev: nextRev,
+          updated_at: now,
+        };
+        changed = true;
+      }
+      if (oldInterval !== m.interval_seconds || oldGrace !== m.grace_seconds) {
+        const plan = planOperation(
+          { ...current },
+          { kind: "reschedule", at: now, interval_seconds: m.interval_seconds, grace_seconds: m.grace_seconds },
+          context,
+        );
+        if (plan.kind === "write") {
+          statements.push(...writeStatements(adapter, plan.write));
+          current = plan.write.row;
+          changed = true;
+        }
+      }
+      const pausedNow = current.paused !== 0;
+      const reasonNow = current.pause_reason === "maintenance" ? "maintenance" : "manual";
+      const untilNow = current.paused_until ?? null;
+      const desired = target.desired;
+      let operation: Parameters<typeof planOperation>[1] | null = null;
+      if (desired.paused) {
+        if (desired.reason === "maintenance") {
+          if (!(pausedNow && reasonNow === "maintenance" && untilNow === desired.until)) {
+            operation = desired.window !== null
+              ? maintenancePause(desired.window, now, true)
+              : { kind: "set_paused", paused: true, until: desired.until, at: now, reason: "maintenance" };
+          }
+        } else if (!(pausedNow && reasonNow === "manual" && untilNow === desired.until)) {
+          operation = { kind: "set_paused", paused: true, until: desired.until, at: now, reason: "manual" };
+        }
+      } else if (pausedNow) {
+        operation = { kind: "set_paused", paused: false, at: now };
+      }
+      if (operation !== null) {
+        const plan = planOperation({ ...current }, operation, context);
+        if (plan.kind === "write") {
+          statements.push(...writeStatements(adapter, plan.write));
+          current = plan.write.row;
+          changed = true;
+        }
+      }
+    }
+
+    // Maintenance windows: replace only copied windows, keep hand-made ones.
+    const targetWindowIds = new Set(targetWindows.map((target) => target.localId));
+    for (const window of copiedWindows) {
+      if (!targetWindowIds.has(window.id)) {
+        statements.push(
+          adapter.prepare("DELETE FROM maintenance_windows WHERE id = ? AND copied_from IS NOT NULL").bind(window.id),
+        );
+        changed = true;
+      }
+    }
+    for (const target of targetWindows) {
+      const p = target.payload;
+      const existing = target.existing;
+      const monitorIdsJson = JSON.stringify(target.mappedIds);
+      const weekdaysJson = p.weekdays === null ? null : JSON.stringify(p.weekdays);
+      const same =
+        existing !== null &&
+        existing.name === p.name &&
+        sameIds(existing.monitorIds, target.mappedIds) &&
+        existing.mode === p.mode &&
+        existing.startsAt === p.starts_at &&
+        existing.endsAt === p.ends_at &&
+        sameNumbers(existing.weekdays, p.weekdays) &&
+        localStartOf(existing) === p.local_start &&
+        existing.durationSeconds === p.duration_seconds &&
+        existing.timezone === p.timezone &&
+        existing.earlyEndAt === p.early_end_at;
+      if (existing === null) {
+        statements.push(
+          adapter
+            .prepare(
+              `INSERT INTO maintenance_windows (
+                 id, name, monitor_ids, mode, starts_at, ends_at, weekdays, local_start,
+                 duration_seconds, timezone, early_end_at, created_at, updated_at, copied_from
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .bind(
+              target.localId, p.name, monitorIdsJson, p.mode, p.starts_at, p.ends_at, weekdaysJson,
+              p.local_start, p.duration_seconds, p.timezone, p.early_end_at, now, now, p.id,
+            ),
+        );
+        changed = true;
+      } else if (!same) {
+        statements.push(
+          adapter
+            .prepare(
+              `UPDATE maintenance_windows SET
+                 name = ?, monitor_ids = ?, mode = ?, starts_at = ?, ends_at = ?, weekdays = ?,
+                 local_start = ?, duration_seconds = ?, timezone = ?, early_end_at = ?, updated_at = ?
+               WHERE id = ? AND copied_from IS NOT NULL`,
+            )
+            .bind(
+              p.name, monitorIdsJson, p.mode, p.starts_at, p.ends_at, weekdaysJson,
+              p.local_start, p.duration_seconds, p.timezone, p.early_end_at, now, target.localId,
+            ),
+        );
+        changed = true;
+      }
+    }
+
+    const unheardPush = payload.monitors
+      .filter((monitor) => monitor.type === "push" && (existingByMain.get(monitor.id)?.own_at ?? null) === null)
+      .map((monitor) => monitor.name);
+
+    const next: SyncInState = {
+      main_id: payload.main_id,
+      allow_empty: false,
+      last_attempt_at: now,
+      last_success_at: now,
+      last_success_fingerprint: payload.fingerprint,
+      last_error: null,
+      last_copy: {
+        monitors: payload.monitors.length,
+        windows: targetWindows.length,
+        skipped: payload.skipped,
+        unheard_push: unheardPush,
+      },
+      pending_confirm: null,
+    };
+    statements.push(syncInStatement(adapter, next));
+    if (changed) statements.push(markPublicSnapshotDirty(adapter));
+    statements.push(releaseSyncLockStatement(adapter, lockId));
+    await adapter.batch(statements);
+
+    try {
+      const reconciled = await reconcileMaintenance(adapter, now, context);
+      if (reconciled > 0) await markPublicSnapshotDirty(adapter).run();
+    } catch {
+      console.warn("settings copy: maintenance pause reconciliation failed; the next tick retries it");
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        version: 1,
+        fingerprint: payload.fingerprint,
+        at: now,
+        monitors: payload.monitors.length,
+        windows: targetWindows.length,
+        skipped: payload.skipped,
+        unheard_push: unheardPush,
+        changed,
+      },
+    };
+  } catch (error) {
+    const message = "The copy could not be saved. The backup kept its last copy.";
+    try {
+      const state = await readSyncIn(adapter);
+      await adapter.batch([
+        syncInStatement(adapter, errorState(state, now, { code: "apply_failed", message })),
+        releaseSyncLockStatement(adapter, lockId),
+      ]);
+    } catch {
+      await releaseSyncLock(adapter, lockId);
+    }
+    void error;
+    return refusal(500, "apply_failed", message);
+  }
+}

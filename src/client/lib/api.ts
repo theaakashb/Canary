@@ -1,7 +1,7 @@
 // Calls to Canary's admin API. The session cookie does the signing in; the
 // admin token is sent once, to sign in, and never kept.
 
-import type { ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiUptime, Visibility } from "./types.ts";
+import type { ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
 
 export class ApiError extends Error {
   /** 0 when Canary could not be reached at all. */
@@ -68,6 +68,9 @@ export const api = {
   uptime: (id: string) => call<ApiUptime>("GET", `/monitors/${encodeURIComponent(id)}/uptime`),
   settings: () => call<{ visibility: Visibility }>("GET", "/settings"),
   saveSettings: (visibility: Visibility) => call<{ visibility: Visibility }>("PATCH", "/settings", { visibility }),
+  sync: () => call<ApiSyncStatus>("GET", "/sync"),
+  confirmSync: (mainId: string, allowEmpty: boolean) =>
+    call<ApiSyncStatus>("POST", "/sync/confirm", { main_id: mainId, allow_empty: allowEmpty }),
   installation: () => call<ApiInstallation>("GET", "/installation"),
   windows: () => call<{ windows: ApiMaintenanceWindow[] }>("GET", "/maintenance-windows").then((r) => r.windows),
   createWindow: (body: Record<string, unknown>) => call<ApiMaintenanceWindow>("POST", "/maintenance-windows", body),

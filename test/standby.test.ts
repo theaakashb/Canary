@@ -138,7 +138,15 @@ async function setup(adapter: DbAdapter, options: SetupOptions = {}): Promise<vo
     ...(options.mainChannel === false ? {} : webhook("main")),
   });
   for (const id of options.fast === false ? [] : ["x", "y"]) {
-    await insertMonitor(adapter, { id, name: `Watchdog - ${id.toUpperCase()}`, interval_seconds: 60, grace_seconds: 60, ...webhook(id) });
+    await insertMonitor(adapter, {
+      id,
+      name: `Watchdog - ${id.toUpperCase()}`,
+      interval_seconds: 60,
+      grace_seconds: 60,
+      copied_from: `main-${id}`,
+      sync_alerts: 1,
+      ...webhook(id),
+    });
   }
   for (const extra of options.extra ?? []) {
     await insertMonitor(adapter, {
@@ -146,6 +154,8 @@ async function setup(adapter: DbAdapter, options: SetupOptions = {}): Promise<vo
       name: `Watchdog - ${extra.id}`,
       interval_seconds: extra.interval,
       grace_seconds: extra.grace,
+      copied_from: `main-${extra.id}`,
+      sync_alerts: 1,
       ...webhook(extra.id),
     });
   }
@@ -156,6 +166,8 @@ async function setup(adapter: DbAdapter, options: SetupOptions = {}): Promise<vo
     url: targets.url("/ok?m=site"),
     interval_seconds: options.siteInterval ?? 60,
     timeout_ms: SHORT,
+    copied_from: "main-site",
+    sync_alerts: 1,
     ...webhook("site"),
   });
   if (options.standby !== false) await setStandbyForStatement(adapter, MAIN).run();
@@ -852,6 +864,7 @@ function baseMonitor(): StandbyMonitor {
     grace_seconds: 240,
     notify_type: "webhook",
     up_since: H,
+    copied_from: null,
   };
 }
 
@@ -987,6 +1000,7 @@ async function pairSetup(mainDb: DbAdapter, backupDb: DbAdapter, ids: readonly s
         interval_seconds: 60,
         grace_seconds: 60,
         push_token: `token-${id}-0000`,
+        ...(side === "backup" ? { copied_from: `main-${id}`, sync_alerts: 1 } : {}),
         ...pairHook(side, id),
       });
     }

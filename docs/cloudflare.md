@@ -85,13 +85,18 @@ Canary does not manage its own certificate.
 If you put Cloudflare Access in front of the Worker, keep the push paths
 public, as described in [Access](access.md#for-the-worker).
 
-## Optional: self-heartbeat
+## Optional: self-heartbeat and settings copy
 
 `HEARTBEAT_URL` is optional. Set it as a Worker secret after the first deploy,
 and do not declare it in `cloudflare.config.ts`. Canary then sends one `GET`
 to it after each tick whose database write succeeded. See
 [Configuration](configuration.md). To have another Canary watch this one, and
 take over its alerts, see [Two Canaries](two-canaries.md).
+
+`SYNC_TOKEN` is optional too. On a backup Canary, set the same 32+ character
+secret as on the main Canary to let it copy its monitors and maintenance
+windows here. The main's address must be in `ALLOWED_CLIENTS`. See
+[Two Canaries](two-canaries.md).
 
 ## Next steps
 

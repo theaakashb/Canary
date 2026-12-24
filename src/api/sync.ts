@@ -1,0 +1,172 @@
+// Routes for the settings copy: the backup's copy endpoint (authorised by
+// SYNC_TOKEN alone, behind the network gate), the admin status both sides
+// show, and the backup owner's confirmation for a new or empty main.
+
+import type { Context } from "hono";
+import type { DbAdapter } from "../db/types.ts";
+import { getStandbyFor } from "./settings.ts";
+import { resetPublicStatusCache } from "./public-cache.ts";
+import { applySync } from "../sync/apply.ts";
+import { syncStale } from "../sync/client.ts";
+import { authorizeSyncRequest, checkSyncToken, syncTokenProblemMessage } from "../sync/token.ts";
+import {
+  acquireSyncLock,
+  readSyncIn,
+  readSyncOut,
+  releaseSyncLock,
+  releaseSyncLockStatement,
+  syncInStatement,
+  type SkippedMonitor,
+} from "../sync/state.ts";
+import type { ApiBindings, ApiEnv } from "./types.ts";
+
+const NO_STORE = { "Cache-Control": "no-store" } as const;
+
+function errorResponse(c: Context<ApiEnv>, status: number, code: string, message: string, headers: Record<string, string> = {}): Response {
+  return c.json({ ok: false, error: code, message }, status as 400, { ...NO_STORE, ...headers });
+}
+
+/** POST /api/v1/sync: one settings snapshot from the main Canary. */
+export async function syncCopyHandler(c: Context<ApiEnv>): Promise<Response> {
+  const configured = checkSyncToken(c.env.SYNC_TOKEN);
+  if (!configured.ok) {
+    return errorResponse(c, 503, "sync_disabled", syncTokenProblemMessage(configured.reason));
+  }
+  if (!(await authorizeSyncRequest(c.req.header("authorization"), configured.token))) {
+    return errorResponse(c, 401, "unauthorized", "A valid sync token is required", { "WWW-Authenticate": "Bearer" });
+  }
+  if (c.env.DB === undefined) {
+    return errorResponse(c, 503, "database_unavailable", "The database binding is not configured");
+  }
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  }
+  const result = await applySync(c.env.DB, body, {
+    target: c.env.TARGET ?? "cloudflare",
+    now: Date.now(),
+  });
+  if (result.status === 200) resetPublicStatusCache();
+  return c.json(result.body, result.status as 200, NO_STORE);
+}
+
+export interface SyncStatus {
+  configured: boolean;
+  token_problem: string | null;
+  role: "main" | "backup";
+  last_copy_at: number | null;
+  last_attempt_at: number | null;
+  error: { code: string; message: string } | null;
+  pending_confirm: { main_id: string; empty: boolean; at: number } | null;
+  skipped: SkippedMonitor[];
+  unheard_push: string[];
+  monitors: number | null;
+  windows: number | null;
+  stale: boolean;
+}
+
+/** The copy's state as both dashboards show it. Never contains a secret. */
+export async function buildSyncStatus(
+  db: DbAdapter,
+  env: ApiBindings,
+  now: number,
+): Promise<SyncStatus> {
+  const token = checkSyncToken(env.SYNC_TOKEN);
+  const [standbyFor, out, incoming] = await Promise.all([getStandbyFor(db), readSyncOut(db), readSyncIn(db)]);
+  const role: "main" | "backup" = standbyFor !== null ? "backup" : out !== null ? "main" : incoming.main_id !== null ? "backup" : "main";
+  if (role === "backup") {
+    return {
+      configured: token.ok,
+      token_problem: token.ok ? null : syncTokenProblemMessage(token.reason),
+      role,
+      last_copy_at: incoming.last_success_at,
+      last_attempt_at: incoming.last_attempt_at,
+      error: incoming.last_error,
+      pending_confirm: incoming.pending_confirm,
+      skipped: incoming.last_copy?.skipped ?? [],
+      unheard_push: incoming.last_copy?.unheard_push ?? [],
+      monitors: incoming.last_copy?.monitors ?? null,
+      windows: incoming.last_copy?.windows ?? null,
+      stale: false,
+    };
+  }
+  return {
+    configured: token.ok,
+    token_problem: token.ok ? null : syncTokenProblemMessage(token.reason),
+    role,
+    last_copy_at: out?.last_success_at ?? null,
+    last_attempt_at: out?.last_attempt_at ?? null,
+    error: out?.last_error ?? null,
+    pending_confirm: null,
+    skipped: out?.last_copy?.skipped ?? [],
+    unheard_push: out?.last_copy?.unheard_push ?? [],
+    monitors: out?.last_copy?.monitors ?? null,
+    windows: out?.last_copy?.windows ?? null,
+    stale: syncStale(out, now),
+  };
+}
+
+/** GET /api/v1/sync (admin): the copy's state on this Canary. */
+export async function getSyncStatusHandler(c: Context<ApiEnv>): Promise<Response> {
+  if (c.env.DB === undefined) {
+    return errorResponse(c, 503, "database_unavailable", "The database binding is not configured");
+  }
+  const status = await buildSyncStatus(c.env.DB, c.env, Date.now());
+  return c.json(status, 200, NO_STORE);
+}
+
+/** POST /api/v1/sync/confirm (admin): the backup owner accepts a new or empty main. */
+export async function confirmSyncHandler(c: Context<ApiEnv>): Promise<Response> {
+  if (c.env.DB === undefined) {
+    return errorResponse(c, 503, "database_unavailable", "The database binding is not configured");
+  }
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return errorResponse(c, 400, "invalid_request", "Request body must be a JSON object");
+  }
+  const fields = body as Record<string, unknown>;
+  for (const key of Object.keys(fields)) {
+    if (key !== "main_id" && key !== "allow_empty") {
+      return errorResponse(c, 400, "invalid_request", `unknown field: ${key}`);
+    }
+  }
+  if (typeof fields.main_id !== "string" || fields.main_id.length === 0 || fields.main_id.length > 128) {
+    return errorResponse(c, 400, "invalid_request", "main_id must be the id of the main Canary waiting for confirmation");
+  }
+  if (fields.allow_empty !== undefined && typeof fields.allow_empty !== "boolean") {
+    return errorResponse(c, 400, "invalid_request", "allow_empty must be a boolean");
+  }
+  const now = Date.now();
+  const lockId = await acquireSyncLock(c.env.DB, now);
+  if (lockId === null) {
+    return errorResponse(c, 409, "busy", "A copy is already being applied. Try again shortly.");
+  }
+  try {
+    const state = await readSyncIn(c.env.DB);
+    const pending = state.pending_confirm;
+    if (pending === null || pending.main_id !== fields.main_id) {
+      await releaseSyncLock(c.env.DB, lockId);
+      return errorResponse(c, 409, "no_pending_copy", "There is no copy from that main Canary waiting for confirmation.");
+    }
+    const next = {
+      ...state,
+      main_id: fields.main_id,
+      allow_empty: state.allow_empty || fields.allow_empty === true,
+      pending_confirm: null,
+      last_error: null,
+    };
+    await c.env.DB.batch([syncInStatement(c.env.DB, next), releaseSyncLockStatement(c.env.DB, lockId)]);
+    return c.json(await buildSyncStatus(c.env.DB, c.env, now), 200, NO_STORE);
+  } catch (error) {
+    await releaseSyncLock(c.env.DB, lockId);
+    void error;
+    return errorResponse(c, 500, "internal_error", "The confirmation could not be saved.");
+  }
+}

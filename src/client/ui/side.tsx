@@ -129,6 +129,9 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
 
   const notices: JSX.Element[] = [];
   const d = detail(m, kind, now, changes);
+  if (m.copied) {
+    notices.push(<Notice key="copied" lead="Copied from the main Canary.">Change it there.</Notice>);
+  }
   if (kind === "down") {
     const why = push && last?.status !== "down" && lastPush
       ? `No push arrived since ${clock(lastPush)}. Canary expected one every ${every(m.interval_seconds)}.`
@@ -259,7 +262,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </div>
       {notices.slice(0, 2)}
       <div class="cn-row-actions">
-        {m.paused && kind !== "maintenance" ? (
+        {m.copied ? null : m.paused && kind !== "maintenance" ? (
           <button type="button" class="cn-btn cn-btn-outline" disabled={busy} onClick={() => void resume()}>
             Resume
           </button>
@@ -268,9 +271,11 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
             Pause
           </button>
         )}
-        <a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>
-          Edit
-        </a>
+        {m.copied ? null : (
+          <a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>
+            Edit
+          </a>
+        )}
         <button type="button" class="cn-btn cn-btn-text" disabled={busy || m.notify_type === null} onClick={() => void test()}>
           Send test alert
         </button>

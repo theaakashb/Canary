@@ -71,6 +71,8 @@ function row(url: string, ignoreTls: boolean, timeoutMs: number): MonitorRecord 
     follow_redirects: 0,
     ignore_tls: ignoreTls ? 1 : 0,
     group_name: null,
+    copied_from: null,
+    sync_alerts: 0,
     push_token: null,
     notify_type: null,
     notify_webhook_url: null,

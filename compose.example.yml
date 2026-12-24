@@ -17,5 +17,7 @@ services:
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       # Empty means no self-heartbeat.
       HEARTBEAT_URL: ${HEARTBEAT_URL:-}
+      # Empty means no settings copy; set the same value on both Canaries.
+      SYNC_TOKEN: ${SYNC_TOKEN:-}
     volumes:
       - ./canary-data:/data

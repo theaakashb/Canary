@@ -72,12 +72,7 @@ and one broken bot token then cannot silence both.
 
 ## Step 2: the backup stays quiet while the main one runs
 
-Backup mode is best left off until the backup's monitors are copied from the
-main one automatically (not built yet). From the moment you switch it on,
-nobody tells you about a monitor that exists only on the backup while the
-main Canary is alive: its alerts are held and then deleted as if the main one
-had reported them. Until the copy exists, make every monitor on the backup by
-hand on both Canaries.
+Backup mode holds the alerts of the monitors copied from the main Canary. A monitor made on the backup by hand is known to nobody else, so it always alerts at once and a copy never changes or deletes it. Set up the copy in step 3; until then, copied monitors do not exist and backup mode holds nothing.
 
 On the backup, set `standby_for` to the id of its `Home Canary` monitor:
 
@@ -89,107 +84,70 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
 
 `{"standby_for":null}` turns it off. Without it, a Canary behaves as before.
 
-Then give the backup the monitors you want covered, made by hand for now:
-public sites, and push monitors whose senders report to **both** Canaries
-with the same token. The backup checks them all the time, but holds their
-alerts.
+The backup checks copied monitors all the time, but holds their alerts while the main Canary is alive. Copied monitors send through the backup's own alert settings: the channel you enter on its `Home Canary` monitor. The main Canary's bot token and webhook address are never copied.
 
 | What happens | What you get |
 |---|---|
-| The main Canary or its machine dies, home is fine | `Home Canary`: "Silent. Other senders still report, so the main Canary or its machine is down." Then normal alerts from the backup |
-| Home internet or power is out | One message at first: "Silent, and nothing else at home reports: probably internet or power." It says how many push monitors wait. Public sites still alert; missed pushes wait until some sender reports again, or are sent if that message could not go out. When the connection is back there are usually a few more messages, not one: see below |
+| The main Canary or its machine dies, home is fine | `Home Canary`: "Silent. Other senders still report, so the main Canary or its machine is down. This backup is alerting." Then normal alerts from the backup |
+| Home internet or power is out | One message at first: "Silent, and nothing else at home reports: probably internet or power." It says how many push monitors wait and how many checks at home are not watched. Public sites still alert; missed pushes wait until some sender reports again, or are sent if that message could not go out. When the connection is back there are usually a few more messages, not one: see below |
 | A home server dies, the main Canary is fine | The main Canary alerts; the backup stays quiet |
 | A home server dies while home is cut off | The backup reports it when the main Canary is back, if it is still failing |
-| The main Canary cannot deliver its alerts | It reports itself `degraded`, and the backup alerts |
+| The main Canary cannot deliver its alerts, or has not copied for 2 days | It reports itself `degraded`, and the backup alerts |
 | The backup dies, or runs out of quota | The main Canary's `Cloud Canary` alerts, and the main one carries on |
 | Both run but cannot see each other | Both alert. You may get a message twice, never none |
 
-A long internet cut brings more than one message from the backup. An
-internet cut fails the main Canary's own web checks too, including
-`Cloud Canary` from step 1, and it gives its alerts up during the cut. When
-the connection returns it reports itself `degraded` for an hour (counted from
-the first heartbeat that gets through), so the backup sends what was waiting.
-With four senders and one web check, a cut of 10 to 180 minutes brings about 7
-to 9 messages from the backup: `Home Canary` down, then `degraded`, then up;
-each sender down and later recovered. Nothing repeats. A sender that is slow
-but fine can be reported down when the internet is already back, and
-recovered a few minutes later. During the degraded hour both Canaries alert.
+A long internet cut brings more than one message from the backup. An internet cut fails the main Canary's own web checks too, including `Cloud Canary` from step 1, and it gives its alerts up during the cut. When the connection returns it reports itself `degraded` for an hour (counted from the first heartbeat that gets through), so the backup sends what was waiting. With four senders and one web check, a cut of 10 to 180 minutes brings about 7 to 9 messages from the backup: `Home Canary` down, then `degraded`, then up; each sender down and later recovered. Nothing repeats. A sender that is slow but fine can be reported down when the internet is already back, and recovered a few minutes later. During the degraded hour both Canaries alert.
 
 How it decides:
 
-- **The main one is alive** while `Home Canary` is `up` and within its
-  deadline. The backup holds other monitors' alerts until the main one has
-  been alive without a break for H: for a push monitor H = D, and for a web
-  check H = its interval + D (the main one may check up to one interval
-  later). D is how long the main one can be gone without the backup knowing:
-  the larger of 5 minutes and `Home Canary`'s own interval + grace, plus 30
-  seconds (a repeated push is not stored, so the last stored push can be 30 s
-  older than the last real one). With the values above (60 s + 240 s) D is 5
-  minutes 30 seconds; with a grace of 7 minutes D is 8 minutes 30 seconds.
-  Then:
-  - if the change came after the main one last became `up`, the main one was
-    there the whole time, so the alert is deleted;
-  - if the change came while the main one was not alive, it may never have
-    been able to tell it: the alert is sent if the monitor is still failing,
-    and deleted if it has recovered and the backup never told you about it.
-- **In every other case the backup sends**, with one exception: `Home Canary`
-  silent past its deadline, `degraded`, never heard, paused, or deleted all
-  mean send now.
-- **The dark exception.** When `Home Canary` is silent, nothing else reports,
-  and another sender that was due stopped too, the alerts of missed pushes
-  wait until a sender reports again. They wait only if the owner was told
-  that they wait: `Home Canary`'s own `down` message is still on its way, or
-  it was delivered with the "missed pushes wait" text and the number of push
-  monitors waiting. If that message said "This backup is alerting", was given
-  up, or could not be sent (no channel on `Home Canary`), or home went dark
-  after it went out, they are sent. A sender that has been silent since long
-  before the main one went quiet is no evidence of a home outage.
-- **Recoveries follow failures.** If the backup told you something failed, it
-  also tells you when it recovers, even if the main one is back by then.
-- **`Home Canary`'s own alerts are never held.**
-- Every message from the backup starts with "Backup Canary:"; a webhook gets
-  `"backup": true` and `"note"`.
-- **One broken alert channel at home keeps the backup alerting.** The main
-  Canary reports itself `degraded` while a send is failing and for an hour
-  after it gives one up, so the backup treats it as not alive and sends its
-  own copy meanwhile. That hour is counted from the first heartbeat that gets
-  through after the give-up, so it still reaches the backup after a long
-  internet cut.
-- **The longest hold** depends on `Home Canary`'s grace: for a web check it is
-  the check's interval + D after the later of the change and the moment the
-  main one last became `up`. That is 24 h 5 min 30 s for a daily check with
-  the values above, or 24 h 10 min 30 s with a grace of 10 minutes (the API
-  allows intervals up to a year). Any `degraded` spell, however short, breaks
-  the main one's `up` time: the backup sends rather than holds while it lasts,
-  and afterwards the main one has to be `up` without a break for H again.
-- **Maintenance windows.** Set the same maintenance window on both Canaries.
-  The backup does not know about a window on the main one: while a monitor is
-  paused at home it sends nothing, and the backup expects the main one to
-  report what happens and deletes its own copy after the hold. If the main
-  Canary cannot send when the window ends, that change is lost. The same
-  window on the backup pauses its copy too, so neither alerts.
+- **The main one is alive** while `Home Canary` is `up` and within its deadline. The backup holds copied monitors' alerts until the main one has been alive without a break for H: for a push monitor H = D, and for a web check H = its interval + D (the main one may check up to one interval later). D is how long the main one can be gone without the backup knowing: the larger of 5 minutes and `Home Canary`'s own interval + grace, plus 30 seconds (a repeated push is not stored, so the last stored push can be 30 s older than the last real one). With the values above (60 s + 240 s) D is 5 minutes 30 seconds; with a grace of 7 minutes D is 8 minutes 30 seconds. Then:
+  - if the change came after the main one last became `up`, the main one was there the whole time, so the alert is deleted;
+  - if the change came while the main one was not alive, it may never have been able to tell it: the alert is sent if the monitor is still failing, and deleted if it has recovered and the backup never told you about it.
+- **In every other case the backup sends**, with one exception: `Home Canary` silent past its deadline, `degraded`, never heard, paused, or deleted all mean send now.
+- **The dark exception.** When `Home Canary` is silent, nothing else reports, and another sender that was due stopped too, the alerts of missed pushes wait until a sender reports again. They wait only if the owner was told that they wait: `Home Canary`'s own `down` message is still on its way, or it was delivered with the "missed pushes wait" text and the number of push monitors waiting. If that message said "This backup is alerting", was given up, or could not be sent (no channel on `Home Canary`), or home went dark after it went out, they are sent. A sender that has been silent since long before the main one went quiet is no evidence of a home outage.
+- **Recoveries follow failures.** If the backup told you something failed, it also tells you when it recovers, even if the main one is back by then.
+- **`Home Canary`'s own alerts are never held.** A monitor made by hand on the backup is never held either; only copied monitors are.
+- Every message from the backup starts with "Backup Canary:"; a webhook gets `"backup": true` and `"note"`.
+- **One broken alert channel at home keeps the backup alerting.** The main Canary reports itself `degraded` while a send is failing, for an hour after it gives one up, and after 2 days without a successful settings copy. The backup treats it as not alive and sends its own copy meanwhile. That hour is counted from the first heartbeat that gets through after the give-up, so it still reaches the backup after a long internet cut.
+- **The longest hold** depends on `Home Canary`'s grace: for a web check it is the check's interval + D after the later of the change and the moment the main one last became `up`. That is 24 h 5 min 30 s for a daily check with the values above, or 24 h 10 min 30 s with a grace of 10 minutes (the API allows intervals up to a year). Any `degraded` spell, however short, breaks the main one's `up` time: the backup sends rather than holds while it lasts, and afterwards the main one has to be `up` without a break for H again.
+- **Maintenance windows** are copied from the main Canary with the monitors, so the backup pauses the same copies at the same times. A window made on the backup by hand is never changed or deleted by a copy.
 
 What it does not cover:
 
-- Checks of hosts inside your home: the backup on Cloudflare cannot reach
-  private addresses.
-- Senders that report only to the main Canary: the backup never hears them.
-- Monitors that exist only on the backup: while the main one is alive, their
-  alerts are held and deleted as well.
-- Copying settings: make and change the backup's monitors yourself, on both
-  Canaries, until the copy exists.
-- Which senders are at home: the backup counts every push monitor as one. A
-  sender elsewhere that keeps reporting makes it say the main Canary died,
-  even when your home internet is out.
-- Both Canaries, or Telegram itself, down at once: you hear nothing. Only a
-  third service could cover that. Two alert services that are both down at
-  the same time for longer than a few retries lose the alerts raised then.
-- After a home outage, the main Canary may still send late alerts for checks
-  that failed meanwhile.
-- A web check that dies for good inside a maintenance window on both
-  Canaries, after a long internet cut ended inside that window: the main
-  Canary still has it `down` from the cut, so it sees no change and says
-  nothing, and the backup's alert is deleted. Very rare.
+- Checks of hosts inside your home: the backup on Cloudflare cannot reach private addresses, names that resolve to one, or self-signed checks. The copy skips them and lists them, and the silent message says how many checks at home are not watched.
+- Senders that report only to the main Canary: the backup never hears them. Every copied push monitor keeps the main's push token, so its sender must report to both Canaries with that token.
+- Which senders are at home: the backup counts every push monitor as one. A sender elsewhere that keeps reporting makes it say the main Canary died, even when your home internet is out.
+- Both Canaries, or Telegram itself, down at once: you hear nothing. Only a third service could cover that. Two alert services that are both down at the same time for longer than a few retries lose the alerts raised then.
+- After a home outage, the main Canary may still send late alerts for checks that failed meanwhile.
+- A web check that dies for good inside a maintenance window on both Canaries, after a long internet cut ended inside that window: the main Canary still has it `down` from the cut, so it sees no change and says nothing, and the backup's alert is deleted. Very rare.
+
+## Step 3: copy the settings from the main Canary
+
+The main Canary sends its monitors and maintenance windows to the backup over HTTPS, within a minute of a change and once a day. Only the main to backup direction exists. Nothing is sent while `SYNC_TOKEN` is unset on either side.
+
+1. **Update both Canaries first.** Update the backup (Cloudflare) before the main one. A backup that does not know a newer copy format, or a field, refuses it and keeps its last copy; the main's Settings screen says why. After 2 days without a successful copy, the main's heartbeat says `degraded`, so `Home Canary` turns degraded and alerts you.
+
+2. **Give both Canaries the same `SYNC_TOKEN`.** Use at least 32 characters with no spaces, for example `openssl rand -hex 24`. On Cloudflare, set it as a Worker secret named `SYNC_TOKEN`. On Docker, add it to the `.env` file next to `compose.yml` and recreate the container:
+
+   ```sh
+   SYNC_TOKEN=<the same token on both Canaries>
+   ```
+
+   `docker compose up -d --force-recreate` reads the new value; a plain restart keeps the old environment. This token opens only the copy endpoint. It is not the admin token, and the admin token does not open the copy.
+
+3. **Keep the backup reachable from home.** The copy goes to the backup's address, taken from the origin of the main's `HEARTBEAT_URL` set in step 1. That address must be in the backup's `ALLOWED_CLIENTS` (the same setting that lets `Cloud Canary` and the heartbeat in). The copy stays behind the same access gate as the rest of the API. If `HEARTBEAT_URL` is not set, Settings says the backup address is missing.
+
+4. **Give the backup its own channel and backup mode.** In step 1 you created `Home Canary` on the backup with a Telegram bot token and chat id (a second bot is best). Keep that channel: copied monitors send through it, and the main's token is never copied. Set `standby_for` to `Home Canary`'s id as in step 2.
+
+5. **Wait for the first copy, then look at Settings.** On both Canaries, open **Settings**. The **Settings copy** section shows the last copy time, or why it does not work (a refused format, the backup unreachable, over the backup's budget, a push token clash, or a copy waiting for confirmation). On the backup, the copied monitors are marked and read-only, with "Copied from the main Canary. Change it there." Copied maintenance windows are read-only there too. Change monitors, pauses and maintenance windows on the main Canary; deletes and renames arrive too. A monitor made on the backup by hand is never changed or deleted by a copy, and always alerts at once.
+
+6. **Point every push sender at both Canaries.** A copied push monitor keeps the same push token as on the main Canary, so a sender reaches the backup with the same token. Send to the backup as well as the main one. Settings on the main lists push senders the backup has never heard from yet; until a sender reports to both, the backup cannot alert for that monitor.
+
+7. **Check what was skipped.** Home addresses, names that resolve to a home address, and checks that accept unverified certificates are not copied as checks. Settings lists them on both sides. When the main Canary goes silent, the backup's message says how many checks at home are not being watched.
+
+8. **If the main Canary is replaced or emptied,** for example after a dead SD card, the backup sees a different main id or an empty copy and refuses it. Its Settings screen shows **Copy waiting for confirmation** with a button. Press it only when you mean to replace or remove the copied monitors; monitors made by hand on the backup are never removed.
+
+The copy is adjusted to the backup's limits: checks at least every 60 seconds, timeouts at most 8 seconds, push limits at most 120 an hour. The whole copy must fit the backup's check budget together with its hand-made monitors, or it is refused whole and the last copy stays. It runs inside the existing scheduler tick, only when the settings changed or once a day, with no new timer. An unchanged daily copy writes 2 rows on a Cloudflare backup; changed rows add about 2 rows each. The write budget in [the spec](SPEC.md) includes these rows.
 
 ## Everything on one device
 

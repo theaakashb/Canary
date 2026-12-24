@@ -53,6 +53,8 @@ export interface MaintenanceWindowRecord {
   early_end_at: number | null;
   created_at: number;
   updated_at: number;
+  /** The main Canary's window id this row is a copy of; null for a window made here (migration 0011). */
+  copied_from?: string | null;
 }
 
 /** A stored window with its JSON columns parsed. */
@@ -70,6 +72,8 @@ export interface MaintenanceWindow {
   earlyEndAt: number | null;
   createdAt: number;
   updatedAt: number;
+  /** The main Canary's window id this row is a copy of; null for a window made here. */
+  copiedFrom: string | null;
 }
 
 /** One occurrence of a window: `[start, end)` in epoch ms. */
@@ -122,6 +126,7 @@ export function parseMaintenanceWindow(row: MaintenanceWindowRecord): Maintenanc
     earlyEndAt: row.early_end_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    copiedFrom: row.copied_from ?? null,
   };
 }
 

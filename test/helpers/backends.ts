@@ -238,6 +238,8 @@ export async function insertMonitor(
     follow_redirects: 0,
     ignore_tls: 0,
     group_name: null,
+    copied_from: null,
+    sync_alerts: 0,
     push_token: null,
     notify_type: null,
     notify_webhook_url: null,

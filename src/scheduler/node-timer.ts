@@ -5,6 +5,7 @@ import { runScheduledTick, type ScheduledTickReport } from "../alerts/run.ts";
 import { insecureFetch } from "./insecure-fetch.ts";
 import { NODE_LIMITS, NODE_TICK_MS, type TickLimits } from "./limits.ts";
 import type { TickReport } from "./tick.ts";
+import type { ResolveHost } from "../sync/snapshot.ts";
 
 export interface NodeScheduler {
   /**
@@ -20,6 +21,10 @@ export interface NodeSchedulerOptions {
   alertLimits?: AlertLimits;
   /** The optional self-heartbeat URL, sent after every tick whose write succeeded. */
   heartbeatUrl?: string;
+  /** The separate token for copying settings to the backup; unset means off. */
+  syncToken?: string;
+  /** Resolves hostnames for deciding whether a pull check is at home. */
+  resolveHost?: ResolveHost;
   telegramApi?: string;
   fetch?: FetchLike;
   /** For monitors with `ignore_tls`; defaults to `insecureFetch`. Never used for alerts or the heartbeat. */
@@ -51,6 +56,8 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       alertLimits: options.alertLimits ?? NODE_ALERT_LIMITS,
       subrequestLimit: Number.POSITIVE_INFINITY,
       heartbeatUrl: options.heartbeatUrl,
+      syncToken: options.syncToken,
+      resolveHost: options.resolveHost,
       telegramApi: options.telegramApi,
       fetch: options.fetch,
       insecureFetch: options.insecureFetch ?? insecureFetch,

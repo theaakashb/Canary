@@ -14,6 +14,8 @@ export interface ApiBindings {
   TICK_FAILED_AT?: number;
   /** The self-heartbeat's URL. The API only says whether it is set, never what it is. */
   HEARTBEAT_URL?: string;
+  /** The separate token that opens the settings copy endpoint; unset means off. */
+  SYNC_TOKEN?: string;
 }
 
 export type AdminAuthVia = "bearer" | "cookie";

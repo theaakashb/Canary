@@ -4,7 +4,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api, ApiError, problemText } from "../lib/api.ts";
 import { every, meter, sentence, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
-import type { ApiMeter, ApiMonitor, Visibility } from "../lib/types.ts";
+import type { ApiMeter, ApiMonitor, ApiSyncStatus, Visibility } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { Seg } from "./fields.tsx";
 import { Chip, Fig, Notice } from "./parts.tsx";
@@ -160,6 +160,10 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [theme, setTheme] = useState(prefs.theme());
   const [view, setView] = useState(prefs.view());
   const [busy, setBusy] = useState(false);
+  const [sync, setSync] = useState<ApiSyncStatus>();
+  const [syncProblem, setSyncProblem] = useState<string>();
+  const [confirming, setConfirming] = useState(false);
+  const [confirmProblem, setConfirmProblem] = useState<string>();
   const inst = data.installation;
   const loaded = vis !== undefined;
 
@@ -183,6 +187,42 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
       live = false;
     };
   }, [data.signInTick]);
+
+  // The copy's state refreshes with the page's monitor poll, without touching the form.
+  useEffect(() => {
+    let live = true;
+    setSyncProblem(undefined);
+    api.sync().then(
+      (status) => {
+        if (!live) return;
+        setSync(status);
+      },
+      (error: unknown) => {
+        if (!live) return;
+        if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+        else setSyncProblem(problemText(error));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [data.signInTick, data.updatedAt]);
+
+  async function confirmCopy() {
+    if (!sync?.pending_confirm) return;
+    setConfirming(true);
+    setConfirmProblem(undefined);
+    try {
+      const status = await api.confirmSync(sync.pending_confirm.main_id, sync.pending_confirm.empty);
+      setSync(status);
+      actions.say("Confirmed.");
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else setConfirmProblem(problemText(error));
+    } finally {
+      setConfirming(false);
+    }
+  }
 
   async function save(e: Event) {
     e.preventDefault();
@@ -252,6 +292,84 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
         <Seg<prefs.Theme> id="theme" label="Theme" value={theme} options={[["system", "Same as device"], ["dark", "Dark"], ["light", "Light"]]} onChange={setTheme} />
         <Seg<prefs.View> id="view" label="Monitors page" value={view} options={[["timeline", "Timeline"], ["tiles", "Tiles"]]} onChange={setView} hint="Timeline is a list with the last 30 days. Tiles are cards, one per monitor. Both are kept in this browser." />
       </fieldset>
+
+      <section class="cn-fieldset" aria-labelledby="copy">
+        <h2 class="cn-h2" id="copy">Settings copy</h2>
+        {syncProblem ? (
+          <Notice lead="Not loaded." problem>{syncProblem}</Notice>
+        ) : !sync ? (
+          <p class="cn-soft">Loading the copy's state…</p>
+        ) : !sync.configured ? (
+          <p class="cn-soft">Off. Set SYNC_TOKEN on both Canaries to copy settings from the main one to the backup.</p>
+        ) : (
+          <div class="cn-stack">
+            <p class="cn-soft">
+              {sync.role === "main"
+                ? "This Canary sends its settings to the backup."
+                : "This Canary receives its settings from the main Canary. Copied monitors are read-only here: change them on the main Canary."}
+            </p>
+            <dl class="cn-facts">
+              <dt>Last copy</dt>
+              <dd>{sync.last_copy_at ? when(sync.last_copy_at, data.now) : "Never"}</dd>
+              {sync.monitors !== null ? (
+                <>
+                  <dt>Copied</dt>
+                  <dd>
+                    {`${sync.monitors} ${sync.monitors === 1 ? "monitor" : "monitors"}, ${sync.windows ?? 0} ${(sync.windows ?? 0) === 1 ? "window" : "windows"}`}
+                  </dd>
+                </>
+              ) : null}
+              {sync.skipped.length > 0 ? (
+                <>
+                  <dt>Not copied</dt>
+                  <dd>
+                    {[
+                      sync.skipped.filter((s) => s.reason === "home").length
+                        ? `${sync.skipped.filter((s) => s.reason === "home").length} at home`
+                        : "",
+                      sync.skipped.filter((s) => s.reason === "self-signed").length
+                        ? `${sync.skipped.filter((s) => s.reason === "self-signed").length} with unverified certificates`
+                        : "",
+                    ].filter(Boolean).join(", ")}
+                  </dd>
+                </>
+              ) : null}
+            </dl>
+            {sync.skipped.length > 0 ? (
+              <p class="cn-hint">
+                {sync.skipped.map((s) => `${s.name} (${s.reason === "home" ? "at home" : "unverified certificate"})`).join(", ")}
+              </p>
+            ) : null}
+            {sync.pending_confirm ? (
+              <Notice
+                lead="Copy waiting for confirmation."
+                action={
+                  <button type="button" class="cn-btn cn-btn-outline" disabled={confirming} onClick={() => void confirmCopy()}>
+                    {sync.pending_confirm.empty ? "Accept empty copy" : "Use this main Canary"}
+                  </button>
+                }
+              >
+                {sync.pending_confirm.empty
+                  ? "The main Canary sent an empty copy. Accepting it removes the copied monitors."
+                  : "A different main Canary wants to copy its settings. Accepting it replaces the copied monitors."}
+              </Notice>
+            ) : sync.error ? (
+              <Notice lead="Copy not working." problem>{sync.error.message}</Notice>
+            ) : null}
+            {confirmProblem ? <Notice lead="Not confirmed." problem alert>{confirmProblem}</Notice> : null}
+            {sync.stale ? (
+              <Notice lead="No successful copy for 2 days." problem>
+                The Home Canary monitor reports degraded, which alerts you. Check the reason above.
+              </Notice>
+            ) : null}
+            {sync.unheard_push.length > 0 ? (
+              <Notice lead="Push senders not heard by the backup yet.">
+                {`${sync.unheard_push.join(", ")}. Each sender must report to both Canaries.`}
+              </Notice>
+            ) : null}
+          </div>
+        )}
+      </section>
 
       {inst ? (
         <section class="cn-fieldset" aria-labelledby="inst">

@@ -126,6 +126,10 @@ export interface MonitorRecord {
   ignore_tls: number;
   /** The admin list's group, or null for none (migration 0009). Never public. */
   group_name: string | null;
+  /** The main Canary's monitor id this row is a copy of; null for a monitor made here (migration 0011). */
+  copied_from: string | null;
+  /** 1 when a copied monitor alerts through this Canary's own channel. */
+  sync_alerts: number;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url: string | null;

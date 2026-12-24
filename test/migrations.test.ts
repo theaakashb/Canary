@@ -13,6 +13,7 @@ import {
   MAINTENANCE_WINDOWS_SCHEMA_SQL,
   STANDBY_SCHEMA_SQL,
   MONITOR_GROUP_SCHEMA_SQL,
+  SYNC_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
   applyMigrations,
@@ -33,6 +34,7 @@ const ALL_IDS = [
   "0007_maintenance_windows",
   "0008_standby",
   "0009_monitor_group",
+  "0011_sync",
 ];
 
 test("the migration files match the shared schema SQL", async () => {
@@ -55,6 +57,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(standby.trim(), STANDBY_SCHEMA_SQL.trim());
   const monitorGroup = await readFile(join(dir, "0009_monitor_group.sql"), "utf8");
   assert.equal(monitorGroup.trim(), MONITOR_GROUP_SCHEMA_SQL.trim());
+  const sync = await readFile(join(dir, "0011_sync.sql"), "utf8");
+  assert.equal(sync.trim(), SYNC_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
     ALL_IDS,
@@ -252,7 +256,7 @@ for (const backend of ["sqlite", "d1"] as const) {
           .prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, next_attempt_at) VALUES ('m', 'up', 'down', 'x', 1, 1)")
           .run();
       await insertAlert();
-      assert.deepEqual(await applyMigrations(adapter), ["0005_alerts", "0006_ignore_tls", "0007_maintenance_windows", "0008_standby", "0009_monitor_group"]);
+      assert.deepEqual(await applyMigrations(adapter), ["0005_alerts", "0006_ignore_tls", "0007_maintenance_windows", "0008_standby", "0009_monitor_group", "0011_sync"]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");
       // The previous version only inserts alerts, the same statement as the
@@ -312,7 +316,7 @@ test("0005 applies after 0006, as on production, which has 0006 without 0005", a
 test("0007 is additive: the previous version's queries keep working on a migrated database", async () => {
   const adapter = createSqliteAdapter(":memory:");
   try {
-    await applyMigrations(adapter, MIGRATIONS.filter((migration) => migration.id !== "0007_maintenance_windows"));
+    await applyMigrations(adapter, MIGRATIONS.filter((migration) => migration.id !== "0007_maintenance_windows" && migration.id !== "0011_sync"));
     await adapter
       .prepare(
         "INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES ('m', 'Watchdog - Example', 'push', 60, 'r', 1, 1)",
@@ -322,7 +326,7 @@ test("0007 is additive: the previous version's queries keep working on a migrate
     await adapter
       .prepare("UPDATE monitors SET paused = 1, paused_until = 100 WHERE id = 'm' AND rev = 'r'")
       .run();
-    assert.deepEqual(await applyMigrations(adapter), ["0007_maintenance_windows"]);
+    assert.deepEqual(await applyMigrations(adapter), ["0007_maintenance_windows", "0011_sync"]);
 
     const migrated = await adapter
       .prepare("SELECT * FROM monitors WHERE id = 'm'")

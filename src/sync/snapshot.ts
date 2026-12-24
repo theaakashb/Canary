@@ -1,0 +1,415 @@
+// The settings snapshot the main Canary sends to its backup: every monitor it
+// can be watched by the backup, and every maintenance window. The Telegram
+// bot token and webhook address are never part of it: `alerts` only says
+// whether the main monitor has a channel. Push tokens must match on both
+// sides, so they travel in the HTTPS body and are never logged or returned.
+
+import type { DbAdapter } from "../db/types.ts";
+import { isRefusedAddress, checkTarget } from "../scheduler/target.ts";
+import { parseAddress } from "../access/ip.ts";
+import { isValidPushToken } from "../push-token.ts";
+import { MAX_GRACE_SECONDS, MAX_INTERVAL_SECONDS, type TargetLimits } from "../api/limits.ts";
+import { readMaintenanceWindows, type MaintenanceWindow } from "../state/maintenance.ts";
+import { listMonitorRows } from "../api/monitors.ts";
+import type { MonitorRecord } from "../state/engine.ts";
+
+export const SYNC_PROTOCOL_VERSION = 1;
+/** Values the backup's Cloudflare target allows; a copy is adjusted to these. */
+export const BACKUP_MIN_INTERVAL_SECONDS = 60;
+export const BACKUP_MAX_TIMEOUT_MS = 8000;
+export const BACKUP_MAX_PUSH_LIMIT_PER_HOUR = 120;
+const NAME_MAX = 200;
+const GROUP_MAX = 64;
+
+export interface SyncMonitorPayload {
+  id: string;
+  name: string;
+  type: "push" | "pull";
+  interval_seconds: number;
+  grace_seconds: number;
+  url: string | null;
+  method: string;
+  expected_status: number | null;
+  timeout_ms: number;
+  latency_threshold_ms: number | null;
+  follow_redirects: boolean;
+  group: string | null;
+  push_token: string | null;
+  push_limit_per_hour: number;
+  paused: boolean;
+  paused_until: number | null;
+  pause_reason: "manual" | "maintenance" | null;
+  alerts: boolean;
+}
+
+export interface SyncWindowPayload {
+  id: string;
+  name: string;
+  monitor_ids: string[] | null;
+  mode: "once" | "repeating";
+  starts_at: number | null;
+  ends_at: number | null;
+  weekdays: number[] | null;
+  local_start: string | null;
+  duration_seconds: number | null;
+  timezone: string | null;
+  early_end_at: number | null;
+}
+
+export interface SkippedPayload {
+  name: string;
+  reason: "home" | "self-signed";
+}
+
+export interface SyncPayload {
+  version: typeof SYNC_PROTOCOL_VERSION;
+  main_id: string;
+  fingerprint: string;
+  monitors: SyncMonitorPayload[];
+  windows: SyncWindowPayload[];
+  skipped: SkippedPayload[];
+}
+
+export type ResolveHost = (hostname: string) => Promise<readonly string[]>;
+
+const MONITOR_FIELDS = new Set([
+  "id", "name", "type", "interval_seconds", "grace_seconds", "url", "method", "expected_status",
+  "timeout_ms", "latency_threshold_ms", "follow_redirects", "group", "push_token",
+  "push_limit_per_hour", "paused", "paused_until", "pause_reason", "alerts",
+]);
+const WINDOW_FIELDS = new Set([
+  "id", "name", "monitor_ids", "mode", "starts_at", "ends_at", "weekdays", "local_start",
+  "duration_seconds", "timezone", "early_end_at",
+]);
+const TOP_FIELDS = new Set(["version", "main_id", "fingerprint", "monitors", "windows", "skipped"]);
+const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+const LOCAL_START = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Whether the backup can reach this pull monitor's address from Cloudflare. */
+export async function isHomeCheck(
+  row: Pick<MonitorRecord, "url">,
+  resolveHost?: ResolveHost,
+): Promise<boolean> {
+  if (row.url === null) return false;
+  const target = checkTarget(row.url, false);
+  if (!target.ok) return true;
+  const host = target.url.hostname.replace(/^\[|\]$/g, "");
+  if (parseAddress(host) !== null) return false;
+  if (resolveHost === undefined) return false;
+  try {
+    const addresses = await resolveHost(host);
+    return addresses.some((text) => {
+      const address = parseAddress(text);
+      return address !== null && isRefusedAddress(address);
+    });
+  } catch {
+    // A name the main Canary cannot resolve now is copied; the backup's own
+    // check reports what happens.
+    return false;
+  }
+}
+
+export interface BuiltSnapshot {
+  mainId: string;
+  monitors: SyncMonitorPayload[];
+  windows: SyncWindowPayload[];
+  skipped: SkippedPayload[];
+  fingerprint: string;
+}
+
+/** Build the copy payload from the main Canary's rows, adjusted to the backup's limits. */
+export async function buildSnapshot(
+  adapter: DbAdapter,
+  mainId: string,
+  options: { resolveHost?: ResolveHost } = {},
+): Promise<BuiltSnapshot> {
+  const rows = await listMonitorRows(adapter);
+  const windows = await readMaintenanceWindows(adapter);
+  const monitors: SyncMonitorPayload[] = [];
+  const skipped: SkippedPayload[] = [];
+  // Resolve hostnames together, so a slow DNS answer does not add up per monitor.
+  const homeChecks = await Promise.all(rows.map((row) => (row.type === "pull" ? isHomeCheck(row, options.resolveHost) : false)));
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (homeChecks[index]) {
+      skipped.push({ name: row.name, reason: "home" });
+      continue;
+    }
+    if (row.type === "pull" && row.ignore_tls !== 0) {
+      skipped.push({ name: row.name, reason: "self-signed" });
+      continue;
+    }
+    monitors.push({
+      id: row.id,
+      name: row.name,
+      type: row.type,
+      interval_seconds: Math.max(BACKUP_MIN_INTERVAL_SECONDS, row.interval_seconds),
+      grace_seconds: row.grace_seconds,
+      url: row.type === "pull" ? row.url : null,
+      method: row.method,
+      expected_status: row.type === "pull" ? row.expected_status : null,
+      timeout_ms: Math.min(BACKUP_MAX_TIMEOUT_MS, row.timeout_ms),
+      latency_threshold_ms: row.type === "pull" ? row.latency_threshold_ms : null,
+      follow_redirects: row.type === "pull" && row.follow_redirects !== 0,
+      group: row.group_name ?? null,
+      push_token: row.type === "push" ? row.push_token : null,
+      push_limit_per_hour: Math.min(BACKUP_MAX_PUSH_LIMIT_PER_HOUR, row.push_limit_per_hour),
+      paused: row.paused !== 0,
+      paused_until: row.paused !== 0 ? (row.paused_until ?? null) : null,
+      pause_reason: row.paused === 0 ? null : row.pause_reason === "maintenance" ? "maintenance" : "manual",
+      alerts: row.notify_type !== null,
+    });
+  }
+  monitors.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const outWindows = windows
+    .map(windowPayload)
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const withoutFingerprint: Omit<SyncPayload, "fingerprint"> = {
+    version: SYNC_PROTOCOL_VERSION,
+    main_id: mainId,
+    monitors,
+    windows: outWindows,
+    skipped,
+  };
+  const fingerprint = await fingerprintOf(withoutFingerprint);
+  return { mainId, monitors, windows: outWindows, skipped, fingerprint };
+}
+
+function windowPayload(window: MaintenanceWindow): SyncWindowPayload {
+  return {
+    id: window.id,
+    name: window.name,
+    monitor_ids: window.monitorIds,
+    mode: window.mode,
+    starts_at: window.startsAt,
+    ends_at: window.endsAt,
+    weekdays: window.weekdays,
+    local_start:
+      window.localStart === null
+        ? null
+        : `${String(window.localStart.hour).padStart(2, "0")}:${String(window.localStart.minute).padStart(2, "0")}`,
+    duration_seconds: window.durationSeconds,
+    timezone: window.timezone,
+    early_end_at: window.earlyEndAt,
+  };
+}
+
+/** The snapshot as the payload sent over HTTPS. */
+export function payloadOf(snapshot: BuiltSnapshot): SyncPayload {
+  return {
+    version: SYNC_PROTOCOL_VERSION,
+    main_id: snapshot.mainId,
+    fingerprint: snapshot.fingerprint,
+    monitors: snapshot.monitors,
+    windows: snapshot.windows,
+    skipped: snapshot.skipped,
+  };
+}
+
+/** SHA-256 in hex over the canonical snapshot fields (without the fingerprint itself). */
+export async function fingerprintOf(value: Omit<SyncPayload, "fingerprint">): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ------------------------------------------------------------ validation
+
+export type SyncParseResult =
+  | { ok: true; value: SyncPayload }
+  | { ok: false; code: string; message: string };
+
+function fail(code: string, message: string): SyncParseResult {
+  return { ok: false, code, message };
+}
+
+function unknownField(fields: Record<string, unknown>, allowed: ReadonlySet<string>): string | null {
+  for (const key of Object.keys(fields)) {
+    if (!allowed.has(key)) return key;
+  }
+  return null;
+}
+
+function validTimeZone(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return false;
+  if (trimmed.startsWith("+") || trimmed.startsWith("-")) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseMonitor(raw: unknown, index: number, limits: TargetLimits): { ok: true; value: SyncMonitorPayload } | { ok: false; code: string; message: string } {
+  const where = `monitor ${index}`;
+  if (!isRecord(raw)) return { ok: false, code: "invalid_copy", message: `${where} must be an object` };
+  const unknown = unknownField(raw, MONITOR_FIELDS);
+  if (unknown !== null) {
+    return { ok: false, code: "unsupported_field", message: `This backup does not understand the field: ${unknown} (${where}). Update the backup Canary first.` };
+  }
+  const bad = (field: string) => ({ ok: false as const, code: "invalid_copy", message: `${where} has an invalid field: ${field}` });
+  const { id, name, type, interval_seconds, grace_seconds, url, method, expected_status, timeout_ms,
+    latency_threshold_ms, follow_redirects, group, push_token, push_limit_per_hour, paused, paused_until,
+    pause_reason, alerts } = raw;
+  if (typeof id !== "string" || id.length === 0 || id.length > 128) return bad("id");
+  if (typeof name !== "string" || name.trim().length === 0 || name.length > NAME_MAX) return bad("name");
+  if (type !== "push" && type !== "pull") return bad("type");
+  if (!Number.isSafeInteger(interval_seconds) || (interval_seconds as number) < limits.minIntervalSeconds || (interval_seconds as number) > MAX_INTERVAL_SECONDS) return bad("interval_seconds");
+  if (!Number.isSafeInteger(grace_seconds) || (grace_seconds as number) < 0 || (grace_seconds as number) > MAX_GRACE_SECONDS) return bad("grace_seconds");
+  if (typeof method !== "string" || !METHODS.has(method)) return bad("method");
+  if (!Number.isSafeInteger(timeout_ms) || (timeout_ms as number) < 1 || (timeout_ms as number) > limits.maxTimeoutMs) return bad("timeout_ms");
+  if (expected_status !== null && (!Number.isSafeInteger(expected_status) || (expected_status as number) < 100 || (expected_status as number) > 599)) return bad("expected_status");
+  if (latency_threshold_ms !== null && (!Number.isSafeInteger(latency_threshold_ms) || (latency_threshold_ms as number) < 0)) return bad("latency_threshold_ms");
+  if (typeof follow_redirects !== "boolean") return bad("follow_redirects");
+  if (group !== null && (typeof group !== "string" || group.length > GROUP_MAX)) return bad("group");
+  if (!Number.isSafeInteger(push_limit_per_hour) || (push_limit_per_hour as number) < 1 || (push_limit_per_hour as number) > limits.maxPushLimitPerHour) return bad("push_limit_per_hour");
+  if (typeof paused !== "boolean") return bad("paused");
+  if (paused_until !== null && !Number.isSafeInteger(paused_until)) return bad("paused_until");
+  if (pause_reason !== null && pause_reason !== "manual" && pause_reason !== "maintenance") return bad("pause_reason");
+  if (typeof alerts !== "boolean") return bad("alerts");
+  if (type === "pull") {
+    if (typeof url !== "string" || url.length === 0 || url.length > 2048) return bad("url");
+    const target = checkTarget(url, limits.target === "node");
+    if (!target.ok) return bad("url");
+    if (push_token !== null) return bad("push_token");
+    if (method !== "GET" && method !== "HEAD") return bad("method");
+  } else {
+    if (url !== null) return bad("url");
+    if (expected_status !== null) return bad("expected_status");
+    if (latency_threshold_ms !== null) return bad("latency_threshold_ms");
+    if (follow_redirects !== false) return bad("follow_redirects");
+    if (method !== "GET") return bad("method");
+    if (typeof push_token !== "string" || !isValidPushToken(push_token)) return bad("push_token");
+  }
+  if (!paused && (paused_until !== null || pause_reason !== null)) return bad("pause_reason");
+  return {
+    ok: true,
+    value: {
+      id, name, type: type as "push" | "pull", interval_seconds: interval_seconds as number,
+      grace_seconds: grace_seconds as number, url: url as string | null, method,
+      expected_status: expected_status as number | null, timeout_ms: timeout_ms as number,
+      latency_threshold_ms: latency_threshold_ms as number | null,
+      follow_redirects: follow_redirects as boolean, group: group as string | null,
+      push_token: push_token as string | null, push_limit_per_hour: push_limit_per_hour as number,
+      paused: paused as boolean, paused_until: paused_until as number | null,
+      pause_reason: pause_reason as "manual" | "maintenance" | null, alerts: alerts as boolean,
+    },
+  };
+}
+
+function parseWindow(raw: unknown, index: number): { ok: true; value: SyncWindowPayload } | { ok: false; code: string; message: string } {
+  const where = `window ${index}`;
+  if (!isRecord(raw)) return { ok: false, code: "invalid_copy", message: `${where} must be an object` };
+  const unknown = unknownField(raw, WINDOW_FIELDS);
+  if (unknown !== null) {
+    return { ok: false, code: "unsupported_field", message: `This backup does not understand the field: ${unknown} (${where}). Update the backup Canary first.` };
+  }
+  const bad = (field: string) => ({ ok: false as const, code: "invalid_copy", message: `${where} has an invalid field: ${field}` });
+  const { id, name, monitor_ids, mode, starts_at, ends_at, weekdays, local_start, duration_seconds, timezone, early_end_at } = raw;
+  if (typeof id !== "string" || id.length === 0 || id.length > 128) return bad("id");
+  if (typeof name !== "string" || name.trim().length === 0 || name.length > NAME_MAX) return bad("name");
+  if (monitor_ids !== null) {
+    if (!Array.isArray(monitor_ids) || monitor_ids.length === 0) return bad("monitor_ids");
+    if (monitor_ids.some((entry) => typeof entry !== "string" || entry.length === 0 || entry.length > 128)) return bad("monitor_ids");
+  }
+  if (mode !== "once" && mode !== "repeating") return bad("mode");
+  if (early_end_at !== null && !Number.isSafeInteger(early_end_at)) return bad("early_end_at");
+  if (mode === "once") {
+    if (!Number.isSafeInteger(starts_at) || !Number.isSafeInteger(ends_at)) return bad("ends_at");
+    if ((ends_at as number) <= (starts_at as number)) return bad("ends_at");
+    if ((ends_at as number) - (starts_at as number) > 31_536_000 * 1000) return bad("ends_at");
+    if (weekdays !== null || local_start !== null || duration_seconds !== null || timezone !== null) return bad("mode");
+  } else {
+    if (!Array.isArray(weekdays) || weekdays.length === 0 || weekdays.some((d) => !Number.isSafeInteger(d) || (d as number) < 0 || (d as number) > 6)) return bad("weekdays");
+    if (typeof local_start !== "string" || !LOCAL_START.test(local_start)) return bad("local_start");
+    if (!Number.isSafeInteger(duration_seconds) || (duration_seconds as number) < 60 || (duration_seconds as number) > 604_800) return bad("duration_seconds");
+    if (!validTimeZone(timezone)) return bad("timezone");
+    if (starts_at !== null || ends_at !== null) return bad("mode");
+  }
+  return {
+    ok: true,
+    value: {
+      id, name, monitor_ids: monitor_ids as string[] | null, mode: mode as "once" | "repeating",
+      starts_at: starts_at as number | null, ends_at: ends_at as number | null,
+      weekdays: weekdays as number[] | null, local_start: local_start as string | null,
+      duration_seconds: duration_seconds as number | null, timezone: timezone as string | null,
+      early_end_at: early_end_at as number | null,
+    },
+  };
+}
+
+/**
+ * Strictly validate a copy request. Anything this backup does not know (a
+ * newer format, an extra field, a value out of range) is refused without
+ * echoing the body: an error never contains a push token or another secret.
+ */
+export function parseSyncPayload(raw: unknown, limits: TargetLimits): SyncParseResult {
+  if (!isRecord(raw)) return fail("invalid_copy", "The copy must be a JSON object.");
+  const unknown = unknownField(raw, TOP_FIELDS);
+  if (unknown !== null) return fail("unsupported_field", `This backup does not understand the field: ${unknown}. Update the backup Canary first.`);
+  if (!("version" in raw) || !Number.isSafeInteger(raw.version)) return fail("invalid_copy", "version must be an integer.");
+  if (raw.version !== SYNC_PROTOCOL_VERSION) {
+    return fail(
+      "unsupported_version",
+      `This backup does not understand copy format version ${String(raw.version)}. Update the backup Canary first.`,
+    );
+  }
+  if (typeof raw.main_id !== "string" || raw.main_id.length === 0 || raw.main_id.length > 128) {
+    return fail("invalid_copy", "main_id must be a string.");
+  }
+  if (typeof raw.fingerprint !== "string" || raw.fingerprint.length === 0 || raw.fingerprint.length > 128) {
+    return fail("invalid_copy", "fingerprint must be a string.");
+  }
+  if (!Array.isArray(raw.monitors)) return fail("invalid_copy", "monitors must be an array.");
+  if (!Array.isArray(raw.windows)) return fail("invalid_copy", "windows must be an array.");
+  if (!Array.isArray(raw.skipped)) return fail("invalid_copy", "skipped must be an array.");
+  const monitors: SyncMonitorPayload[] = [];
+  const monitorIds = new Set<string>();
+  for (let index = 0; index < raw.monitors.length; index += 1) {
+    const parsed = parseMonitor(raw.monitors[index], index, limits);
+    if (!parsed.ok) return parsed;
+    if (monitorIds.has(parsed.value.id)) return fail("invalid_copy", `monitor ${index} has a duplicate id.`);
+    monitorIds.add(parsed.value.id);
+    monitors.push(parsed.value);
+  }
+  const windows: SyncWindowPayload[] = [];
+  const windowIds = new Set<string>();
+  for (let index = 0; index < raw.windows.length; index += 1) {
+    const parsed = parseWindow(raw.windows[index], index);
+    if (!parsed.ok) return parsed;
+    if (windowIds.has(parsed.value.id)) return fail("invalid_copy", `window ${index} has a duplicate id.`);
+    windowIds.add(parsed.value.id);
+    windows.push(parsed.value);
+  }
+  const skipped: SkippedPayload[] = [];
+  for (let index = 0; index < raw.skipped.length; index += 1) {
+    const entry = raw.skipped[index];
+    if (!isRecord(entry) || typeof entry.name !== "string" || entry.name.length === 0 || entry.name.length > NAME_MAX) {
+      return fail("invalid_copy", `skipped ${index} is not valid.`);
+    }
+    if (entry.reason !== "home" && entry.reason !== "self-signed") return fail("invalid_copy", `skipped ${index} has an invalid reason.`);
+    const unknownSkipped = unknownField(entry, new Set(["name", "reason"]));
+    if (unknownSkipped !== null) {
+      return fail("unsupported_field", `This backup does not understand the field: ${unknownSkipped} (skipped ${index}). Update the backup Canary first.`);
+    }
+    skipped.push({ name: entry.name, reason: entry.reason });
+  }
+  return {
+    ok: true,
+    value: {
+      version: SYNC_PROTOCOL_VERSION,
+      main_id: raw.main_id,
+      fingerprint: raw.fingerprint,
+      monitors,
+      windows,
+      skipped,
+    },
+  };
+}

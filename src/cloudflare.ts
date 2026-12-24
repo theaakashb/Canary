@@ -12,7 +12,7 @@ import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS } from "./scheduler/limits.ts
  * `cf deploy` refuses to deploy while a declared secret is missing. A secret
  * set on the Worker is still bound, and kept across deploys.
  */
-type OptionalEnv = { HEARTBEAT_URL?: string };
+type OptionalEnv = { HEARTBEAT_URL?: string; SYNC_TOKEN?: string };
 
 function devServer(): boolean {
   return (import.meta as { env?: { DEV?: boolean } }).env?.DEV === true;
@@ -56,6 +56,7 @@ export default {
       alertLimits: CLOUDFLARE_ALERT_LIMITS,
       subrequestLimit: CLOUDFLARE_SUBREQUESTS,
       heartbeatUrl: (env as OptionalEnv).HEARTBEAT_URL,
+      syncToken: (env as OptionalEnv).SYNC_TOKEN,
     });
   },
 } satisfies ExportedHandler<Env>;

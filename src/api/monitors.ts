@@ -534,6 +534,8 @@ export interface AdminMonitor {
   ignore_tls: boolean;
   /** The admin list's group, or null. Never public. */
   group: string | null;
+  /** True when this row was copied from the main Canary and is read-only here. */
+  copied: boolean;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url_set: boolean;
@@ -581,6 +583,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     follow_redirects: row.follow_redirects !== 0,
     ignore_tls: row.ignore_tls !== 0,
     group: row.group_name ?? null,
+    copied: row.copied_from !== null,
     push_token: row.push_token,
     notify_type: row.notify_type,
     notify_webhook_url_set: row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,

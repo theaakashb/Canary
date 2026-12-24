@@ -456,6 +456,7 @@ export function maintenanceWindowView(window: MaintenanceWindow, now: number) {
     duration_seconds: window.durationSeconds,
     timezone: window.timezone,
     current: occurrence === null ? null : { starts_at: occurrence.start, ends_at: occurrence.end },
+    copied: window.copiedFrom !== null,
     created_at: window.createdAt,
     updated_at: window.updatedAt,
   };

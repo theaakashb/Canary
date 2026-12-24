@@ -72,6 +72,8 @@ export interface ApiMonitor {
   alert_failure?: ApiAlertFailure | null;
   // Groups and thirty days.
   group?: string | null;
+  /** True when copied from the main Canary; read-only on the backup. */
+  copied?: boolean;
   days_start?: number;
   days?: (ApiFigure | null)[];
   uptime_30d?: ApiShares | null;
@@ -93,6 +95,8 @@ export interface ApiMaintenanceWindow {
   timezone: string | null;
   /** The occurrence active now, or null. */
   current: { starts_at: number; ends_at: number } | null;
+  /** True when copied from the main Canary; read-only on the backup. */
+  copied?: boolean;
   created_at: number;
   updated_at: number;
 }
@@ -124,6 +128,26 @@ export interface ApiInstallation {
   results_per_minute?: ApiMeter;
   unverified_certificates: boolean;
   heartbeat_configured?: boolean;
+}
+
+export interface ApiSyncSkipped {
+  name: string;
+  reason: "home" | "self-signed";
+}
+
+export interface ApiSyncStatus {
+  configured: boolean;
+  token_problem: string | null;
+  role: "main" | "backup";
+  last_copy_at: number | null;
+  last_attempt_at: number | null;
+  error: { code: string; message: string } | null;
+  pending_confirm: { main_id: string; empty: boolean; at: number } | null;
+  skipped: ApiSyncSkipped[];
+  unheard_push: string[];
+  monitors: number | null;
+  windows: number | null;
+  stale: boolean;
 }
 
 export type Visibility = "off" | "status" | "details";

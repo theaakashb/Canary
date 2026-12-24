@@ -165,16 +165,22 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
                           <Bird mood="resting" mini label={false} />
                           {status.text}
                         </span>
-                        <button type="button" class="cn-btn cn-btn-outline" disabled={busy === w.id} onClick={() => void end(w)}>
-                          End now
-                        </button>
+                        {w.copied ? null : (
+                          <button type="button" class="cn-btn cn-btn-outline" disabled={busy === w.id} onClick={() => void end(w)}>
+                            End now
+                          </button>
+                        )}
                       </>
                     ) : (
                       <>
                         <span class={`cn-tag${status.kind === "ended" ? " cn-is-quiet" : ""}`}>{status.text}</span>
-                        <a class="cn-btn cn-btn-outline" href={edit} data-edit-window={w.id}>
-                          Edit<span class="cn-sr"> {w.name}</span>
-                        </a>
+                        {w.copied ? (
+                          <span class="cn-chip">Copied</span>
+                        ) : (
+                          <a class="cn-btn cn-btn-outline" href={edit} data-edit-window={w.id}>
+                            Edit<span class="cn-sr"> {w.name}</span>
+                          </a>
+                        )}
                       </>
                     )}
                   </div>
@@ -331,6 +337,26 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
       else setDeleteProblem(problemText(error));
       setBusy(false);
     }
+  }
+
+  if (isEdit && existing?.copied) {
+    return (
+      <>
+        <div class="cn-pagehead">
+          <div>
+            <h1 class="cn-title" id="main-title" tabIndex={-1}>
+              Edit window
+            </h1>
+          </div>
+        </div>
+        <Notice lead="Copied from the main Canary.">Change it there.</Notice>
+        <p>
+          <a class="cn-btn cn-btn-outline" href="/maintenance">
+            Back to maintenance
+          </a>
+        </p>
+      </>
+    );
   }
 
   const p = problems;

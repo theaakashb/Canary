@@ -34,7 +34,7 @@ import { createD1Backend, insertMonitor, resetBackend, type TestBackend } from "
  *   settling time starts when the last cut, outage or block ends.
  * - power cuts at home: main does not tick and senders at home do not push;
  * - backup outages: the backup does not tick and receives no pushes;
- * - the main-watching monitor's interval (1 or 5 minutes) and grace (1, 4,
+ * - the main-watching monitor's interval (1, 2 or 5 minutes) and grace (1, 4,
  *   7, 10 or 60 minutes): a long grace lets main be gone for longer before
  *   the backup knows, and the hold must outlast that;
  * - alert services blocked on one side at a time, and never on the backup
@@ -347,6 +347,7 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
         interval_seconds: sender.interval,
         grace_seconds: sender.grace,
         push_token: token(sender.id),
+        ...(side === "backup" ? { copied_from: `main-${sender.id}`, sync_alerts: 1 } : {}),
         ...hook(side, sender.id),
       });
     }
@@ -358,6 +359,7 @@ async function runWorld(mainDb: DbAdapter, backupDb: DbAdapter, world: World): P
         url: `http://site.example/${site.id}`,
         interval_seconds: site.interval,
         timeout_ms: SHORT,
+        ...(side === "backup" ? { copied_from: `main-${site.id}`, sync_alerts: 1 } : {}),
         ...hook(side, site.id),
       });
     }
