@@ -13,7 +13,7 @@ import { browserRouter, currentLocation, ownsLocation, pushLocation, routeNotice
 import { parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiUptime } from "../src/client/lib/types.ts";
 import { createStandin, type MaintenanceWindow, type StorageLike } from "../site/standin.ts";
-import { advanceTour, guideView } from "../site/tour-steps.ts";
+import { advanceTour, guideName, guideView, prefillPlan } from "../site/tour-steps.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const START = new Date(2026, 11, 23, 10, 0, 0).getTime();
@@ -429,6 +429,7 @@ test("the page's sources keep their strict CSP, relative addresses and notices",
   assert.ok(css.includes('a[href="/status"]'), "the demo does not hide the status page link");
   assert.ok(css.includes(".st-app { min-width: 0; min-height:"), "the demo does not reserve its height");
   assert.ok(css.includes(".st-step { min-width: 0;") && css.includes("overflow-wrap: anywhere;"), "the guide does not break long words");
+  assert.ok(css.includes('a[href="/import"]'), "the demo does not hide the import page links");
   const appCss = readFileSync(join(ROOT, "src/client/styles/canary.css"), "utf8");
   assert.ok(appCss.includes(".cn-headline {") && appCss.includes("letter-spacing: -0.03em; overflow-wrap: anywhere;"), "headlines do not break long words");
   assert.ok(appCss.includes(".cn-lead { max-width: 560px; font-size: 18px; color: var(--soft); overflow-wrap: anywhere; }"), "lead text does not break long words");
@@ -496,7 +497,27 @@ test("saved state with the wrong version, a missing field or a broken shape star
     }],
     ["alert time out of range", (raw) => {
       const s = JSON.parse(raw);
-      s.monitors[0].alerts = [{ id: 1, from_state: "up", to_state: "down", created_at: 1e300, spell: null }];
+      s.monitors[0].alerts = [{ id: 1, from_state: "up", to_state: "down", created_at: 9_000_000_000_000_000, spell: null }];
+      return JSON.stringify(s);
+    }],
+    ["fractional alert time", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors[0].alerts = [{ id: 1, from_state: "up", to_state: "down", created_at: 1.5, spell: null }];
+      return JSON.stringify(s);
+    }],
+    ["too many alerts", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors[0].alerts = Array.from({ length: 21 }, (_, i) => ({ id: i, from_state: "up", to_state: "down", created_at: START, spell: null }));
+      return JSON.stringify(s);
+    }],
+    ["too many sub-checks", (raw) => {
+      const s = JSON.parse(raw);
+      s.monitors[0].subchecks = Array.from({ length: 21 }, (_, i) => ({ name: `check ${i}`, state: "up", message: "ok", updated_at: START, ttl_seconds: null, expires_at: null }));
+      return JSON.stringify(s);
+    }],
+    ["too many windows", (raw) => {
+      const s = JSON.parse(raw);
+      s.windows = Array.from({ length: 201 }, (_, i) => ({ ...s.windows[0], id: `w${i}` }));
       return JSON.stringify(s);
     }],
     ["very long name", (raw) => {
@@ -506,7 +527,13 @@ test("saved state with the wrong version, a missing field or a broken shape star
     }],
     ["too many monitors", (raw) => {
       const s = JSON.parse(raw);
-      s.monitors = Array.from({ length: 201 }, (_, i) => ({ ...s.monitors[0], id: `m${i}` }));
+      s.monitors = Array.from({ length: 201 }, (_, i) => ({
+        ...s.monitors[0],
+        id: `m${i}`,
+        results: [],
+        alerts: [],
+        days: Array.from({ length: 30 }, () => null),
+      }));
       return JSON.stringify(s);
     }],
     ["too many results", (raw) => {
@@ -514,7 +541,7 @@ test("saved state with the wrong version, a missing field or a broken shape star
       s.monitors[0].results = Array.from({ length: 61 }, () => ({ ...s.monitors[0].results[0] }));
       return JSON.stringify(s);
     }],
-    ["oversized saved state", (raw) => raw + " ".repeat(1_000_001)],
+    ["oversized saved state", (raw) => raw],
     ["wrong days length", (raw) => {
       const s = JSON.parse(raw);
       s.monitors[0].days = [];
@@ -533,10 +560,31 @@ test("saved state with the wrong version, a missing field or a broken shape star
     createStandin({ storage, now: () => START, autoTick: false });
     const raw = storage.getItem("canary.demo.v1");
     assert.ok(raw, name);
-    storage.setItem("canary.demo.v1", mutate(raw));
+    let altered = mutate(raw);
+    let marked = false;
+    try {
+      const parsed: unknown = JSON.parse(altered);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const state = parsed as { monitors?: unknown[] };
+        if (Array.isArray(state.monitors)) {
+          const index = state.monitors.findIndex((m) => typeof m === "object" && m !== null);
+          if (index >= 0) {
+            (state.monitors[index] as { id: string }).id = "marker";
+            marked = true;
+          }
+        }
+        altered = JSON.stringify(state);
+        // Keep the oversized case over the raw character limit after re-serialising.
+        if (name === "oversized saved state") altered += " ".repeat(1_000_001);
+      }
+    } catch {
+      // Broken JSON has no monitor to mark; the fresh board below is the check.
+    }
+    storage.setItem("canary.demo.v1", altered);
     const fresh = createStandin({ storage, now: () => START, autoTick: false });
     assert.equal(fresh.listMonitors().length, 18, name);
     assert.deepEqual(fresh.getTour(), { step: "1" }, name);
+    if (marked) assert.equal(fresh.listMonitors().some((m) => m.id === "marker"), false, `${name}: altered state was accepted`);
     const saved = JSON.parse(storage.getItem("canary.demo.v1") ?? "{}") as { v?: number; monitors?: unknown[] };
     assert.equal(saved.v, 3, name);
     assert.equal(saved.monitors?.length, 18, name);
@@ -821,4 +869,92 @@ test("keywords are kept, changed and cleared; HEAD and push monitors are refused
   const timed = await kw.call("POST", "/monitors", { name: "Keyword six", type: "pull", url: "https://keyword-six.example.com/", interval_seconds: 60, keyword: "ok" });
   assert.equal(timed.status, 400);
   assert.equal(timed.data.error, "over_budget");
+});
+
+
+test("the guide shortens very long names and the prefill leaves typed text alone", () => {
+  const long = "A".repeat(200);
+  const short = guideName(long);
+  assert.equal(Array.from(short).length, 40);
+  assert.ok(short.endsWith("…"));
+  assert.equal(guideName("My site"), "My site");
+  assert.equal(guideName("B".repeat(40)), "B".repeat(40));
+  assert.equal(guideName("B".repeat(41)), "B".repeat(39) + "…");
+
+  const monitor = (name: string): ApiMonitor => ({
+    id: "m1",
+    name,
+    type: "pull",
+    interval_seconds: 60,
+    grace_seconds: 0,
+    url: "https://my-site.example.com/",
+    method: "GET",
+    expected_status: null,
+    timeout_ms: 8000,
+    latency_threshold_ms: 800,
+    follow_redirects: false,
+    ignore_tls: false,
+    keyword: null,
+    push_token: null,
+    notify_type: "telegram",
+    notify_webhook_url_set: false,
+    notify_telegram_bot_token_set: true,
+    notify_telegram_chat_id: "-1000000000000",
+    notify_telegram_thread_id: null,
+    notify_telegram_silent: false,
+    paused: false,
+    paused_until: null,
+    push_limit_per_hour: 120,
+    state: "up",
+    own_state: "up",
+    own_message: null,
+    own_at: START,
+    subchecks: [],
+    results: [],
+    deadline_at: null,
+    created_at: START,
+    alert_failure: null,
+  });
+  const view = guideView({ step: "3", monitorId: "m1" }, parseRoute("/", ""), monitor(long), []);
+  assert.ok(view.text.includes(short));
+  assert.equal(view.text.includes("A".repeat(41)), false);
+  const downAlert = { id: 1, from_state: "up" as const, to_state: "down" as const, created_at: START, spell: null };
+  const down = guideView({ step: "4", monitorId: "m1" }, parseRoute("/", ""), monitor(long), [downAlert]);
+  assert.ok(down.text.includes(short));
+  assert.ok((down.message ?? "").startsWith(`${short}\n`));
+  assert.equal((down.message ?? "").includes("A".repeat(41)), false);
+
+  // Empty form: everything is filled and Telegram is chosen.
+  assert.deepEqual(prefillPlan({ name: "", url: "", group: "", slow: "", channel: "none" }), {
+    telegram: true,
+    name: "My site",
+    url: "https://my-site.example.com/",
+    slow: "800",
+    bot: "123456789:invented-token-for-demo",
+    chat: "-1000000000000",
+  });
+  // Typed name and address stay; only the empty slow field is filled and the channel is left alone.
+  const typed = prefillPlan({ name: "Mine own", url: "https://mine.example.com/", group: "", slow: "", channel: "none" });
+  assert.deepEqual(typed, { telegram: false, slow: "800" });
+  assert.equal("name" in typed, false);
+  assert.equal("url" in typed, false);
+  // A chosen channel is kept even when the text fields are empty.
+  assert.equal(prefillPlan({ name: "", url: "", group: "", slow: "", channel: "webhook" }).telegram, false);
+});
+
+test("the stand-in refuses an address over 2,048 characters, as the API does, and keeps 2,048", async () => {
+  const env = setup();
+  const base = "https://long.example.com/";
+  const at = (n: number) => base + "a".repeat(n - base.length);
+  const over = await env.call("POST", "/monitors", { name: "Too long", type: "pull", url: at(2049), interval_seconds: 3600 });
+  assert.equal(over.status, 400);
+  assert.match(String(over.data.message), /url must be at most 2048 characters/);
+  const ok = await env.call("POST", "/monitors", { name: "Long enough", type: "pull", url: at(2048), interval_seconds: 3600 });
+  assert.equal(ok.status, 201);
+  const id = (ok.data as unknown as ApiMonitor).id;
+  assert.equal((await env.call("PATCH", `/monitors/${id}`, { url: at(2049) })).status, 400);
+  assert.equal((await env.call("PATCH", `/monitors/${id}`, { url: at(2048) })).status, 200);
+  // The 2,048-character address survives a reload.
+  const again = createStandin({ storage: env.storage, now: () => env.now, autoTick: false });
+  assert.equal(again.getMonitor(id)?.url, at(2048));
 });

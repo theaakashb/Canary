@@ -1,6 +1,8 @@
 // The public page's own build: site/ -> dist-site/. Separate from the app's
 // build, so nothing of it ends up in the Worker or the container.
 
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
 import { defineConfig } from "vite";
 
@@ -25,10 +27,23 @@ function siteUrl(): string {
   return raw.replace(/\/+$/, "");
 }
 
+const IMPORT_PAGE_STUB = join(dirname(fileURLToPath(import.meta.url)), "site", "import-stub.tsx");
+const NO_WASM = "\0canary-site-no-wasm";
+
 function sitePlugin(base: string): Plugin {
   return {
     name: "canary-site",
     enforce: "pre",
+    resolveId(source, importer) {
+      // The demo does not include the Uptime Kuma import page or sql.js's WASM.
+      if ((source === "./import.tsx" || source === "../ui/import.tsx") && importer?.replace(/\\/g, "/").endsWith("/src/client/ui/app.tsx")) return IMPORT_PAGE_STUB;
+      if (source === "sql.js/dist/sql-wasm.wasm?url") return NO_WASM;
+      return null;
+    },
+    load(id) {
+      if (id === NO_WASM) return 'export default "";';
+      return null;
+    },
     // The dashboard's stylesheet names its fonts under /status/fonts; the public
     // page keeps its own copies next to itself, at relative addresses.
     transform(code, id) {

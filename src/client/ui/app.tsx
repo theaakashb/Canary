@@ -123,8 +123,8 @@ export function App() {
   const lastPage = useRef(route.page);
   const navigate = useCallback((to: string, replace = false) => {
     pushLocation(to, replace);
-    const url = new URL(to, location.href);
-    setRoute(parseRoute(url.pathname, url.search));
+    const here = currentLocation();
+    setRoute(parseRoute(here.pathname, here.search));
   }, []);
 
   useEffect(() => {

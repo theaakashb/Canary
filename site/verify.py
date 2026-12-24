@@ -373,6 +373,52 @@ class Checker:
         self.expect(page.evaluate("!!document.activeElement.closest('.st-guide')"), "keyboard 390: second Tab is not in the guide")
         context.close()
 
+    # ------------------------------------------------------------ prefill keeps typing
+
+    def prefill_keeps_typing(self, browser) -> None:
+        label = "prefill keeps typing"
+        context = browser.new_context(viewport={"width": 390, "height": 844}, reduced_motion="reduce")
+        page = context.new_page()
+        errors, _ = self.watch(page, label)
+        page.goto(self.base, wait_until="networkidle")
+        page.evaluate("localStorage.clear()")
+        page.reload(wait_until="networkidle")
+        page.wait_for_timeout(400)
+        # Type into the fields in the same moment the form appears, before the tour prefills it.
+        page.evaluate(
+            """() => {
+              const app = document.querySelector('[data-app]');
+              const observer = new MutationObserver(() => {
+                const name = document.querySelector('#f-name');
+                const url = document.querySelector('#f-url');
+                if (!name || name.dataset.typed) return;
+                name.dataset.typed = '1';
+                name.value = 'Typed first';
+                name.dispatchEvent(new Event('input', { bubbles: true }));
+                if (url) {
+                  url.value = 'https://typed-first.example.com/';
+                  url.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                observer.disconnect();
+              });
+              observer.observe(app, { childList: true, subtree: true });
+            }"""
+        )
+        page.get_by_role("link", name="Add monitor").click()
+        self.wait_guide(page, "We filled this in")
+        page.wait_for_timeout(600)
+        self.expect(page.locator("#f-name").input_value() == "Typed first", f"{label}: the prefill replaced the typed name")
+        self.expect(page.locator("#f-url").input_value() == "https://typed-first.example.com/", f"{label}: the prefill replaced the typed address")
+        self.expect(page.locator('input[name="f-channel"][value="none"]').is_checked(), f"{label}: the prefill changed the typed form's channel")
+        page.locator("[data-ring]").click()
+        self.wait_guide(page, "Waiting for the first check of Typed first")
+        self.wait_guide(page, "Typed first is up")
+        page.get_by_role("button", name="Take it down").click()
+        self.wait_guide(page, "Typed first failed two checks in a row. It has no alert channel, so nobody is told.", timeout=10000)
+        if errors:
+            self.problem(f"{label}: {errors}")
+        context.close()
+
     # ------------------------------------------------------------ step 1, own monitor
 
     def step1_add(self, browser) -> None:
@@ -628,6 +674,12 @@ class Checker:
         page.goto(self.base + "nowhere", wait_until="networkidle")
         page.wait_for_timeout(500)
         self.expect(page.locator("[data-app] h1").first.inner_text() == "Still singing", f"{label}: unknown path did not open the monitors")
+        page.goto(self.base + "#/import", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("[data-app] h1").first.inner_text() == "Still singing", f"{label}: #/import did not lead back to the board")
+        page.goto(self.base + "import", wait_until="networkidle")
+        page.wait_for_timeout(500)
+        self.expect(page.locator("[data-app] h1").first.inner_text() == "Still singing", f"{label}: /import did not lead back to the board")
         # Reload inside a monitor's side page and edit form.
         page.goto(self.base + "#/monitors/shop", wait_until="networkidle")
         page.wait_for_timeout(500)
@@ -763,6 +815,7 @@ class Checker:
         page.wait_for_timeout(400)
         self.expect(not page.locator('a[href="/status"]').is_visible(), f"{label}: the status page link is visible in the demo")
         self.expect(not page.get_by_role("button", name="Sign out").is_visible(), f"{label}: the sign out button is visible in the demo")
+        self.expect(not page.locator('.cn-fieldset:has(a[href="/import"])').is_visible(), f"{label}: the import fieldset is visible in Settings")
 
         # The CSP itself blocks a network fetch if anything ever tried one.
         probe = context.new_page()
@@ -872,6 +925,7 @@ class Checker:
             page.wait_for_timeout(400)
             got = self.check_layout(page, f"{label} tour up", False)
             self.expect(got["wide"] <= 0, f"{label}: tour text widened the page")
+            self.expect("…" in self.guide_text(page) and "A" * 41 not in self.guide_text(page), f"{label}: long name not shortened in the guide: {self.guide_text(page)}")
             # The board with the long name.
             page.get_by_role("button", name="Skip the tour").click()
             self.wait_guide(page, "That’s the tour")
@@ -908,6 +962,14 @@ class Checker:
             got = self.check_layout(page, f"{label} tour down", False)
             self.expect(got["wide"] <= 0, f"{label}: step 4 widened the page")
             self.expect(page.locator(".cn-lead").first.evaluate("(e) => e.getBoundingClientRect().right <= innerWidth"), f"{label}: down sentence overflowed")
+            self.expect("A" * 41 not in self.guide_text(page) and "…" in self.guide_text(page), f"{label}: step 4 guide did not shorten the name")
+            page.get_by_role("button", name="Bring it back").click()
+            self.wait_guide(page, "is back up", timeout=8000)
+            page.wait_for_timeout(500)
+            self.expect("A" * 41 not in self.guide_text(page), f"{label}: step 5 guide did not shorten the name")
+            self.expect("A" * 41 not in page.locator(".st-msg").inner_text(), f"{label}: step 5 message did not shorten the name")
+            ratio = page.evaluate("document.querySelector('.st-guide').getBoundingClientRect().height / innerHeight")
+            self.expect(ratio <= 0.37, f"{label}: step 5 guide grew to {ratio:.0%} with a long name")
             if errors:
                 self.problem(f"{label}: {errors}")
             context.close()
@@ -960,6 +1022,7 @@ class Checker:
         self.expect('name="twitter:image:alt"' in index, "twitter:image:alt missing")
         self.expect("connect-src 'none'" in headers and "default-src 'none'" in headers, "_headers CSP is not strict")
         self.expect("unsafe-inline" not in headers, "_headers CSP still allows inline styles")
+        self.expect(not list(DIST.rglob("*.wasm")), "a WASM file is in dist-site")
         for src in re.findall(r'<script[^>]+src="([^"]+)"', index) + re.findall(r'<link[^>]+href="([^"]+)"', index):
             self.expect(not src.startswith("/") and "://" not in src, f"index has an absolute asset address: {src}")
         for url in re.findall(r'url\(([^)]+)\)', css):
@@ -1019,6 +1082,7 @@ def main() -> int:
                 check.full_tour(browser, 390, 844, "dark", True)
                 check.full_tour(browser, 390, 844, "light", True)
                 check.keyboard_tour(browser)
+                check.prefill_keeps_typing(browser)
                 check.step1_add(browser)
                 check.off_path(browser)
                 check.reloads(browser)

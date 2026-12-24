@@ -25,6 +25,54 @@ const WORDS = {
   deletedDone: "Your monitor was deleted. That’s the tour. The demo is yours to play with.",
 } as const;
 
+const PREFILL = {
+  name: "My site",
+  url: "https://my-site.example.com/",
+  slow: "800",
+  bot: "123456789:invented-token-for-demo",
+  chat: "-1000000000000",
+};
+
+export interface PrefillInput {
+  name: string;
+  url: string;
+  group: string;
+  slow: string;
+  channel: string;
+}
+
+export interface PrefillPlan {
+  name?: string;
+  url?: string;
+  slow?: string;
+  telegram: boolean;
+  bot?: string;
+  chat?: string;
+}
+
+/** What the tour fills into the add form: empty fields only, and Telegram only on an untouched form. */
+export function prefillPlan(current: PrefillInput): PrefillPlan {
+  const typed = current.name !== "" || current.url !== "" || current.group !== "" || current.slow !== "";
+  const telegram = !typed && current.channel === "none";
+  const plan: PrefillPlan = { telegram };
+  if (current.name === "") plan.name = PREFILL.name;
+  if (current.url === "") plan.url = PREFILL.url;
+  if (current.slow === "") plan.slow = PREFILL.slow;
+  if (telegram) {
+    plan.bot = PREFILL.bot;
+    plan.chat = PREFILL.chat;
+  }
+  return plan;
+}
+
+/** A monitor name as the guide shows it: shortened with an ellipsis past 40 characters. */
+export const GUIDE_NAME_LIMIT = 40;
+
+export function guideName(name: string): string {
+  const points = Array.from(name);
+  return points.length > GUIDE_NAME_LIMIT ? `${points.slice(0, GUIDE_NAME_LIMIT - 1).join("")}…` : name;
+}
+
 export type GuideActionLabel = "Start the tour" | "Take it down" | "Bring it back" | "Finish the tour";
 
 export interface GuideView {
@@ -54,7 +102,7 @@ function alertFor(alerts: readonly StoredAlert[], step: "4" | "5"): StoredAlert 
 
 function messageText(monitor: ApiMonitor, alert: StoredAlert | undefined): string | undefined {
   if (!alert) return undefined;
-  return alertContent({ id: monitor.id, name: monitor.name }, [alert], 0).text;
+  return alertContent({ id: monitor.id, name: guideName(monitor.name) }, [alert], 0).text;
 }
 
 /** The next step for the tour, given where the dashboard is and what its monitor is doing. */
@@ -97,20 +145,22 @@ export function guideView(tour: TourState, route: Route, monitor: ApiMonitor | u
       return { n: 2, text: route.page === "add" ? WORDS.step2b : WORDS.step2, messageLabel: telegram, skip: "skip" };
     case "3": {
       if (!monitor) return { n: 3, text: WORDS.waiting("My site"), messageLabel: telegram, skip: "skip" };
+      const name = guideName(monitor.name);
       if (monitor.paused) {
-        return { n: 3, text: WORDS.pausedUp(monitor.name), messageLabel: telegram, action: { label: "Take it down", kind: "primary" }, skip: "skip" };
+        return { n: 3, text: WORDS.pausedUp(name), messageLabel: telegram, action: { label: "Take it down", kind: "primary" }, skip: "skip" };
       }
       if (monitor.state !== "up" && monitor.state !== "degraded") {
-        return { n: 3, text: WORDS.waiting(monitor.name), messageLabel: telegram, skip: "skip" };
+        return { n: 3, text: WORDS.waiting(name), messageLabel: telegram, skip: "skip" };
       }
-      return { n: 3, text: WORDS.up(monitor.name), messageLabel: telegram, action: { label: "Take it down", kind: "primary" }, skip: "skip" };
+      return { n: 3, text: WORDS.up(name), messageLabel: telegram, action: { label: "Take it down", kind: "primary" }, skip: "skip" };
     }
     case "4": {
       if (!monitor) return { n: 4, text: WORDS.downTelegram(WORDS.failed("My site", "pull")), messageLabel: telegram, skip: "skip" };
+      const name = guideName(monitor.name);
       if (monitor.paused) {
-        return { n: 4, text: WORDS.pausedDown(monitor.name), messageLabel: telegram, action: { label: "Bring it back", kind: "primary" }, skip: "skip" };
+        return { n: 4, text: WORDS.pausedDown(name), messageLabel: telegram, action: { label: "Bring it back", kind: "primary" }, skip: "skip" };
       }
-      const base = WORDS.failed(monitor.name, monitor.type);
+      const base = WORDS.failed(name, monitor.type);
       const text = monitor.notify_type === "telegram" ? WORDS.downTelegram(base) : monitor.notify_type === "webhook" ? WORDS.downWebhook(base) : WORDS.downNone(base);
       const message = monitor.notify_type === null ? undefined : messageText(monitor, alertFor(alerts, "4"));
       return {
@@ -124,12 +174,13 @@ export function guideView(tour: TourState, route: Route, monitor: ApiMonitor | u
     }
     case "5": {
       if (!monitor) return { n: 5, text: WORDS.recoveredTelegram("My site"), messageLabel: telegram, skip: "skip" };
+      const name = guideName(monitor.name);
       const text =
         monitor.notify_type === "telegram"
-          ? WORDS.recoveredTelegram(monitor.name)
+          ? WORDS.recoveredTelegram(name)
           : monitor.notify_type === "webhook"
-            ? WORDS.recoveredWebhook(monitor.name)
-            : WORDS.recoveredNone(monitor.name);
+            ? WORDS.recoveredWebhook(name)
+            : WORDS.recoveredNone(name);
       const message = monitor.notify_type === null ? undefined : messageText(monitor, alertFor(alerts, "5"));
       return {
         n: 5,

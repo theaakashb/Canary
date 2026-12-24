@@ -7,17 +7,10 @@
 import { parseRoute, type Route } from "../src/client/lib/route.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import type { Standin, TourState } from "./standin.ts";
-import { advanceTour, guideView, type GuideActionLabel, type GuideView } from "./tour-steps.ts";
+import { advanceTour, guideView, prefillPlan, type GuideActionLabel, type GuideView } from "./tour-steps.ts";
 
 const COUNT = 5;
 
-const PREFILL = {
-  name: "My site",
-  url: "https://my-site.example.com/",
-  slow: "800",
-  bot: "123456789:invented-token-for-demo",
-  chat: "-1000000000000",
-};
 
 export interface TourOptions {
   app: HTMLElement;
@@ -283,28 +276,29 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
   }
 
   async function prefillForm(form: HTMLFormElement): Promise<void> {
-    // Fill only empty fields: anything the visitor has typed stays as it is.
-    const setIfEmpty = (selector: string, value: string) => {
+    const value = (selector: string) => form.querySelector<HTMLInputElement>(selector)?.value ?? "";
+    const plan = prefillPlan({
+      name: value("#f-name"),
+      url: value("#f-url"),
+      group: value("#f-group"),
+      slow: value("#f-slow"),
+      channel: form.querySelector<HTMLInputElement>('input[name="f-channel"]:checked')?.value ?? "none",
+    });
+    const setIfEmpty = (selector: string, next: string | undefined) => {
+      if (next === undefined) return;
       const input = form.querySelector<HTMLInputElement>(selector);
       if (!input || input.value !== "") return;
-      input.value = value;
+      input.value = next;
       input.dispatchEvent(new Event("input", { bubbles: true }));
     };
-    const typed = ["#f-name", "#f-url", "#f-group", "#f-slow"].some((selector) => {
-      const input = form.querySelector<HTMLInputElement>(selector);
-      return input !== null && input.value !== "";
-    });
-    const channel = form.querySelector<HTMLInputElement>('input[name="f-channel"]:checked')?.value;
-    if (!typed && channel === "none") {
-      form.querySelector<HTMLInputElement>('input[name="f-channel"][value="telegram"]')?.click();
-    }
-    setIfEmpty("#f-name", PREFILL.name);
-    setIfEmpty("#f-url", PREFILL.url);
-    setIfEmpty("#f-slow", PREFILL.slow);
+    if (plan.telegram) form.querySelector<HTMLInputElement>('input[name="f-channel"][value="telegram"]')?.click();
+    setIfEmpty("#f-name", plan.name);
+    setIfEmpty("#f-url", plan.url);
+    setIfEmpty("#f-slow", plan.slow);
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     if (form.querySelector<HTMLInputElement>('input[name="f-channel"][value="telegram"]')?.checked) {
-      setIfEmpty("#f-bot", PREFILL.bot);
-      setIfEmpty("#f-chat", PREFILL.chat);
+      setIfEmpty("#f-bot", plan.bot);
+      setIfEmpty("#f-chat", plan.chat);
     }
     scheduleSync();
   }

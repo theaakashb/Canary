@@ -41,12 +41,17 @@ function fromHash(): RouteLocation | null {
   return q >= 0 ? { pathname: rest.slice(0, q), search: rest.slice(q) } : { pathname: rest, search: "" };
 }
 
+/** The demo has no import page: its address leads back to the board. */
+function boardOnly(loc: RouteLocation): RouteLocation {
+  return loc.pathname === "/import" ? { pathname: "/", search: "" } : loc;
+}
+
 function initialLocation(): RouteLocation {
   const hash = fromHash();
-  if (hash) return hash;
+  if (hash) return boardOnly(hash);
   // A reload or shared link at /settings and the like, served the page by the host.
   const relative = `/${location.pathname.slice(baseDir.length)}`;
-  if (relative !== "/" && APP_PATH.test(relative)) return { pathname: relative, search: location.search };
+  if (relative !== "/" && APP_PATH.test(relative)) return boardOnly({ pathname: relative, search: location.search });
   return { pathname: "/", search: "" };
 }
 
@@ -55,13 +60,13 @@ setRouter({
   current() {
     const hash = fromHash();
     if (hash) {
-      last = hash;
-      return hash;
+      last = boardOnly(hash);
+      return last;
     }
     return last;
   },
   push(to, replace) {
-    last = parseTarget(to);
+    last = boardOnly(parseTarget(to));
     const target = `#${last.pathname}${last.search}`;
     if (replace) history.replaceState(null, "", target);
     else history.pushState(null, "", target);

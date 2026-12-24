@@ -997,7 +997,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
     let url: string | null = null;
     if (type === "pull") {
       if (typeof body.url !== "string" || !/^https?:\/\//i.test(body.url)) return apiFailure(400, "invalid_request", "url must start with http:// or https://");
-      url = body.url;
+      if (body.url.trim().length > 2048) return apiFailure(400, "invalid_request", "url must be at most 2048 characters");
+      url = body.url.trim();
     }
     if (type === "push" && typeof body.push_token === "string" && body.push_token !== "" && state.monitors.some((m) => m.push_token === body.push_token)) {
       return apiFailure(409, "push_token_in_use", "Another monitor already uses this push token. Type a different one, or leave it empty.");
@@ -1079,7 +1080,10 @@ export function createStandin(options: StandinOptions = {}): Standin {
     if (name !== undefined) m.name = name;
     const group = text("group", 64);
     if (group !== undefined) m.group = canonicalGroup(group, m.id);
-    if (typeof body.url === "string" && m.type === "pull") m.url = body.url;
+    if (typeof body.url === "string" && m.type === "pull") {
+      if (body.url.trim().length > 2048) return apiFailure(400, "invalid_request", "url must be at most 2048 characters");
+      m.url = body.url.trim();
+    }
     if (typeof body.interval_seconds === "number" && Number.isFinite(body.interval_seconds)) m.interval_seconds = body.interval_seconds;
     if (typeof body.grace_seconds === "number" && Number.isFinite(body.grace_seconds)) m.grace_seconds = body.grace_seconds;
     if ("latency_threshold_ms" in body) m.latency_threshold_ms = typeof body.latency_threshold_ms === "number" ? body.latency_threshold_ms : null;

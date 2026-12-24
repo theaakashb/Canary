@@ -18,6 +18,8 @@ html { scroll-padding-top: 12px; }
 .st-app .cn-page { padding-top: 16px; padding-bottom: 20px; }
 /* The demo has no public status page and no sign-in; leave both links out. */
 .st-app a[href="/status"], .st-app .cn-form-actions > button.cn-btn-outline { display: none; }
+/* The demo has no Uptime Kuma import page. */
+.st-app a[href="/import"], .st-app .cn-fieldset:has(a[href="/import"]), .st-app .cn-card:has(a[href="/import"]) { display: none; }
 .st-note { padding: 0 72px 22px; }
 
 /* ---------- The guide: the frame's own top band, not a box of its own. Stays in view, covers nothing. ---------- */

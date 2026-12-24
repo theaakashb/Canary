@@ -1,7 +1,11 @@
 {
   "compilerOptions": {
     "target": "es2024",
-    "lib": ["es2024", "dom", "dom.iterable"],
+    "lib": [
+      "es2024",
+      "dom",
+      "dom.iterable"
+    ],
     "module": "preserve",
     "moduleResolution": "bundler",
     "types": [],
@@ -14,5 +18,11 @@
     "jsx": "react-jsx",
     "jsxImportSource": "preact"
   },
-  "include": ["src/client", "site/main.tsx", "site/standin.ts", "site/tour.ts"]
+  "include": [
+    "src/client",
+    "site/main.tsx",
+    "site/standin.ts",
+    "site/tour.ts",
+    "site/import-stub.tsx"
+  ]
 }
