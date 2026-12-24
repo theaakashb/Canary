@@ -750,7 +750,7 @@ Telegram and a generic JSON webhook, sent on state changes. One channel per moni
 - A monitor's first known state alerts only when it is `down`.
 - "No data" after a gap is not a change: alerts compare with the last known state.
 - Messages name both states: `down` to `degraded` is "partially recovered, still degraded", and only a change to `up` is "recovered".
-- A recovery says how long ago the monitor stopped being `up`, and whether it was down, degraded or both since, from `events`: "recovered (down to up), 1 h 5 min after it went down". That is time on the clock since the change, not measured downtime: a pause, or a time when Canary was not running, in between is included. That is why the words say "after it went down" and not "down for"; uptime itself counts those times as no data.
+- A recovery says how long ago the monitor stopped being `up`, and whether it was down, degraded or both since, from `events`: "recovered (was down), 1 h 5 min after it went down". That is time on the clock since the change, not measured downtime: a pause, or a time when Canary was not running, in between is included. That is why the words say "after it went down" and not "down for"; uptime itself counts those times as no data.
 
 **Stored, then sent.** An alert is inserted in the same `batch()` as the state change.
 
@@ -762,7 +762,7 @@ Telegram and a generic JSON webhook, sent on state changes. One channel per moni
 
 **A bounded backlog.** A monitor keeps at most 10 waiting alerts, the newest.
 
-- Older ones are trimmed: deleted, counted in `alert_status.skipped`, and the next message that arrives says "(N earlier changes were dropped unsent)" (`"skipped": N` in a webhook).
+- Older ones are trimmed: deleted, counted in `alert_status.skipped`, and the next message that arrives says "(N earlier changes were not sent)" (`"skipped": N` in a webhook).
 - Trimming changes nothing else: an open batch keeps its attempts and its wait.
 - So a runaway monitor with a dead destination keeps about 10 rows waiting, and the read stays small. Measured per query on local D1 with 50 monitors holding 10 waiting alerts each: 500 rows for the scan, 50 for the monitors and up to 50 for the delivery state, about 600 a tick plus the claims and spell reads of the sends. That is at most about 870,000 a day if every monitor kept a full backlog all day, inside the 5 million read quota.
 - A tick with nothing waiting reads only the scan, normally no rows.

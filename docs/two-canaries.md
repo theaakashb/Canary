@@ -77,7 +77,8 @@ What it misses:
 
 ## Step 2: the backup stays quiet while the main one runs
 
-On the backup, set `standby_for` to the id of its `Home Canary` monitor:
+On the backup, open **Settings** and choose `Home Canary` under **Backup
+mode**. Or set `standby_for` to that monitor's id through the API:
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/settings \
@@ -107,7 +108,7 @@ never copied.
 - If `Home Canary` is deleted later, copied monitors keep the channel they had
   and alert at once.
 
-`{"standby_for":null}` turns backup mode off. Copied monitors then keep the
+**Off** in Settings, or `{"standby_for":null}`, turns backup mode off. Copied monitors then keep the
 alert channel they already have and alert at once. If you set `standby_for`
 again, give that monitor alerts first.
 

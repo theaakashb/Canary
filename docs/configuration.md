@@ -47,7 +47,7 @@ After 2 days without a successful settings copy, it is also `degraded`, with
 ## Settings in the database
 
 These are stored in the database, not in the environment. Change them with
-`PATCH /api/v1/settings`; the first two can also be changed in Settings:
+`PATCH /api/v1/settings`, or in Settings:
 
 - **Public visibility:** `off` by default. See [API and public status](api.md).
 - **`public_refresh_seconds`:** how often the public page refreshes: `60`
