@@ -55,7 +55,8 @@ every-minute cron trigger. If a migration fails, nothing is deployed. See
 ## 4. Check it works
 
 The Worker answers on `https://canary.<your-subdomain>.workers.dev` (unless you
-turn `workers.dev` off) and on any custom domain you add to it. From a device
+turn `workers.dev` off, which needs
+[a line in the config](deploy.md#what-the-commands-do) to last) and on any custom domain you add to it. From a device
 that is in `ALLOWED_CLIENTS`, run:
 
 ```sh
