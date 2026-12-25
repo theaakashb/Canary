@@ -879,7 +879,7 @@ Optional, off by default. When a monitor goes down, Canary can send one signed r
 - `alert_status.asked_at` (migration 0012) holds when a monitor was last asked about. The last request, its answer and the day's count are one `settings` row (`agent_state`).
 - A stored time in the future means the clock went back, and does not block.
 
-**What is sent.** Name, type, state, since when, the last 10 results with the texts of those that failed, and the other names. Texts are cut to 512 characters, in a field named as untrusted. A web check's text also loses anything shaped like an address, because on Cloudflare it is the runtime's own wording. A pushed text is sent as written.
+**What is sent.** Name, type, state, since when, the text of the `down` event ("missed push", a failed result's or a sub-check's pushed text; absent if the event is gone), the last 10 results with the texts of those that failed, and the other names. Texts are cut to 512 characters, in fields named as untrusted. The reason is read in the same query as since when. A web check's text also loses anything shaped like an address, because on Cloudflare it is the runtime's own wording. A pushed text is sent as written.
 
 **The secret** is 32 random bytes that Canary makes, in the `settings` row `agent`. The API returns it once, when it is made. It is never logged. The address may hold a token, so the API returns only its origin and errors never name it.
 
