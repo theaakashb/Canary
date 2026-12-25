@@ -132,9 +132,13 @@ function overLimit(candidate: Fraction, limit: number): boolean {
   return candidate.numerator > BigInt(limit) * candidate.denominator;
 }
 
-/** Whether `candidate` uses more than `previous`; with no previous set, any over-limit use counts. */
-function raises(candidate: Fraction, previous: Fraction | null): boolean {
-  return previous === null || candidate.numerator * previous.denominator > previous.numerator * candidate.denominator;
+type BudgetKind = "pull" | "total" | "keyword";
+
+/** Whether `candidate` uses more than the `previous` set; with no previous set, any over-limit use counts. */
+function raises(candidate: Fraction, previous: readonly BudgetMonitor[] | undefined, kind: BudgetKind): boolean {
+  if (previous === undefined) return true;
+  const before = budgetRate(previous, kind);
+  return candidate.numerator * before.denominator > before.numerator * candidate.denominator;
 }
 
 /**
@@ -157,29 +161,8 @@ export function checkCheckBudget(
   previous?: readonly BudgetMonitor[],
 ): BudgetResult {
   if (limits.maxPullPerMinute === null || limits.maxTotalPerMinute === null) return { ok: true };
-  const active = activeBudgetMonitors(monitors);
-  const pullIntervals = active.filter((monitor) => monitor.type === "pull").map(budgetEntry);
-  const allIntervals = active.map(budgetEntry);
-  const keywordIntervals = active
-    .filter((monitor) => monitor.type === "pull" && hasKeywordBudget(monitor))
-    .map((monitor) => ({ interval: monitor.interval_seconds, weight: 1 }));
-  const previousActive = previous === undefined ? null : activeBudgetMonitors(previous);
-  const previousPull =
-    previousActive === null
-      ? null
-      : checksPerMinute(previousActive.filter((monitor) => monitor.type === "pull").map(budgetEntry));
-  const previousTotal = previousActive === null ? null : checksPerMinute(previousActive.map(budgetEntry));
-  const previousKeyword =
-    previousActive === null
-      ? null
-      : checksPerMinute(
-          previousActive
-            .filter((monitor) => monitor.type === "pull" && hasKeywordBudget(monitor))
-            .map((monitor) => ({ interval: monitor.interval_seconds, weight: 1 })),
-        );
-
-  const pull = checksPerMinute(pullIntervals);
-  if (overLimit(pull, limits.maxPullPerMinute) && raises(pull, previousPull)) {
+  const pull = budgetRate(monitors, "pull");
+  if (overLimit(pull, limits.maxPullPerMinute) && raises(pull, previous, "pull")) {
     return {
       ok: false,
       code: "over_budget",
@@ -189,8 +172,8 @@ export function checkCheckBudget(
         `per minute.`,
     };
   }
-  const total = checksPerMinute(allIntervals);
-  if (overLimit(total, limits.maxTotalPerMinute) && raises(total, previousTotal)) {
+  const total = budgetRate(monitors, "total");
+  if (overLimit(total, limits.maxTotalPerMinute) && raises(total, previous, "total")) {
     return {
       ok: false,
       code: "over_budget",
@@ -201,8 +184,8 @@ export function checkCheckBudget(
     };
   }
   if (limits.maxKeywordPerMinute !== null && limits.maxKeywordPerMinute !== undefined) {
-    const keyword = checksPerMinute(keywordIntervals);
-    if (overLimit(keyword, limits.maxKeywordPerMinute) && raises(keyword, previousKeyword)) {
+    const keyword = budgetRate(monitors, "keyword");
+    if (overLimit(keyword, limits.maxKeywordPerMinute) && raises(keyword, previous, "keyword")) {
       return {
         ok: false,
         code: "over_budget",
@@ -217,7 +200,7 @@ export function checkCheckBudget(
 }
 
 /** Exact rate of a set of monitors, for warnings that name the rate. */
-export function budgetRate(monitors: readonly BudgetMonitor[], kind: "pull" | "total" | "keyword"): { numerator: bigint; denominator: bigint } {
+export function budgetRate(monitors: readonly BudgetMonitor[], kind: BudgetKind): { numerator: bigint; denominator: bigint } {
   const active = activeBudgetMonitors(monitors);
   if (kind === "pull") {
     return checksPerMinute(active.filter((monitor) => monitor.type === "pull").map(budgetEntry));
