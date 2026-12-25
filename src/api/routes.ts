@@ -162,6 +162,7 @@ async function present(
       monitor.notify_type = null;
       monitor.notify_webhook_url_set = false;
       monitor.notify_ntfy_token_set = false;
+      monitor.notify_gotify_token_set = false;
       monitor.notify_telegram_bot_token_set = false;
       monitor.notify_telegram_chat_id = null;
       monitor.notify_telegram_thread_id = null;

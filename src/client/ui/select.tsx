@@ -4,7 +4,7 @@ import { useId, useRef, useState } from "preact/hooks";
 import { isDiscordWebhook } from "../../alerts/address.ts";
 import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../../budget.ts";
 import { api, ApiError, problemText, type BulkAction, type Refusal } from "../lib/api.ts";
-import { REMIND_OPTIONS, remindHours, type Remind } from "../lib/form.ts";
+import { REMIND_OPTIONS, remindHours, type FormValues, type Remind } from "../lib/form.ts";
 import { kindName, kindOf, listing, stateLine, tone } from "../lib/monitor.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions } from "./app.tsx";
@@ -211,11 +211,11 @@ function GroupDialog({ n, names, busy, problem, onClose, onSave }: { n: number; 
   );
 }
 
-type BulkChannel = "none" | "telegram" | "webhook" | "discord" | "ntfy";
-const HOOK_LABEL = { webhook: "Webhook address", discord: "Discord webhook address", ntfy: "Topic address" } as const;
+type BulkChannel = FormValues["channel"];
+const HOOK_LABEL = { webhook: "Webhook address", discord: "Discord webhook address", ntfy: "Topic address", gotify: "Server address" } as const;
 
-function hookProblem(channel: "webhook" | "discord" | "ntfy", address: string): string | undefined {
-  if (!address) return `Enter the ${HOOK_LABEL[channel].replace("W", "w").replace("T", "t")}.`;
+function hookProblem(channel: keyof typeof HOOK_LABEL, address: string): string | undefined {
+  if (!address) return `Enter the ${HOOK_LABEL[channel].replace("W", "w").replace("T", "t").replace("S", "s")}.`;
   if (channel === "discord" && !isDiscordWebhook(address)) return "This is not a Discord webhook address. It starts with https://discord.com/api/webhooks/.";
   return undefined;
 }
@@ -230,7 +230,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
   const [silent, setSilent] = useState(false);
   const [hook, setHook] = useState("");
   const [remind, setRemind] = useState<Remind>("off");
-  const [missing, setMissing] = useState<{ bot?: string; chat?: string; hook?: string }>({});
+  const [missing, setMissing] = useState<{ bot?: string; chat?: string; hook?: string; token?: string }>({});
   const submit = (e: Event) => {
     e.preventDefault();
     const empty =
@@ -238,13 +238,14 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
         ? { bot: bot.trim() ? undefined : "Enter the bot token.", chat: chat.trim() ? undefined : "Enter the chat ID." }
         : channel === "none"
           ? {}
-          : { hook: hookProblem(channel, hook.trim()) };
+          : { hook: hookProblem(channel, hook.trim()), token: channel === "gotify" && !token.trim() ? "Enter the app token." : undefined };
     setMissing(empty);
     if (Object.values(empty).some(Boolean)) return;
     const remind_hours = remindHours(remind);
     if (channel === "none") onSave({ notify_type: null });
     else if (channel === "webhook" || channel === "discord") onSave({ notify_type: channel, notify_webhook_url: hook.trim(), remind_hours });
     else if (channel === "ntfy") onSave({ notify_type: "ntfy", notify_webhook_url: hook.trim(), notify_ntfy_token: token.trim() || null, remind_hours });
+    else if (channel === "gotify") onSave({ notify_type: "gotify", notify_webhook_url: hook.trim(), notify_gotify_token: token.trim(), remind_hours });
     else {
       onSave({
         notify_type: "telegram",
@@ -266,9 +267,10 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           id={`${id}-c`}
           label="Tell me through"
           value={channel}
-          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["ntfy", "ntfy"]]}
+          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["ntfy", "ntfy"], ["gotify", "Gotify"]]}
           onChange={(next) => {
             setChannel(next);
+            setToken("");
             setMissing({});
           }}
           hint={channel === "none" ? "Nobody is told when these monitors change state." : undefined}
@@ -281,11 +283,11 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
             <Switch label="Send silently" note="The message arrives without a sound." checked={silent} onChange={setSilent} />
           </div>
         ) : null}
-        {channel === "webhook" || channel === "discord" || channel === "ntfy" ? (
+        {channel !== "none" && channel !== "telegram" ? (
           <TextField id={`${id}-w`} label={HOOK_LABEL[channel]} type="password" mono value={hook} onInput={setHook} problem={missing.hook} />
         ) : null}
-        {channel === "ntfy" ? (
-          <TextField id={`${id}-n`} label="Access token" type="password" mono placeholder="Optional" value={token} onInput={setToken} />
+        {channel === "ntfy" || channel === "gotify" ? (
+          <TextField id={`${id}-n`} label={channel === "ntfy" ? "Access token" : "App token"} type="password" mono placeholder={channel === "ntfy" ? "Optional" : undefined} value={token} onInput={setToken} problem={missing.token} />
         ) : null}
         {channel !== "none" ? (
           <Seg<Remind> id={`${id}-m`} label="Remind me while they are down" value={remind} options={REMIND_OPTIONS} onChange={setRemind} hint="Canary repeats each alert this often until that monitor is up again." />

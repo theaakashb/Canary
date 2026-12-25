@@ -35,6 +35,7 @@ const HOOK = {
   webhook: { label: "Webhook address", hint: "Canary sends a JSON message here each time the state changes. It never shows a saved address again." },
   discord: { label: "Discord webhook address", hint: "In Discord, open the channel settings, then Integrations, then Webhooks, and copy the webhook URL. Canary never shows a saved address again." },
   ntfy: { label: "Topic address", hint: "The server and your topic, as in https://ntfy.sh/your-topic. Anyone who knows the topic on a public server can read it, so pick one that is hard to guess. Canary never shows a saved address again." },
+  gotify: { label: "Server address", hint: "Your Gotify server, as in https://gotify.example.com. Canary never shows a saved address again." },
 } as const;
 
 export function EditPage({ data, actions, existing, kind }: { data: Data; actions: Actions; existing?: ApiMonitor; kind: FormKind }) {
@@ -344,7 +345,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
           id="f-channel"
           label="Tell me through"
           value={v.channel}
-          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["ntfy", "ntfy"]]}
+          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["ntfy", "ntfy"], ["gotify", "Gotify"]]}
           onChange={(x) => set("channel", x)}
           hint={v.channel === "none" ? "Nobody is told when this monitor changes state." : undefined}
         />
@@ -358,7 +359,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
             <Switch label="Send silently" note="The message arrives without a sound." checked={v.silent} onChange={(x) => set("silent", x)} />
           </div>
         ) : null}
-        {v.channel === "webhook" || v.channel === "discord" || v.channel === "ntfy" ? (
+        {v.channel !== "none" && v.channel !== "telegram" ? (
           <div class="cn-stack">
             <TextField
               id="f-hook"
@@ -383,6 +384,19 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                 onInput={(x) => set("ntfyToken", x)}
                 problem={p.ntfyToken}
                 hint="Only if your topic needs one. If you move to another server, Canary drops the saved token."
+              />
+            ) : null}
+            {v.channel === "gotify" ? (
+              <TextField
+                id="f-gotifyToken"
+                label="App token"
+                type="password"
+                mono
+                placeholder={existing?.notify_gotify_token_set ? SAVED : undefined}
+                value={v.gotifyToken}
+                onInput={(x) => set("gotifyToken", x)}
+                problem={p.gotifyToken}
+                hint="In Gotify, add an application under Apps and copy its token. If you move to another server, type the token again."
               />
             ) : null}
           </div>

@@ -20,7 +20,14 @@ export function discordSendAddress(address: string): string {
   return url.href;
 }
 
-// An ntfy token is stored as "<origin> <token>", so it is only ever sent to the
+/** Where Gotify takes messages: `/message` under the server's address, which may have a path of its own. */
+export function gotifySendAddress(address: string): string {
+  const url = new URL(address);
+  url.pathname = url.pathname.replace(/\/*(\/message)?\/*$/, "/message");
+  return url.href;
+}
+
+// An ntfy or Gotify token is stored as "<origin> <token>", so it is only ever sent to the
 // server it was saved for, whatever a version without these columns did to the address.
 export function bindToken(address: string, token: string): string {
   return `${new URL(address).origin} ${token}`;

@@ -133,8 +133,8 @@ control on a network you trust, and read the risks in
 
 ## Add an alert destination and send a test alert
 
-Each monitor alerts through one channel: a JSON webhook, Telegram, Discord or
-ntfy (see [Alerts](alerts.md)). This adds a webhook to the web monitor created
+Each monitor alerts through one channel: a JSON webhook, Telegram, Discord, ntfy
+or Gotify (see [Alerts](alerts.md)). This adds a webhook to the web monitor created
 above:
 
 ```sh

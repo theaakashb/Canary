@@ -632,7 +632,7 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - Push tokens are returned to the admin API so a sender can be configured. They are never public and never logged.
 - Docs show `POST /api/push` with the push token as a Bearer token. The token-in-URL form stays for compatibility, but the URL ends up in proxy logs with `POST` as well as `GET`.
 
-**Notification secrets** (`notify_telegram_bot_token`, `notify_webhook_url`, `notify_ntfy_token`) are write-only: the API never returns them, only `notify_telegram_bot_token_set`, `notify_webhook_url_set` and `notify_ntfy_token_set`. Omitting them on update keeps them; `null` clears them; setting `notify_type` to `null` clears the notification settings and secrets.
+**Notification secrets** (`notify_telegram_bot_token`, `notify_webhook_url`, `notify_ntfy_token`, `notify_gotify_token`) are write-only: the API never returns them, only `notify_telegram_bot_token_set`, `notify_webhook_url_set`, `notify_ntfy_token_set` and `notify_gotify_token_set`. Omitting them on update keeps them; `null` clears them; setting `notify_type` to `null` clears the notification settings and secrets.
 
 **Groups.** A monitor has an optional `group` (column `group_name`, migration 0009), for the admin list only; there is no groups table. The public status endpoint never returns it.
 
@@ -645,7 +645,7 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - A timed pause leaves an open-ended pause as it is, as pause-all does.
 - When resuming would exceed the Cloudflare budget, every chosen monitor with an open-ended pause stays paused, so none is picked over another. Chosen monitors that already count (timed or maintenance pauses) resume.
 - On Cloudflare one bulk delete takes at most 50 monitors (more is 400). Their history goes with them, and each row removed is a row written: about 530 a monitor with a year of daily and a week of hourly figures, as measured on local D1, so about 27,000 of the day's 100,000 writes for 50. Single and repeated deletes are not limited.
-- Alert settings are written from the request only, never from another monitor's row, and turning them off empties every one. An address or ntfy token that does not carry over to the new channel is emptied. The write matches each monitor's `rev` and is tried again for a monitor that changed meanwhile.
+- Alert settings are written from the request only, never from another monitor's row, and turning them off empties every one. An address, ntfy token or Gotify token that does not carry over to the new channel is emptied. The write matches each monitor's `rev` and is tried again for a monitor that changed meanwhile.
 - The number of D1 queries does not grow with the number of monitors (a `batch()` counts as one), so 500 stay inside 50. A request that loses a race reads and writes again, as a tick does.
 
 **Uptime figures.** Days are UTC days, as the daily rollups are. A day or hour without data is `null`, and shares are of the time with data, `null` when there is none, so unknown time never reads as uptime.
@@ -906,7 +906,7 @@ A first layer in front of everything except push and, while public visibility is
 
 ## Alerts
 
-Telegram, a generic JSON webhook, Discord and ntfy, sent on state changes. One channel per monitor **(default)**: `notify_type` is `telegram`, `webhook`, `discord`, `ntfy` or none. Sending works per request, so a second channel per monitor later would cost only its alerts' rows.
+Telegram, a generic JSON webhook, Discord, ntfy and Gotify, sent on state changes. One channel per monitor **(default)**: `notify_type` is `telegram`, `webhook`, `discord`, `ntfy`, `gotify` or none. Sending works per request, so a second channel per monitor later would cost only its alerts' rows.
 
 **What alerts.**
 
@@ -918,7 +918,7 @@ Telegram, a generic JSON webhook, Discord and ntfy, sent on state changes. One c
 **Stored, then sent.** An alert is inserted in the same `batch()` as the state change.
 
 - After each tick's write succeeds, the sender scans the waiting alerts (one row read each). When there are any, it reads every monitor's notification settings and delivery state (one row each).
-- One request carries a monitor's newest 10 waiting alerts: one Telegram, Discord or ntfy message, or one webhook call.
+- One request carries a monitor's newest 10 waiting alerts: one Telegram, Discord, ntfy or Gotify message, or one webhook call.
 - On Cloudflare a tick sends at most 9 (fewer if the checks left fewer subrequests), plus the self-heartbeat; on Node at most 50.
 - Up to 5 requests run at once on Cloudflare (with the heartbeat, the 6 connections allowed), 16 on Node. Each has its own timeout, 5 s on Cloudflare and 10 s on Node.
 - Alerts can therefore arrive a minute or more after the change.
@@ -935,7 +935,7 @@ Telegram, a generic JSON webhook, Discord and ntfy, sent on state changes. One c
 - A send with no batch open starts one: it records the newest alert it carries (`tried_upto`), `attempts` 1, the wait until the next attempt and a digest of the destination.
 - Every send is claimed first in one `batch()`, guarded on the values read and on its oldest alert still waiting, so two overlapping senders never send the same monitor, and a send whose tick is cut off still counts.
 - A batch ends only when a send is delivered or the batch is given up; nothing else lowers `attempts`.
-- After a failure the batch waits 1, 2, 4 and then 8 minutes (attempts at 0, 1, 3, 7 and 15 minutes), or longer when Telegram's `retry_after` or a webhook's, Discord's or ntfy's `Retry-After` asks for it (at most an hour). Alerts raised meanwhile go along in its sends.
+- After a failure the batch waits 1, 2, 4 and then 8 minutes (attempts at 0, 1, 3, 7 and 15 minutes), or longer when Telegram's `retry_after` or a webhook's, Discord's, ntfy's or Gotify's `Retry-After` asks for it (at most an hour). Alerts raised meanwhile go along in its sends.
 - After 5 failed sends, or at once when retrying cannot help (settings that cannot be used, a refused address, a redirect, or a 4xx answer other than 408 and 429), the batch is given up. Its alerts are deleted and counted as dropped. The time, the number of alerts its last send carried and the error are kept in `alert_status`, shown as `alert_failure` in the admin API's monitor answers, and logged.
 - Alerts raised after its first send stay, and the next send starts a new batch, so after an outage of the destination the newest state still arrives.
 - A monitor alone on a dead destination is therefore recorded about 15 minutes after its batch starts.
@@ -960,17 +960,19 @@ Telegram, a generic JSON webhook, Discord and ntfy, sent on state changes. One c
 - An alert is not delivered when its batch is given up, when 10 newer alerts of its monitor wait behind it, when the monitor's alerts are turned off or the monitor is deleted before it is sent, or when the state change itself was never written. The first two are counted in the next message.
 - When two ticks overlap, a trim by one of them while the other is sending is reset by that send's delivery, so the next message does not report alerts that were delivered.
 
-**Untrusted text.** Monitor names reach Telegram as plain text, with no parse mode and link previews off, so they cannot inject Markdown or HTML. Control, format and separator characters become spaces, so a name cannot add lines or reverse text, and a name is cut to 128 characters; the whole message stays under Telegram's 4,096. A webhook gets the name as a JSON string. Discord gets the same text with its Markdown characters escaped, `allowed_mentions: {"parse": []}` so nothing pings, link previews off, cut to 2,000 characters. ntfy gets it as a plain-text body cut to 4,096 bytes, past which ntfy would make it an attachment.
+**Untrusted text.** Monitor names reach Telegram as plain text, with no parse mode and link previews off, so they cannot inject Markdown or HTML. Control, format and separator characters become spaces, so a name cannot add lines or reverse text, and a name is cut to 128 characters; the whole message stays under Telegram's 4,096. A webhook gets the name as a JSON string. Discord gets the same text with its Markdown characters escaped, `allowed_mentions: {"parse": []}` so nothing pings, link previews off, cut to 2,000 characters. ntfy gets it as a plain-text body cut to 4,096 bytes, past which ntfy would make it an attachment. Gotify gets the first line, the name, as `title` and the rest as `message`, with `contentType` `text/plain`, so neither is read as Markdown. Its documentation names no length limit; Canary relies on its own, a title of at most 143 characters and at most 4,096 in all.
 
-**Secrets.** The bot token, the webhook, Discord and ntfy addresses and the ntfy token never appear in logs, stored errors or API answers: errors are Canary's own words, the HTTP status, and Telegram's `description` with the token removed.
+**Secrets.** The bot token, the webhook, Discord, ntfy and Gotify addresses and the ntfy and Gotify tokens never appear in logs, stored errors or API answers: errors are Canary's own words, the HTTP status, and Telegram's `description` with the token removed.
 
 - A bot token must look like one (`<digits>:<20 to 100 of A-Z a-z 0-9 _ ->`), so it cannot change the API path.
 - Discord and ntfy are stored as `notify_type` `webhook` with `notify_service` set (migration 0014), so the table's check constraint, and with it the monitors' history, stays as it is. A version from before them sends such a monitor the webhook JSON without the ntfy token: an open ntfy topic shows it as text, a topic that needs a token refuses it, Discord refuses it, and the failure is recorded.
-- The address is `notify_webhook_url`. An ntfy address needs a topic. Moving a monitor to or from Discord or ntfy needs a new address.
+- Gotify is stored the same way, with `notify_service` `gotify` and its app token in the `notify_ntfy_token` column, so it needed no migration. A version from before it posts the webhook JSON to the server address without the token, which Gotify refuses, and drops the token when such a monitor is saved there.
+- The address is `notify_webhook_url`. An ntfy address needs a topic. A Gotify address is the server's, with its path if it has one and no query. Moving a monitor to or from Discord, ntfy or Gotify needs a new address.
+- Gotify gets `POST <address>/message` with the token in the `X-Gotify-Key` header, never in the address. Priority is 8 when the newest change is to `down` and 5 for anything else, a reminder and a test included.
 - Saving a Discord monitor accepts only `https` on `discord.com`, `discordapp.com`, `ptb.discord.com` or `canary.discord.com`, with the path `/api/[vN/]webhooks/<id>/<token>`. Canary posts to `/api/v10/webhooks/`, so a rate limit's wait is in seconds.
-- The ntfy token is stored with the origin of its address and sent only there. It is removed when the channel changes or the address moves to another server, and a version without these columns that edits the address cannot send it elsewhere.
+- The ntfy or Gotify token is stored with the origin of its address and sent only there. It is removed when the channel changes or the address moves to another server, and a version without these columns that edits the address cannot send it elsewhere. Gotify always needs a token, so the API refuses an address on another server without a new one.
 - A settings copy to a backup carries no channel, so it needs no new field and an older backup reads it unchanged.
-- Webhook, Discord and ntfy URLs follow the same rules as check targets: http and https only, no credentials, and on Cloudflare no private-network or local host, checked again at sending time. On Docker private addresses are allowed.
+- Webhook, Discord, ntfy and Gotify URLs follow the same rules as check targets: http and https only, no credentials, and on Cloudflare no private-network or local host, checked again at sending time. On Docker private addresses are allowed.
 - Alerts never follow redirects.
 - The API refuses channel settings that delivery would always refuse (a bot token that is not one, a thread that is not a number, a webhook URL that breaks these rules), so the first alert is not given up at once.
 

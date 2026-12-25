@@ -28,7 +28,7 @@ const WORDS = {
   deletedDone: "Your monitor was deleted. That’s the tour. The demo is yours to play with.",
 } as const;
 
-const SERVICE = { discord: "Discord", ntfy: "ntfy" } as const;
+const SERVICE = { discord: "Discord", ntfy: "ntfy", gotify: "Gotify" } as const;
 
 const PREFILL = {
   name: "My site",

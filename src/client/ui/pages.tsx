@@ -17,7 +17,7 @@ import type { Actions, Data } from "./app.tsx";
 import { Seg, TextField } from "./fields.tsx";
 import { Chip, Fig, Notice } from "./parts.tsx";
 
-const CHANNEL = { telegram: "Telegram", webhook: "Webhook", discord: "Discord", ntfy: "ntfy" } as const;
+const CHANNEL = { telegram: "Telegram", webhook: "Webhook", discord: "Discord", ntfy: "ntfy", gotify: "Gotify" } as const;
 
 function rank(m: ApiMonitor): number {
   return m.alert_failure ? 0 : m.notify_type === null ? 1 : 2;

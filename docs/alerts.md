@@ -1,13 +1,14 @@
 # Alerts
 
 Canary sends a message when a monitor changes state. Each monitor has one alert
-channel: Telegram, a webhook, Discord or ntfy. You choose it on the monitor's edit
+channel: Telegram, a webhook, Discord, ntfy or Gotify. You choose it on the monitor's edit
 page, under **Alerts**, so two monitors can use different channels.
 
 - [Set up Telegram](#set-up-telegram)
 - [Set up a webhook](#set-up-a-webhook)
 - [Set up Discord](#set-up-discord)
 - [Set up ntfy](#set-up-ntfy)
+- [Set up Gotify](#set-up-gotify)
 - [Set alerts on several monitors](#set-alerts-on-several-monitors)
 - [Get a reminder while a monitor is down](#get-a-reminder-while-a-monitor-is-down)
 - [Send a test alert](#send-a-test-alert)
@@ -187,15 +188,45 @@ ntfy limits how often one IP address may publish. Cloudflare Workers share
 addresses, so the public server may refuse you because of other people's
 traffic.
 
+## Set up Gotify
+
+You need your own [Gotify](https://gotify.net/) server and an app token from it.
+
+1. In Gotify, open **Apps** and add an application, for example `Canary`. Copy
+   its token. Gotify 3 shows it only once. A token from the **Clients** page
+   does not work.
+2. In Canary, add a monitor, or open one and press **Edit**.
+3. Under **Alerts**, set **Tell me through** to **Gotify**.
+4. Type the **Server address**, such as `https://gotify.example.com`. If Gotify
+   runs under a path, include it: `https://example.com/gotify`.
+5. Paste the token into **App token** and press **Save**. Then
+   [send a test alert](#send-a-test-alert).
+
+On Docker the server can be on your own network. On Cloudflare it must have a
+public address. Use `https`, because `http` sends the token unencrypted.
+
+Canary never shows a saved address or token again. The token is only ever sent
+to the server it was saved for. If you change the address to another server,
+Canary drops the saved token and asks you for one before it saves. Changing
+`http` to `https`, or the port, counts as another server.
+
+The monitor's name is the title, and formatting marks in it show as typed. The
+priority decides how the Android app tells you:
+
+| Message | Priority | Android |
+|---|---|---|
+| The monitor went down | 8 | Sound and vibration |
+| Recovery, degraded, reminder or test | 5 | Sound |
+
 ## Set alerts on several monitors
 
 In the list, press **Select**, tick the monitors and press **Set alerts**. What
 you enter replaces their alert settings. Choosing **Nothing** turns alerts off
 and removes the saved tokens and addresses.
 
-For Discord and ntfy the dialog asks for the address, with the same rules as for
-one monitor. For ntfy, the access token you type is saved on each monitor. Leave
-it empty to have none.
+For Discord, ntfy and Gotify the dialog asks for the address, with the same rules
+as for one monitor. The ntfy or Gotify token you type is saved on each monitor.
+For ntfy you can leave it empty to have none.
 
 The dialog also sets the [reminder](#get-a-reminder-while-a-monitor-is-down) for
 all of them. It starts at **Off**, so choose it again if they had one.
@@ -240,7 +271,7 @@ Website
 Test alert from Canary, 2026-12-25 18:00 UTC. Alerts for this monitor arrive here.
 ```
 
-Discord and ntfy get the same two lines. If the test fails, the page says why.
+Discord and ntfy get the same two lines. Gotify shows the first as the title. If the test fails, the page says why.
 You can also
 [send a test through the API](api.md#test-alerts).
 
@@ -261,8 +292,8 @@ You can also
 | You pause or resume a monitor | No |
 | A monitor is paused or in [maintenance](#pause-and-maintenance) | No |
 
-A Telegram, Discord or ntfy message has the monitor's name and one line for each change, with
-the time in UTC:
+A Telegram, Discord, ntfy or Gotify message has the monitor's name and one line
+for each change, with the time in UTC:
 
 ```
 Website
@@ -319,8 +350,11 @@ To hear about it when Canary itself stops or cannot deliver alerts, set
 | `Discord answered HTTP 401` or `404` | The webhook was deleted or the address is wrong. Make or copy it again. |
 | `ntfy answered HTTP 401` or `403` | The access token, and that it may publish to the topic. |
 | `ntfy answered HTTP 429` | The server's publishing limit. Canary tries again later. |
+| `Gotify answered HTTP 401` | The app token is wrong, or its application was deleted. Copy the token again, or make a new application. |
+| `Gotify answered HTTP 400` | The token may be a client token. Use one from **Apps**. |
+| `Gotify answered HTTP 404` | The server address, and its path if Gotify runs under one. |
 | `webhook answered HTTP …` | The receiver's logs. `3xx` means it redirects: save the final address. |
-| `webhook URL refused` or `ntfy URL refused` | On Cloudflare the address must be public. |
+| `webhook URL refused`, `ntfy URL refused` or `Gotify URL refused` | On Cloudflare the address must be public. |
 | `no answer within …` or `network error` | The service is up and reachable from the machine that runs Canary. Canary waits 5 seconds on Cloudflare and 10 on Docker. |
 
 If the test arrives but an alert did not, look at the monitor's history: did
@@ -340,6 +374,16 @@ and sends them JSON.
 - If you change such a monitor's address in the older version, Canary still
   treats it as Discord or ntfy after you upgrade again, and sends that format
   to the new address. Choose its alert channel again after upgrading.
+
+A version from before Gotify sends a Gotify monitor's alerts as webhook JSON to
+the server address, without the token.
+
+- Gotify does not accept that. Canary gives up on the alert, and the monitor
+  shows the failure.
+- The older version's edit page has no Gotify choice, and saving any change to
+  such a monitor there removes its app token.
+- After you upgrade again, open these monitors and send a test alert. If the
+  test says the app token is missing, type it again.
 
 A version from before reminders sends none and keeps the setting, so they start
 again after you upgrade.
