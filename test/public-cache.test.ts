@@ -880,15 +880,24 @@ both("an old snapshot without a refresh setting is served as 60 s", async (backe
   assert.equal(new PublicStatusCache({ now: () => now + 1000 }).cacheControl(answer), "public, max-age=59");
 });
 
+/** The route reads the real clock, so max-age may be short by the time the request took, and no more. */
+function assertMaxAge(response: Response, limit: number, started: number): void {
+  const header = response.headers.get("cache-control") ?? "";
+  const seconds = Number(/^public, max-age=(\d+)$/.exec(header)?.[1]);
+  const least = Math.floor(limit - (Date.now() - started) / 1000);
+  assert.ok(seconds >= least && seconds <= limit, `${header}: expected ${least} to ${limit}`);
+}
+
 both("a changed refresh setting applies at once, and turning the page off takes effect at once at 900", async (backend) => {
   const env = envFor(backend);
   await admin(env, "PATCH", "/api/v1/settings", { visibility: "status", public_refresh_seconds: 900 });
   const created = (await (
     await admin(env, "POST", "/api/v1/monitors", { name: "First - Example", type: "push", interval_seconds: 60 })
   ).json()) as { id: string };
+  let started = Date.now();
   const first = await getStatus(env);
   assert.equal(first.status, 200);
-  assert.match(first.headers.get("cache-control") ?? "", /^public, max-age=(899|900)$/);
+  assertMaxAge(first, 900, started);
   const firstBody = (await first.json()) as { refresh_seconds: number; monitors: { name: string }[] };
   assert.equal(firstBody.refresh_seconds, 900);
   assert.deepEqual(firstBody.monitors.map((m) => m.name), ["First - Example"]);
@@ -906,8 +915,9 @@ both("a changed refresh setting applies at once, and turning the page off takes 
   // Changing the setting back to 60 applies at once in this isolate and in another.
   const changed = await admin(env, "PATCH", "/api/v1/settings", { public_refresh_seconds: 60, public_history_days: null });
   assert.deepEqual(await changed.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
+  started = Date.now();
   const after = await getStatus(env);
-  assert.match(after.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
+  assertMaxAge(after, 60, started);
   assert.equal(((await after.json()) as { refresh_seconds: number }).refresh_seconds, 60);
   const other = await new PublicStatusCache().get(backend.adapter, { sharePending: false });
   assert.equal(other.kind === "ok" && other.payload.refresh_seconds, 60);
