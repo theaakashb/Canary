@@ -197,7 +197,7 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
         <section class={`cn-table-card${lost ? " cn-is-stale" : ""}`} aria-label="Monitors">
           {tools}
           {found.length === 0 ? nothing : null}
-          <Selection monitors={monitors} shown={found} now={now} actions={actions} maintenance={monitors.some((m) => m.pause_reason !== undefined)} />
+          <Selection monitors={monitors} shown={found} now={now} actions={actions} maintenance={monitors.some((m) => m.pause_reason !== undefined)} cloudflare={data.installation?.platform === "cloudflare"} />
         </section>
       ) : view === "tiles" ? (
         <>

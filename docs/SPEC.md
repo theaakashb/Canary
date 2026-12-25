@@ -533,6 +533,8 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 
 - A timed pause leaves an open-ended pause as it is, as pause-all does.
 - When resuming would exceed the Cloudflare budget, every chosen monitor with an open-ended pause stays paused, so none is picked over another. Chosen monitors that already count (timed or maintenance pauses) resume.
+- On Cloudflare one bulk delete takes at most 50 monitors (more is 400). Their history goes with them, and each row removed is a row written: about 530 a monitor with a year of daily and a week of hourly figures, as measured on local D1, so about 27,000 of the day's 100,000 writes for 50. Single and repeated deletes are not limited.
+- Alert settings are written from the request only, never from another monitor's row, and turning them off empties every one. The write matches each monitor's `rev` and is tried again for a monitor that changed meanwhile.
 - The number of D1 queries does not grow with the number of monitors (a `batch()` counts as one), so 500 stay inside 50. A request that loses a race reads and writes again, as a tick does.
 
 **Uptime figures.** Days are UTC days, as the daily rollups are. A day or hour without data is `null`, and shares are of the time with data, `null` when there is none, so unknown time never reads as uptime.

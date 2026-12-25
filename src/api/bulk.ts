@@ -3,9 +3,10 @@
 // `refused`; the others are changed.
 
 import type { DbAdapter } from "../db/types.ts";
-import { commitOperations, type EngineContext, type MonitorRecord, type OperationRequest } from "../state/engine.ts";
+import { commitOperations, readMonitors, type EngineContext, type MonitorRecord, type OperationRequest } from "../state/engine.ts";
 import { activeMaintenanceByMonitor, maintenancePause, readMaintenanceWindows } from "../state/maintenance.ts";
-import { clearSentStateStatement } from "../alerts/status.ts";
+import { clearSentStateForRevStatement } from "../alerts/status.ts";
+import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../budget.ts";
 import { checkCheckBudget, type TargetLimits } from "./limits.ts";
 import {
   canonicalGroupName,
@@ -13,11 +14,9 @@ import {
   parseGroup,
   parseUpdateBody,
   storedBudgetMonitor,
-  type MonitorConfig,
   type ParseResult,
 } from "./monitors.ts";
 
-export const MAX_BULK_IDS = 500;
 export const MAX_PAUSE_SECONDS = 31_536_000;
 
 const ALERT_FIELDS = [
@@ -51,7 +50,7 @@ export function isPauseDuration(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= MAX_PAUSE_SECONDS;
 }
 
-export function parseBulkBody(body: unknown): ParseResult<BulkRequest> {
+export function parseBulkBody(body: unknown, target: TargetLimits["target"]): ParseResult<BulkRequest> {
   const fail = (message: string) => ({ ok: false as const, message });
   if (!isRecord(body)) return fail("request body must be a JSON object");
   const { action, ids } = body;
@@ -69,6 +68,11 @@ export function parseBulkBody(body: unknown): ParseResult<BulkRequest> {
     return fail("every id must be a monitor id");
   }
   const unique = [...new Set(ids as string[])];
+  if (action === "delete" && target === "cloudflare" && unique.length > CLOUDFLARE_MAX_BULK_DELETE) {
+    return fail(
+      `On Cloudflare, delete at most ${CLOUDFLARE_MAX_BULK_DELETE} monitors at once: their history counts against the daily D1 write quota, and checks stop saving when it runs out.`,
+    );
+  }
   if (action === "pause") {
     const duration = body.duration_seconds ?? null;
     if (duration !== null && !isPauseDuration(duration)) {
@@ -185,29 +189,62 @@ export async function applyBulk(
         .run();
     }
   } else {
-    let config: MonitorConfig | undefined;
-    const accepted: MonitorRecord[] = [];
-    for (const row of targets) {
-      const parsed = parseUpdateBody(request.alerts, row, limits);
-      if (!parsed.ok) refuse(row, parsed.message);
-      else {
-        config = parsed.value.config;
-        accepted.push(row);
-      }
-    }
-    if (config !== undefined) {
-      // Only what was sent is written (all of it when alerts go off), so the
-      // value is the same for every monitor and nothing else can be undone.
-      const columns = ALERT_FIELDS.filter((field) => config.notify_type === null || Object.hasOwn(request.alerts, field));
-      const update = db
-        .prepare(
-          `UPDATE monitors SET ${columns.map((column) => `${column} = ?`).join(", ")}, rev = ?, updated_at = ?
-           WHERE id IN (SELECT value FROM json_each(?))`,
-        )
-        .bind(...columns.map((column) => config[column]), crypto.randomUUID(), now, JSON.stringify(accepted.map((row) => row.id)));
-      const cleared = config.notify_type === null ? accepted.filter((row) => row.notify_type !== null) : [];
-      await db.batch([update, ...cleared.map((row) => clearSentStateStatement(db, row.id))]);
-    }
+    await writeAlerts(db, request.alerts, targets, { limits, now, refuse, refused });
   }
   return refused;
+}
+
+/**
+ * The one write of bulk alert settings. Each value comes from the request (or
+ * is empty when alerts go off), never from a stored row, which could copy one
+ * monitor's secret onto another. Guarded by `rev` like a single edit: a row
+ * that changed meanwhile is read, checked and written again.
+ */
+async function writeAlerts(
+  db: DbAdapter,
+  alerts: Record<string, unknown>,
+  targets: readonly MonitorRecord[],
+  { limits, now, refuse, refused }: {
+    limits: TargetLimits;
+    now: number;
+    refuse(row: MonitorRecord, message: string): void;
+    refused: Refusal[];
+  },
+): Promise<void> {
+  let pending = targets;
+  for (let attempt = 0; attempt < 3 && pending.length > 0; attempt += 1) {
+    const accepted: MonitorRecord[] = [];
+    let columns: (typeof ALERT_FIELDS)[number][] = [];
+    let values: unknown[] = [];
+    for (const row of pending) {
+      const parsed = parseUpdateBody(alerts, row, limits);
+      if (!parsed.ok) {
+        refuse(row, parsed.message);
+        continue;
+      }
+      const { config } = parsed.value;
+      const off = config.notify_type === null;
+      columns = ALERT_FIELDS.filter((field) => off || Object.hasOwn(alerts, field));
+      values = columns.map((field) => (off ? (field === "notify_telegram_silent" ? 0 : null) : config[field]));
+      accepted.push(row);
+    }
+    if (accepted.length === 0) return;
+    const rev = crypto.randomUUID();
+    const update = db
+      .prepare(
+        `UPDATE monitors SET ${columns.map((column) => `${column} = ?`).join(", ")}, rev = ?, updated_at = ?
+         WHERE (id, rev) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))`,
+      )
+      .bind(...values, rev, now, JSON.stringify(accepted.map((row) => [row.id, row.rev])));
+    const off = alerts.notify_type === null;
+    const [written] = await db.batch([update, ...(off ? [clearSentStateForRevStatement(db, rev)] : [])]);
+    if (written.meta.changes === accepted.length) return;
+    const current = await readMonitors(db, accepted.map((row) => row.id));
+    pending = accepted.flatMap((row) => {
+      const next = current.get(row.id);
+      if (next === undefined) refused.push({ id: row.id, name: row.name, message: "This monitor no longer exists." });
+      return next === undefined || next.rev === rev ? [] : [next];
+    });
+  }
+  for (const row of pending) refuse(row, "Changed at the same time. Try again.");
 }

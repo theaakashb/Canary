@@ -1,11 +1,12 @@
 // Choosing several monitors in the list and changing them together.
 
 import { useId, useRef, useState } from "preact/hooks";
+import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../../budget.ts";
 import { api, ApiError, problemText, type BulkAction, type Refusal } from "../lib/api.ts";
 import { KIND_NAME, kindOf, listing, stateLine, tone } from "../lib/monitor.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions } from "./app.tsx";
-import { DeleteDialog, Modal, PauseDialog } from "./dialogs.tsx";
+import { DeleteDialog, isUnknown, Modal, PauseDialog } from "./dialogs.tsx";
 import { Seg, Switch, TextField } from "./fields.tsx";
 import { Chip, Notice } from "./parts.tsx";
 
@@ -15,12 +16,13 @@ const count = (n: number) => `${n} monitor${n === 1 ? "" : "s"}`;
  * The monitors that match the search, as checkboxes, with what can be done to
  * the ticked ones. A ticked monitor that the search hides is never changed.
  */
-export function Selection({ monitors, shown, now, actions, maintenance }: {
+export function Selection({ monitors, shown, now, actions, maintenance, cloudflare }: {
   monitors: readonly ApiMonitor[];
   shown: readonly ApiMonitor[];
   now: number;
   actions: Actions;
   maintenance: boolean;
+  cloudflare: boolean;
 }) {
   const [ticked, setTicked] = useState<Set<string>>(new Set());
   const [dialog, setDialog] = useState<"pause" | "group" | "alerts" | "delete">();
@@ -68,7 +70,11 @@ export function Selection({ monitors, shown, now, actions, maintenance }: {
       }
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
-      else setProblem(problemText(error));
+      else if (isUnknown(error)) {
+        setDialog(undefined);
+        setProblem(`${problemText(error)} Some monitors may have changed, so check the list before trying again.`);
+        void actions.refresh();
+      } else setProblem(problemText(error));
     } finally {
       setBusy(false);
     }
@@ -78,9 +84,11 @@ export function Selection({ monitors, shown, now, actions, maintenance }: {
     setDialog(undefined);
     setProblem(undefined);
   };
-  const off = busy || chosen.length === 0;
-  const button = (label: string, onClick: () => void, extra = "cn-btn-outline") => (
-    <button type="button" class={`cn-btn ${extra}`} disabled={off} onClick={onClick}>
+  const tooMany = chosen.length > MAX_BULK_IDS;
+  const tooManyToDelete = cloudflare && chosen.length > CLOUDFLARE_MAX_BULK_DELETE;
+  // While a request runs the click is refused without `disabled`, which would drop keyboard focus.
+  const button = (label: string, onClick: () => void, extra = "cn-btn-outline", blocked = false) => (
+    <button type="button" class={`cn-btn ${extra}`} disabled={chosen.length === 0 || tooMany || blocked} aria-disabled={busy || undefined} onClick={() => !busy && onClick()}>
       {label}
     </button>
   );
@@ -103,10 +111,12 @@ export function Selection({ monitors, shown, now, actions, maintenance }: {
           {button("Resume", () => void run({ action: "resume" }, "resumed or already running"))}
           {button("Set group", () => setDialog("group"))}
           {button("Set alerts", () => setDialog("alerts"))}
-          {button("Delete", () => setDialog("delete"), "cn-btn-danger")}
+          {button("Delete", () => setDialog("delete"), "cn-btn-danger", tooManyToDelete)}
         </div>
         {hidden > 0 ? <p class="cn-hint">{count(hidden)} you selected {hidden === 1 ? "is" : "are"} hidden by the search and will not be changed.</p> : null}
-        {problem && !dialog ? <Notice lead="Nothing changed." problem alert>{problem}</Notice> : null}
+        {tooMany ? <p class="cn-hint">Select at most {MAX_BULK_IDS} monitors at once.</p> : null}
+        {tooManyToDelete && !tooMany ? <p class="cn-hint">To delete, select at most {CLOUDFLARE_MAX_BULK_DELETE}. Deleting more at once could use up Cloudflare's daily database writes.</p> : null}
+        {problem && !dialog ? <Notice lead="Something went wrong." problem alert>{problem}</Notice> : null}
         <p class="cn-live cn-data" role="status" tabIndex={-1} ref={status}>{result?.text}</p>
         {result?.refused.length ? (
           <Notice lead={`${count(result.refused.length)} not changed.`} problem alert>

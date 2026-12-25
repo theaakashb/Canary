@@ -4,6 +4,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText, type Refusal } from "../lib/api.ts";
+import { MAX_BULK_IDS } from "../../budget.ts";
 import { clock } from "../lib/format.ts";
 import { pauseSeconds, type Amount, type PauseChoice, type Unit } from "../lib/form.ts";
 import type { ApiMonitor } from "../lib/types.ts";
@@ -74,6 +75,9 @@ const CHOICES: { value: PauseChoice; word: string; note?: string }[] = [
   { value: "open", word: "Until I resume it", note: "Stays paused until someone presses Resume" },
 ];
 
+/** No answer, or a server error: the change may have been made. */
+export const isUnknown = (error: unknown) => error instanceof ApiError && (error.status === 0 || error.status >= 500);
+
 /** Pause one or more monitors: for a set time, or until resumed. */
 export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance = false, onExpired }: {
   targets: ApiMonitor[];
@@ -88,6 +92,7 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance =
   const [choice, setChoice] = useState<PauseChoice>("1h");
   const [custom, setCustom] = useState<Amount>({ n: "2", unit: "hours" });
   const [problem, setProblem] = useState<string>();
+  const [unknown, setUnknown] = useState(false);
   const [fieldProblem, setFieldProblem] = useState<string>();
   const [busy, setBusy] = useState(false);
   const now = Date.now();
@@ -107,7 +112,13 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance =
         onChanged([await api.pause(targets[0].id, seconds ?? undefined)]);
       } else {
         const ids = targets.map((m) => m.id);
-        const { monitors, refused } = await api.bulk(ids, { action: "pause", duration_seconds: seconds ?? undefined });
+        let monitors: ApiMonitor[] = [];
+        const refused: Refusal[] = [];
+        for (let i = 0; i < ids.length; i += MAX_BULK_IDS) {
+          const answer = await api.bulk(ids.slice(i, i + MAX_BULK_IDS), { action: "pause", duration_seconds: seconds ?? undefined });
+          monitors = answer.monitors;
+          refused.push(...answer.refused);
+        }
         onChanged(monitors.filter((m) => ids.includes(m.id)));
         if (onBulk) onBulk(refused);
         else if (refused.length) {
@@ -119,7 +130,10 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance =
     } catch (error) {
       // The session ended: offer sign-in over this dialog instead of an error; press Pause again after.
       if (error instanceof ApiError && error.status === 401) onExpired?.();
-      else setProblem(`${targets.length === 1 ? targets[0].name : `${targets.length} monitors`}: ${problemText(error)}`);
+      else {
+        setUnknown(isUnknown(error));
+        setProblem(`${targets.length === 1 ? targets[0].name : `${targets.length} monitors`}: ${problemText(error)}`);
+      }
     } finally {
       setBusy(false);
     }
@@ -137,7 +151,7 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance =
           {title}
         </h2>
         <p class="cn-soft">Checks stop and no alerts are sent. The paused time does not count toward uptime.</p>
-        {problem ? <Notice lead="Not paused." problem alert>{problem}</Notice> : null}
+        {problem ? <Notice lead={unknown ? "Some may be paused. Check the list." : "Not paused."} problem alert>{problem}</Notice> : null}
         <fieldset class="cn-field">
           <legend class="cn-field-name">For how long</legend>
           <div>

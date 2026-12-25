@@ -3,7 +3,8 @@ import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetPublicStatusCache } from "../src/api/public-cache.ts";
-import { createD1Backend, createSqliteBackend, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { createSessionValue, SESSION_COOKIE_NAME } from "../src/api/auth.ts";
+import { createD1Backend, createSqliteBackend, racingAdapter, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
 
 const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 let d1: TestBackend;
@@ -160,4 +161,67 @@ both("copied monitors are refused while the copy is on", async (env) => {
   const done = await bulk({ ...env, SYNC_TOKEN: "s".repeat(32) }, [a], { action: "delete" });
   assert.equal(done.data.refused.length, 1);
   assert.equal(done.data.monitors.length, 1);
+});
+
+both("turning alerts off empties each monitor's settings and copies nothing between them", async (env) => {
+  const a = await create(env, "A", { notify_type: "webhook", notify_webhook_url: "https://hooks.example/a" });
+  const b = await create(env, "B", { notify_type: null, notify_webhook_url: "https://hooks.example/b-secret", notify_telegram_chat_id: "7" });
+  const done = await bulk(env, [a, b], { action: "alerts", alerts: { notify_type: null } });
+  assert.deepEqual(done.data.refused, []);
+  const stored = await env.DB!.prepare("SELECT notify_webhook_url, notify_telegram_chat_id FROM monitors").all();
+  assert.deepEqual(stored.results.map((row) => ({ ...row })), [
+    { notify_webhook_url: null, notify_telegram_chat_id: null },
+    { notify_webhook_url: null, notify_telegram_chat_id: null },
+  ]);
+  assert.equal((await call(env, "PATCH", `/monitors/${a}`, { notify_type: "webhook" })).status, 400);
+});
+
+both("an alert change that loses a race is checked again", async (env) => {
+  const a = await create(env, "A", { notify_type: "webhook", notify_webhook_url: "https://hooks.example/a" });
+  const b = await create(env, "B", { notify_type: "webhook", notify_webhook_url: "https://hooks.example/b" });
+  const racing = racingAdapter(env.DB!, async () => {
+    await call(env, "PATCH", `/monitors/${a}`, { notify_type: null });
+  });
+  const done = await bulk({ ...env, DB: racing.adapter }, [a, b], { action: "alerts", alerts: { notify_type: "webhook" } });
+  assert.ok(racing.triggered());
+  assert.deepEqual(done.data.refused.map((r) => r.name), ["A"]);
+  assert.equal(byId(done.data.monitors, a).notify_type, null);
+  assert.equal(byId(done.data.monitors, b).notify_type, "webhook");
+});
+
+both("resume inside a maintenance window keeps the monitor paused for it", async (env) => {
+  const a = await create(env, "A");
+  await bulk(env, [a], { action: "pause" });
+  const now = Date.now();
+  const made = await call(env, "POST", "/maintenance-windows", { name: "Work", monitor_ids: null, mode: "once", starts_at: now - 1000, ends_at: now + 3_600_000 });
+  assert.equal(made.status, 201, JSON.stringify(made.data));
+  const done = await bulk(env, [a], { action: "resume" });
+  assert.equal((byId(done.data.monitors, a) as Monitor & { pause_reason: string }).pause_reason, "maintenance");
+});
+
+both("a bulk delete takes the history with it", async (env) => {
+  const a = await create(env, "A");
+  await env.DB!.prepare("INSERT INTO rollup_daily (monitor_id, day, up_ms, degraded_ms, down_ms) VALUES (?, 0, 1, 0, 0)").bind(a).run();
+  await bulk(env, [a], { action: "delete" });
+  assert.equal(await env.DB!.prepare("SELECT COUNT(*) AS n FROM rollup_daily").first("n"), 0);
+});
+
+both("Cloudflare refuses to delete more than 50 at once", async (env) => {
+  const ids = Array.from({ length: 51 }, (_, i) => `m${i}`);
+  const refused = await bulk(env, ids, { action: "delete" });
+  assert.equal(refused.status, 400);
+  assert.match(refused.data.message, /at most 50/);
+  assert.equal((await bulk({ ...env, TARGET: "node" }, ids, { action: "delete" })).status, 200);
+});
+
+both("a cookie request without an Origin is refused", async (env) => {
+  const a = await create(env, "A");
+  const session = await createSessionValue(Date.now() + 60_000, ADMIN_TOKEN);
+  const response = await app.request(
+    "https://canary.example/api/v1/monitors/bulk",
+    { method: "POST", headers: { cookie: `${SESSION_COOKIE_NAME}=${session}`, "Content-Type": "application/json" }, body: JSON.stringify({ ids: [a], action: "delete" }) },
+    env,
+  );
+  assert.equal(response.status, 403);
+  assert.equal((await call(env, "GET", "/monitors")).data.monitors.length, 1);
 });

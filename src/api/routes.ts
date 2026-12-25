@@ -845,11 +845,12 @@ async function bulkMonitors(c: Context<ApiEnv>): Promise<Response> {
   const db = c.env.DB!;
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
-  const parsed = parseBulkBody(body.value);
+  const limits = limitsFor(c.env.TARGET ?? "cloudflare");
+  const parsed = parseBulkBody(body.value, limits.target);
   if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
   const refused = await applyBulk(db, parsed.value, {
     rows: await listMonitorRows(db),
-    limits: limitsFor(c.env.TARGET ?? "cloudflare"),
+    limits,
     readOnlyCopies: copyReadOnly(c),
     readOnlyMessage: READ_ONLY_MESSAGE,
     context: await engineContext(db),

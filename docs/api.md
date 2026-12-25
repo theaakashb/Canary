@@ -308,9 +308,11 @@ Changing `interval_seconds` or `grace_seconds` first credits the time so far und
 | `"resume"` | | Resumes them. |
 | `"group"` | `group`, a name or `null` | Sets or removes their group. |
 | `"alerts"` | `alerts`, an object with `notify_type` and any other `notify_*` field | Changes their alert settings as `PATCH` would. |
-| `"delete"` | | Deletes them with their rollups, events and alerts. |
+| `"delete"` | | Deletes them with their rollups, events and alerts. At most 50 on Cloudflare. |
 
 The answer is 200 with `monitors` (every monitor, as the list returns them) and `refused`, a list of `{"id", "name", "message"}` for the monitors left as they were. The others are changed, so check `refused`. `name` is `null` for an id that no monitor has. A malformed request is refused with 400 and changes nothing.
+
+On Cloudflare a delete of more than 50 is refused with 400, because removing their history spends the daily D1 write quota. Turning alerts off (`"notify_type": null`) empties every stored alert setting.
 
 Copied monitors are refused while the copy is on. If resuming would exceed the Cloudflare budget, every chosen monitor with an open-ended pause is refused and the other chosen ones resume.
 
