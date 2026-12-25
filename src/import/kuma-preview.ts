@@ -745,7 +745,7 @@ function applyLoginAndHeaders(
     login = { username: (raw.basicAuthUser as string | null) ?? "", password: (raw.basicAuthPass as string | null) ?? "" };
     const parsed = parseLogin(login);
     if (loginInUrl) loginProblem = "Uptime Kuma sends the one in the address instead.";
-    else if (login.username === "") loginProblem = "It has no user name.";
+    else if (login.username === "" && login.password === "") loginProblem = "It has no user name or password.";
     else if (!parsed.ok) loginProblem = parsed.message;
   }
 
