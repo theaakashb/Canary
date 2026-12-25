@@ -10,6 +10,7 @@ import {
   KUMA_SHRINK_GUIDANCE,
   KumaImportError,
   MAX_DATABASE_BYTES,
+  readKumaSnapshot,
   type CreateMonitorRequest,
   type KumaImportOptions,
   type KumaPreview,
@@ -1073,6 +1074,19 @@ test("v1 JSON backup parses, pairs and plans requests", async () => {
   assert.ok(!JSON.stringify(planWithSecrets.requests).includes("backup-leftover-token"));
   assert.deepEqual(siteRequest.body.request_headers, [{ name: "X-Secret", value: "backup-header-secret" }]);
   assert.deepEqual(siteRequest.body.basic_auth, { username: "bob", password: "backup-pass" });
+});
+
+test("a backup entry that is not an object is an empty monitor with its own reason", async () => {
+  const list = [{}, null, 1, "x", true, [], [{ id: 1 }]];
+  const { monitors } = await readKumaSnapshot(JSON.stringify({ monitorList: list }), options());
+  const [empty, ...others] = monitors;
+  assert.equal(empty!.rowError, "monitorList[0] has no readable id.");
+  assert.equal(others.length, 6);
+  others.forEach((monitor, i) => {
+    assert.deepEqual(monitor, { ...empty, id: `row:${i + 2}`, rowError: `monitorList[${i + 1}] is not an object.` });
+  });
+  const preview = await parseKumaImport(JSON.stringify({ monitorList: list }), options());
+  assert.ok(preview.monitors.every((monitor) => monitor.action === "skip"));
 });
 
 test("auto-detect reads both SQLite bytes and JSON text", async () => {

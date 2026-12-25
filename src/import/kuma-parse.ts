@@ -570,48 +570,9 @@ export async function readDatabase(
 }
 
 function backupMonitor(entry: unknown, index: number): RawMonitor {
-  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-    return {
-      id: `row:${index + 1}`,
-      rowError: `monitorList[${index}] is not an object.`,
-      name: null,
-      active: null,
-      effectiveActive: true,
-      interval: null,
-      keyword: null,
-      invertKeyword: null,
-      url: null,
-      type: null,
-      maxretries: null,
-      ignoreTls: null,
-      upsideDown: null,
-      maxRedirects: null,
-      acceptedStatusCodesRaw: null,
-      timeout: null,
-      retryInterval: null,
-      pushToken: null,
-      method: null,
-      body: null,
-      headers: null,
-      basicAuthUser: null,
-      basicAuthPass: null,
-      authMethod: null,
-      proxyId: null,
-      expiryNotification: null,
-      resendInterval: null,
-      parent: null,
-      oauthClientSecret: null,
-      tlsCa: null,
-      tlsCert: null,
-      tlsKey: null,
-      optional: {},
-      groupNames: [],
-      notificationIds: [],
-      maintenanceTitles: [],
-      underMaintenance: false,
-    };
-  }
-  const row = entry as Record<string, unknown>;
+  // Anything but an object is read as an empty row, so it is listed as skipped.
+  const isRow = typeof entry === "object" && entry !== null && !Array.isArray(entry);
+  const row = (isRow ? entry : {}) as Record<string, unknown>;
   const rawId = lenientId(row.id);
   const id = rawId ?? `row:${index + 1}`;
   const active = row.active ?? null;
@@ -633,7 +594,7 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
   const effectiveActive = lenientBoolean(active) ?? true;
   return {
     id,
-    rowError: rawId === null ? `monitorList[${index}] has no readable id.` : null,
+    rowError: rawId === null ? `monitorList[${index}] ${isRow ? "has no readable id" : "is not an object"}.` : null,
     name: row.name ?? null,
     active,
     effectiveActive,
