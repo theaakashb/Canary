@@ -1324,7 +1324,7 @@ test("the page says how many monitors will have no alerts, and keeps risky ones 
   assert.equal(headers.group, "look");
   assert.equal(headers.note, "Headers not imported");
   const authDetails = auth.details.map((d) => d.text).join("\n");
-  assert.equal(authDetails.split("Login left out; turn on logins to include it.").length - 1, 1, "the login is said once");
+  assert.equal(authDetails.split("Login left out, so this monitor will usually show as down; turn on logins to include it.").length - 1, 1, "the login is said once");
 });
 
 test("left-out monitors with the same name are both listed, and redirects off is a difference", async () => {
@@ -1425,6 +1425,59 @@ test("every kind of importer difference has words on the page", async () => {
     assert.ok(words.length > 0, `no words for ${kind.id}`);
     assert.ok(words.toLowerCase().includes(kind.expect.toLowerCase()), `${kind.id}: expected ${kind.expect}, got ${words}`);
     for (const banned of BANNED_WORDS) assert.ok(!words.toLowerCase().includes(banned), `${kind.id} contains internal word ${banned}`);
+  }
+});
+
+test("every reason the importer skips a monitor for has words on the page", async () => {
+  const preview = await readFile("src/import/kuma-preview.ts", "utf8");
+  const parse = await readFile("src/import/kuma-parse.ts", "utf8");
+  const found = (source: string, before: string) =>
+    [...source.matchAll(new RegExp(`${before}(\`[^\`]*\`|"[^"\\n]*")`, "g"))].map((m) => m[1]!.slice(1, -1));
+  const between = (from: string, to: string) => preview.slice(preview.indexOf(from), preview.indexOf(to));
+  // A reason passed on in a variable is read where it is written, below. A new one has to be added there too.
+  const passedOn = [...preview.matchAll(/\bskip\((?![`"])([^,)]+)/g)].map((m) => m[1]!);
+  assert.deepEqual(passedOn, ["raw.rowError", "json.problem", "target.problem"]);
+  const keywordProblems = found(between("function textProblem", "const JSONATA_WORDS"), "return ");
+  const written = [
+    found(preview, "\\bskip\\(\\s*").filter((reason) => reason !== "Keyword ${problem}"),
+    keywordProblems.map((problem) => `Keyword ${problem}`),
+    found(between("function readJsonCheck", "function applyLoginAndHeaders"), "problem: "),
+    found(parse, "rowError(?::| =)[^?\\n]*\\? "),
+  ];
+  assert.ok(written.every((reasons) => reasons.length > 0), "a source of skip reasons was not found");
+  // The start of each reason and the exact words for it; the first start that fits counts.
+  const words: [string, string][] = [
+    ["Monitor row", "This entry could not be read"],
+    ["monitorList[", "This entry could not be read"],
+    ["Monitor type could not", "The check type could not be read"],
+    ["Monitor type ", "DNS checks aren't supported"],
+    ["This monitor is inverted", "Inverted checks aren't supported"],
+    ["Monitor has no readable name", "No readable name"],
+    ["Interval is not", "The check interval could not be read"],
+    ["URL is missing", "No address"],
+    ["URL is not a valid", "Not a valid web address"],
+    ["URL is longer", "The address is too long"],
+    ["Timeout could not", "The timeout could not be read"],
+    ["Request headers", "The headers could not be read"],
+    ["maxredirects", "The redirect limit could not be read"],
+    ["Monitor was skipped because its", "The accepted status codes could not be read"],
+    ["ignore_tls", "The certificate setting could not be read"],
+    ["HTTP method could not", "The HTTP method could not be read"],
+    ["Keyword monitor has no keyword text", "No keyword text"],
+    ["Keyword is longer", "Keyword too long"],
+    ["Keyword contains control characters", "Keyword has control characters"],
+    ["Keyword is not valid Unicode", "Keyword is not valid text"],
+    ["Keyword could not be read", "Keyword could not be read"],
+    ["Keyword checks cannot use HEAD", "Keyword needs GET"],
+    ["JSON checks cannot use HEAD", "JSON check needs GET"],
+    ["JSON", "Canary can't make the same JSON check"],
+    ["Port cannot be checked", "Cloudflare can't reach this host or port"],
+    ["Port", "Canary can't make the same port check"],
+  ];
+  for (const skipReason of written.flat()) {
+    const expected = words.find(([start]) => skipReason.startsWith(start))?.[1];
+    assert.ok(expected !== undefined, `skip reason without words: ${skipReason}`);
+    assert.equal(shortSkipReason(bareMonitor({ action: "skip", draft: null, sourceType: "dns", skipReason })), expected, skipReason);
   }
 });
 

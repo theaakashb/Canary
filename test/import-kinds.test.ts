@@ -218,19 +218,25 @@ test("the preview shows an address and token only as set, and holds none without
 
 test("a login or headers come over whole, by the form's rules, or are left out with the reason", async () => {
   const many = JSON.stringify(Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`X-Secret-${i}`, "v"])));
-  const cases: [Row, login: string | null, headers: string | null][] = [
+  const cases: [Row, login: string | null, headers: string | null, sent?: string[]][] = [
     // null: imported or not there; else a part of the reason shown.
     [{ ...LOGIN, headers: HEADERS }, null, null],
     [{ ...LOGIN, basic_auth_pass: null }, null, null],
     [{ headers: "{}" }, null, null],
     [{ headers: "null" }, null, null],
     [{ ...LOGIN, auth_method: "" }, null, null],
-    [{ ...LOGIN, basic_auth_user: null }, "It has no user name.", null],
+    [{ ...LOGIN, basic_auth_user: null }, null, null],
+    [{ ...LOGIN, basic_auth_user: null, basic_auth_pass: "" }, "It has no user name or password.", null],
     [{ ...LOGIN, basic_auth_user: "secret:user" }, "cannot contain a colon", null],
     [{ ...LOGIN, basic_auth_pass: "secret\nline" }, "Remove line breaks", null],
     [{ ...LOGIN, basic_auth_pass: "secret".repeat(100) }, "512 characters", null],
     [{ ...LOGIN, url: "https://secret:secret@site.example.test/" }, "the one in the address", null],
-    [{ ...LOGIN, headers: '{"authorization":"secret"}' }, "not both", "not both"],
+    [{ ...LOGIN, headers: '{"authorization":"secret"}' }, "sends the Authorization header instead", null, ["authorization"]],
+    [{ ...LOGIN, basic_auth_user: null, headers: '{"Authorization":"secret","X-Key":"kept"}' }, "sends the Authorization header instead", null, ["Authorization", "X-Key"]],
+    [{ ...LOGIN, headers: '{"Authorization":"secret","User-Agent":"secret"}' }, "sends the Authorization header instead", "cannot be set"],
+    [{ url: "https://secret:secret@site.example.test/", headers: '{"Authorization":"secret"}' }, null, "the login in the address instead"],
+    [{ url: "https://secret:secret@site.example.test/", headers: '{"Authorization":"secret","X-Key":"kept"}' }, null, "the login in the address instead", ["X-Key"]],
+    [{ url: "https://secret:secret@site.example.test/", headers: '{"Authorization":5,"User-Agent":"secret"}' }, null, "Header 2: this header cannot be set"],
     [{ headers: '{"X-Ok":"secret","User-Agent":"secret"}' }, null, "Header 2: this header cannot be set"],
     [{ headers: '{"CF-Access-Client-Secret":"secret"}' }, null, "Header 1: this header cannot be set"],
     [{ headers: '{"X-A":"secret","x-a":"secret"}' }, null, "in the list twice"],
@@ -246,15 +252,15 @@ test("a login or headers come over whole, by the form's rules, or are left out w
   for (const format of ["v1", "v2", "backup"] as const) {
     const file = await preview(format, "node", rows);
     const views = viewsOf(file);
-    cases.forEach(([row, login, headers], i) => {
+    cases.forEach(([row, login, headers, sent = row.headers === HEADERS && headers === null ? Object.keys(JSON.parse(HEADERS) as object) : []], i) => {
       const { draft } = file.monitors[i]!;
       const view = views.find((v) => v.monitor === file.monitors[i])!;
       const text = view.details.map((d) => d.text).join("\n");
       const wantsLogin = login === null && row.auth_method === "basic";
       assert.equal(draft?.basic_auth !== undefined, wantsLogin, `login ${i}`);
-      assert.equal(draft?.request_headers !== undefined, headers === null && row.headers === HEADERS, `headers ${i}`);
+      assert.deepEqual(draft?.request_headers?.map((h) => h.name) ?? [], sent, `headers ${i}`);
       assert.equal(text.includes("The login is not imported."), login !== null, `login reason ${i}`);
-      assert.equal(text.includes("The request headers are not imported."), headers !== null, `headers reason ${i}`);
+      assert.equal(/The (request headers are|Authorization header is) not imported\./.test(text), headers !== null, `headers reason ${i}`);
       for (const reason of [login, headers]) assert.ok(reason === null || text.includes(reason), `${i}: ${reason}`);
       if (login !== null || headers !== null) assert.equal(view.group, "look");
       assert.ok(!/secret|synthetic/i.test(JSON.stringify([view.what, view.note, view.details])), `no text from the file ${i}`);

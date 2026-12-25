@@ -100,10 +100,11 @@ The page offers two choices, and only when the file has something for them.
 
 **Logins and headers** belong to the first choice, which is then called **Include alert channels, logins and headers**. The preview shows only that a login is set and how many headers are.
 
-- A basic login comes over with its user name and password. Uptime Kuma sends it only while **HTTP Basic Auth** is chosen, so a user name left over from another method is not a login. In a backup from before Uptime Kuma had login methods, a user name counts as basic.
+- A basic login comes over with its user name and password. Either one may be empty, but not both. Uptime Kuma sends it only while **HTTP Basic Auth** is chosen, so a user name left over from another method is not a login. In a backup from before Uptime Kuma had login methods, a user name counts as basic.
 - NTLM, OAuth2, bearer tokens and client certificates (mTLS) are not imported. The monitor comes over without a login, sits under Needs a look and usually shows as down until you change it.
 - Headers come over all together or not at all, by the same [rules as in the form](http-checks.md#pages-behind-a-login). If Canary refuses one, such as `User-Agent`, or a value is not text, the row names its place in the list and why. A monitor whose headers are not valid JSON is left out.
-- With both a login and an `Authorization` header, neither is imported.
+- With both a login and an `Authorization` header, Uptime Kuma sends the header, so the login is left out. The headers come over by the rules above.
+- With a login inside the address, Uptime Kuma sends that one in place of an `Authorization` header, so that header is left out. The other headers come over by the rules above.
 - Canary sends them only to the address's own server. After a redirect to another it sends none, while Uptime Kuma can send custom headers on.
 - For an `http://` address, the row says that they are not encrypted.
 - A [backup Canary](two-canaries.md) does not get these monitors, and each row says so.

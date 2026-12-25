@@ -22,6 +22,7 @@ let SQL: SqlJsStatic;
 let wasmBinary: Uint8Array;
 
 const CREATE_FIELDS = new Set([
+  "request_headers",
   "failures_for_down",
   "name",
   "type",
@@ -547,8 +548,9 @@ test("v1 database with secrets opted in includes supported secrets only", async 
   assert.ok(api.gaps.some((gap) => gap.includes("Telegram custom template")));
   assert.equal(api.secrets.basicAuth, true);
   assert.equal(api.secrets.headers, true);
-  // A login beside an Authorization header is refused, so neither is anywhere in the preview.
-  for (const refused of ["secret-header-value", "secret-pass", "leftover-token-must-be-ignored"]) {
+  // Uptime Kuma sends the Authorization header instead of the login, so only the header comes over.
+  assert.deepEqual(api.draft?.request_headers, [{ name: "Authorization", value: "Bearer secret-header-value" }]);
+  for (const refused of ["secret-pass", "leftover-token-must-be-ignored"]) {
     assert.ok(!JSON.stringify(preview).includes(refused), `refused secret in the preview: ${refused}`);
   }
 
