@@ -76,6 +76,7 @@ least 32 characters; see [First steps](docs/first-steps.md). For Docker, see
 - [API and public status](docs/api.md): admin token, endpoints, limits and public visibility
 - [Push checks](docs/push.md): push heartbeats, sub-checks, TTL and limits
 - [HTTP checks](docs/http-checks.md): how web monitors are checked and scheduled
+- [Your own agent](docs/agents.md): have Hermes or another AI agent look into an outage
 - [Specification](docs/SPEC.md): the v1 design reference
 
 ## Contributing

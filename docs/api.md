@@ -167,7 +167,7 @@ Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch 
 
 ## Asking your own agent
 
-When a monitor goes down, Canary can send one signed request to an AI agent you run. The alert goes out first. The agent posts its finding itself, for example in your chat; Canary reads only whether the request was accepted. This is off by default. You can set it up in Settings, under Your own agent, or here:
+When a monitor goes down, Canary can send one signed request to an AI agent you run. The alert goes out first. The agent posts its finding itself, for example in your chat; Canary reads only whether the request was accepted. This is off by default. You can set it up in Settings, under Your own agent, or here. [Your own agent](agents.md) walks through Hermes and other receivers.
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/agent \
