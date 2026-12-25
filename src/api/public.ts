@@ -9,6 +9,7 @@ import type { PublicRefreshSeconds } from "../public-refresh.ts";
 import type { PublicNotice } from "../public-notice.ts";
 import type { PublicHistoryDays } from "../public-history.ts";
 import { dayStart, DAY_MS } from "../state/engine.ts";
+import { parseJsonArray } from "./monitors.ts";
 
 /** The default public refresh: how stale a public status answer may be, server and browser cache together, in seconds. */
 export const PUBLIC_CACHE_SECONDS = 60;
@@ -61,15 +62,6 @@ export interface RollupTotals {
   /** Only for a chosen history length: days with data, and the newest of them. */
   days?: number;
   last_day?: number;
-}
-
-function parseSubchecks(raw: string): SubCheck[] {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SubCheck[]) : [];
-  } catch {
-    return [];
-  }
 }
 
 function shares(up: number, degraded: number, down: number): PublicUptime {
@@ -207,7 +199,7 @@ export async function loadPublicMonitors(
     }
     // The open hour's day has no rollup yet when it is newer than every one read.
     if (openHasData && dayStart(row.open_hour) > lastDay) days += 1;
-    const checks: PublicCheck[] = parseSubchecks(row.subchecks).map((check) => ({
+    const checks: PublicCheck[] = parseJsonArray<SubCheck>(row.subchecks).map((check) => ({
       name: check.name,
       state: check.state,
       message: check.message,
