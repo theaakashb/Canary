@@ -67,7 +67,7 @@ function headline(list: PublicMonitor[]): { mood: Mood; title: string; lead: str
   const down = list.filter((m) => m.state === "down");
   const slow = list.filter((m) => m.state === "degraded");
   if (down.length) return { mood: "down", title: `${isAre(down.length)} down`, lead: down.length === 1 ? `${down[0].name} is not working.` : `${down.length} services are not working.` };
-  if (slow.length) return { mood: "degraded", title: `${isAre(slow.length)} slow`, lead: slow.length === 1 ? `${slow[0].name} is answering slowly.` : `${slow.length} services are answering slowly.` };
+  if (slow.length) return { mood: "degraded", title: `${isAre(slow.length)} degraded`, lead: slow.length === 1 ? `${slow[0].name} is working, but with a problem.` : `${slow.length} services are working, but with a problem.` };
   if (!list.length) return { mood: "nodata", title: "No services", lead: "Nothing is listed on this page yet." };
   return { mood: "healthy", title: "All up", lead: list.some((m) => m.state === null) ? "Every service with data is answering." : "Every service is answering." };
 }

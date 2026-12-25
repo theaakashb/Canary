@@ -10,6 +10,7 @@ import { routeNotice } from "../lib/router.ts";
 import { clock, duration, every, ms, pct, sentence, thousands, when } from "../lib/format.ts";
 import {
   KIND_NAME,
+  certificateNote,
   MOOD,
   WORD,
   bars,
@@ -19,6 +20,7 @@ import {
   detail,
   kindOf,
   linkable,
+  slowAnswer,
   stateLine,
   toShares,
   tone,
@@ -216,11 +218,19 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     notices.push(<Notice key="down" lead={d ? `Down for ${d}.` : "Down."} problem>{why}</Notice>);
   }
   if (kind === "degraded") {
-    const slow = last?.status === "degraded" && last.latency_ms !== null;
-    notices.push(
-      <Notice key="slow" lead={slow ? "Slow." : "Degraded."}>
-        {slow
-          ? `Answers take ${ms(last.latency_ms!)}.` + (m.latency_threshold_ms !== null ? ` Anything over ${ms(m.latency_threshold_ms)} counts as degraded.` : "")
+    const slow = slowAnswer(m);
+    const certificate = certificateNote(m);
+    if (certificate) {
+      notices.push(
+        <Notice key="cert" lead={`${certificate.charAt(0).toUpperCase()}${certificate.slice(1)}.`}>
+          Renew it on the server. The monitor goes down if it runs out.
+        </Notice>,
+      );
+    }
+    if (slow !== undefined || !certificate) notices.push(
+      <Notice key="slow" lead={slow !== undefined ? "Slow." : "Degraded."}>
+        {slow !== undefined
+          ? `Answers take ${ms(slow)}.` + (m.latency_threshold_ms !== null ? ` Anything over ${ms(m.latency_threshold_ms)} counts as degraded.` : "")
           : d ? `The sub-check ${d}.` : (last?.message ?? "")}
       </Notice>,
     );

@@ -13,6 +13,7 @@ the dashboard or through the API, or import them from
 | Pull checks | No fixed budget; limited by the host (not measured) | At most 40 a minute, and 50 results a minute with pushes |
 | Private addresses (home network) | Yes | No |
 | Self-signed certificates | Yes, per monitor (`ignore_tls`) | No; always verified |
+| Warning before a certificate expires | Yes, from 14 days before | No; a Worker cannot read the date |
 | Cost | Your machine and electricity | Cloudflare Free plan, with D1 daily row limits |
 | Who keeps it running | You: the machine and Docker must stay on | Cloudflare: the cron trigger runs every minute |
 | HTTPS | Not included; use a reverse proxy | Included on `workers.dev` and custom domains |

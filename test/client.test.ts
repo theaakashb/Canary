@@ -72,7 +72,7 @@ import {
 import { shortBudgetRate } from "../src/budget.ts";
 import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, toMsAmount, addressProblem, PUSH_UNITS, TIMEOUT_UNITS } from "../src/client/lib/form.ts";
 import { ago, duration, every, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
-import { badSince, bars, barsLabel, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
+import { badSince, bars, barsLabel, certificateNote, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
 import { href, onUnauthorized, parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
 
@@ -287,6 +287,20 @@ test("the top of the page names the worst state, and the rest are counted", () =
   assert.equal(h.lead, "All 3 are in Watchdogs. 1 is slow as well.");
   assert.equal(h.down.length, 3);
   assert.equal(hero([monitor({ name: "Solo", state: "down", results: results("udd") })], NOW).lead, `Solo has been down for 1${NBSP}min.`);
+});
+
+test("a certificate that ends soon is not called slow", () => {
+  const degraded = (message: string, more = {}) =>
+    monitor({ id: "c", name: "Shop", state: "degraded", results: [...results("uuuuu", 63), { at: NOW, status: "degraded", message, latency_ms: 70 }], ...more });
+  const soon = degraded("HTTP 200, certificate expires in 9 days");
+  assert.equal(stateLine(soon, NOW), "Degraded · certificate");
+  assert.deepEqual([hero([soon], NOW).title, hero([soon], NOW).lead], ["1 is degraded", "Shop: the certificate expires in 9 days."]);
+  assert.equal(barsLabel(soon), "Last 60 checks. The last check was degraded.");
+  const both = degraded("HTTP 200 in 70 ms, over 50 ms, certificate expires in 9 days");
+  assert.equal(stateLine(both, NOW), `Degraded · 70${NBSP}ms`);
+  assert.equal(certificateNote(both), "certificate expires in 9 days");
+  assert.equal(hero([both], NOW).title, "1 is slow");
+  assert.equal(certificateNote(degraded("backup, certificate expires in 9 days", { type: "push" })), undefined);
 });
 
 test("check bars: sixty, oldest first, stubs where there was no check, and said in words", () => {

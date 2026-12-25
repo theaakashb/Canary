@@ -76,11 +76,30 @@ export function badSince(m: ApiMonitor, kind: Kind, changes?: readonly ApiChange
   return known.length ? Math.max(...known) : undefined;
 }
 
-/** The one detail after the state word: "1,840 ms", "12 min", "48 min left", "until 03:00". */
+/** "certificate expires in 9 days" when the latest check of a web monitor warned about it. */
+export function certificateNote(m: ApiMonitor): string | undefined {
+  const last = latest(m);
+  if (m.type !== "pull" || last?.status !== "degraded") return undefined;
+  return /, (certificate (?:expires in .+|has expired))$/.exec(last.message)?.[1];
+}
+
+/** Degraded by its certificate alone: the answer itself was not slow. */
+function onlyCertificate(m: ApiMonitor): boolean {
+  return certificateNote(m) !== undefined && !/ ms, over \d+ ms, /.test(latest(m)!.message);
+}
+
+/** The latest check's time to answer, when it was slow. */
+export function slowAnswer(m: ApiMonitor): number | undefined {
+  const last = latest(m);
+  return last?.status === "degraded" && last.latency_ms !== null && !onlyCertificate(m) ? last.latency_ms : undefined;
+}
+
+/** The one detail after the state word: "1,840 ms", "certificate", "12 min", "48 min left", "until 03:00". */
 export function detail(m: ApiMonitor, kind: Kind, now: number, changes?: readonly ApiChange[]): string | undefined {
   if (kind === "degraded") {
-    const last = latest(m);
-    if (last?.status === "degraded" && last.latency_ms !== null) return ms(last.latency_ms);
+    const slow = slowAnswer(m);
+    if (slow !== undefined) return ms(slow);
+    if (certificateNote(m)) return "certificate";
     const expired = m.subchecks.find((s) => s.state === "degraded" && s.message === "expired");
     if (expired) return `${expired.name} expired`;
     return undefined;
@@ -239,11 +258,13 @@ function median(values: number[]): number | undefined {
 }
 
 function slowSentence(m: ApiMonitor): string {
-  const last = latest(m);
-  if (last?.status === "degraded" && last.latency_ms !== null) {
+  const slow = slowAnswer(m);
+  if (slow !== undefined) {
     const usual = median(m.results.filter((r) => r.status === "up" && r.latency_ms !== null).map((r) => r.latency_ms!));
-    return `${m.name} is taking ${ms(last.latency_ms)}.` + (usual !== undefined ? ` It usually takes ${ms(usual)}.` : "");
+    return `${m.name} is taking ${ms(slow)}.` + (usual !== undefined ? ` It usually takes ${ms(usual)}.` : "");
   }
+  const certificate = certificateNote(m);
+  if (certificate) return `${m.name}: the ${certificate}.`;
   const expired = m.subchecks.find((s) => s.state === "degraded" && s.message === "expired");
   if (expired) return `${m.name}: the sub-check ${expired.name} expired.`;
   return `${m.name} is degraded.`;
@@ -254,6 +275,7 @@ export function hero(monitors: readonly ApiMonitor[], now: number): Hero {
   const of = (k: Kind) => kinds.filter(([, x]) => x === k).map(([m]) => m);
   const down = of("down").sort(byName);
   const slow = of("degraded").sort(byName);
+  const word = slow.some(onlyCertificate) ? "degraded" : "slow";
   if (down.length) {
     const groups = new Set(down.map((m) => m.group ?? null));
     const [group] = groups;
@@ -266,12 +288,12 @@ export function hero(monitors: readonly ApiMonitor[], now: number): Hero {
     } else {
       lead = `Down: ${names(down.map((m) => m.name))}.`;
     }
-    if (slow.length) lead += ` ${capital(isAre(slow.length))} slow as well.`;
+    if (slow.length) lead += ` ${capital(isAre(slow.length))} ${word} as well.`;
     return { mood: "down", title: `${isAre(down.length)} down`, lead, down };
   }
   if (slow.length) {
-    const lead = slow.length === 1 ? slowSentence(slow[0]) : `Slow: ${names(slow.map((m) => m.name))}.`;
-    return { mood: "degraded", title: `${isAre(slow.length)} slow`, lead, down: [] };
+    const lead = slow.length === 1 ? slowSentence(slow[0]) : `${capital(word)}: ${names(slow.map((m) => m.name))}.`;
+    return { mood: "degraded", title: `${isAre(slow.length)} ${word}`, lead, down: [] };
   }
   const up = of("up").length;
   const rest = [
@@ -326,7 +348,10 @@ export function barsLabel(m: ApiMonitor): string {
   const word = m.type === "push" ? "pushes" : "checks";
   let say: string;
   if (last === "down") say = run === 1 ? `The last ${word.slice(0, -1)} failed.` : `The last ${run} ${word} failed.`;
-  else if (last === "degraded") say = run === 1 ? `The last ${word.slice(0, -1)} was slow.` : `The last ${run} ${word} were slow.`;
+  else if (last === "degraded") {
+    const how = onlyCertificate(m) ? "degraded" : "slow";
+    say = run === 1 ? `The last ${word.slice(0, -1)} was ${how}.` : `The last ${run} ${word} were ${how}.`;
+  }
   else if (failed === 0) say = `No failures in the last ${rs.length} ${word}.`;
   else say = `${failed} of the last ${rs.length} ${word} failed.`;
   return `Last 60 checks. ${say}`;

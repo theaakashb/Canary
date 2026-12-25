@@ -242,6 +242,9 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
    - checks to the backup itself, listed as "this is the backup itself" and
      not counted among the checks at home.
 
+   A backup on Cloudflare also does not warn
+   [before a certificate expires](http-checks.md#certificate-expiry-docker--node-only).
+
    When the main Canary goes silent, the backup's message says how many checks
    at home are not being watched.
 

@@ -253,7 +253,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                 <Switch label="Follow redirects" note={cloudflare ? "Up to 3 redirects. Counts as 4 checks toward the limit." : "Up to 3 redirects."} checked={v.follow} onChange={(x) => set("follow", x)} />
                 <Switch
                   label="Accept unverified certificates"
-                  note={inst?.unverified_certificates === false ? "Only on Docker. Cloudflare always verifies certificates." : "For self-signed certificates on your own network. Anyone who can intercept the connection can then answer for the host."}
+                  note={inst?.unverified_certificates === false ? "Only on Docker. Cloudflare always verifies certificates." : "For self-signed certificates on your own network. Anyone who can intercept the connection can then answer for the host. Canary won't warn you before the certificate expires."}
                   checked={v.ignoreTls}
                   disabled={inst?.unverified_certificates === false && !v.ignoreTls}
                   onChange={(x) => set("ignoreTls", x)}

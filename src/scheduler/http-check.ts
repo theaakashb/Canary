@@ -1,5 +1,6 @@
 import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 import type { TickLimits } from "./limits.ts";
+import { certificateWarning } from "./certificate.ts";
 import { FAILURE, failureMessage } from "./failure.ts";
 import type { HomeRoutes } from "../home-routes.ts";
 import { hasKeyword, keywordBodyLimitLabel, scanBodyForKeyword } from "./keyword.ts";
@@ -13,6 +14,11 @@ export interface FetchOptions {
    * returns no body, as it always has. True only for monitors with a keyword.
    */
   readBody?: boolean;
+  /**
+   * Told the end date (ms) of the verified certificate on the connection the
+   * request uses. Only `nodeFetch` can: a Worker cannot read a certificate.
+   */
+  onCertificate?: (validTo: number) => void;
 }
 
 export type FetchLike = (input: string, init: RequestInit, options?: FetchOptions) => Promise<Response>;
@@ -134,6 +140,11 @@ function errorText(error: unknown): string {
  * through `fetch` and is verified. Without `insecureFetch` (Cloudflare) such a
  * monitor is `down` without a request.
  *
+ * On an `https:` monitor that verifies certificates, a success whose
+ * certificate has 14 days or less left is `degraded`, where the request
+ * function can read the date (Docker/Node). With redirects, the certificate
+ * that ends first counts.
+ *
  * A hop whose exact origin has a home route goes through that route and
  * nothing else; every other hop follows the public rules. A copied monitor
  * makes no request to an origin in `goneRoutes`, one that had a route before:
@@ -198,6 +209,14 @@ export async function runHttpCheck(
   // A dead tunnel can also look like a slow answer.
   const timeout = (): CheckOutcome => ({ ...fail(`timeout after ${timeoutMs} ms`), ...(viaHome ? { needsTunnel: true } : {}) });
   const ownHost = target.url.hostname;
+  let validTo = Number.POSITIVE_INFINITY;
+  const onCertificate = (end: number): void => {
+    validTo = Math.min(validTo, end);
+  };
+  const sendOptions: FetchOptions = {
+    ...(keyword === null ? {} : { readBody: true }),
+    ...(target.url.protocol === "https:" && !ignoreTls ? { onCertificate } : {}),
+  };
   try {
     for (let hops = 0; ; hops++) {
       route = routes?.get(url.origin);
@@ -216,7 +235,7 @@ export async function runHttpCheck(
           signal: controller.signal,
           headers: { "user-agent": "Canary uptime monitor", accept: "*/*" },
         },
-        keyword === null ? undefined : { readBody: true },
+        sendOptions,
       );
       const latencyMs = now() - started;
       const location = response.headers.get("location");
@@ -253,17 +272,17 @@ export async function runHttpCheck(
           return fail(message, latencyMs);
         }
       }
-      if (row.latency_threshold_ms !== null && latencyMs > row.latency_threshold_ms) {
-        return {
-          result: {
-            status: "degraded",
-            message: `HTTP ${response.status} in ${latencyMs} ms, over ${row.latency_threshold_ms} ms`,
-            latencyMs,
-          },
-          subrequests,
-        };
-      }
-      return { result: { status: "up", message: `HTTP ${response.status}`, latencyMs }, subrequests };
+      const slow = row.latency_threshold_ms !== null && latencyMs > row.latency_threshold_ms;
+      const answer = `HTTP ${response.status}${slow ? ` in ${latencyMs} ms, over ${row.latency_threshold_ms} ms` : ""}`;
+      const warning = certificateWarning(validTo, now());
+      return {
+        result: {
+          status: slow || warning !== null ? "degraded" : "up",
+          message: warning === null ? answer : `${answer}, ${warning}`,
+          latencyMs,
+        },
+        subrequests,
+      };
     }
   } catch (error) {
     if (timedOut) return timeout();
