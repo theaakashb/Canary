@@ -9,10 +9,12 @@ import { app } from "../src/app.ts";
 import { REMIND_HOURS } from "../src/api/monitors.ts";
 import { ApiError } from "../src/client/lib/problem.ts";
 import { buildBody, emptyForm, type FormValues } from "../src/client/lib/form.ts";
-import { alertDestination, applyCorrection, createImportRun, defaultSelection, planImport, runImport, type ImportApi } from "../src/client/lib/import.ts";
+import { ImportController } from "../src/client/lib/import-page.ts";
+import { alertDestination, applyCorrection, createImportRun, defaultSelection, planImport, runImport, type Correction, type ImportApi } from "../src/client/lib/import.ts";
 import { buildMonitorViews, hasLoginChoice, monitorTypeLabel, secretChoice, shortSkipReason } from "../src/client/lib/import-view.ts";
 import type { ApiInstallation, ApiMonitor } from "../src/client/lib/types.ts";
-import { buildPreview, parseKumaBackupJson, readKumaSnapshot, type KumaPreview, type SqlJsStatic } from "../src/import/kuma.ts";
+import { buildPreview, parseKumaBackupJson, readKumaSnapshot, type CreateMonitorRequest, type KumaPreview, type SqlJsStatic } from "../src/import/kuma.ts";
+import { portUrl } from "../src/scheduler/target.ts";
 import { REMIND_CHOICES, plainJsonPath } from "../src/import/kuma-preview.ts";
 import { createD1Backend, createSqliteBackend, resetBackend, type TestBackend } from "./helpers/backends.ts";
 
@@ -446,6 +448,97 @@ test("a corrected address keeps its token only on the same server, and no channe
   assert.equal(applyCorrection(body, { webhook_url: "https://other.example.test/a", alert_token: "tk_new" }).notify_ntfy_token, "tk_new");
   assert.deepEqual(applyCorrection(body, { keep_alert: false }), { name: "P", type: "push", interval_seconds: 60, grace_seconds: 0 });
   assert.equal(alertDestination({ ...body, notify_type: "discord" }), "Discord");
+});
+
+test("a keyword that can look different in a JSON answer is named, and an inverted one needs a look", async () => {
+  const cases: [keyword: string, differs: boolean][] = [
+    ["error", false], ["Service is down", false], ["v1.2-rc_3", false],
+    ['"status":"error"', true], ['"status": "error"', true], ["\u00c9chec", true], ["http://error", true], ["a\\b", true], ["error ", true], ["a, b", true],
+  ];
+  const rows = cases.flatMap(([keyword], i) => [0, 1].map((invert_keyword) => ({
+    name: `Page ${i} ${invert_keyword}`, type: "keyword", url: `https://page-${i}.example.test/${invert_keyword}`, keyword, invert_keyword,
+  })));
+  const views = viewsOf(await preview("v2", "node", rows));
+  cases.forEach(([keyword, differs], i) => {
+    const [plain, inverted] = [0, 1].map((n) => views.find((v) => v.monitor.name === `Page ${i} ${n}`)!);
+    for (const view of [plain!, inverted!]) assert.equal(view.details.some((d) => d.text.includes("Canary searches it as sent")), differs, keyword);
+    assert.equal(plain!.group, "ready", keyword);
+    assert.equal(inverted!.group, differs ? "look" : "ready", keyword);
+    assert.equal(inverted!.note, differs ? "Check the keyword if the answer is JSON" : "", keyword);
+  });
+  assert.equal(viewsOf(await preview("v2", "node", [{ ...MONITORS[3], notify: [] }]))[0]!.note, "Check the path if the answer has lists");
+});
+
+test("what was typed for a refused monitor is gone after a retry, a cancel or another monitor", async () => {
+  const sent: CreateMonitorRequest[] = [];
+  const snapshot = await readKumaSnapshot(JSON.stringify({
+    version: "1.23.16",
+    monitorList: ["One", "Two"].map((name, i) => ({ id: i + 1, name, type: "http", url: `https://${name.toLowerCase()}.example.test/`, active: true, interval: 60, maxretries: 0, timeout: 8, authMethod: LOGIN.auth_method, basic_auth_user: LOGIN.basic_auth_user, basic_auth_pass: LOGIN.basic_auth_pass, headers: HEADERS, notificationIDList: { 1: true } })),
+    notificationList: [{ id: 1, name: "Phone", active: 1, config: JSON.stringify(ALERTS[1]) }],
+  }), { target: "node" });
+  const c = new ImportController({
+    api: {
+      create: async (body) => {
+        sent.push(body);
+        throw new ApiError(400, "invalid_request", "refused");
+      },
+      pause: async () => {
+        throw new Error("not used");
+      },
+      list: async () => [],
+    },
+    target: "node", origin: "https://canary.example", existing: [],
+  });
+  c.setSnapshot(snapshot);
+  c.setIncludeSecrets(true);
+  await c.start();
+  assert.equal(c.phase(), "finished-refused");
+  const apply = async (index: number, patch: Correction): Promise<CreateMonitorRequest> => {
+    c.editFix(index);
+    assert.deepEqual(c.fix, { index, correction: {} }, "the fields open empty");
+    c.typeFix(patch);
+    await c.retryOutcome(index, c.fix!.correction);
+    assert.equal(c.fix, null);
+    return sent.at(-1)!;
+  };
+
+  assert.equal((await apply(0, { webhook_url: "https://server-b.example.test/t", alert_token: "tk_b" })).notify_ntfy_token, "tk_b");
+  assert.equal((await apply(0, { webhook_url: "https://server-c.example.test/t" })).notify_ntfy_token, undefined, "server-b's token does not go to server-c");
+
+  c.editFix(1);
+  c.typeFix({ alert_token: "tk_cancelled" });
+  c.editFix(null);
+  assert.equal((await apply(1, { webhook_url: "https://server-d.example.test/t" })).notify_ntfy_token, undefined);
+  c.editFix(1);
+  c.typeFix({ alert_token: "tk_other" });
+  c.editFix(0);
+  assert.deepEqual(c.fix, { index: 0, correction: {} });
+  c.changeChoice();
+  assert.equal(c.fix, null);
+
+  // The monitor's own login goes with its address, which cannot be corrected here.
+  for (const body of sent) {
+    assert.ok(["https://one.example.test/", "https://two.example.test/"].includes(body.url!));
+    assert.deepEqual(body.basic_auth, { username: LOGIN.basic_auth_user, password: LOGIN.basic_auth_pass });
+    assert.equal(body.request_headers?.length, 2);
+  }
+});
+
+test("hosts and servers of any length are read, and normal hosts as before", async () => {
+  const before = (host: string): string => `tcp://${/^[0-9a-f:.]*:[0-9a-f:.]*:[0-9a-f:.]*$/i.test(host) ? `[${host}]` : host}:80`;
+  for (const host of ["", "a", "db.example.test", "10.0.0.1", "::", "::1", "2001:DB8::1", "::ffff:10.0.0.1", "[::1]", "a:b", "a:b:c", "a:b:g", "db:80", ":", ":.:", "fe80::1%eth0", "x::1"]) {
+    assert.equal(portUrl(` ${host} `, 80), before(host), host);
+  }
+  // With the old patterns these would not end.
+  const colons = `${":".repeat(1_000_000)}x`;
+  const slashes = `https://ntfy.example.test${"/".repeat(1_000_000)}x`;
+  const file = await preview("v2", "node", [
+    { name: "Colons", type: "port", hostname: colons, port: 80 },
+    { name: "Only colons", type: "port", hostname: colons.slice(0, -1), port: 80 },
+    { name: "Slashes", type: "push", notify: [1, 2] },
+  ], [{ ...ALERTS[1], ntfyserverurl: slashes }, { type: "telegram", telegramBotToken: "t", telegramChatID: "1", telegramServerUrl: slashes }]);
+  assert.deepEqual(file.monitors.map((m) => m.action), ["skip", "skip", "create"]);
+  assert.ok(file.monitors[2]!.gaps.some((g) => g.includes("its address is not valid")));
 });
 
 test("a large file with hostile names and links is read quickly and shortened", async () => {

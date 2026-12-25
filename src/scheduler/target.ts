@@ -124,7 +124,8 @@ export function isCloudflareAddress(address: Address): boolean {
 /** `tcp://host:port` from a typed host and port. An IPv6 address may lack its brackets. */
 export function portUrl(typed: string, port: number): string {
   const host = typed.trim();
-  return `tcp://${/^[0-9a-f:.]*:[0-9a-f:.]*:[0-9a-f:.]*$/i.test(host) ? `[${host}]` : host}:${port}`;
+  const bareV6 = /^[0-9a-f:.]*$/i.test(host) && host.split(":").length > 2;
+  return `tcp://${bareV6 ? `[${host}]` : host}:${port}`;
 }
 
 /** Whether a pull monitor's address asks for a port check (`tcp://host:port`) instead of a web check. */

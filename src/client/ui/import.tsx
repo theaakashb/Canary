@@ -91,8 +91,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
   const [reading, setReading] = useState<string>();
   const [fileProblem, setFileProblem] = useState<string>();
   const [openDetails, setOpenDetails] = useState<Set<string>>(new Set());
-  const [editing, setEditing] = useState<number | null>(null);
-  const [draftCorrections, setDraftCorrections] = useState<Record<number, Correction>>({});
   const fileInput = useRef<HTMLInputElement>(null);
   const stoppedRef = useRef<HTMLDivElement>(null);
   sharedActions = actions;
@@ -158,8 +156,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
     setReading(undefined);
     setFileProblem(undefined);
     setOpenDetails(new Set());
-    setEditing(null);
-    setDraftCorrections({});
     if (fileInput.current) fileInput.current.value = "";
   }
 
@@ -169,8 +165,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
     sharedLoaded = null;
     setFileProblem(undefined);
     setLoaded(undefined);
-    setEditing(null);
-    setDraftCorrections({});
     setReading(file.name);
     try {
       const head = new Uint8Array(await file.slice(0, HEADER_BYTES).arrayBuffer());
@@ -189,8 +183,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
         sqlJsConfig: { locateFile: () => wasmUrl },
       });
       setOpenDetails(new Set());
-      setEditing(null);
-      setDraftCorrections({});
       c.setSnapshot(snapshot);
       const info = { fileName: file.name, size: file.size, snapshot };
       sharedLoaded = info;
@@ -214,7 +206,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
   }
 
   function startImport() {
-    setEditing(null);
     void c.start();
   }
 
@@ -224,8 +215,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
 
   function changeChoice() {
     c.changeChoice();
-    setEditing(null);
-    setDraftCorrections({});
   }
 
   if (showResult && c.run && c.runPreview) {
@@ -235,20 +224,13 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
         preview={c.runPreview}
         phase={phase === "finished-refused" ? "finished-refused" : "finished"}
         busy={c.busy}
-        editing={editing}
-        corrections={draftCorrections}
+        fix={c.fix}
         senderRows={c.resultSenderRows()}
         leftOut={c.resultLeftOut()}
         differences={c.resultDifferences()}
-        onEditing={(index) => {
-          setEditing(index);
-          if (index !== null && draftCorrections[index] === undefined) setDraftCorrections((old) => ({ ...old, [index]: {} }));
-        }}
-        onCorrection={(index, patch) => setDraftCorrections((old) => ({ ...old, [index]: { ...(old[index] ?? {}), ...patch } }))}
-        onRetry={(index, corrected) => {
-          setEditing(null);
-          void c.retryOutcome(index, corrected);
-        }}
+        onEditing={(index) => c.editFix(index)}
+        onCorrection={(patch) => c.typeFix(patch)}
+        onRetry={(index, corrected) => void c.retryOutcome(index, corrected)}
         onSkip={(index) => c.skipOutcome(index)}
         onRestart={resetAll}
         onChangeChoice={changeChoice}
@@ -777,8 +759,7 @@ function ImportResult({
   preview,
   phase,
   busy,
-  editing,
-  corrections,
+  fix,
   senderRows,
   leftOut,
   differences,
@@ -793,13 +774,12 @@ function ImportResult({
   preview: KumaPreview;
   phase: "finished" | "finished-refused";
   busy: boolean;
-  editing: number | null;
-  corrections: Record<number, Correction>;
+  fix: ImportController["fix"];
   senderRows: SenderRow[];
   leftOut: LeftOutMonitor[];
   differences: string[];
   onEditing(index: number | null): void;
-  onCorrection(index: number, patch: Partial<Correction>): void;
+  onCorrection(patch: Correction): void;
   onRetry(index: number, corrected?: Correction): void;
   onSkip(index: number): void;
   onRestart(): void;
@@ -843,8 +823,8 @@ function ImportResult({
           <legend>Refused monitors</legend>
           <p class="cn-hint">Fix one and try again, try it as it is, or skip it. Nothing already created is created again.</p>
           {refused.map(({ outcome, request, i }) => {
-            const correction = corrections[i] ?? {};
-            const isEditing = editing === i;
+            const isEditing = fix?.index === i;
+            const correction = isEditing ? fix.correction : {};
             const body = request.body;
             return (
               <div class="cn-stack" key={i}>
@@ -877,7 +857,7 @@ function ImportResult({
                           min="1"
                           inputMode="numeric"
                           value={correction.interval_seconds ?? body.interval_seconds}
-                          onInput={(e) => onCorrection(i, { interval_seconds: Number(e.currentTarget.value) })}
+                          onInput={(e) => onCorrection({ interval_seconds: Number(e.currentTarget.value) })}
                         />
                       </div>
                       {body.type === "pull" && body.follow_redirects !== undefined ? (
@@ -885,7 +865,7 @@ function ImportResult({
                           <input
                             type="checkbox"
                             checked={correction.follow_redirects ?? body.follow_redirects === true}
-                            onChange={(e) => onCorrection(i, { follow_redirects: e.currentTarget.checked })}
+                            onChange={(e) => onCorrection({ follow_redirects: e.currentTarget.checked })}
                           />
                           <span>
                             Follow redirects
@@ -898,7 +878,7 @@ function ImportResult({
                           <input
                             type="checkbox"
                             checked={correction.new_push_token === true}
-                            onChange={(e) => onCorrection(i, { new_push_token: e.currentTarget.checked })}
+                            onChange={(e) => onCorrection({ new_push_token: e.currentTarget.checked })}
                           />
                           <span>
                             Use a new push token
@@ -913,7 +893,7 @@ function ImportResult({
                           <input
                             type="checkbox"
                             checked={correction.keep_alert !== false}
-                            onChange={(e) => onCorrection(i, { keep_alert: e.currentTarget.checked })}
+                            onChange={(e) => onCorrection({ keep_alert: e.currentTarget.checked })}
                           />
                           <span>
                             Keep the alert channel
@@ -922,23 +902,23 @@ function ImportResult({
                         </label>
                         {correction.keep_alert !== false && body.notify_type === "telegram" ? (
                           <div class="cn-field-row">
-                            <TextField id={`fix-token-${i}`} label="New Telegram bot token" type="password" mono placeholder="Leave blank to keep the one from the file" value={correction.bot_token ?? ""} onInput={(x) => onCorrection(i, { bot_token: x })} />
+                            <TextField id={`fix-token-${i}`} label="New Telegram bot token" type="password" mono placeholder="Leave blank to keep the one from the file" value={correction.bot_token ?? ""} onInput={(x) => onCorrection({ bot_token: x })} />
                             <div class="cn-field">
                               <label for={`fix-chat-${i}`}>Chat ID</label>
                               <input
                                 class="cn-input cn-mono"
                                 id={`fix-chat-${i}`}
                                 value={correction.chat_id ?? body.notify_telegram_chat_id ?? ""}
-                                onInput={(e) => onCorrection(i, { chat_id: e.currentTarget.value })}
+                                onInput={(e) => onCorrection({ chat_id: e.currentTarget.value })}
                               />
                             </div>
                           </div>
                         ) : null}
                         {correction.keep_alert !== false && body.notify_type !== "telegram" ? (
                           <div class="cn-field-row">
-                            <TextField id={`fix-hook-${i}`} label={NEW_ADDRESS[body.notify_type]} type="password" mono placeholder="Leave blank to keep the one from the file" value={correction.webhook_url ?? ""} onInput={(x) => onCorrection(i, { webhook_url: x })} />
+                            <TextField id={`fix-hook-${i}`} label={NEW_ADDRESS[body.notify_type]} type="password" mono placeholder="Leave blank to keep the one from the file" value={correction.webhook_url ?? ""} onInput={(x) => onCorrection({ webhook_url: x })} />
                             {body.notify_type === "ntfy" || body.notify_type === "gotify" ? (
-                              <TextField id={`fix-alert-token-${i}`} label={`New ${body.notify_type === "ntfy" ? "access" : "app"} token`} type="password" mono placeholder="Kept only for the same server" value={correction.alert_token ?? ""} onInput={(x) => onCorrection(i, { alert_token: x })} />
+                              <TextField id={`fix-alert-token-${i}`} label={`New ${body.notify_type === "ntfy" ? "access" : "app"} token`} type="password" mono placeholder="Kept only for the same server" value={correction.alert_token ?? ""} onInput={(x) => onCorrection({ alert_token: x })} />
                             ) : null}
                           </div>
                         ) : null}

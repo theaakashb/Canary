@@ -423,6 +423,7 @@ function riskyGapNote(monitor: MonitorPreview): string {
   if (gaps.some((g) => g.startsWith("The port's certificate"))) return "Port's certificate not checked";
   if (gaps.some((g) => g.startsWith("Custom certificate authority"))) return "Custom certificate not imported";
   if (gaps.some((g) => g.startsWith("URL credentials are not imported"))) return "Address login not sent";
+  if (monitor.draft?.keyword_inverted === true && monitor.warnings.some((w) => w.startsWith("Keyword: Uptime Kuma searches"))) return "Check the keyword if the answer is JSON";
   return "";
 }
 
@@ -459,6 +460,7 @@ function shortNote(
   if (monitor.changes.some((c) => c.field === "method")) return "Checks with GET";
   if (monitor.changes.some((c) => c.field === "url")) return "Query values left out";
   if (monitor.changes.some((c) => c.field === "name")) return "Name shortened";
+  if (monitor.draft?.json_path !== undefined) return "Check the path if the answer has lists";
   return "";
 }
 
@@ -1077,7 +1079,7 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   gapKind("channel-options", 'Alert channel "', 'Alert channel "Example" is imported without the icon.', "Details, What's different", 'Alert channel "Example" is imported without the icon.', '" is imported without '),
   gapKind("port-certificate", "The port's certificate", "The port's certificate (smtp_security) is not checked; Canary only checks that the port is open.", "Needs a look note, Details, What's different", "Only the port is checked, not its certificate."),
   gapKind("joined-reminders", "The reminders of the Health monitor", "The reminders of the Health monitor are not used on the joined monitor; they go with its alert channel.", "What's different", "The Health monitor's reminders are not used on the combined monitor."),
-  warningKind("json-lists", "JSON path: Uptime Kuma also looks inside lists", "JSON path: Uptime Kuma also looks inside lists by itself; Canary needs the item's number, as in items.0.name, and shows down without it.", "Details, What's different", "Canary needs the item's number"),
+  warningKind("json-lists", "JSON path: Uptime Kuma also looks inside lists", "JSON path: Uptime Kuma also looks inside lists by itself; Canary needs the item's number, as in items.0.name, and shows down without it. A number where the answer has no list shows as down too.", "Details, What's different", "Canary needs the item's number"),
   gapKind("notification-missing", "Notification", "Notification 9 linked to this monitor was not found in the import source.", "Details, What's different", "An alert channel linked to a monitor was not found in the file.", "was not found in the import source"),
   gapKind("notification-unreadable", 'Notification "', 'Notification "Example" could not be read (config is not valid JSON) and was not imported.', "Details, What's different", 'Alert channel "Example" could not be read and was not imported.', "could not be read"),
   gapKind("notification-inactive", 'Notification "', 'Notification "Example" is inactive and was not imported.', "Details, What's different", 'Alert channel "Example" is inactive and was not imported.', "is inactive"),
@@ -1149,6 +1151,7 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   warningKind("private-host", 'Target host "', 'Target host "192.168.1.50" is a private or local address; Cloudflare cannot reach it.', "Needs a look note, Details, What's different", "a private or local address; Cloudflare cannot reach it."),
   gapKind("headers", "Custom HTTP request headers were not imported.", "Custom HTTP request headers were not imported. Header 1: its value is not text.", "Needs a look note, Details, What's different", "The request headers are not imported. Header 1: its value is not text."),
   gapKind("headers-not-opted", "Custom HTTP request headers were left out", "Custom HTTP request headers were left out because secrets were not opted in.", "Needs a look note, Details, What's different", "Request headers left out; turn on headers to include them."),
+  warningKind("keyword-json", "Keyword: Uptime Kuma searches", "Keyword: Uptime Kuma searches a JSON answer without the spaces between its parts and with \\ codes such as \\u00e9 read; Canary searches it as sent. Check that this text appears that way in the answer.", "Needs a look note (inverted), Details, What's different", "Canary searches it as sent"),
   warningKind("login-server", "The login or headers go only to", "The login or headers go only to this address's own server, not on after a redirect to another. Canary does not copy this monitor to a backup Canary.", "Details, What's different", "Canary does not copy this monitor to a backup Canary."),
   warningKind("login-http", "The login or headers are not encrypted", "The login or headers are not encrypted: the address starts with http://, so anyone on the way to it can read them. Use https:// if the server has it.", "Details, What's different", "anyone on the way to it can read them"),
   warningKind("login-certificate", "The login or headers go over an unverified certificate", "The login or headers go over an unverified certificate: anyone who can intercept the connection can read them.", "Details, What's different", "anyone who can intercept the connection can read them"),

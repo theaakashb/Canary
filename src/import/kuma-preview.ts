@@ -54,6 +54,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** A longer text is no address Canary takes, and the search would freeze the page on thousands of slashes. */
+function withoutEndSlashes(address: string): string {
+  return address.length > MAX_URL_LENGTH ? address : address.replace(/\/+$/, "");
+}
+
 function emptySecrets(): SecretReport {
   return {
     pushToken: false,
@@ -330,7 +335,7 @@ function readAlertService(
     if ((format !== "" && format !== "normal") || on("discordUseMessageTemplate")) lost.push("the message format");
     if (on("discordSuppressNotifications")) lost.push("silent messages");
   } else if (service === "ntfy") {
-    const server = text("ntfyserverurl").replace(/\/+$/, "");
+    const server = withoutEndSlashes(text("ntfyserverurl"));
     const topic = text("ntfytopic");
     const login = text("ntfyAuthenticationMethod");
     if (server === "" || topic === "") return { problem: "its server or topic is missing" };
@@ -354,7 +359,7 @@ function readAlertService(
   }
   if (unreadable) return { problem: "a setting could not be read" };
   if (url === "") return { problem: "its address is missing" };
-  if (parseHttpUrl(url) === null) return { problem: "its address is not valid" };
+  if (url.length > MAX_URL_LENGTH || parseHttpUrl(url) === null) return { problem: "its address is not valid" };
   const target = checkTarget(url, true);
   if (!target.ok) return { problem: "its address holds a user name and password" };
   if (!checkTarget(url, allowPrivate).ok) return { problem: "Cloudflare cannot reach its private or local address" };
@@ -502,7 +507,7 @@ function applyNotifications(
       if (
         serverUrl !== null &&
         serverUrl.trim().length > 0 &&
-        serverUrl.trim().replace(/\/+$/, "") !== "https://api.telegram.org"
+        withoutEndSlashes(serverUrl.trim()) !== "https://api.telegram.org"
       ) {
         gaps.push(`Custom Telegram server URL not imported for notification "${label}".`);
       }
@@ -1290,10 +1295,14 @@ function buildMonitorPreview(
   applyFailedChecks(raw, draft, changes, gaps);
   if (keyword !== null) draft.keyword = keyword;
   if (keyword !== null && lenientBoolean(raw.invertKeyword) === true) draft.keyword_inverted = true;
+  // Plain words are the same in both; anything else can be written another way in JSON.
+  if (keyword !== null && !/^[\w.-]+( [\w.-]+)*$/.test(keyword)) {
+    warnings.push("Keyword: Uptime Kuma searches a JSON answer without the spaces between its parts and with \\ codes such as \\u00e9 read; Canary searches it as sent. Check that this text appears that way in the answer.");
+  }
   if (json !== null) {
     draft.json_path = json.path;
     draft.json_value = json.value;
-    warnings.push("JSON path: Uptime Kuma also looks inside lists by itself; Canary needs the item's number, as in items.0.name, and shows down without it.");
+    warnings.push("JSON path: Uptime Kuma also looks inside lists by itself; Canary needs the item's number, as in items.0.name, and shows down without it. A number where the answer has no list shows as down too.");
   }
   if (ignoreTls === true && limits.target === "node") draft.ignore_tls = true;
   applyLoginAndHeaders(raw, requestHeaders, hasCredentials, includeSecrets, draft, gaps, warnings);

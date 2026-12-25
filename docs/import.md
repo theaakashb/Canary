@@ -32,9 +32,10 @@ Every other monitor type and alert service is left out and listed with the reaso
 - An inverted keyword monitor is also down when the page is longer than Canary reads, because Canary cannot tell that the text is not further down.
 - A keyword over Canary's 200-character limit, with control characters, or used with HEAD is left out with the reason.
 - Canary reads the first 64 KB of the response on Cloudflare and the first 1 MB on Docker/Node, so a keyword further down the page shows as down.
+- Uptime Kuma reads a JSON answer first and searches it without the spaces between its parts and with codes such as `\u00e9` turned into letters. Canary searches the answer as it was sent. A keyword with quotes, colons, slashes, accents or similar can therefore match in one and not in the other, and its row says so. An inverted one also sits under Needs a look, because it could stay up while the text is there. Compare it with the real answer.
 - A JSON query comes over when it checks for an equal value (version 1 always does; `==` in version 2). The operators `!=`, `>`, `>=`, `<`, `<=` and `contains` are left out.
 - Its path may hold only names and list numbers: `$.data.items[0].state` becomes `data.items.0.state`. Functions, filters and wildcards are left out.
-- Uptime Kuma looks inside lists by itself, so `items.state` can work there. In Canary that is down until you add the item's number. The row says so.
+- Uptime Kuma looks inside lists by itself, so `items.state` can work there. In Canary that is down until you add the item's number. The other way round, a number on something that is not a list works in Uptime Kuma and is down in Canary. The row says to check this.
 - An expected value of `null`, a number beyond 9007199254740991 or one written like `1.0` is left out, because Canary compares those differently.
 - On Cloudflare, keyword checks (JSON checks included) share Canary's limit of 4 a minute, counted in the preview like the web-check limit.
 
