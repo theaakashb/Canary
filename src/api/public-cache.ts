@@ -269,8 +269,8 @@ async function rebuild(
     const historyAge = elapsedSince(now, base.history_built_at);
     const historyFresh =
       base.history_built_at > 0 && base.history_day === fromDay && (base.history_window ?? null) === window && historyAge !== null && historyAge < PUBLIC_HISTORY_MS &&
-      // During a deploy the old version can write every-day totals over a chosen length; theirs have no `days`.
-      (window === null || Object.values(base.history).every((entry) => entry.days !== undefined));
+      // During a deploy the old version can leave totals of the other kind; only a chosen length's have `days`.
+      Object.values(base.history).every((entry) => (entry.days !== undefined) === (window !== null));
     let history = base.history;
     if (!historyFresh) {
       history =

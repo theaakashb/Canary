@@ -514,8 +514,11 @@ test("a hung database is refused within the time limit", async () => {
 
 // ------------------------------------------------- rebuilds that stop partway
 
-/** An adapter whose first query matching `match` never settles, like a request cancelled mid-rebuild. */
-function stoppingAdapter(adapter: DbAdapter, match: RegExp): DbAdapter {
+/**
+ * An adapter whose first query matching `match` never settles, like a request cancelled mid-rebuild.
+ * `stop` can end it another way.
+ */
+function stoppingAdapter(adapter: DbAdapter, match: RegExp, stop = () => new Promise<never>(() => {})): DbAdapter {
   let stopped = false;
   return {
     prepare(query: string): DbStatement {
@@ -523,9 +526,9 @@ function stoppingAdapter(adapter: DbAdapter, match: RegExp): DbAdapter {
         stopped = true;
         const statement: DbStatement = {
           bind: () => statement,
-          first: () => new Promise(() => {}),
-          all: () => new Promise(() => {}),
-          run: () => new Promise(() => {}),
+          first: stop,
+          all: stop,
+          run: stop,
         };
         return statement;
       }
@@ -539,11 +542,9 @@ both("a rebuild that stops after the history scan keeps the history, so the next
   await seedLarge(backend, 3, 30);
   await setVisibility(backend.adapter, "status");
   const now = MIDNIGHT + 12 * 3_600_000;
-  const stops = stoppingAdapter(backend.adapter, CURRENT_QUERY);
-  await assert.rejects(
-    new PublicStatusCache({ now: () => now, rebuildTimeoutMs: 50 }).get(stops, { sharePending: false }),
-    PublicUnavailable,
-  );
+  // Fails at once rather than by a time limit, so a slow machine cannot end the rebuild before the history is stored.
+  const stops = stoppingAdapter(backend.adapter, CURRENT_QUERY, () => Promise.reject(new Error("stopped")));
+  await assert.rejects(new PublicStatusCache({ now: () => now }).get(stops, { sharePending: false }), PublicUnavailable);
   const partial = await stored(backend.adapter);
   assert.equal(partial?.built_at, 0, "no snapshot was written");
   assert.ok((partial?.history_built_at ?? 0) > 0, "the history was stored on its own");
@@ -1270,4 +1271,15 @@ both("a chosen history length ends exactly there and reads its history once", as
   meter.reset();
   await new PublicStatusCache({ now: () => later + 40_000 }).get(meter.adapter, { sharePending: false });
   assert.equal(meter.queries(WINDOW_HISTORY_QUERY), 2, "history and recent totals read again");
+
+  // And the other way round: back at every stored day, a chosen length's totals left unlabelled are read again.
+  await admin(env, "PATCH", "/api/v1/settings", { public_history_days: null });
+  await new PublicStatusCache({ now: () => later + 80_000 }).get(backend.adapter, { sharePending: false });
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.history', json(?)) WHERE key = ?")
+    .bind(JSON.stringify({ [seen.id]: { up_ms: 1000, degraded_ms: 0, down_ms: 0, days: 1 } }), SNAPSHOT_KEY)
+    .run();
+  meter.reset();
+  await new PublicStatusCache({ now: () => later + 120_000 }).get(meter.adapter, { sharePending: false });
+  assert.equal(meter.queries(HISTORY_QUERY), 1, "every stored day read again");
 });
