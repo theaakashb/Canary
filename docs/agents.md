@@ -26,6 +26,8 @@ These steps follow the [Hermes webhook documentation](https://hermes-agent.nousr
          routes:
            canary:
              secret: "whsec_..."
+             signature: generic
+             toolsets: ["web", "no_mcp"]
              deliver: telegram
              prompt: |
                Canary, an uptime monitor, sent the message below.
@@ -36,6 +38,8 @@ These steps follow the [Hermes webhook documentation](https://hermes-agent.nousr
 
                {__raw__}
    ```
+
+   `signature: generic` makes the route accept only the kind of signature Canary sends. [What the agent may do](#what-the-agent-may-do) explains the `toolsets` line.
 
    `deliver: telegram` posts the answer to your Telegram home channel, so Telegram must already be connected in Hermes. Hermes lists other destinations in its documentation.
 3. Restart the Hermes gateway.
@@ -49,7 +53,9 @@ Hermes checks the signature of these requests with the `whsec_` secret as Canary
 
 Error texts come from the services and scripts you monitor, and can contain instructions aimed at your agent. Give the route read-only access and no terminal.
 
-By default Hermes gives a webhook run `web_search`, `web_extract`, `vision_analyze` and `clarify`, so leave out `toolsets` on the route unless you need something else. A route's `toolsets` list replaces that default. The web tools can fetch addresses, so injected text could try to send details of the message elsewhere. `toolsets: []` removes all tools.
+The `toolsets` line in the example gives a run the web tools, `web_search` and `web_extract`, and leaves out your MCP servers. Keep `no_mcp` in it. Without it, a route that names no MCP server gets every one you have enabled, such as one for mail, files or home control. The same happens if you remove the whole line. Hermes plugins can still add their own tools to a run, so check which plugins you have enabled.
+
+The web tools can fetch addresses, so injected text could try to send details elsewhere. That includes the message and Hermes' memory (`MEMORY.md` and `USER.md`), which is part of the prompt in these runs. To give the run no web tools either, use `toolsets: []`.
 
 ## Other agents
 
