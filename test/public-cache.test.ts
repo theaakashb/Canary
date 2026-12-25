@@ -569,9 +569,10 @@ both("a rebuild that stops right after its claim is taken over once the claim ru
   await seedLarge(backend, 2, 2);
   await setVisibility(backend.adapter, "status");
   const now = MIDNIGHT + 3_600_000;
-  const stops = stoppingAdapter(backend.adapter, /WHERE key = 'visibility'/, failNow);
+  const stops = stoppingAdapter(backend.adapter, /WHERE key = 'visibility'/);
+  // The first step of the rebuild never settles, so only the time limit ends it, however busy the machine.
   await assert.rejects(
-    new PublicStatusCache({ now: () => now }).get(stops, { sharePending: false }),
+    new PublicStatusCache({ now: () => now, rebuildTimeoutMs: 50 }).get(stops, { sharePending: false }),
     PublicUnavailable,
   );
   await assert.rejects(
@@ -1226,6 +1227,8 @@ both("a chosen history length limits the shares and counts days without data", a
   assert.equal(asked.history_days, 90);
 
   await admin(env, "PATCH", "/api/v1/settings", { public_history_days: null });
+  // A changed length shows at once on the route, not after its in-memory copy expires.
+  assert.equal("history_days" in ((await (await getStatus(env)).json()) as object), false);
   assert.deepEqual((await read()).monitors, all.monitors);
 });
 
