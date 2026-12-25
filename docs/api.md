@@ -68,8 +68,8 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `PATCH` | `/api/v1/maintenance-windows/:id` | Change the fields given; others are kept. |
 | `DELETE` | `/api/v1/maintenance-windows/:id` | Delete a maintenance window. 204, or 404. |
 | `POST` | `/api/v1/maintenance-windows/:id/end` | End the window's current occurrence early. 409 `not_active` when none is active. |
-| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900, "public_history_days": 7 \| 30 \| 90 \| null}`. |
-| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds`, `public_history_days` and `standby_for`. |
+| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900, "public_history_days": 7 \| 30 \| 90 \| null, "public_notice": {"text", "level", "ends_at"} \| null}`. |
+| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds`, `public_history_days`, `public_notice` and `standby_for`. |
 | `GET` | `/api/v1/agent` | The settings of your own agent and its last answer. See [Asking your own agent](#asking-your-own-agent). |
 | `PATCH` | `/api/v1/agent` | Set any of `url`, `enabled` and `daily_limit`. |
 | `POST` | `/api/v1/agent/secret` | Make a new shared secret. Returns 201 and the secret, this once. |
@@ -422,6 +422,19 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
 ```
 
 With a length set, `GET /api/status` adds `history_days`, and each monitor adds `no_data_days`: the days in that length, today included (UTC), with no data. The shares cover the time with data only, so a day without data never counts as up. The page says the same under each service.
+
+### Announcement
+
+`public_notice` is a short notice shown above the services on the public page, at both `status` and `details`. It takes `text` (plain text, up to 280 characters), `level` (`info` or `problem`) and, if you like, `ends_at`, a time in epoch milliseconds that must be in the future. `null` takes the notice down. Settings has the same, with the end time in your own time zone.
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"public_notice":{"text":"We are moving servers tonight.","level":"info"}}'
+```
+
+While a notice is up, `GET /api/status` adds `notice` with the same three fields. After `ends_at` it is left out, and a page that is already open takes it down by itself. Changing or removing it reaches an open page at its next refresh. Nothing is shown while the page is off, badges never include it, and the settings copy does not send it to a backup.
 
 ### Refresh
 

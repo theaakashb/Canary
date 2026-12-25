@@ -4,6 +4,7 @@
 import { ApiError, problemText } from "./problem.ts";
 import type { ApiAgent, ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
 import type { PublicRefreshSeconds } from "../../public-refresh.ts";
+import type { PublicNotice } from "../../public-notice.ts";
 import type { PublicHistoryDays } from "../../public-history.ts";
 
 export { ApiError, problemText } from "./problem.ts";
@@ -119,6 +120,7 @@ interface ApiSettings {
   /** Absent from a server without it (the demo), and the choice is then not shown. */
   standby_for?: string | null;
   public_history_days?: PublicHistoryDays | null;
+  public_notice?: PublicNotice | null;
 }
 
 export type BulkAction =

@@ -6,6 +6,7 @@ import type { MonitorState, SubCheck } from "../state/engine.ts";
 import { activeMaintenanceByMonitor, readMaintenanceWindows } from "../state/maintenance.ts";
 import type { Visibility } from "./settings.ts";
 import type { PublicRefreshSeconds } from "../public-refresh.ts";
+import type { PublicNotice } from "../public-notice.ts";
 import type { PublicHistoryDays } from "../public-history.ts";
 import { dayStart, DAY_MS } from "../state/engine.ts";
 
@@ -233,6 +234,8 @@ export interface PublicStatusResponse {
   updated_at: number;
   /** Only when a history length is chosen: 7, 30 or 90. */
   history_days?: PublicHistoryDays;
+  /** Only while there is an announcement that has not ended. */
+  notice?: PublicNotice;
   monitors: unknown[];
 }
 

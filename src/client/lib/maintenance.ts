@@ -348,7 +348,7 @@ export type WindowField = "name" | "repeat" | "starts" | "ends" | "weekdays" | "
 export type WindowProblems = Partial<Record<WindowField, string>>;
 export const WINDOW_FIELD_ORDER: WindowField[] = ["name", "repeat", "starts", "ends", "weekdays", "at", "length", "timezone", "monitors"];
 
-function localInput(t: number): string {
+export function localInput(t: number): string {
   const d = new Date(t);
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`;
 }

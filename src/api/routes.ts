@@ -49,6 +49,8 @@ import {
 import {
   getPublicRefreshSeconds,
   getPublicHistoryDays,
+  getPublicNotice,
+  setPublicNoticeStatement,
   setPublicHistoryDaysStatement,
   getStandbyFor,
   getVisibility,
@@ -58,6 +60,7 @@ import {
   setVisibilityStatement,
 } from "./settings.ts";
 import { isPublicRefreshSeconds, type PublicRefreshSeconds } from "../public-refresh.ts";
+import { parseNotice, type PublicNotice } from "../public-notice.ts";
 import { historyDaysOf, isPublicHistoryDays } from "../public-history.ts";
 import { resetVisibilityCache } from "./visibility.ts";
 import {
@@ -337,12 +340,12 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   }
   const fields = body.value as Record<string, unknown>;
   for (const key of Object.keys(fields)) {
-    if (key !== "visibility" && key !== "standby_for" && key !== "public_refresh_seconds" && key !== "public_history_days") {
+    if (key !== "visibility" && key !== "standby_for" && key !== "public_refresh_seconds" && key !== "public_history_days" && key !== "public_notice") {
       return errorResponse(c, 400, "invalid_request", `unknown field: ${key}`);
     }
   }
   if (Object.keys(fields).length === 0) {
-    return errorResponse(c, 400, "invalid_request", "give visibility, standby_for, public_refresh_seconds or public_history_days");
+    return errorResponse(c, 400, "invalid_request", "give visibility, standby_for, public_refresh_seconds, public_history_days or public_notice");
   }
   if ("visibility" in fields && !isVisibility(fields.visibility)) {
     return errorResponse(c, 400, "invalid_request", "visibility must be 'off', 'status' or 'details'");
@@ -352,6 +355,15 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   }
   if ("public_history_days" in fields && fields.public_history_days !== null && !isPublicHistoryDays(fields.public_history_days)) {
     return errorResponse(c, 400, "invalid_request", "public_history_days must be 7, 30, 90 or null");
+  }
+  let notice: PublicNotice | null = null;
+  if ("public_notice" in fields && fields.public_notice !== null) {
+    const parsed = parseNotice(fields.public_notice);
+    if (typeof parsed === "string") return errorResponse(c, 400, "invalid_request", parsed);
+    if (parsed.ends_at !== null && parsed.ends_at <= Date.now()) {
+      return errorResponse(c, 400, "invalid_request", "public_notice.ends_at must be in the future");
+    }
+    notice = parsed;
   }
   const db = c.env.DB!;
   const statements = [];
@@ -379,26 +391,30 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   }
   const historyGiven = "public_history_days" in fields;
   if (historyGiven) statements.push(setPublicHistoryDaysStatement(db, historyDaysOf(fields.public_history_days)));
-  if (nextVisibility !== undefined || nextRefresh !== undefined || historyGiven) {
+  const noticeGiven = "public_notice" in fields;
+  if (noticeGiven) statements.push(setPublicNoticeStatement(db, notice));
+  const publicChanged = nextVisibility !== undefined || nextRefresh !== undefined || historyGiven || noticeGiven;
+  if (publicChanged) {
     // The visibility and refresh setting and the stored public snapshot's copies
     // change together, so a new level or timing applies to the next public request.
     statements.push(markPublicSnapshotDirty(db, nextVisibility, nextRefresh));
   }
   await db.batch(statements);
   if (nextVisibility !== undefined) resetVisibilityCache();
-  if (nextVisibility !== undefined || nextRefresh !== undefined || historyGiven) resetPublicStatusCache();
+  if (publicChanged) resetPublicStatusCache();
   return settingsAnswer(c, db);
 }
 
 async function settingsAnswer(c: Context<ApiEnv>, db: DbAdapter): Promise<Response> {
-  const [visibility, standbyFor, refreshSeconds, historyDays] = await Promise.all([
+  const [visibility, standbyFor, refreshSeconds, historyDays, notice] = await Promise.all([
     getVisibility(db),
     getStandbyFor(db),
     getPublicRefreshSeconds(db),
     getPublicHistoryDays(db),
+    getPublicNotice(db),
   ]);
   return c.json(
-    { visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds, public_history_days: historyDays },
+    { visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds, public_history_days: historyDays, public_notice: notice },
     200,
     { "Cache-Control": "no-store" },
   );

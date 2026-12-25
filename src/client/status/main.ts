@@ -6,7 +6,7 @@ import "../styles/canary.css";
 import { BIRD_LABELS, draw, type Mood } from "../lib/bird.ts";
 import { clock, every, isAre, pct, sharesLabel, type Shares } from "../lib/format.ts";
 import { applyTheme } from "../lib/prefs.ts";
-import { startPublicPage, type PublicPageView } from "../lib/public-status.ts";
+import { startPublicPage, type PublicPageView, type ReadAnswer } from "../lib/public-status.ts";
 import type { ApiShares, PublicMonitor } from "../lib/types.ts";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -118,6 +118,19 @@ function table(list: PublicMonitor[], stale: boolean, days: number | null): HTML
   return el("section", { class: `cn-table-card cn-table-card-top${stale ? " cn-is-stale" : ""}`, "aria-label": "Services" }, el("table", { class: "cn-table cn-table-rows" }, head, body));
 }
 
+/** The level is said in words, not by the border colour alone. The text is set as text, never as HTML. */
+function announcement(n: ReadAnswer["notice"]): HTMLElement[] {
+  if (!n) return [];
+  const problem = n.level === "problem";
+  return [
+    el(
+      "section",
+      { class: `cn-notice cn-announcement${problem ? " cn-is-down" : ""}`, "aria-label": "Announcement" },
+      el("p", {}, el("strong", {}, problem ? "Problem" : "Notice"), el("span", { dir: "auto" }, n.text)),
+    ),
+  ];
+}
+
 const period = (days: number | null) => (days ? [sideLine(`Uptime over the last ${days} days`)] : []);
 
 function show(nodes: HTMLElement[]): void {
@@ -136,6 +149,7 @@ function render(view: PublicPageView): void {
     const last = view.last;
     show([
       hero("nodata", "No status", "The status could not be loaded. This page tries again every minute.", last ? [sideLine(`Last update ${clock(last.updatedAt)}`), ...period(last.historyDays)] : [], "Grey outline of a canary: no status"),
+      ...announcement(last?.notice),
       ...(last?.monitors.length ? [table(last.monitors, true, last.historyDays)] : []),
     ]);
     return;
@@ -149,7 +163,7 @@ function render(view: PublicPageView): void {
       : sideLine(`Refreshes every ${every(answer.refreshSeconds)}`),
     ...period(answer.historyDays),
   ];
-  show([hero(h.mood, h.title, h.lead, side), ...(answer.monitors.length ? [table(answer.monitors, outOfDate, answer.historyDays)] : [])]);
+  show([hero(h.mood, h.title, h.lead, side), ...announcement(answer.notice), ...(answer.monitors.length ? [table(answer.monitors, outOfDate, answer.historyDays)] : [])]);
 }
 
 applyTheme();
