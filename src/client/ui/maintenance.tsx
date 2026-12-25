@@ -14,6 +14,7 @@ import {
   emptyWindowForm,
   nextRefreshDelay,
   planWindowSave,
+  rebaseWindowForm,
   saveWindowRequest,
   timeZoneChoices,
   windowFormFrom,
@@ -99,7 +100,19 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
     };
   }, [windows, data.now, skew]);
 
-  if (kind) return <WindowFormPage data={data} actions={actions} kind={kind} id={id} windows={windows} loadProblem={loadProblem} />;
+  /** Read the windows after another change came first. Undefined when that fails too. */
+  async function reload(): Promise<ApiMaintenanceWindow[] | undefined> {
+    try {
+      const answer = await api.windowsWithClock();
+      setWindows(answer.windows);
+      setSkew(answer.skew);
+      return answer.windows;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (kind) return <WindowFormPage data={data} actions={actions} kind={kind} id={id} windows={windows} loadProblem={loadProblem} reload={reload} />;
 
   // The server's clock, read at render time: a window that just ended reads "Ended" and one just starting "Running".
   const now = serverNow(Date.now(), skew);
@@ -121,7 +134,9 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
       void actions.refresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
-      else if (error instanceof ApiError) setProblem(windowProblem(error.code, error.message).text);
+      else if (error instanceof ApiError && error.code === "conflict" && (await reload())) {
+        setProblem("This window was changed elsewhere at the same moment. The list now shows the change. Try again if you still want to end it.");
+      } else if (error instanceof ApiError) setProblem(windowProblem(error.code, error.message).text);
       else setProblem(problemText(error));
     } finally {
       setBusy(undefined);
@@ -228,13 +243,14 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
   );
 }
 
-function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
+function WindowFormPage({ data, actions, kind, id, windows, loadProblem, reload }: {
   data: Data;
   actions: Actions;
   kind: "new" | "edit";
   id?: string;
   windows?: ApiMaintenanceWindow[];
   loadProblem?: string;
+  reload: () => Promise<ApiMaintenanceWindow[] | undefined>;
 }) {
   const device = useRef(deviceTimeZone()).current;
   const isEdit = kind === "edit";
@@ -336,7 +352,17 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
       if (error instanceof ApiError && error.status === 401) {
         actions.sessionExpired();
       } else if (error instanceof ApiError && error.status !== 0) {
-        const found = windowProblem(error.code, error.message);
+        let found = windowProblem(error.code, error.message);
+        const now = error.code === "conflict" ? await reload() : undefined;
+        if (now) {
+          const stored = now.find((w) => w.id === id);
+          if (stored) {
+            const form = windowFormFrom(stored, device);
+            setInitial(form);
+            setV((typed) => rebaseWindowForm(typed!, initial!, form));
+            found = { text: "This window was changed elsewhere at the same moment. The form now shows that change together with yours. Check it, then save again." };
+          } else found = windowProblem("not_found", "");
+        }
         if (found.field) {
           setProblems({ [found.field]: found.text });
           setFormProblem(undefined);

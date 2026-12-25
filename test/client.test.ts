@@ -29,7 +29,9 @@ import {
   nextBoundary,
   nextRefreshDelay,
   planWindowSave,
+  rebaseWindowForm,
   autoReadFailure,
+  type WindowForm,
   lengthPhrase,
 } from "../src/client/lib/maintenance.ts";
 import { AppController } from "../src/client/lib/app-state.ts";
@@ -2775,4 +2777,16 @@ test("save wording wiring: the forms show the uncertain lead from saveFailure, a
   const side = readFileSync(join(ui, "side.tsx"), "utf8");
   assert.ok(side.includes("historyKeyScroll(e.key,") && side.includes(", e)"), "the strips pass the key modifiers");
   assert.ok(side.includes("created_at: m.created_at"), "the strips get the monitor's creation time");
+});
+
+test("after the window was changed elsewhere, the form shows that change with what the person typed", () => {
+  const opened: WindowForm = {
+    ...emptyWindowForm(Date.UTC(2027, 0, 12), "UTC"),
+    name: "Power work", repeat: "once", starts: "2027-01-12T08:00", ends: "2027-01-12T12:00", scope: "some", monitorIds: ["m1"],
+  };
+  const stored: WindowForm = { ...opened, name: "Renamed", starts: "2027-01-13T08:00", ends: "2027-01-13T12:00", scope: "all", monitorIds: [] };
+  assert.deepEqual(rebaseWindowForm({ ...opened }, opened, stored), stored, "nothing typed");
+  assert.deepEqual(rebaseWindowForm({ ...opened, ends: "2027-01-12T13:00" }, opened, stored), { ...stored, ends: "2027-01-12T13:00" });
+  assert.deepEqual(rebaseWindowForm({ ...opened, monitorIds: ["m1", "m2"] }, opened, stored), { ...stored, scope: "some", monitorIds: ["m1", "m2"] });
+  assert.match(windowProblem("conflict", "maintenance window was changed concurrently; try again").text, /Reload the page/);
 });
