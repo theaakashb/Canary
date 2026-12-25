@@ -157,6 +157,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-split-down { height: 6px; background: var(--down); }
 .cn-split-wide { width: 100%; max-width: 240px; }
 .cn-uptime { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+.cn-uptime:has(.cn-uptime-gap) { padding: 8px 0; }
+.cn-uptime-gap { font-size: 13px; color: var(--soft); white-space: nowrap; }
 
 /* Monitor table */
 .cn-table-card { padding: 8px 28px 12px; border-radius: var(--radius-card); background: var(--card); }
@@ -388,6 +390,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 /* The Now column keeps its width: without the left padding the longest state line ("Maintenance · until 03:00") fits its column at 1440 px, and anything longer is clipped rather than spilling over the card. */
 .cn-table .cn-col-now { padding-left: 0; overflow: hidden; text-overflow: ellipsis; }
 .cn-w-uptime { width: 16%; }
+/* The no-data line is wider than 16% of the table; without this it pushes its figure out of line. */
+.cn-table:has(.cn-uptime-gap) .cn-w-uptime { width: 140px; }
 .cn-w-now { width: 26%; }
 .cn-tiles-group { gap: 12px; }
 .cn-tiles > li { display: flex; min-width: 0; }

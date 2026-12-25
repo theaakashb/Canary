@@ -49,12 +49,15 @@ import {
   loadDailyHistory,
   loadPublicMonitors,
   loadRecentDaily,
+  loadWindowDaily,
   publicStatusPayload,
+  windowStart,
   type PublicMonitor,
   type PublicStatusResponse,
   type RollupTotals,
 } from "./public.ts";
-import { getPublicRefreshSeconds, getVisibility, type Visibility } from "./settings.ts";
+import type { PublicHistoryDays } from "../public-history.ts";
+import { getPublicHistoryDays, getPublicRefreshSeconds, getVisibility, type Visibility } from "./settings.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../public-refresh.ts";
 
 /** Total staleness allowed at the default 60 s: server copy plus browser `max-age`. */
@@ -128,6 +131,10 @@ export interface StoredSnapshot {
   history_day: number;
   history_built_at: number;
   history: Record<string, RollupTotals>;
+  /** The history length `history` and `recent` were read for; absent or null means every stored day. */
+  history_window?: PublicHistoryDays | null;
+  /** The history length `monitors` were worked out for. Kept apart: a rebuild can store new totals and then stop. */
+  monitors_window?: PublicHistoryDays | null;
   recent_built_at: number;
   recent: Record<string, RollupTotals>;
   monitors: PublicMonitor[];
@@ -255,15 +262,19 @@ async function rebuild(
       monitors: [],
     };
   } else {
+    const window = await getPublicHistoryDays(db);
     // Days from yesterday on are read separately, so an hour closed after
     // midnight for yesterday still counts; older days are kept for hours.
     const fromDay = dayStart(now) - DAY_MS;
     const historyAge = elapsedSince(now, base.history_built_at);
     const historyFresh =
-      base.history_built_at > 0 && base.history_day === fromDay && historyAge !== null && historyAge < PUBLIC_HISTORY_MS;
+      base.history_built_at > 0 && base.history_day === fromDay && (base.history_window ?? null) === window && historyAge !== null && historyAge < PUBLIC_HISTORY_MS &&
+      // During a deploy the old version can leave totals of the other kind; only a chosen length's have `days`.
+      Object.values(base.history).every((entry) => (entry.days !== undefined) === (window !== null));
     let history = base.history;
     if (!historyFresh) {
-      history = await loadDailyHistory(db, fromDay);
+      history =
+        window === null ? await loadDailyHistory(db, fromDay) : await loadWindowDaily(db, windowStart(now, window), fromDay);
       // Stored at once in its own guarded write, so a rebuild that stops
       // later does not make the next claim scan every rollup again.
       await db
@@ -271,16 +282,18 @@ async function rebuild(
           // The kept recent totals still include the day that just moved into
           // the history, so they are marked for a re-read in the same write.
           `UPDATE settings SET value = json_set(value, '$.history', json(?), '$.history_day', ?, '$.history_built_at', ?,
-                                                '$.recent_built_at', 0)
+                                                '$.history_window', json(?), '$.recent_built_at', 0)
            WHERE key = ? AND json_extract(value, '$.claimed_at') = ?`,
         )
-        .bind(JSON.stringify(history), fromDay, now, SNAPSHOT_KEY, claimedAt)
+        .bind(JSON.stringify(history), fromDay, now, JSON.stringify(window), SNAPSHOT_KEY, claimedAt)
         .run();
     }
     const recentAge = elapsedSince(now, base.recent_built_at);
     const recentFresh =
       historyFresh && base.recent_built_at > 0 && recentAge !== null && recentAge < PUBLIC_RECENT_MS;
-    const recent = recentFresh ? base.recent : await loadRecentDaily(db, fromDay);
+    const recent = recentFresh
+      ? base.recent
+      : await (window === null ? loadRecentDaily(db, fromDay) : loadWindowDaily(db, fromDay));
     next = {
       built_at: now,
       claimed_at: claimedAt,
@@ -292,9 +305,11 @@ async function rebuild(
       history_day: fromDay,
       history_built_at: historyFresh ? base.history_built_at : now,
       history,
+      history_window: window,
+      monitors_window: window,
       recent_built_at: recentFresh ? base.recent_built_at : now,
       recent,
-      monitors: await loadPublicMonitors(db, now, history, recent),
+      monitors: await loadPublicMonitors(db, now, window, history, recent),
     };
   }
   // Written only while this request still holds its claim and no admin change
@@ -380,7 +395,13 @@ export class PublicStatusCache {
     if (stored.visibility === "off") return { kind: "off", builtAt: stored.built_at, refreshSeconds };
     return {
       kind: "ok",
-      payload: publicStatusPayload(stored.visibility, stored.monitors, refreshSeconds, stored.built_at),
+      payload: publicStatusPayload(
+        stored.visibility,
+        stored.monitors,
+        refreshSeconds,
+        stored.built_at,
+        stored.monitors_window ?? null,
+      ),
       builtAt: stored.built_at,
       visibility: stored.visibility,
       monitors: stored.monitors,

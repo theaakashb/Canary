@@ -9,6 +9,7 @@ import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
 import type { ApiMeter, ApiMonitor, ApiSyncStatus, Visibility } from "../lib/types.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
+import { historyDaysOf, type PublicHistoryDays } from "../../public-history.ts";
 import { AgentSettings } from "./agent.tsx";
 import type { Actions, Data } from "./app.tsx";
 import { Seg } from "./fields.tsx";
@@ -170,6 +171,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [saved, setSaved] = useState<Visibility>();
   const [vis, setVis] = useState<Visibility>();
   const [refresh, setRefresh] = useState<PublicRefreshSeconds>();
+  const [history, setHistory] = useState<PublicHistoryDays | null>(null);
   // undefined: not loaded; null: off.
   const [backup, setBackup] = useState<string | null>();
   const [loadProblem, setLoadProblem] = useState<string>();
@@ -205,6 +207,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     setSaved(s.visibility);
     if (!marked.current.has("visibility")) setVis(s.visibility);
     if (!marked.current.has("public_refresh_seconds")) setRefresh(refreshSecondsOf(s.public_refresh_seconds));
+    if (!marked.current.has("public_history_days")) setHistory(historyDaysOf(s.public_history_days));
     if (!marked.current.has("standby_for")) setBackup(s.standby_for);
   }
 
@@ -275,7 +278,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     const had = document.activeElement as HTMLElement | null;
     setBusy(true);
     try {
-      const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, standby_for: backup }, marked.current);
+      const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, public_history_days: history, standby_for: backup }, marked.current);
       // The settings copy's warning about this monitor is read with the next refresh.
       if (marked.current.has("standby_for")) void actions.refresh();
       marked.current.clear();
@@ -331,18 +334,32 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
               </label>
             ))}
             {refresh !== undefined ? (
-              <Seg
-                id="refresh"
-                label="Refresh"
-                value={String(refresh)}
-                options={REFRESH.map(([seconds, word]) => [String(seconds), word] as const)}
-                disabled={busy}
-                onChange={(v) => {
-                  marked.current.add("public_refresh_seconds");
-                  setRefresh(refreshSecondsOf(Number(v)));
-                }}
-                hint="How often the status page and its badges update. Updating less often uses fewer requests and database reads. After you switch the page off, a page that is already open stays visible until its next refresh."
-              />
+              <div class="cn-stack">
+                <Seg
+                  id="refresh"
+                  label="Refresh"
+                  value={String(refresh)}
+                  options={REFRESH.map(([seconds, word]) => [String(seconds), word] as const)}
+                  disabled={busy}
+                  onChange={(v) => {
+                    marked.current.add("public_refresh_seconds");
+                    setRefresh(refreshSecondsOf(Number(v)));
+                  }}
+                  hint="How often the status page and its badges update. Updating less often uses fewer requests and database reads. After you switch the page off, a page that is already open stays visible until its next refresh."
+                />
+                <Seg
+                  id="history"
+                  label="Uptime history"
+                  value={String(history ?? "all")}
+                  options={[["all", "All stored"], ["7", "7 days"], ["30", "30 days"], ["90", "90 days"]]}
+                  disabled={busy}
+                  onChange={(v) => {
+                    marked.current.add("public_history_days");
+                    setHistory(historyDaysOf(Number(v)));
+                  }}
+                  hint="How far back the uptime figures on the status page go. All stored is up to a year. With 7, 30 or 90 days, the page also says how many of those days have no data."
+                />
+              </div>
             ) : null}
           </div>
         )}

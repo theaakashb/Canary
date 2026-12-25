@@ -4,6 +4,7 @@
 
 import type { PublicMonitor } from "./types.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
+import { historyDaysOf, type PublicHistoryDays } from "../../public-history.ts";
 
 export const PUBLIC_STATUS_LIMIT_MS = 20_000;
 
@@ -11,7 +12,7 @@ export type PublicStatusResult =
   | { kind: "no-status" }
   | {
       kind: "ok";
-      body: { monitors?: PublicMonitor[]; refresh_seconds?: unknown; updated_at?: unknown };
+      body: { monitors?: PublicMonitor[]; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown };
       /** The server's clock from the Date header, or null; the request is never answered from a cache. */
       serverDate: number | null;
     };
@@ -25,6 +26,8 @@ export const PUBLIC_MIN_WAIT_MS = 60_000;
 export interface ReadAnswer {
   monitors: PublicMonitor[];
   refreshSeconds: PublicRefreshSeconds;
+  /** The chosen history length, or null for every stored day. */
+  historyDays: PublicHistoryDays | null;
   /** When the answer was built, on this device's clock. */
   updatedAt: number;
   ageMs: number;
@@ -41,7 +44,7 @@ export interface ReadAnswer {
  * neither the age nor the wait.
  */
 export function readPublicAnswer(
-  body: { monitors?: unknown; refresh_seconds?: unknown; updated_at?: unknown },
+  body: { monitors?: unknown; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown },
   serverDate: number | null,
   deviceNow: number,
 ): ReadAnswer {
@@ -52,6 +55,7 @@ export function readPublicAnswer(
   return {
     monitors: Array.isArray(body.monitors) ? (body.monitors as PublicMonitor[]) : [],
     refreshSeconds,
+    historyDays: historyDaysOf(body.history_days),
     updatedAt: deviceNow - ageMs,
     ageMs,
     outOfDate: ageMs > refreshSeconds * 1000 + PUBLIC_ANSWER_TOLERANCE_MS,

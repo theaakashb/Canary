@@ -53,6 +53,9 @@ These are stored in the database, not in the environment. Change them with
 - **Public visibility:** `off` by default. See [API and public status](api.md).
 - **`public_refresh_seconds`:** how often the public page refreshes: `60`
   (default), `300` or `900`. See [Refresh](api.md#refresh).
+- **`public_history_days`:** how many days the public page's uptime covers:
+  `7`, `30`, `90`, or `null` (default) for every stored day, at most a year.
+  See [History length](api.md#history-length).
 - **`standby_for`:** the id of the push monitor through which this Canary
   hears a main Canary. Unset (the default) changes nothing; set, this Canary
   is a quiet backup. You can change it without a redeploy or a new container.

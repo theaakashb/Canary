@@ -3,12 +3,14 @@
 
 import { api, ApiError, problemText, saveFailure as anyFailure } from "./api.ts";
 import type { PublicRefreshSeconds } from "../../public-refresh.ts";
+import type { PublicHistoryDays } from "../../public-history.ts";
 import type { Visibility } from "./types.ts";
 
 export interface SavedSettings {
   visibility: Visibility;
   public_refresh_seconds: PublicRefreshSeconds;
   standby_for?: string | null;
+  public_history_days?: PublicHistoryDays | null;
 }
 
 /** Nothing was marked, so nothing was sent, and reading the settings failed. */

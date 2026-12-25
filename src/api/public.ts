@@ -6,6 +6,8 @@ import type { MonitorState, SubCheck } from "../state/engine.ts";
 import { activeMaintenanceByMonitor, readMaintenanceWindows } from "../state/maintenance.ts";
 import type { Visibility } from "./settings.ts";
 import type { PublicRefreshSeconds } from "../public-refresh.ts";
+import type { PublicHistoryDays } from "../public-history.ts";
+import { dayStart, DAY_MS } from "../state/engine.ts";
 
 /** The default public refresh: how stale a public status answer may be, server and browser cache together, in seconds. */
 export const PUBLIC_CACHE_SECONDS = 60;
@@ -34,6 +36,8 @@ export interface PublicMonitor {
   checks: PublicCheck[];
   /** An active maintenance window, without its name, or null. */
   maintenance: { ends_at: number } | null;
+  /** Days of the chosen history without any data; absent while the page shows every stored day. */
+  no_data_days?: number;
 }
 
 interface PublicRow {
@@ -43,6 +47,7 @@ interface PublicRow {
   paused: number;
   own_message: string | null;
   subchecks: string;
+  open_hour: number;
   up_ms: number;
   degraded_ms: number;
   down_ms: number;
@@ -52,6 +57,9 @@ export interface RollupTotals {
   up_ms: number;
   degraded_ms: number;
   down_ms: number;
+  /** Only for a chosen history length: days with data, and the newest of them. */
+  days?: number;
+  last_day?: number;
 }
 
 function parseSubchecks(raw: string): SubCheck[] {
@@ -126,17 +134,48 @@ export async function loadRecentDaily(db: DbAdapter, fromDay: number): Promise<R
 }
 
 /**
+ * Totals and days with data per monitor in [fromDay, beforeDay), for a chosen
+ * history length. `CROSS JOIN` keeps `monitors` outer, so each monitor's rows
+ * are read through the (monitor_id, day) key and only that range is read.
+ */
+export async function loadWindowDaily(
+  db: DbAdapter,
+  fromDay: number,
+  beforeDay: number = Number.MAX_SAFE_INTEGER,
+): Promise<Record<string, RollupTotals>> {
+  const result = await db
+    .prepare(
+      `SELECT m.id AS monitor_id, SUM(d.up_ms) AS up_ms, SUM(d.degraded_ms) AS degraded_ms,
+              SUM(d.down_ms) AS down_ms, COUNT(*) AS days, MAX(d.day) AS last_day
+       FROM monitors m CROSS JOIN rollup_daily d
+       WHERE d.monitor_id = m.id AND d.day >= ? AND d.day < ? AND d.up_ms + d.degraded_ms + d.down_ms > 0
+       GROUP BY m.id`,
+    )
+    .bind(fromDay, beforeDay)
+    .all<{ monitor_id: string } & RollupTotals>();
+  const totals: Record<string, RollupTotals> = {};
+  for (const { monitor_id, ...row } of result.results) totals[monitor_id] = row;
+  return totals;
+}
+
+/** The first day of a chosen history length: today and the days before it, in UTC. */
+export function windowStart(now: number, historyDays: PublicHistoryDays): number {
+  return dayStart(now) - (historyDays - 1) * DAY_MS;
+}
+
+/**
  * Every monitor's public fields, from the monitor rows only. Uptime adds the
  * open hour's counters in the row to the daily totals passed in.
  */
 export async function loadPublicMonitors(
   db: DbAdapter,
   now: number,
+  historyDays: PublicHistoryDays | null,
   ...totals: Readonly<Record<string, RollupTotals>>[]
 ): Promise<PublicMonitor[]> {
   const result = await db
     .prepare(
-      `SELECT id, name, state, paused, own_message, subchecks, up_ms, degraded_ms, down_ms
+      `SELECT id, name, state, paused, own_message, subchecks, open_hour, up_ms, degraded_ms, down_ms
        FROM monitors ORDER BY created_at ASC, id ASC`,
     )
     .all<PublicRow>();
@@ -146,17 +185,27 @@ export async function loadPublicMonitors(
     result.results.map((row) => row.id),
     now,
   );
+  const from = historyDays === null ? -Infinity : windowStart(now, historyDays);
   return result.results.map((row) => {
-    let up = row.up_ms;
-    let degraded = row.degraded_ms;
-    let down = row.down_ms;
+    // The open hour counts only inside the chosen days: a monitor stopped long ago still holds its old hour.
+    const open = row.open_hour >= from || historyDays === null;
+    let up = open ? row.up_ms : 0;
+    let degraded = open ? row.degraded_ms : 0;
+    let down = open ? row.down_ms : 0;
+    const openHasData = up + degraded + down > 0;
+    let days = 0;
+    let lastDay = -Infinity;
     for (const part of totals) {
       const entry = part[row.id];
       if (entry === undefined) continue;
       up += entry.up_ms;
       degraded += entry.degraded_ms;
       down += entry.down_ms;
+      days += entry.days ?? 0;
+      lastDay = Math.max(lastDay, entry.last_day ?? -Infinity);
     }
+    // The open hour's day has no rollup yet when it is newer than every one read.
+    if (openHasData && dayStart(row.open_hour) > lastDay) days += 1;
     const checks: PublicCheck[] = parseSubchecks(row.subchecks).map((check) => ({
       name: check.name,
       state: check.state,
@@ -171,6 +220,7 @@ export async function loadPublicMonitors(
       message: row.state === null ? null : row.own_message,
       checks,
       maintenance: maintenance.has(row.id) ? { ends_at: maintenance.get(row.id)!.endsAt } : null,
+      ...(historyDays === null ? {} : { no_data_days: Math.max(0, historyDays - days) }),
     };
   });
 }
@@ -181,6 +231,8 @@ export interface PublicStatusResponse {
   refresh_seconds: PublicRefreshSeconds;
   /** When the stored answer was built (epoch ms), so the page can say when it was last updated. */
   updated_at: number;
+  /** Only when a history length is chosen: 7, 30 or 90. */
+  history_days?: PublicHistoryDays;
   monitors: unknown[];
 }
 
@@ -190,16 +242,21 @@ export function publicStatusPayload(
   monitors: readonly PublicMonitor[],
   refreshSeconds: PublicRefreshSeconds,
   updatedAt: number,
+  historyDays: PublicHistoryDays | null = null,
 ): PublicStatusResponse {
+  const chosen = historyDays === null ? {} : { history_days: historyDays };
+  const noData = (monitor: PublicMonitor) => (historyDays === null ? {} : { no_data_days: monitor.no_data_days });
   if (visibility === "status") {
     return {
       visibility,
       refresh_seconds: refreshSeconds,
       updated_at: updatedAt,
+      ...chosen,
       monitors: monitors.map((monitor) => ({
         name: monitor.name,
         state: monitor.state,
         uptime: monitor.uptime,
+        ...noData(monitor),
         maintenance: monitor.maintenance ?? null,
       })),
     };
@@ -208,10 +265,12 @@ export function publicStatusPayload(
     visibility,
     refresh_seconds: refreshSeconds,
     updated_at: updatedAt,
+    ...chosen,
     monitors: monitors.map((monitor) => ({
       name: monitor.name,
       state: monitor.state,
       uptime: monitor.uptime,
+      ...noData(monitor),
       message: monitor.message,
       checks: monitor.checks,
       maintenance: monitor.maintenance ?? null,

@@ -68,8 +68,8 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `PATCH` | `/api/v1/maintenance-windows/:id` | Change the fields given; others are kept. |
 | `DELETE` | `/api/v1/maintenance-windows/:id` | Delete a maintenance window. 204, or 404. |
 | `POST` | `/api/v1/maintenance-windows/:id/end` | End the window's current occurrence early. 409 `not_active` when none is active. |
-| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900}`. |
-| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds` and `standby_for`. |
+| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900, "public_history_days": 7 \| 30 \| 90 \| null}`. |
+| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds`, `public_history_days` and `standby_for`. |
 | `GET` | `/api/v1/agent` | The settings of your own agent and its last answer. See [Asking your own agent](#asking-your-own-agent). |
 | `PATCH` | `/api/v1/agent` | Set any of `url`, `enabled` and `daily_limit`. |
 | `POST` | `/api/v1/agent/secret` | Make a new shared secret. Returns 201 and the secret, this once. |
@@ -400,6 +400,19 @@ curl https://canary.example.com/api/status
 
 Which paths the network gate opens to outsiders is in
 [Public status page](access.md#public-status-page).
+
+### History length
+
+`public_history_days` sets how many days the uptime figures on the public page cover: `7`, `30` or `90`. The default is `null`, every stored day, which is at most a year. Any other value is refused with 400. Settings has the same choice, as Uptime history.
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"public_history_days":90}'
+```
+
+With a length set, `GET /api/status` adds `history_days`, and each monitor adds `no_data_days`: the days in that length, today included (UTC), with no data. The shares cover the time with data only, so a day without data never counts as up. The page says the same under each service.
 
 ### Refresh
 
