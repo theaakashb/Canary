@@ -106,10 +106,14 @@ function isExpected(status: number, expected: number | null): boolean {
   return expected === null ? status >= 200 && status <= 299 : status === expected;
 }
 
+const TOO_MANY_READS = "not checked, the answer came in too many small pieces";
+
 const JSON_FAILURES: Record<Exclude<JsonCheckResult, "match" | "too_large">, string> = {
   mismatch: "JSON value does not match",
   missing: "JSON value not found",
   not_json: "answer is not JSON",
+  too_many_reads: TOO_MANY_READS,
+  too_many_parts: "JSON not checked, the answer holds too many objects or lists",
 };
 
 /** Why the body fails the monitor's check, or null. Never quotes the body, the text, the path or a value. */
@@ -121,6 +125,7 @@ async function bodyFailure(row: MonitorRecord, body: Response["body"], limitByte
     return result === "too_large" ? `JSON not checked, the answer is longer than ${within}` : JSON_FAILURES[result];
   }
   const scan = await scanBodyForKeyword(body, row.keyword!, limitBytes);
+  if (!scan.found && scan.tooManyReads) return TOO_MANY_READS;
   if (row.keyword_inverted) {
     if (scan.found) return "keyword found";
     // Text in another charset or an encoding nobody decoded is not reported as clean either.
@@ -156,7 +161,8 @@ function errorText(error: unknown): string {
  * checked again. The latency is the time to the final response's headers.
  * Without a keyword or JSON check the body is never read; with one it is read as
  * a stream only when the status is the expected one, at most `limits.keywordBodyLimitBytes`
- * decoded bytes (64 KB on Cloudflare, 1 MB on Docker/Node). A missing keyword,
+ * decoded bytes (64 KB on Cloudflare, 1 MB on Docker/Node) in a limited number
+ * of pieces (`maxBodyReads`). A missing keyword,
  * a found one when inverted, a JSON value that differs, or a body cut off
  * before it could be judged is `down`, with a message that never quotes the
  * body. An unexpected status, a

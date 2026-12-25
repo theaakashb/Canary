@@ -13,13 +13,14 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import * as ts from "typescript";
 import { app } from "../src/app.ts";
 import { runHttpCheck, type FetchLike } from "../src/scheduler/http-check.ts";
-import { checkJsonBody, jsonValueMatches, valueAtPath } from "../src/scheduler/keyword.ts";
+import { checkJsonBody, jsonValueMatches, maxBodyReads, scanBodyForKeyword, valueAtPath } from "../src/scheduler/keyword.ts";
 import { insecureFetch } from "../src/scheduler/insecure-fetch.ts";
 import { CLOUDFLARE_LIMITS, NODE_LIMITS } from "../src/scheduler/limits.ts";
+import { runTick } from "../src/scheduler/tick.ts";
 import type { MonitorRecord } from "../src/state/engine.ts";
 import { applySync } from "../src/sync/apply.ts";
 import { buildSnapshot, payloadOf } from "../src/sync/snapshot.ts";
-import { createSqliteBackend, insertMonitor, type TestBackend } from "./helpers/backends.ts";
+import { createSqliteBackend, getMonitor, insertMonitor, type TestBackend } from "./helpers/backends.ts";
 import { makeCertificate } from "./helpers/tls.ts";
 
 const LIMIT = CLOUDFLARE_LIMITS.keywordBodyLimitBytes;
@@ -207,6 +208,9 @@ const PAGES: { path: string; keyword: string; body: Buffer; encoding?: string; n
   // "compress" (LZW), which nothing here decodes: its two magic bytes and some codes.
   { path: "/compress", keyword: "Fatal error", body: Buffer.from([0x1f, 0x9d, 0x90, 0x46, 0xc2, 0xd0, 0x01]), encoding: "compress", node: UNREADABLE },
   { path: "/deflate", keyword: "Fatal error", body: deflateSync(ERROR_PAGE), encoding: "deflate", node: FOUND },
+  // 7-bit encodings: only ASCII bytes, so nothing decodes to U+FFFD.
+  { path: "/iso-2022-jp", keyword: "日本", body: Buffer.from("\x1b$BF|K\\\x1b(B error", "latin1"), node: UNREADABLE },
+  { path: "/iso-2022-kr", keyword: "한국", body: Buffer.from("\x1b$)C\x0eGQ19\x0f error", "latin1"), node: UNREADABLE },
   { path: "/clean", keyword: "Stack trace", body: Buffer.from(ERROR_PAGE), node: "HTTP 200" },
 ];
 
@@ -275,6 +279,172 @@ export default { async fetch(request) {
         page.path,
       );
     }
+  } finally {
+    await mf.dispose();
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+// ------------------------------------------------------- bounded work per body
+// These count reads and pieces, never time, so they hold on a busy machine.
+
+const PIECES = "HTTP 200, not checked, the answer came in too many small pieces";
+
+/** A body of `pieces` equal parts, made one at a time as they are read. */
+function piecewise(pieces: number, part: string): { body: ReadableStream<Uint8Array>; made: () => number; cancelled: () => boolean } {
+  const bytes = new TextEncoder().encode(part);
+  let made = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (made === pieces) return controller.close();
+        made += 1;
+        controller.enqueue(bytes);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { body, made: () => made, cancelled: () => cancelled };
+}
+
+test("a body is read in a limited number of pieces, then dropped", async () => {
+  for (const limit of [LIMIT, NODE_LIMITS.keywordBodyLimitBytes]) {
+    const max = maxBodyReads(limit);
+    // Empty pieces count too.
+    for (const part of ["a", ""]) {
+      const endless = piecewise(Number.POSITIVE_INFINITY, part);
+      assert.deepEqual(await scanBodyForKeyword(endless.body, "x", limit), { found: false, reachedLimit: false, tooManyReads: true });
+      assert.equal(endless.made(), max + 1);
+      assert.equal(endless.cancelled(), true);
+    }
+    const json = piecewise(Number.POSITIVE_INFINITY, "1");
+    assert.equal(await checkJsonBody(json.body, "a", "1", limit), "too_many_reads");
+    assert.equal(json.made(), max + 1);
+    // Exactly the limit is still a whole body.
+    assert.deepEqual(await scanBodyForKeyword(piecewise(max, "a").body, "x", limit), { found: false, reachedLimit: false });
+    // The byte limit comes first for pieces of ordinary size.
+    assert.deepEqual(await scanBodyForKeyword(piecewise(max, "a".repeat(1024)).body, "x", limit), { found: false, reachedLimit: true });
+  }
+  assert.equal(maxBodyReads(LIMIT), 81);
+});
+
+test("JSON with too many objects or lists is not parsed; ordinary answers are", async (t) => {
+  const json = { json_path: "0.id", json_value: "0" };
+  const tooMany = "HTTP 200, JSON not checked, the answer holds too many objects or lists";
+  const parse = t.mock.method(JSON, "parse");
+  const parsed = async (body: string) => {
+    const before = parse.mock.calls.filter((call) => call.arguments[0] === body).length;
+    const message = await check(json, body);
+    return { message, parsed: parse.mock.calls.filter((call) => call.arguments[0] === body).length > before };
+  };
+  const list = (count: number, item: (i: number) => string) => `[${Array.from({ length: count }, (_, i) => item(i)).join()}]`;
+  assert.deepEqual(await parsed(list(1024, (i) => `{"id":${i}}`)), { message: "HTTP 200", parsed: true });
+  assert.deepEqual(await parsed(list(1025, (i) => `{"id":${i}}`)), { message: tooMany, parsed: false });
+  assert.deepEqual(await parsed("[".repeat(4097) + "]".repeat(4097)), { message: tooMany, parsed: false });
+  // A full page of ordinary records, and a time series of small pairs.
+  const records = list(500, (i) => JSON.stringify({ id: i, name: `Item ${i}`, state: "ready", updated_at: "2026-01-01T00:00:00Z", tags: ["a", "b"] }));
+  assert.ok(records.length > 40_000 && records.length < LIMIT);
+  assert.equal((await parsed(records)).message, "HTTP 200");
+  const series = `[{"id":0},${list(3000, (i) => `[${1_700_000_000 + i},1.5]`)}]`;
+  assert.equal((await parsed(series)).message, "HTTP 200");
+});
+
+test("an ISO-2022 switch split between two pieces is still seen", async () => {
+  const stream = new Blob(["\x1b"]).stream();
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      for await (const part of stream) controller.enqueue(part);
+      controller.enqueue(new TextEncoder().encode("$B"));
+      controller.close();
+    },
+  });
+  assert.deepEqual(await scanBodyForKeyword(body, "x", LIMIT), { found: false, reachedLimit: false, unreadable: true });
+  // Coloured terminal output is ordinary text.
+  assert.deepEqual(await scanBodyForKeyword(new Blob(["\x1b[31mred\x1b[0m $5"]).stream(), "x", LIMIT), { found: false, reachedLimit: false });
+});
+
+/** `/pieces` sends one byte at a time without end; `/slow` an ordinary page in 60 short chunks with pauses. */
+const SLOW_CHUNKS = 60;
+async function serveChunks(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  if (request.url === "/pieces") {
+    // One byte a turn, so that each arrives on its own, until the check hangs up.
+    while (!response.destroyed) {
+      response.write("a");
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return;
+  }
+  response.setHeader("content-type", "text/html");
+  for (let i = 0; i < SLOW_CHUNKS && !response.destroyed; i++) {
+    response.write(`<li>Row ${i}: ${"text ".repeat(20)}</li>\n`);
+    await new Promise((resolve) => setTimeout(resolve, 3));
+  }
+  response.end("<p>All systems ready</p>");
+}
+
+test("a page in tiny pieces is down, a slow ordinary page is not, and the rest of the tick is stored (fetch and ignore_tls)", async () => {
+  const plain = createServer((request, response) => void serveChunks(request, response));
+  const secure = createTlsServer(makeCertificate(), (request, response) => void serveChunks(request, response));
+  const bases = [`http://127.0.0.1:${await listen(plain)}`, `https://127.0.0.1:${await listen(secure)}`];
+  try {
+    for (const base of bases) {
+      await main.adapter.prepare("DELETE FROM monitors").run();
+      await main.adapter.prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0 WHERE id = 1").run();
+      const seed = { type: "pull" as const, ignore_tls: base.startsWith("https") ? 1 : 0, timeout_ms: 8000 };
+      const want: [string, Partial<MonitorRecord>, string][] = [
+        ["pieces", { url: `${base}/pieces`, keyword: "ready" }, PIECES],
+        ["pieces-inverted", { url: `${base}/pieces`, keyword: "error", keyword_inverted: 1 }, PIECES],
+        ["slow", { url: `${base}/slow`, keyword: "All systems ready" }, "HTTP 200"],
+        ["slow-inverted", { url: `${base}/slow`, keyword: "Fatal error", keyword_inverted: 1 }, "HTTP 200"],
+        ["plain", { url: `${base}/slow` }, "HTTP 200"],
+      ];
+      for (const [id, fields] of want) await insertMonitor(main.adapter, { id, ...seed, ...fields });
+      const report = await runTick(main.adapter, { limits: { ...CLOUDFLARE_LIMITS, allowPrivateTargets: true }, insecureFetch });
+      assert.equal(report.results, want.length);
+      for (const [id, , message] of want) {
+        const row = await getMonitor(main.adapter, id);
+        const last = (JSON.parse(row.results) as { status: string; message: string }[]).at(-1)!;
+        assert.deepEqual([last.status, last.message], [message === "HTTP 200" ? "up" : "down", message], `${base} ${id}`);
+      }
+    }
+  } finally {
+    for (const server of [plain, secure]) {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+});
+
+test("workerd stops at the same number of pieces and reads the slow page whole", async () => {
+  const server = createServer((request, response) => void serveChunks(request, response));
+  const base = `http://127.0.0.1:${await listen(server)}`;
+  const source = await readFile(join(import.meta.dirname, "..", "src", "scheduler", "keyword.ts"), "utf8");
+  const js = ts
+    .transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } })
+    .outputText.replace(/^export /gm, "");
+  const script = `${js}
+export default { async fetch(request) {
+  const { body } = await fetch(await request.text());
+  let reads = 0;
+  const counted = { getReader() {
+    const reader = body.getReader();
+    return { read() { reads += 1; return reader.read(); }, cancel: () => reader.cancel() };
+  } };
+  return Response.json({ ...(await scanBodyForKeyword(counted, "Fatal error", 65536)), reads });
+} };`;
+  const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script, compatibilityDate: "2026-12-22" }));
+  const scan = async (path: string) =>
+    (await (await mf.dispatchFetch("http://localhost/", { method: "POST", body: `${base}${path}` })).json()) as Record<string, unknown>;
+  try {
+    assert.deepEqual(await scan("/pieces"), { found: false, reachedLimit: false, tooManyReads: true, reads: maxBodyReads(LIMIT) + 1 });
+    const { reads, ...slow } = await scan("/slow");
+    assert.deepEqual(slow, { found: false, reachedLimit: false });
+    assert.ok(Number(reads) <= SLOW_CHUNKS + 2, `${String(reads)} reads`);
   } finally {
     await mf.dispose();
     server.closeAllConnections();
