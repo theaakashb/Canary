@@ -542,7 +542,8 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
   }
 
   // A token without its address is for the server the form opened with; the API refuses it for any other.
-  if (edit && ("notify_ntfy_token" in body || "notify_gotify_token" in body) && !("notify_webhook_url" in body)) {
+  // Removing one (null) sends nothing anywhere, so it needs no mark.
+  if (edit && (body.notify_ntfy_token || body.notify_gotify_token) && !("notify_webhook_url" in body)) {
     body.secrets_server_mark = ctx.serverMark ?? null;
   }
 

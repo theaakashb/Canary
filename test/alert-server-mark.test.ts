@@ -137,6 +137,23 @@ for (const { type, path, field, typed } of SERVICES) {
   });
 }
 
+both("removing the saved token works after the address moved, also between the check and the write", async (env) => {
+  const made = await call(env, "POST", "", { name: "N", type: "push", interval_seconds: 3600, notify_type: "ntfy", notify_webhook_url: `${A}/topic`, notify_ntfy_token: "tk_first" });
+  const opened = made.json;
+  const move = () => call(env, "PATCH", `/${opened.id}`, { notify_webhook_url: `${B}/topic`, notify_ntfy_token: "tk_second" });
+  const moved = await move();
+  const body = formBody(opened, { dropToken: true }, moved.json);
+  assert.deepEqual(body, { notify_ntfy_token: null });
+  assert.equal((await call(env, "PATCH", `/${opened.id}`, body)).status, 200);
+  const row = await getMonitor(env.DB, opened.id);
+  assert.deepEqual([row.notify_ntfy_token, row.notify_webhook_url], [null, `${B}/topic`]);
+
+  const racing = editedMeanwhile(env.DB, async () => void (await move()));
+  assert.equal((await call({ ...env, DB: racing.adapter }, "PATCH", `/${opened.id}`, { ...body, interval_seconds: 7200 })).status, 200);
+  assert.ok(racing.triggered());
+  assert.equal((await getMonitor(env.DB, opened.id)).notify_ntfy_token, null);
+});
+
 both("the mark names no server, differs between monitors, and is only for PATCH", async (env) => {
   const body = { name: "N", type: "push", interval_seconds: 3600, notify_type: "ntfy", notify_webhook_url: `${A}/topic` };
   const one = (await call(env, "POST", "", body)).json;
