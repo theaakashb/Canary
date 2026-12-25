@@ -358,6 +358,7 @@ That leaves room for about 59 such monitors at the quota.
 - Deleting cascades.
 - The first visibility change writes 2 rows (the `settings` row and its index entry), later changes 1, plus 1 for the public snapshot's copy of the visibility. A change of `public_refresh_seconds` writes the same: 2 rows the first time, later 1, plus 1 for the snapshot's copy. Both in one request write 1 snapshot row.
 - Choosing a `public_history_days` writes 2 rows the first time and later 1, and going back to every stored day deletes the row (1); each also marks the public snapshot (1 row). The next rebuild then reads the history for the new length (up to about 20,000 rows when going back to every stored day) and writes it once (1 row), on top of the 5 a day counted under Public status snapshot.
+- Saving an announcement writes 2 rows the first time and later 1, and taking it down deletes the row (1); each also marks the public snapshot (1 row). Nothing is written when it ends, per check or per visit.
 - A monitor change through the API also marks the public snapshot for a rebuild (1 row), which may bring its next claim and write forward.
 - A list of monitors may write the stored copy of the settled days (1 row, see Admin page reads).
 - Setting `standby_for` the first time writes 2 rows, later changes 1, and unsetting it 1.
@@ -394,6 +395,15 @@ At 60 everything is as before this setting existed, headers included; a snapshot
 - Each process or isolate still keeps the row it read in memory for 5 s, so another instance can send its copy, with the full R, for up to 5 s after a change.
 
 **History length.** `public_history_days` (in `settings`, through `PATCH /api/v1/settings`; no migration) is `null` **(default)**, 7, 30 or 90, and never comes from a public request. `null` shows every stored day, at most a year (daily rollups are kept that long), and the answer is as it was before the setting existed. A chosen length is today and the days before it, in UTC: the shares are of the time with data in those days, the open hour's counters count only if the hour is inside them, and `no_data_days` counts the days with no data at all, so they are never read as up. A day with any data counts as a day with data. The page says the length, and under each service how many days have no data ("No data: 78 days"). It shows no figure per day. A change marks the snapshot like any other admin change.
+
+**Announcement.** One notice on the public page, in the `settings` row `public_notice` (`text`, `level`, `ends_at`), set through `PATCH /api/v1/settings`; no migration. None **(default)** until the owner writes one, and `null` takes it down.
+
+- `text` is plain text of 1 to 280 characters (UTF-16 units, after line breaks are tidied to at most one empty line in a row), never read as HTML or links. `level` is `info` or `problem`. `ends_at` is a time in epoch ms that must be in the future when saved, or `null`.
+- `GET /api/status` adds `notice` with those three fields at both `status` and `details`, only while it has not ended. With visibility `off` the answer is the usual 404, and badges never carry it. The settings copy does not include it, like the other public page settings.
+- The page shows it above the services, also with no monitors, when the answer is out of date and after a failed load. The level is written as "Notice" or "Problem", not told by colour alone.
+- A save, change or removal marks the snapshot like any other admin change, so it shows as fast as they do.
+- **The end time** is checked against the server's clock for every answer, however old the stored snapshot or an isolate's copy is, and `max-age` never reaches past it. An open page takes the notice down by itself, by the server's `Date` header rather than the device's clock. That header has whole seconds, so the worst delay is under 1 s plus the time the answer took to arrive, plus the browser's own timer delay; a hidden page drops it when shown. A change of the end time, like any other change, can take until the next refresh to reach an open page.
+- A rebuild reads one more row for it (at most 2,880 a day at R = 60).
 
 **Reads and rebuilds.** The numbers below are at R = 60 unless a figure names R.
 
@@ -569,7 +579,7 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - When the token is unset, short or invalid, every `/api/v1` route refuses with 503 and the Node server logs why; the health route still answers.
 - No endpoint runs SQL or restarts anything. The admin token is never returned.
 
-**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause` and `/resume`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `POST /api/v1/monitors/bulk` (chosen monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds`, `public_history_days` and `standby_for`), `GET|PATCH /api/v1/agent`, `POST /api/v1/agent/secret`, `GET /api/v1/agent/preview`, `POST /api/v1/agent/test`, `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
+**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause` and `/resume`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `POST /api/v1/monitors/bulk` (chosen monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds`, `public_history_days`, `public_notice` and `standby_for`), `GET|PATCH /api/v1/agent`, `POST /api/v1/agent/secret`, `GET /api/v1/agent/preview`, `POST /api/v1/agent/test`, `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
 
 - Every route other than sign-in and the copy endpoint rejects a missing or wrong credential with 401. An `Authorization` header is checked as a Bearer token only.
 - Admin responses carry `Cache-Control: no-store`.
@@ -646,6 +656,7 @@ Changing interval or grace credits the elapsed time under the old deadline, then
 - `state` is `up`, `degraded`, `down` or `null` for no data or paused. `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters (all zero when there is no data).
 - `refresh_seconds` is 60, 300 or 900 (see Refresh setting), and `updated_at` the time in epoch ms when the snapshot was built.
 - The answer comes from the public status snapshot (see Public status snapshot), whatever the query string.
+- While there is an announcement that has not ended, the answer adds `notice` (see Announcement).
 - When `public_history_days` is set, the answer adds `history_days` (7, 30 or 90) and each monitor `no_data_days` (see History length).
 - Its `Cache-Control: public, max-age=N` gives what is left of R after the snapshot was built. So the stored copy and the browser's together are never more than R + 5 s old (65, 305 or 905 s: R, plus the 5 s a stored date may be ahead of a request's clock), for states and for the visibility alike. A visibility change through the API is written into the snapshot at once, and any other change reaches it at the next rebuild.
 - Each process or isolate keeps the row in memory for 5 s, and an admin change through the API forgets that copy. On Node, concurrent requests share one read; on Workers a pending read belongs to the request that started it and is never shared.

@@ -57,7 +57,8 @@ import {
   type RollupTotals,
 } from "./public.ts";
 import type { PublicHistoryDays } from "../public-history.ts";
-import { getPublicHistoryDays, getPublicRefreshSeconds, getVisibility, type Visibility } from "./settings.ts";
+import type { PublicNotice } from "../public-notice.ts";
+import { getPublicHistoryDays, getPublicNotice, getPublicRefreshSeconds, getVisibility, type Visibility } from "./settings.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../public-refresh.ts";
 
 /** Total staleness allowed at the default 60 s: server copy plus browser `max-age`. */
@@ -138,6 +139,8 @@ export interface StoredSnapshot {
   recent_built_at: number;
   recent: Record<string, RollupTotals>;
   monitors: PublicMonitor[];
+  /** The announcement as last read, ended or not: each answer checks its end time. */
+  notice?: PublicNotice | null;
 }
 
 /** A badge answer: the public answer, or the grey unknown badge when the state cannot be known. */
@@ -260,6 +263,7 @@ async function rebuild(
       visibility,
       refresh_seconds: refreshSeconds,
       monitors: [],
+      notice: null,
     };
   } else {
     const window = await getPublicHistoryDays(db);
@@ -310,6 +314,7 @@ async function rebuild(
       recent_built_at: recentFresh ? base.recent_built_at : now,
       recent,
       monitors: await loadPublicMonitors(db, now, window, history, recent),
+      notice: await getPublicNotice(db),
     };
   }
   // Written only while this request still holds its claim and no admin change
@@ -393,15 +398,19 @@ export class PublicStatusCache {
   #answer(stored: StoredSnapshot): PublicAnswer {
     const refreshSeconds = snapshotRefresh(stored);
     if (stored.visibility === "off") return { kind: "off", builtAt: stored.built_at, refreshSeconds };
+    const payload = publicStatusPayload(
+      stored.visibility,
+      stored.monitors,
+      refreshSeconds,
+      stored.built_at,
+      stored.monitors_window ?? null,
+    );
+    // The clock, not the snapshot's age, decides whether the announcement has ended.
+    const notice = stored.notice;
+    if (notice && (notice.ends_at === null || this.#now() < notice.ends_at)) payload.notice = notice;
     return {
       kind: "ok",
-      payload: publicStatusPayload(
-        stored.visibility,
-        stored.monitors,
-        refreshSeconds,
-        stored.built_at,
-        stored.monitors_window ?? null,
-      ),
+      payload,
       builtAt: stored.built_at,
       visibility: stored.visibility,
       monitors: stored.monitors,
@@ -513,9 +522,12 @@ export class PublicStatusCache {
 
   /** `Cache-Control` for an answer, within the staleness limit of its refresh setting. */
   cacheControl(answer: PublicAnswer): string {
-    const age = Math.max(0, this.#now() - answer.builtAt);
+    const now = this.#now();
+    const age = Math.max(0, now - answer.builtAt);
     const refresh = answer.kind === "ok" ? answer.payload.refresh_seconds : answer.refreshSeconds;
-    const seconds = Math.max(0, Math.floor((publicMaxStalenessMs(refresh) - age) / 1000));
+    // No cache may keep an announcement past its end.
+    const endsAt = (answer.kind === "ok" ? answer.payload.notice?.ends_at : null) ?? Infinity;
+    const seconds = Math.max(0, Math.floor(Math.min(publicMaxStalenessMs(refresh) - age, endsAt - now) / 1000));
     return `public, max-age=${seconds}`;
   }
 

@@ -903,7 +903,7 @@ both("a changed refresh setting applies at once, and turning the page off takes 
 
   // Changing the setting back to 60 applies at once in this isolate and in another.
   const changed = await admin(env, "PATCH", "/api/v1/settings", { public_refresh_seconds: 60, public_history_days: null });
-  assert.deepEqual(await changed.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual(await changed.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
   const after = await getStatus(env);
   assert.match(after.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
   assert.equal(((await after.json()) as { refresh_seconds: number }).refresh_seconds, 60);

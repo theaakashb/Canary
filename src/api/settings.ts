@@ -6,6 +6,7 @@ import {
   isPublicRefreshSeconds,
   type PublicRefreshSeconds,
 } from "../public-refresh.ts";
+import { parseNotice, type PublicNotice } from "../public-notice.ts";
 import { historyDaysOf, type PublicHistoryDays } from "../public-history.ts";
 
 export const VISIBILITY_VALUES = ["off", "status", "details"] as const;
@@ -71,6 +72,27 @@ export function setPublicHistoryDaysStatement(db: DbAdapter, value: PublicHistor
   return db
     .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
     .bind(PUBLIC_HISTORY_KEY, String(value));
+}
+
+/** The announcement on the public status page; an absent row means none. */
+export const PUBLIC_NOTICE_KEY = "public_notice";
+
+export async function getPublicNotice(db: DbAdapter): Promise<PublicNotice | null> {
+  const row = await db.prepare("SELECT value FROM settings WHERE key = ?").bind(PUBLIC_NOTICE_KEY).first<{ value: string }>();
+  if (!row) return null;
+  try {
+    const notice = parseNotice(JSON.parse(row.value));
+    return typeof notice === "string" ? null : notice;
+  } catch {
+    return null;
+  }
+}
+
+export function setPublicNoticeStatement(db: DbAdapter, value: PublicNotice | null): DbStatement {
+  if (value === null) return db.prepare("DELETE FROM settings WHERE key = ?").bind(PUBLIC_NOTICE_KEY);
+  return db
+    .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+    .bind(PUBLIC_NOTICE_KEY, JSON.stringify(value));
 }
 
 /**

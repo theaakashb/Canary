@@ -930,7 +930,7 @@ both("the public status endpoint is off by default and shows exact fields per le
   assert.equal((await call(env, "GET", "/api/v1/settings")).status, 401);
   const initial = await call(env, "GET", "/api/v1/settings", { token: ADMIN_TOKEN });
   assert.equal(initial.status, 200);
-  assert.deepEqual(await initial.json(), { visibility: "off", standby_for: null, public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual(await initial.json(), { visibility: "off", standby_for: null, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
   assert.equal(initial.headers.get("cache-control"), "no-store");
 
   // Seed state, a sub-check, and rollups for uptime.
@@ -968,7 +968,7 @@ both("the public status endpoint is off by default and shows exact fields per le
     body: { visibility: "status" },
   });
   assert.equal(toStatus.status, 200);
-  assert.deepEqual(await toStatus.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual(await toStatus.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
 
   const statusResponse = await call(env, "GET", "/api/status");
   assert.equal(statusResponse.status, 200);
@@ -1053,14 +1053,14 @@ both("public_refresh_seconds accepts 60, 300 or 900 only and drives the answer's
     assert.match(answer.message, /public_refresh_seconds/);
   }
   const unchanged = await call(env, "GET", "/api/v1/settings", { token: ADMIN_TOKEN });
-  assert.deepEqual(await unchanged.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual(await unchanged.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
   for (const value of [60, 300, 900] as const) {
     const saved = await call(env, "PATCH", "/api/v1/settings", {
       token: ADMIN_TOKEN,
       body: { public_refresh_seconds: value },
     });
     assert.equal(saved.status, 200);
-    assert.deepEqual(await saved.json(), { visibility: "status", standby_for: null, public_refresh_seconds: value, public_history_days: null });
+    assert.deepEqual(await saved.json(), { visibility: "status", standby_for: null, public_refresh_seconds: value, public_history_days: null, public_notice: null });
     const status = await call(env, "GET", "/api/status");
     assert.equal(status.status, 200);
     assert.match(status.headers.get("cache-control") ?? "", new RegExp(`^public, max-age=(${value - 1}|${value})$`));
@@ -1776,15 +1776,15 @@ both("standby_for is a setting naming a push monitor, and null turns it off", as
 
   const set = await patch({ standby_for: main.id });
   assert.equal(set.status, 200);
-  assert.deepEqual(await set.json(), { visibility: "off", standby_for: main.id, public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual(await set.json(), { visibility: "off", standby_for: main.id, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
   // Changing the visibility keeps it, and both may change together.
   const both = await patch({ visibility: "status" });
-  assert.deepEqual(await both.json(), { visibility: "status", standby_for: main.id, public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual(await both.json(), { visibility: "status", standby_for: main.id, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
   const read = await call(env, "GET", "/api/v1/settings", { token: ADMIN_TOKEN });
-  assert.deepEqual(await read.json(), { visibility: "status", standby_for: main.id, public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual(await read.json(), { visibility: "status", standby_for: main.id, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
 
   const off = await patch({ standby_for: null, visibility: "off" });
-  assert.deepEqual(await off.json(), { visibility: "off", standby_for: null, public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual(await off.json(), { visibility: "off", standby_for: null, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
   const row = await backend.adapter.prepare("SELECT COUNT(*) AS n FROM settings WHERE key = 'standby_for'").first<{ n: number }>();
   assert.equal(row?.n, 0, "unset leaves no row");
 });

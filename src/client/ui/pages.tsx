@@ -9,10 +9,12 @@ import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
 import type { ApiMeter, ApiMonitor, ApiSyncStatus, Visibility } from "../lib/types.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
+import { NOTICE_MAX_LENGTH, type PublicNotice } from "../../public-notice.ts";
+import { localInput } from "../lib/maintenance.ts";
 import { historyDaysOf, type PublicHistoryDays } from "../../public-history.ts";
 import { AgentSettings } from "./agent.tsx";
 import type { Actions, Data } from "./app.tsx";
-import { Seg } from "./fields.tsx";
+import { Seg, TextField } from "./fields.tsx";
 import { Chip, Fig, Notice } from "./parts.tsx";
 
 const CHANNEL = { telegram: "Telegram", webhook: "Webhook", discord: "Discord", ntfy: "ntfy" } as const;
@@ -172,6 +174,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [vis, setVis] = useState<Visibility>();
   const [refresh, setRefresh] = useState<PublicRefreshSeconds>();
   const [history, setHistory] = useState<PublicHistoryDays | null>(null);
+  // The announcement as typed; `ends` is a datetime-local value in this device's time zone. undefined: not offered.
+  const [notice, setNotice] = useState<{ text: string; level: PublicNotice["level"]; ends: string }>();
   // undefined: not loaded; null: off.
   const [backup, setBackup] = useState<string | null>();
   const [loadProblem, setLoadProblem] = useState<string>();
@@ -208,6 +212,10 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     if (!marked.current.has("visibility")) setVis(s.visibility);
     if (!marked.current.has("public_refresh_seconds")) setRefresh(refreshSecondsOf(s.public_refresh_seconds));
     if (!marked.current.has("public_history_days")) setHistory(historyDaysOf(s.public_history_days));
+    if (!marked.current.has("public_notice") && s.public_notice !== undefined) {
+      const n = s.public_notice;
+      setNotice({ text: n?.text ?? "", level: n?.level ?? "info", ends: n?.ends_at ? localInput(n.ends_at) : "" });
+    }
     if (!marked.current.has("standby_for")) setBackup(s.standby_for);
   }
 
@@ -267,6 +275,16 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     }
   }
 
+  function noticeValue(): PublicNotice | null {
+    if (!notice?.text.trim()) return null;
+    return { text: notice.text, level: notice.level, ends_at: notice.ends ? new Date(notice.ends).getTime() : null };
+  }
+
+  function editNotice(change: Partial<NonNullable<typeof notice>>) {
+    marked.current.add("public_notice");
+    setNotice((n) => n && { ...n, ...change });
+  }
+
   async function save(e: Event) {
     e.preventDefault();
     // Never say "Saved." for a public-page setting that was never loaded or sent.
@@ -278,7 +296,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     const had = document.activeElement as HTMLElement | null;
     setBusy(true);
     try {
-      const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, public_history_days: history, standby_for: backup }, marked.current);
+      const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, public_history_days: history, standby_for: backup, public_notice: noticeValue() }, marked.current);
       // The settings copy's warning about this monitor is read with the next refresh.
       if (marked.current.has("standby_for")) void actions.refresh();
       marked.current.clear();
@@ -359,6 +377,17 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                   }}
                   hint="How far back the uptime figures on the status page go. All stored is up to a year. With 7, 30 or 90 days, the page also says how many of those days have no data."
                 />
+                {notice ? (
+                  <>
+                    <div class="cn-field">
+                      <label for="notice">Announcement</label>
+                      <textarea class="cn-input cn-area" id="notice" rows={3} maxLength={NOTICE_MAX_LENGTH} dir="auto" aria-describedby="notice-h" disabled={busy} value={notice.text} onInput={(e) => editNotice({ text: e.currentTarget.value })} />
+                      <p class="cn-hint" id="notice-h">Shown above the services while the status page is on, at either level. Plain text, up to {NOTICE_MAX_LENGTH} characters. Clear it and save to take it down.</p>
+                    </div>
+                    <Seg<PublicNotice["level"]> id="notice-level" label="Announcement level" value={notice.level} options={[["info", "Notice"], ["problem", "Problem"]]} disabled={busy} onChange={(level) => editNotice({ level })} />
+                    <TextField id="notice-ends" label="Announcement ends (optional)" type="datetime-local" value={notice.ends} onInput={(ends) => editNotice({ ends })} hint={notice.ends && new Date(notice.ends).getTime() <= Date.now() ? "This time has passed, so the announcement is not shown." : "In your own time zone. Leave empty to keep it up until you clear it."} />
+                  </>
+                ) : null}
               </div>
             ) : null}
           </div>

@@ -3,6 +3,7 @@
 
 import { api, ApiError, problemText, saveFailure as anyFailure } from "./api.ts";
 import type { PublicRefreshSeconds } from "../../public-refresh.ts";
+import type { PublicNotice } from "../../public-notice.ts";
 import type { PublicHistoryDays } from "../../public-history.ts";
 import type { Visibility } from "./types.ts";
 
@@ -11,6 +12,7 @@ export interface SavedSettings {
   public_refresh_seconds: PublicRefreshSeconds;
   standby_for?: string | null;
   public_history_days?: PublicHistoryDays | null;
+  public_notice?: PublicNotice | null;
 }
 
 /** Nothing was marked, so nothing was sent, and reading the settings failed. */
@@ -41,6 +43,9 @@ export function saveFailure(error: unknown): { lead: string; text: string } {
   if (error instanceof SettingsUnread) return { lead: "Could not read the settings.", text: problemText(error.reason) };
   if (error instanceof ApiError && error.message === "standby_for must be the id of a push monitor, or null") {
     return { lead: "Not saved.", text: "That monitor no longer exists. Choose another, or Off." };
+  }
+  if (error instanceof ApiError && error.message === "public_notice.ends_at must be in the future") {
+    return { lead: "Not saved.", text: "The announcement's end time has passed. Choose a later one, or clear it." };
   }
   const unclearStatus = error instanceof ApiError && error.status >= 500 && !REFUSALS.has(error.code);
   const failed = anyFailure(unclearStatus ? new ApiError(0, "offline", "") : error);

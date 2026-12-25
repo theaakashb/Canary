@@ -4,6 +4,7 @@
 
 import type { PublicMonitor } from "./types.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
+import type { PublicNotice } from "../../public-notice.ts";
 import { historyDaysOf, type PublicHistoryDays } from "../../public-history.ts";
 
 export const PUBLIC_STATUS_LIMIT_MS = 20_000;
@@ -12,7 +13,7 @@ export type PublicStatusResult =
   | { kind: "no-status" }
   | {
       kind: "ok";
-      body: { monitors?: PublicMonitor[]; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown };
+      body: { monitors?: PublicMonitor[]; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown; notice?: unknown };
       /** The server's clock from the Date header, or null; the request is never answered from a cache. */
       serverDate: number | null;
     };
@@ -35,6 +36,10 @@ export interface ReadAnswer {
   outOfDate: boolean;
   /** How long to wait before asking again: the rest of the setting, at least a minute. */
   waitMs: number;
+  /** The announcement, absent once it has ended. */
+  notice?: PublicNotice;
+  /** Time left until it ends, on the server's clock; absent without an end time. */
+  noticeLeftMs?: number;
 }
 
 /**
@@ -44,7 +49,7 @@ export interface ReadAnswer {
  * neither the age nor the wait.
  */
 export function readPublicAnswer(
-  body: { monitors?: unknown; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown },
+  body: { monitors?: unknown; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown; notice?: unknown },
   serverDate: number | null,
   deviceNow: number,
 ): ReadAnswer {
@@ -52,7 +57,10 @@ export function readPublicAnswer(
   const serverNow = serverDate ?? deviceNow;
   const builtAt = typeof body.updated_at === "number" && Number.isFinite(body.updated_at) ? body.updated_at : serverNow;
   const ageMs = Math.max(0, serverNow - builtAt);
+  const notice = body.notice as PublicNotice | undefined;
+  const noticeLeftMs = typeof notice?.ends_at === "number" ? notice.ends_at - serverNow : Infinity;
   return {
+    ...(typeof notice?.text === "string" && noticeLeftMs > 0 ? { notice, ...(Number.isFinite(noticeLeftMs) ? { noticeLeftMs } : {}) } : {}),
     monitors: Array.isArray(body.monitors) ? (body.monitors as PublicMonitor[]) : [],
     refreshSeconds,
     historyDays: historyDaysOf(body.history_days),
@@ -103,6 +111,17 @@ export function startPublicPage(deps: PublicPageDeps): void {
   let shown: { answer: ReadAnswer; outOfDate: boolean } | undefined;
   let last: ReadAnswer | undefined;
 
+  // When `last`'s announcement ends, on both clocks, so a clock change or a sleep cannot keep it up.
+  let noticeEnd: { wall: number; mono: number } | undefined;
+  const noticeLeft = (): number => (noticeEnd === undefined ? Infinity : Math.min(noticeEnd.wall - deps.now(), noticeEnd.mono - deps.mono()));
+  /** Take an ended announcement out of the answer kept (`shown.answer` is the same object). */
+  const dropEnded = (): boolean => {
+    if (noticeLeft() > 0 || last === undefined) return false;
+    noticeEnd = undefined;
+    delete last.notice;
+    return true;
+  };
+
   const clear = (): void => {
     if (timer !== undefined) deps.clearTimer(timer);
     timer = undefined;
@@ -113,7 +132,7 @@ export function startPublicPage(deps: PublicPageDeps): void {
     clear();
     if (deps.doc.hidden || loading || since === undefined) return;
     const left = since.waitMs - elapsed();
-    timer = deps.setTimer(look, Math.min(PUBLIC_MIN_WAIT_MS, Math.max(0, left)));
+    timer = deps.setTimer(look, Math.max(0, Math.min(PUBLIC_MIN_WAIT_MS, left, Math.ceil(noticeLeft()))));
   };
 
   // Past this the shown answer reads as out of date: the setting, or the wait chosen for it if that ends
@@ -127,6 +146,9 @@ export function startPublicPage(deps: PublicPageDeps): void {
     } catch {
       // A drawing error must not change when the page asks; the next normal wait still applies.
     }
+  };
+  const expireNotice = (): void => {
+    if (dropEnded() && last) draw(shown ? { kind: "answer", answer: last, outOfDate: shown.outOfDate } : { kind: "failed", last });
   };
   /** Mark the shown answer out of date if it has grown too old; returns how long until it would. */
   const checkMark = (): number => {
@@ -147,6 +169,7 @@ export function startPublicPage(deps: PublicPageDeps): void {
       if (mine !== loadSeq) return;
       if (result.kind === "no-status") {
         last = undefined;
+        noticeEnd = undefined;
         shown = undefined;
         deps.show({ kind: "no-status" });
       } else {
@@ -155,25 +178,32 @@ export function startPublicPage(deps: PublicPageDeps): void {
         deps.show({ kind: "answer", answer, outOfDate: answer.outOfDate });
         // Kept only once drawn: an answer that cannot be drawn is a failed load, never the last good one.
         last = answer;
+        const left = answer.noticeLeftMs;
+        noticeEnd = left === undefined ? undefined : { wall: deps.now() + left, mono: deps.mono() + left };
         shown = { answer, outOfDate: answer.outOfDate };
       }
     } catch {
       // A failed request, or an error while drawing its answer: show the failure, wait a minute.
       waitMs = PUBLIC_MIN_WAIT_MS;
       shown = undefined;
-      if (mine === loadSeq) draw({ kind: "failed", last });
+      if (mine === loadSeq) {
+        dropEnded();
+        draw({ kind: "failed", last });
+      }
     } finally {
       since = { wall: deps.now(), mono: deps.mono(), waitMs };
     }
   }
 
-  // The one timer, while a request runs: mark the shown answer if the request takes too long.
+  // The one timer, while a request runs: mark the shown answer if the request takes too long,
+  // and take an announcement down when it ends.
   const armMark = (): void => {
-    const markIn = checkMark();
-    if (Number.isFinite(markIn)) timer = deps.setTimer(() => {
+    expireNotice();
+    const next = Math.min(checkMark() + 1, Math.ceil(noticeLeft()));
+    if (Number.isFinite(next)) timer = deps.setTimer(() => {
       timer = undefined;
-      if (loading) checkMark();
-    }, markIn + 1);
+      if (loading) armMark();
+    }, next);
   };
 
   function ask(): void {
@@ -189,6 +219,7 @@ export function startPublicPage(deps: PublicPageDeps): void {
 
   function look(): void {
     timer = undefined;
+    expireNotice();
     if (deps.doc.hidden || loading) return;
     if (since === undefined) return ask();
     const gone = elapsed();
