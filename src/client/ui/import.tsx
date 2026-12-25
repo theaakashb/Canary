@@ -203,18 +203,6 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
     });
   }
 
-  function startImport() {
-    void c.start();
-  }
-
-  function continueImport() {
-    void c.continueRun();
-  }
-
-  function changeChoice() {
-    c.changeChoice();
-  }
-
   if (showResult && c.run && c.runPreview) {
     return (
       <ImportResult
@@ -231,7 +219,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
         onRetry={(index, corrected) => void c.retryOutcome(index, corrected)}
         onSkip={(index) => c.skipOutcome(index)}
         onRestart={resetAll}
-        onChangeChoice={changeChoice}
+        onChangeChoice={() => c.changeChoice()}
       />
     );
   }
@@ -255,6 +243,11 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
   const hasPushChoice = pushTokenCount > 0;
   const currentOutcome = c.busy && c.run ? c.run.outcomes.find((o) => o.status === "pending") : undefined;
   const noAlerts = c.withoutAlerts();
+  const followAgain = c.noRedirect.size > 0 ? (
+    <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => c.clearRedirects()}>
+      Follow redirects again
+    </button>
+  ) : null;
   const certExpiry = preview && plan ? certificateExpiryLine(preview, plan.requests.map((r) => r.sourceIds[0]!)) : null;
 
   return (
@@ -366,30 +359,20 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                   <button type="button" class="cn-btn cn-btn-outline" disabled={frozen} onClick={() => c.stopAllRedirects()}>
                     Stop following redirects on {countText(plan.budget.redirecting, "monitor")}
                   </button>
-                  {c.noRedirect.size > 0 ? (
-                    <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => c.clearRedirects()}>
-                      Follow redirects again
-                    </button>
-                  ) : null}
+                  {followAgain}
                 </div>
-              ) : c.noRedirect.size > 0 ? (
-                <div class="cn-row-actions">
-                  <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => c.clearRedirects()}>
-                    Follow redirects again
-                  </button>
-                </div>
+              ) : followAgain ? (
+                <div class="cn-row-actions">{followAgain}</div>
               ) : null}
             </Notice>
           ) : null}
 
-          {plan.budget.ok && c.noRedirect.size > 0 ? (
+          {plan.budget.ok && followAgain ? (
             <div class="cn-row-actions">
               <span class="cn-hint">
                 Not following redirects on {countText(c.noRedirect.size, "web monitor")}. An address that redirects will show as down.
               </span>
-              <button type="button" class="cn-btn cn-btn-text" disabled={frozen} onClick={() => c.clearRedirects()}>
-                Follow redirects again
-              </button>
+              {followAgain}
             </div>
           ) : null}
 
@@ -428,22 +411,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
             })}
           </section>
 
-          <details class="cn-more cn-import-differences">
-            <summary class="cn-btn cn-btn-text">What's different from Uptime Kuma</summary>
-            <div class="cn-more-body">
-              {differences.length > 0 ? (
-                <ul class="cn-list">
-                  {differences.map((line, i) => (
-                    <li key={i}>
-                      <span>{line}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p class="cn-soft">Nothing is different for the monitors you chose.</p>
-              )}
-            </div>
-          </details>
+          <Differences lines={differences} empty="Nothing is different for the monitors you chose." />
 
           {c.run && phase === "stopped" ? (
             <section class="cn-stack" aria-label="Import stopped" ref={stoppedRef} tabIndex={-1}>
@@ -459,7 +427,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                     Sign in again
                   </button>
                 ) : (
-                  <button type="button" class="cn-btn cn-btn-primary" disabled={c.busy} onClick={continueImport}>
+                  <button type="button" class="cn-btn cn-btn-primary" disabled={c.busy} onClick={() => void c.continueRun()}>
                     {c.busy ? "Importing…" : "Check the list and continue"}
                   </button>
                 )}
@@ -468,7 +436,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                     Skip this monitor and continue
                   </button>
                 ) : null}
-                <button type="button" class="cn-btn cn-btn-text" disabled={c.busy} onClick={changeChoice}>
+                <button type="button" class="cn-btn cn-btn-text" disabled={c.busy} onClick={() => c.changeChoice()}>
                   Change my choice
                 </button>
               </div>
@@ -501,7 +469,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                     type="button"
                     class="cn-btn cn-btn-primary"
                     disabled={frozen || plan.requests.length === 0}
-                    onClick={startImport}
+                    onClick={() => void c.start()}
                   >
                     Import {countText(plan.requests.length, "monitor")}
                   </button>
@@ -625,6 +593,27 @@ function DetailRow({ line }: { line: DetailLine }) {
       <dt>{line.label}</dt>
       <dd>{line.text}</dd>
     </>
+  );
+}
+
+function Differences({ lines, empty }: { lines: readonly string[]; empty: string }) {
+  return (
+    <details class="cn-more cn-import-differences">
+      <summary class="cn-btn cn-btn-text">What's different from Uptime Kuma</summary>
+      <div class="cn-more-body">
+        {lines.length > 0 ? (
+          <ul class="cn-list">
+            {lines.map((line, i) => (
+              <li key={i}>
+                <span>{line}</span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p class="cn-soft">{empty}</p>
+        )}
+      </div>
+    </details>
   );
 }
 
@@ -971,22 +960,7 @@ function ImportResult({
         )}
       </fieldset>
 
-      <details class="cn-more cn-import-differences">
-        <summary class="cn-btn cn-btn-text">What's different from Uptime Kuma</summary>
-        <div class="cn-more-body">
-          {differences.length > 0 ? (
-            <ul class="cn-list">
-              {differences.map((line, i) => (
-                <li key={i}>
-                  <span>{line}</span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p class="cn-soft">No differences.</p>
-          )}
-        </div>
-      </details>
+      <Differences lines={differences} empty="No differences." />
 
       <div class="cn-row-actions">
         <button type="button" class="cn-btn cn-btn-outline" onClick={onRestart}>
