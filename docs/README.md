@@ -24,6 +24,7 @@ the dashboard or through the API, or import them from
 - [Docker](docker.md): build the image, run it with Compose, data folder and backup, update, HTTPS with a reverse proxy, next to Uptime Kuma.
 - [Cloudflare](cloudflare.md): from an empty account to a working site, and the secrets to set first.
 - [First steps with the API](first-steps.md): create a web monitor, a push monitor, a self-signed monitor, and an alert destination with a test alert.
+- [Alerts](alerts.md): Telegram and webhook setup, what sends an alert, testing, and what to check when nothing arrives.
 - [Configuration](configuration.md): every setting.
 - [Access](access.md): restrict who can reach Canary by network, proxies, tunnels and Cloudflare Access.
 - [API and public status](api.md): admin token, session cookie, monitor endpoints, limits, pausing and public visibility.
@@ -34,11 +35,3 @@ the dashboard or through the API, or import them from
 - [Deploying to Cloudflare from GitHub](deploy.md): deploy `main` and branch Previews from GitHub with Workers Builds.
 - [Importing from Uptime Kuma](import.md): export `kuma.db` safely, preview monitors, secrets and push tokens, Watchdog pairs, retry and limits.
 - [Specification](SPEC.md): the v1 design reference, not a user guide.
-
-## Planned guides
-
-Each guide is written with the feature it covers.
-
-| Guide | Covers | Status |
-|---|---|---|
-| Alerts | Telegram and JSON webhook notifications | Planned; settings and test alerts are in [API and public status](api.md#test-alerts) |
