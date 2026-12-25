@@ -62,13 +62,25 @@ Both targets share the UI (Vite SPA), schema, API and state logic. Target differ
 **Pull.** HTTP(S), or a TCP port (see Port check).
 
 - Unexpected status, timeout or network error is a failure. A success slower than the latency threshold is `degraded`, and so is one whose certificate is about to expire (see Certificate expiry). Success is a 2xx status, or exactly the expected status when one is set.
-- `down` needs 2 consecutive failures **(default)**. The first failure keeps the current state and raises no event or alert, and the recent results record it as a failure, not as a slow success.
+- `down` needs 2 consecutive failures **(default)**, or 1 to 10 as set on the monitor (see Failed checks until down). Until then a failure keeps the current state and raises no event or alert, and the recent results record it as a failure, not as a slow success.
 - Redirects are not followed unless enabled on the monitor **(default)**, because each hop uses the subrequest budget. When enabled, at most 3 hops **(default)**; more is a failure.
 - Only `GET` and `HEAD` are sent.
 - The latency is the time to the final response's headers. Without a keyword the body is never read and is cancelled; with a keyword it is read as described next, and the latency still measures only to the headers.
 - Requests are sent with `cache: "no-store"`, so Cloudflare never answers a check from its cache (a cached 200 would hide a dead target).
 - Target URLs are hostile input: http and https only, no credentials in the URL. On Cloudflare, no private-network or local host without a home route (see Home routes): literal private, loopback, link-local, CGNAT, multicast or reserved addresses, including NAT64 and 6to4 forms; `localhost`, single-label names and local suffixes such as `.local`, `.lan`, `.internal`, `.home.arpa`. This is checked again on every redirect hop. A refused target is a failure and makes no request.
 - Cloudflare cannot resolve names without a subrequest, so a public name that resolves to a private address is not caught; Cloudflare's network does not route to private addresses either.
+
+### Failed checks until down
+
+`failures_for_down` (migration 0021, default 2) is how many failed checks in a row make a pull monitor `down`, 1 to 10. Push monitors do not have it: a missed deadline or a pushed `down` counts at once.
+
+- **While failures are counted** the monitor keeps the state it had, `up` or `degraded`, and the time is credited to that state. A monitor that has never had a result, or lost its state to "no data", keeps showing no data. Each failure is in the recent results. The admin page says how many failures there are so far when the number is above 2. The badge and the public status page show the kept state.
+- **The outage is dated from the failure that reaches the number**, in the event, the alert, the uptime and the message to the owner's agent. With 1 that is the first failure.
+- **No faster re-check.** Every failure is counted at the monitor's own interval, so the number adds no checks and the limits of a tick stay as they are, also when many monitors fail at once.
+- **What resets the count:** an `up` or `degraded` result, a change of the check settings (`checkChanged`), and a pause or maintenance window. "No data" from a home route is no result and does not add to it.
+- **Exception at 2.** With the default number a pause or a window leaves the count alone, as before the number could be set: one failure before a pause and one right after it are `down`. This keeps existing monitors exactly as they were.
+- **Changing the number** keeps the count and writes no event or alert. The next result is judged by the new number. A monitor that is `down` stays `down` until a check works, also when the number is raised. If a home route loses such a monitor to "no data", it shows no data until the failures reach the new number.
+- The count is `monitors.fail_count`, written in the row update every result already makes. It survives a restart. The lease, the due rule and the row's `rev` keep two overlapping runs from counting one check twice.
 
 ### Port check
 
@@ -150,7 +162,7 @@ A Canary on Cloudflare can check chosen devices in the owner's home through Work
 - **Cost.** A check through a route is one subrequest, like any other, and counts towards the pull budget. The tunnel check adds at most one a tick. `home_routes_seen` is one row read a tick (1,440 a day) in the tick's read `batch()`, and one row written when a route is new, when a copy drops one, and with every copy while removed origins still apply to kept monitors.
 - **Privacy.** Origins are returned only to the admin (`GET /api/v1/installation`) and in the answer to a settings copy, and service ids nowhere. The stored messages are fixed texts without an address. `npm run deploy:production` leaves the lines that contain either out of its log, for the new build and for the Worker that is live, and says where it left something out.
 - **Deploy after a dashboard change.** `cf deploy` then stops for every setting that differs. The routes come from the build alone, so when only `HOME_ROUTES` and the `HOME_*` services differ, `npm run deploy:production` runs `cf deploy` again with `--force`. For any other difference it stops, and names the settings.
-- **Known limit.** A tunnel that recovers between a failed check and the tunnel check in the same tick gives one false failure. `down` needs two in a row.
+- **Known limit.** A tunnel that recovers between a failed check and the tunnel check in the same tick gives one false failure. `down` needs two in a row by default. With `failures_for_down` at 1 that one false failure is an outage.
 
 ### Certificate expiry
 
@@ -541,6 +553,18 @@ With alerts on and the shortest push interval of 60 s, in D1 rows an hour:
 - Sending is counted per tick, not per alert, so a broken destination (a claim and a retry or give-up write every tick) is inside the 120; with `HEARTBEAT_URL` set, inside the 240.
 - Without `HEARTBEAT_URL` one runaway monitor stays under the daily quota of 100,000, but takes up to 89% of it. With the scheduler's 2,880 rows a day, retention's 1,680 at most for a handful of monitors and the public snapshot's 5,765, that is 99,245, and 755 rows are left for every other monitor: less than one one-minute monitor. Two runaway monitors exhaust the quota in about 13 hours.
 - With `HEARTBEAT_URL` set the same worst case is 102,125 (102,128 with an unchanged daily copy), 2,125 over the quota.
+
+**A failing or flapping web monitor** costs less. Checked every minute with alerts on, it writes 60 rows an hour for its results and 5 for closing the hour. Counting failures adds nothing, and neither does staying `down`. Each change of state adds 9: 4 for the event, 3 for the alert and 2 for sending it. The most changes come from N failures followed by one success, over and over, where N is `failures_for_down`:
+
+| N | Changes an hour | Rows an hour | Rows a day |
+|---|---|---|---|
+| any, healthy or steadily failing | 0 | 65 | 1,560 |
+| 1 | 60 | 605 | 14,520 |
+| 2 (default) | 40 | 425 | 10,200 |
+| 3 | 30 | 335 | 8,040 |
+| 10 | about 11 | about 163 | about 3,920 |
+
+605 is no new maximum: a monitor that alternates between `up` and `degraded` already changes state at every check. So the worst case above and its reserve of 755 rows stay the same. That reserve does not cover many monitors that flap at every check. With the 10,325 rows of the scheduler, retention and the public snapshot, six such monitors stay under the quota for a day and seven do not.
 - A runaway writes about 450 events an hour, more than retention deletes (30 an hour), so its events outlive 90 days until it stops. That costs storage, not writes.
 - A shorter push interval or a higher limit raises the first part (own pushes at a 30 s interval: 3,840 an hour), which is why Cloudflare's shortest push interval is 60 s.
 
@@ -636,6 +660,7 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - `push_limit_per_hour` 1 to 120 on Cloudflare and 1 to 86,400 on Docker/Node.
 - `timeout_ms` 1 to 8000 on Cloudflare and 1 to 30,000 on Docker/Node (the scheduler's limits).
 - `keyword`: at most 200 Unicode characters, no control characters, valid Unicode, empty or `null` for none. Refused on push monitors, and refused together with `HEAD` when `method` or `keyword` is part of the request (on create or update), or when the request turns on `keyword_inverted`.
+- `failures_for_down`: a whole number from 1 to 10. Refused on push monitors.
 - `keyword_inverted` needs a keyword; removing the keyword turns it off. `json_path` and `json_value` take the same text rules as `keyword`, go together, and are refused with a keyword, with `HEAD` and on push monitors.
 
 **Budget on Cloudflare.** A create, update, resume or resume-all that would take pull checks over 40 a minute, pull and push together over 50 results a minute, or keyword checks over 4 a minute is refused with 400 `over_budget` and the reason.
@@ -698,7 +723,7 @@ The inverted switch and JSON check are sent only when set, so a backup on an old
 
 `remind_hours` is sent only when set, and only to a backup whose last answer said `"reminders": true`. An older backup therefore keeps taking copies, without reminders. If a backup goes back to such a version, it refuses one copy and gets the next, a minute later, without the field.
 
-**What is copied:** monitor name, type, interval (at least 60 s), grace, URL, method, expected status, timeout (at most 8 s), latency threshold, redirects, keyword and whether it is inverted, JSON check, group, push token, push limit (at most 120), manual pause and its end time, maintenance pause (with the windows), whether it alerts, and its reminder interval.
+**What is copied:** monitor name, type, interval (at least 60 s), grace, URL, method, expected status, timeout (at most 8 s), latency threshold, redirects, keyword and whether it is inverted, JSON check, failed checks until down (sent only when it is not 2, so a backup from before migration 0021 refuses a copy only while a monitor uses another number; a copy without it means 2), group, push token, push limit (at most 120), manual pause and its end time, maintenance pause (with the windows), whether it alerts, and its reminder interval.
 
 - Skipped and listed: pull checks at private or local addresses, names resolving to one (resolved on the main Canary), the backup's own origin, and `ignore_tls` checks. The exception is a check whose exact origin the backup has a home route for: it is copied, also with `ignore_tls`.
 - The backup lists the origins of its home routes as `home_routes` in its answer to every authorized copy it can read, refusals included, when it has any. The main stores the list and uses it from its next copy on, so no home address leaves before the backup has listed it. A backup without the list, such as an older version, gets no home check. The main keeps at most 100 entries, and only `http` and `https` origins.
@@ -1008,7 +1033,7 @@ Optional: the setting `standby_for` (in `settings`, through `PATCH /api/v1/setti
 - `aliveSince` is when it last became `up`: `monitors.up_since` (migration 0008), set in the monitor row's own update when the effective state becomes `up` from down, degraded or no data, so it adds no row per check.
 - Which monitors are held follows What backup mode holds, under Settings copy. Copied monitors (`copied_from` not null) come from the settings copy; a monitor made by hand on the backup is held only before the first copy was received with the copy off.
 
-**D and H.** D is how long the main one can be gone without the backup knowing: the larger of 5 minutes and the main-watching monitor's interval + grace, plus 30 s for the stored push lag (a repeated push is not written, so the last stored push can be up to 30 s older than the last real one). H is D for a push monitor, and the monitor's interval + D for a pull check, because the main one may notice up to one interval later.
+**D and H.** D is how long the main one can be gone without the backup knowing: the larger of 5 minutes and the main-watching monitor's interval + grace, plus 30 s for the stored push lag (a repeated push is not written, so the last stored push can be up to 30 s older than the last real one). H is D for a push monitor. For a pull check it is D plus the monitor's interval, once for each failed check it needs after the first and at least once: interval + D at 1 and 2, 9 × interval + D at 10. The main one may notice that much later, because after a return it counts every failure itself.
 
 **Rule 1, holding and dropping.**
 
@@ -1025,7 +1050,7 @@ Optional: the setting `standby_for` (in `settings`, through `PATCH /api/v1/setti
 - When the backup deletes a monitor's waiting alerts because the main one was there, it clears that monitor's `sent_state` in the same batch if it is `up` and one of the deleted alerts is an `up` with nothing newer waiting, or a failure that came at or after that same moment. Later failures then follow the rule above.
 - **When the repeats end.** The moment the main one has seen that recovery is never later than 4 × H after `aliveSince`. From then on every failure follows the usual rule, so for a monitor that keeps flapping as the main one returns, both Canaries can send failures that start less than 4 × H after `aliveSince`. The backup holds such a failure for H like any other and then sends its whole waiting queue, including any newer changes, and later the recovery. So its last such message can arrive up to 5 × H after `aliveSince`.
 - A held queue is not claimed, so it uses no attempt, no send and no row; the delete is the 1 row already charged to the alert. If the main one stops being alive during the hold, the alerts go out at once. A batch already open is finished as usual.
-- The longest hold is H after the later of the change and the moment the main one last became `up`. For a web check that is its interval + D: 24 h 5 min 30 s for a daily check with the guide's 60 + 240 s, and longer for a longer grace, while the API allows intervals up to a year.
+- The longest hold is H after the later of the change and the moment the main one last became `up`. For a web check with the default number of failed checks that is its interval + D: 24 h 5 min 30 s for a daily check with the guide's 60 + 240 s, and longer for a longer grace or a higher number, while the API allows intervals up to a year.
 - A `degraded` spell, however short, counts as the main one not being alive: while it lasts the backup sends rather than holds, and after it the main one has to be `up` without a break for H again.
 - A monitor whose last delivered state, kept in `alert_status.sent_state` (migration 0008, written in the row update that ends a delivered batch, so no extra row), is not `up` is never held. So a failure the backup reported is always followed by its recovery. When alerts are turned off for a monitor, by a copy or by removing its channel by hand on the backup, `sent_state` and `sent_note` are cleared.
 - The main-watching monitor's own alerts are never held.
@@ -1066,6 +1091,7 @@ In the dark, the alerts of copied push monitors that missed their push wait, but
 - `Watchdog - X` and `Watchdog - X Health` are suggested as one monitor with a sub-check, ignoring case, and never merged without confirmation. Merging does not change the sender: the summary lists each merged pair whose Health sender must now push to the first token with `check=health` on every push, `check=health&status=up&ttl=<seconds>` when healthy and `check=health&status=degraded&ttl=<seconds>` instead of `status=down`. A push without `check=health` reports the first monitor itself, so `status=degraded` alone is cleared by the main sender's next push. The `ttl` is the longer of twice the Health monitor's interval and its interval plus its retries.
 - Telegram settings come from `notification.config`: bot token (secret opt-in), chat, thread and silent mode. Custom templates and status-page groups (`monitor_group`) have no equivalent in v1 and are listed as not imported.
 - The `sql.js` WASM loads only on the import page and must be served as `application/wasm`. The admin page's CSP carries `'wasm-unsafe-eval'` for it (the admin app is one document, so every admin path has the same policy); the public status page's CSP does not.
+- A web monitor's `maxretries` becomes `failures_for_down`: Uptime Kuma counts the retries after the first failure, so 0 is 1 and 2 is 3. More than 9 retries become 10, and the preview says so. An unreadable value leaves the default. A separate retry interval has no equivalent, because Canary checks again at the normal interval. A push monitor's retries become its grace period.
 - Monitor types Canary does not support are listed as skipped, with the reason. History is not imported **(default)**.
 - The preview checks the Cloudflare budget with the API's shared budget code (`src/budget.ts`), including the redirect weight and what is already in use. When the choice does not fit it offers fewer monitors or not following redirects, and never changes redirects silently.
 - A refused monitor (4xx other than 401) is recorded and the rest carry on; at the end it can be corrected, skipped or retried. A lost connection, an ended session or a 5xx stops the run, and signing in again continues it. A lost answer is reported as unknown until the monitor list has been read again. The list is read again right before the import starts and before each retry, so another tab does not create duplicates where that check can prevent it.

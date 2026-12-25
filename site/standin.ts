@@ -18,11 +18,13 @@ import type {
   Visibility,
 } from "../src/client/lib/types.ts";
 import { KEYWORD_MAX_LENGTH } from "../src/scheduler/keyword.ts";
+import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../src/scheduler/limits.ts";
 import { isPublicRefreshSeconds, type PublicRefreshSeconds } from "../src/public-refresh.ts";
 import { historyDaysOf, isPublicHistoryDays, type PublicHistoryDays } from "../src/public-history.ts";
 
 const STORAGE_KEY = "canary.demo.v1";
 const STATE_VERSION = 5;
+const FAILURES_REFUSED = `failures_for_down must be an integer between 1 and ${MAX_FAILURES_FOR_DOWN}`;
 
 /** A response shape with every optional field present, as this stand-in always answers. */
 type Complete<T> = { [K in keyof T]-?: Exclude<T[K], undefined> };
@@ -76,6 +78,7 @@ interface StoredMonitor {
   keyword_inverted?: boolean;
   json_path?: string | null;
   json_value?: string | null;
+  failures_for_down?: number;
   push_token: string | null;
   notify_type: ApiMonitor["notify_type"];
   notify_webhook_url_set: boolean;
@@ -676,6 +679,14 @@ function isSubCheck(v: unknown): v is ApiSubCheck {
     isNumOrNull(v.expires_at)
   );
 }
+function isFailures(v: unknown): v is number {
+  return isNum(v) && Number.isInteger(v) && v >= 1 && v <= MAX_FAILURES_FOR_DOWN;
+}
+function failedInARow(m: StoredMonitor): number {
+  let run = 0;
+  for (let i = m.results.length - 1; i >= 0 && m.results[i].status === "down"; i--) run++;
+  return run;
+}
 function isStoredMonitor(v: unknown): v is StoredMonitor {
   if (!isObj(v)) return false;
   if (!isStr(v.id) || !isStr(v.name) || v.name.length === 0 || Array.from(v.name).length > 200) return false;
@@ -701,6 +712,7 @@ function isStoredMonitor(v: unknown): v is StoredMonitor {
   if (!isNumOrNull(v.paused_by_window_until) || !isBool(v.forced_down)) return false;
   if (!Array.isArray(v.scripted) || !v.scripted.every((s) => isObj(s) && isNum(s.at) && isState(s.status))) return false;
   if (!isNumOrNull(v.next_check_at) || !Array.isArray(v.alerts) || v.alerts.length > 20 || !v.alerts.every(isAlert)) return false;
+  if (v.failures_for_down !== undefined && !isFailures(v.failures_for_down)) return false;
   if (!isNumOrNull(v.last_credit_at) || !isNumOrNull(v.down_since)) return false;
   return true;
 }
@@ -749,7 +761,7 @@ export interface Standin {
   getLastCreated(): string | null;
   clearLastCreated(): void;
   listMonitors(): ApiMonitor[];
-  /** The tour's "Take it down": the next two checks fail, about a second apart. */
+  /** The tour's "Take it down": the next checks fail, about a second apart, as many as the monitor needs. */
   takeDown(id: string): void;
   /** The tour's "Bring it back": the next check passes. */
   bringBack(id: string): void;
@@ -895,9 +907,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
 
     let next: ApiState | null;
     if (status === "down") {
-      let run = 0;
-      for (let i = m.results.length - 1; i >= 0 && m.results[i].status === "down"; i--) run++;
-      next = run >= 2 ? "down" : (m.state ?? null);
+      next = m.state === "down" || failedInARow(m) >= (m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN) ? "down" : m.state;
     } else if (status === "degraded") {
       next = "degraded";
     } else {
@@ -1007,6 +1017,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
       keyword_inverted: m.keyword_inverted ?? false,
       json_path: m.json_path ?? null,
       json_value: m.json_value ?? null,
+      failures_for_down: m.type === "push" ? null : (m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN),
+      fail_count: failedInARow(m),
       push_token: m.push_token,
       notify_type: m.notify_type,
       notify_webhook_url_set: m.notify_webhook_url_set,
@@ -1203,6 +1215,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
     if (keyword !== null && method === "HEAD") return apiFailure(400, "invalid_request", "keyword cannot be checked with method HEAD; use GET or clear the keyword");
     const jsonPath = typeof body.json_path === "string" && body.json_path ? body.json_path : null;
     const jsonValue = typeof body.json_value === "string" && body.json_value ? body.json_value : null;
+    const failures = body.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN;
+    if (!isFailures(failures)) return apiFailure(400, "invalid_request", FAILURES_REFUSED);
     const id = `m${state.next_id++}`;
     const rawGroup = typeof body.group === "string" && body.group.trim() ? body.group.trim().slice(0, 64) : null;
     const group = canonicalGroup(rawGroup);
@@ -1223,6 +1237,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       keyword_inverted: keyword !== null && body.keyword_inverted === true,
       json_path: jsonPath,
       json_value: jsonValue,
+      failures_for_down: failures,
       push_token: type === "push" ? (typeof body.push_token === "string" && body.push_token ? body.push_token : `demo-new-${id}-token`) : null,
       notify_type: notify,
       notify_webhook_url_set: usesAddress(notify) && typeof body.notify_webhook_url === "string" && body.notify_webhook_url !== "",
@@ -1327,6 +1342,10 @@ export function createStandin(options: StandinOptions = {}): Standin {
     }
     if (usesAddress(m.notify_type) && typeof body.notify_webhook_url === "string" && body.notify_webhook_url) {
       m.notify_webhook_url_set = true;
+    }
+    if ("failures_for_down" in body) {
+      if (!isFailures(body.failures_for_down)) return apiFailure(400, "invalid_request", FAILURES_REFUSED);
+      m.failures_for_down = body.failures_for_down;
     }
     void now;
     const over = budgetProblem(state.monitors, previous);
@@ -1698,10 +1717,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
         m.manual_paused_until = null;
       }
       m.forced_down = true;
-      m.scripted = [
-        { at: now + 800, status: "down" },
-        { at: now + 1800, status: "down" },
-      ];
+      const failures = m.type === "push" ? DEFAULT_FAILURES_FOR_DOWN : (m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN);
+      m.scripted = Array.from({ length: failures }, (_, i) => ({ at: now + 800 + i * 1000, status: "down" as const }));
       m.next_check_at = null;
       save();
       emit();

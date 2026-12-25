@@ -24,6 +24,7 @@ let SQL: SqlJsStatic;
 let wasmBinary: Uint8Array;
 
 const CREATE_FIELDS = new Set([
+  "failures_for_down",
   "name",
   "type",
   "interval_seconds",
@@ -458,7 +459,7 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
   assert.ok(api.changes.some((change) => change.field === "interval_seconds" && change.from === 20 && change.to === 60));
   assert.ok(api.changes.some((change) => change.field === "timeout_ms" && change.from === 16000 && change.to === 8000));
   assert.ok(api.warnings.some((warning) => warning.includes("ignore_tls")));
-  assert.ok(api.gaps.some((gap) => gap.includes("maxretries 1")));
+  assert.equal("failures_for_down" in api.draft, false, "1 retry is 2 failed checks, the default");
   assert.ok(api.gaps.some((gap) => gap.includes("maxredirects 10")));
   assert.ok(api.gaps.some((gap) => gap.includes("basic auth")));
   assert.ok(api.gaps.some((gap) => gap.includes("headers")));
@@ -506,7 +507,7 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
   assert.equal(router.paused, true, "own active flag is 0");
   assert.ok(router.gaps.some((gap) => gap.includes("paused")));
   assert.ok(router.gaps.some((gap) => gap.includes("Request body")));
-  assert.ok(router.gaps.some((gap) => gap.includes("maxretries 2")));
+  assert.equal(router.draft?.failures_for_down, 3);
   assert.ok(router.gaps.some((gap) => gap.includes("Retry interval 30")));
   assert.ok(router.gaps.some((gap) => gap.includes("Home Lab")));
   assert.ok(router.gaps.some((gap) => gap.includes("discord") && gap.includes("not support")));
@@ -998,7 +999,7 @@ test("v1 JSON backup parses, pairs and plans requests", async () => {
   assert.ok(site.gaps.some((gap) => gap.includes("maxredirects 10")), "the redirect hop count is still listed");
   assert.ok(site.changes.some((change) => change.field === "timeout_ms" && change.from === 48000 && change.to === 30000 && change.reason.includes("30000 ms limit on Docker/Node")));
   assert.ok(site.warnings.some((warning) => warning.includes("ignore_tls")));
-  assert.ok(site.gaps.some((gap) => gap.includes("maxretries 2")));
+  assert.equal(site.draft?.failures_for_down, 3);
   assert.ok(site.gaps.some((gap) => gap.includes("Retry interval 5")));
   assert.ok(site.gaps.some((gap) => gap.includes("Telegram custom template")));
   assert.equal(site.secrets.pushToken, false, "http monitor's leftover push token is ignored");
@@ -1181,7 +1182,9 @@ test("push retries become Canary's grace period (re-review 1)", async () => {
   assert.ok(!none.changes.some((change) => change.field === "grace_seconds"));
   const http = monitorByName(preview, "Retry Http");
   assert.equal(http.draft?.grace_seconds, 0);
-  assert.ok(http.gaps.some((gap) => gap.includes("maxretries 3") && gap.includes("pull monitor")));
+  assert.equal(http.draft?.failures_for_down, 4);
+  assert.ok(!preview.monitors.some((m) => m.gaps.some((gap) => gap.startsWith("maxretries"))), "the retries are taken over, so nothing is left out");
+  assert.equal(retry.draft?.failures_for_down, undefined, "not for push monitors");
   assert.ok(http.gaps.some((gap) => gap.includes("Retry interval 20")));
 
   const backup = parseKumaBackupJson(
@@ -1189,6 +1192,18 @@ test("push retries become Canary's grace period (re-review 1)", async () => {
     options(),
   );
   assert.equal(monitorByName(backup, "Backup Retry").draft?.grace_seconds, 60);
+});
+
+test("retries become the number of failed checks, cut to 10 with a change that says so", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    for (const [id, maxretries] of [0, 1, 2, 9, 10, 1000].entries()) {
+      insertRow(db, "monitor", monitorRow({ id: id + 1, name: `Site ${maxretries}`, type: "http", url: `https://r${maxretries}.example.test/`, maxretries }));
+    }
+  });
+  const preview = await parseKumaDatabase(bytes, options());
+  const got = preview.monitors.map((m) => [m.draft?.failures_for_down, m.changes.filter((c) => c.field === "failures_for_down").map((c) => [c.from, c.to])]);
+  assert.deepEqual(got, [[1, []], [undefined, []], [3, []], [10, []], [10, [[11, 10]]], [10, [[1001, 10]]]]);
+  assert.equal(buildCreateRequests(preview).requests.find((r) => r.body.name === "Site 2")?.body.failures_for_down, 3);
 });
 
 test("a paused main half pauses the joined monitor (re-review 2)", async () => {
@@ -1525,7 +1540,7 @@ test("read-through wording: retries count, default timeout and a paused main hal
   });
   const preview = await parseKumaDatabase(bytes, options());
   const site = monitorByName(preview, "No Retry Site");
-  assert.ok(site.gaps.some((gap) => gap.includes("Uptime Kuma alerted after 1 failed check in a row")));
+  assert.equal(site.draft?.failures_for_down, 1, "no retries: the first failed check alerts");
   assert.ok(site.changes.some((change) => change.field === "timeout_ms" && change.reason.includes("default timeout (80% of the 60 s interval)")));
   const pair = preview.pairSuggestions[0];
   assert.ok(pair?.senderChange.includes("the joined monitor is paused too and nothing is checked until you resume it"));

@@ -32,6 +32,7 @@ import type { RawMonitor, RawNotification, RawSnapshot } from "./kuma-parse.ts";
 import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
 import { budgetRate, shortBudgetRate } from "../budget.ts";
 import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
+import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
 
 /** Copy a draft's notification settings onto another draft (pair joining). */
 function copyNotificationFields(target: CreateMonitorRequest, source: CreateMonitorRequest): void {
@@ -976,11 +977,13 @@ function buildMonitorPreview(
   }
   // Docker/Node warns by itself for every https monitor that verifies certificates.
   reportHttpDroppedSettings(raw, gaps, limits.target === "node" && parsedUrl.protocol === "https:" && ignoreTls !== true);
+  let failures = DEFAULT_FAILURES_FOR_DOWN;
   if (typeof raw.maxretries === "number" && Number.isInteger(raw.maxretries) && raw.maxretries >= 0) {
-    gaps.push(
-      `maxretries ${raw.maxretries} is not imported: Uptime Kuma alerted after ${raw.maxretries + 1} failed check${raw.maxretries === 0 ? "" : "s"} in a row; ` +
-        "Canary marks a pull monitor down after 2 consecutive failures.",
-    );
+    // Uptime Kuma counts the retries after the first failure.
+    failures = Math.min(raw.maxretries + 1, MAX_FAILURES_FOR_DOWN);
+    if (failures <= raw.maxretries) {
+      changes.push({ field: "failures_for_down", from: raw.maxretries + 1, to: failures, reason: `Canary counts at most ${MAX_FAILURES_FOR_DOWN} failed checks in a row.` });
+    }
   } else {
     gaps.push("maxretries could not be read and is not imported; Canary marks a pull monitor down after 2 consecutive failures.");
   }
@@ -996,6 +999,7 @@ function buildMonitorPreview(
     timeout_ms: effectiveTimeoutMs(timeout, raw.interval, limits, changes),
     follow_redirects: followRedirects,
   };
+  if (failures !== DEFAULT_FAILURES_FOR_DOWN) draft.failures_for_down = failures;
   if (keyword !== null) draft.keyword = keyword;
   if (ignoreTls === true && limits.target === "node") draft.ignore_tls = true;
   applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);

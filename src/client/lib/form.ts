@@ -9,6 +9,7 @@
 
 import { isDiscordWebhook } from "../../alerts/address.ts";
 import { shortBudgetRate } from "../../budget.ts";
+import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../../scheduler/limits.ts";
 import { checkPortTarget, isPortUrl } from "../../scheduler/target.ts";
 import { every } from "./format.ts";
 import type { ApiInstallation, ApiMonitor } from "./types.ts";
@@ -69,6 +70,7 @@ export interface FormValues {
   port: string;
   every: Amount;
   slow: Amount;
+  failures: string;
   method: string;
   expected: string;
   timeout: Amount;
@@ -110,6 +112,7 @@ export function emptyForm(kind: FormKind = "pull"): FormValues {
     port: "",
     every: { n: "1", unit: "minutes" },
     slow: { n: "", unit: "milliseconds" },
+    failures: String(DEFAULT_FAILURES_FOR_DOWN),
     method: "GET",
     expected: "",
     timeout: { n: "8", unit: "seconds" },
@@ -153,6 +156,7 @@ export function formFrom(m: ApiMonitor): FormValues {
     port,
     every: m.type === "pull" ? toAmount(m.interval_seconds, EVERY_UNITS) : base.every,
     slow: m.latency_threshold_ms === null ? base.slow : toMsAmount(m.latency_threshold_ms),
+    failures: String(m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN),
     method: m.method,
     expected: m.expected_status === null ? "" : String(m.expected_status),
     timeout: toMsAmount(m.timeout_ms),
@@ -266,6 +270,7 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     port: v.port.trim() !== initial.port.trim(),
     every: amount(v.every) !== amount(initial.every),
     slow: amount(v.slow) !== amount(initial.slow),
+    failures: v.failures.trim() !== initial.failures.trim(),
     method: v.method !== initial.method,
     expected: v.expected.trim() !== initial.expected.trim(),
     timeout: amount(v.timeout) !== amount(initial.timeout),
@@ -356,6 +361,11 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
         if (n === null) p.slow = "Slow after needs a whole number, or leave it empty.";
         else body.latency_threshold_ms = Math.round(n);
       }
+    }
+    if (send("failures")) {
+      const n = failureCount(v.failures);
+      if (n === null) p.failures = FAILURES_RANGE;
+      else if (edit || n !== DEFAULT_FAILURES_FOR_DOWN) body.failures_for_down = n;
     }
     if (send("timeout")) {
       const maxMs = inst?.max_timeout_ms ?? 30_000;
@@ -501,6 +511,7 @@ const API_FIELD: Record<string, Field | "interval"> = {
   url: "url",
   interval_seconds: "interval",
   latency_threshold_ms: "slow",
+  failures_for_down: "failures",
   method: "method",
   expected_status: "expected",
   timeout_ms: "timeout",
@@ -577,6 +588,9 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
       break;
     case "slow":
       text = "Slow after needs a whole number, or leave it empty.";
+      break;
+    case "failures":
+      text = FAILURES_RANGE;
       break;
     case "expected":
       text = "Use a status code from 100 to 599, or leave it empty for any 2xx.";
@@ -664,8 +678,40 @@ export function pauseSeconds(choice: PauseChoice, now: number, custom: Amount): 
   }
 }
 
+const FAILURES_RANGE = `Use a whole number from 1 to ${MAX_FAILURES_FOR_DOWN}.`;
+
+function failureCount(text: string): number | null {
+  const n = whole(text);
+  return n === null || n < 1 || n > MAX_FAILURES_FOR_DOWN ? null : n;
+}
+
+/** Seconds from one check to the next: Cloudflare looks for due checks every minute, Docker every 10 seconds. */
+function checkSpacing(interval: number, timeout: number, platform?: ApiInstallation["platform"]): number {
+  if (platform === "cloudflare") return Math.max(60, Math.ceil((interval - 10) / 60) * 60);
+  if (platform === undefined) return interval;
+  return Math.max(10, Math.ceil((interval - 2) / 10) * 10, timeout);
+}
+
+/** "50 to 60 seconds", "1 to 2 minutes", "1.8 to 2 hours"; with one figure, "1 minute". */
+function span(from: number | null, to: number): string {
+  const [size, unit] = to >= 172_800 ? [86_400, "day"] : to >= 7_200 ? [3_600, "hour"] : to >= 120 || (to === 60 && from === null) ? [60, "minute"] : [1, "second"];
+  const n = (s: number) => String(Math.round((s / size) * 10) / 10);
+  return `${from === null ? "" : `${n(from)} to `}${n(to)}\u00a0${unit}${n(to) === "1" ? "" : "s"}`;
+}
+
+/** What the number of failed checks means in time, with the values typed so far. */
+export function failuresHint(v: Pick<FormValues, "kind" | "every" | "timeout" | "failures">, platform?: ApiInstallation["platform"]): string {
+  const n = failureCount(v.failures);
+  const every = amountSeconds(v.every);
+  if (n === null || !every) return `From 1 to ${MAX_FAILURES_FOR_DOWN}.`;
+  const gap = checkSpacing(every, amountSeconds(v.timeout) ?? 0, platform);
+  const late = v.kind === "port" && platform === "cloudflare" ? " It can take longer while more than three ports are failing." : "";
+  if (n === 1) return `An outage shows within about ${span(null, gap)}, and any alert goes out then. A single failed check is enough, so a short hiccup counts too.${late}`;
+  return `An outage shows about ${span((n - 1) * gap, n * gap)} after it starts, and any alert goes out then.${late}`;
+}
+
 /** The first field with a problem, in the order the form shows them. */
-export const FIELD_ORDER: Field[] = ["name", "group", "url", "host", "port", "every", "slow", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken"];
+export const FIELD_ORDER: Field[] = ["name", "group", "url", "host", "port", "every", "slow", "failures", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken"];
 
 /** Whether text is valid Unicode: no lone surrogate code units (String.prototype.isWellFormed is newer than Safari 16.4). */
 export function wellFormed(text: string): boolean {

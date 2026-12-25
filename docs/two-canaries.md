@@ -418,7 +418,9 @@ Two times decide how long the backup holds:
   older than the last real one.) With the values above (60 s + 240 s), D is 5
   minutes 30 seconds; with a grace of 7 minutes, D is 8 minutes 30 seconds.
 - **H** is D for a push monitor, and its interval + D for a web check, because
-  the main one may check up to one interval later.
+  the main one may check up to one interval later. A monitor that goes down
+  after more than 2 failed checks adds its interval once more for each of them:
+  2 intervals + D at 3, 9 intervals + D at 10.
 
 The backup holds a copied monitor's alert until the main one has been alive
 without a break for H. Then:
@@ -468,7 +470,8 @@ overdue reminder goes out at once, which is safe because the backup has not
 sent one yet. While the main one is `degraded` both may remind you, as with
 alerts.
 
-**The longest wait** for a web check is its interval + D. A daily check can wait
+**The longest wait** for a web check that goes down after 2 failed checks is
+its interval + D. A daily check can wait
 24 h 5 min 30 s with the values above, or 24 h 11 min 30 s with a grace of 10
 minutes (intervals can be up to a year). It counts from the change or from the
 main one's return, whichever is later, and starts again after any `degraded`
@@ -481,6 +484,10 @@ backup by hand is never changed or deleted by a copy.
 A window switched off on the main is copied as off. A backup on an older
 version does not know the switch, so while any window is off it refuses the
 whole copy, and the main shows why. Update the backup first.
+
+The same goes for a monitor that is not set to 2 failed checks until down: a
+backup that does not know the number refuses the whole copy until you update
+it, and keeps the copy it has. Monitors left at 2 are copied as before.
 
 ## What it does not cover
 

@@ -35,6 +35,7 @@ import {
 import { reconcileMaintenance } from "../api/maintenance.ts";
 import { parseSyncPayload, type SyncMonitorPayload, type SyncPayload, type SyncWindowPayload } from "./snapshot.ts";
 import { hasBodyCheck } from "../scheduler/keyword.ts";
+import { DEFAULT_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
 import { safeLine } from "../alerts/format.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import {
@@ -124,6 +125,7 @@ function monitorMatches(row: MonitorRecord | undefined, target: MonitorTarget): 
     (row.keyword_inverted ?? 0) === (m.keyword_inverted ? 1 : 0) &&
     (row.json_path ?? null) === (m.json_path ?? null) &&
     (row.json_value ?? null) === (m.json_value ?? null) &&
+    row.failures_for_down === (m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN) &&
     (row.group_name ?? null) === m.group &&
     row.sync_alerts === (m.alerts ? 1 : 0) &&
     (row.remind_hours ?? null) === (m.remind_hours ?? null) &&
@@ -326,7 +328,7 @@ function insertMonitorStatement(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         keyword, keyword_inverted, json_path, json_value, group_name, copied_from, sync_alerts, remind_hours, push_token,
+         keyword, keyword_inverted, json_path, json_value, failures_for_down, group_name, copied_from, sync_alerts, remind_hours, push_token,
          notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, paused_until, pause_reason, push_limit_per_hour, rev, created_at, updated_at
@@ -348,6 +350,7 @@ function insertMonitorStatement(
       m.keyword_inverted ? 1 : 0,
       m.json_path ?? null,
       m.json_value ?? null,
+      m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
       m.group,
       m.id,
       m.alerts ? 1 : 0,
@@ -386,7 +389,7 @@ function configUpdateStatement(
       `UPDATE monitors SET
          name = ?, type = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?, latency_threshold_ms = ?,
-         follow_redirects = ?, keyword = ?, keyword_inverted = ?, json_path = ?, json_value = ?, group_name = ?, copied_from = ?, sync_alerts = ?, remind_hours = ?, push_token = ?,
+         follow_redirects = ?, keyword = ?, keyword_inverted = ?, json_path = ?, json_value = ?, failures_for_down = ?, group_name = ?, copied_from = ?, sync_alerts = ?, remind_hours = ?, push_token = ?,
          notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -408,6 +411,7 @@ function configUpdateStatement(
       m.keyword_inverted ? 1 : 0,
       m.json_path ?? null,
       m.json_value ?? null,
+      m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
       m.group,
       m.id,
       m.alerts ? 1 : 0,
@@ -640,6 +644,7 @@ export async function applySync(
         (current.keyword_inverted ?? 0) !== (m.keyword_inverted ? 1 : 0) ||
         (current.json_path ?? null) !== (m.json_path ?? null) ||
         (current.json_value ?? null) !== (m.json_value ?? null) ||
+        current.failures_for_down !== (m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN) ||
         (current.group_name ?? null) !== m.group ||
         current.push_token !== m.push_token ||
         current.push_limit_per_hour !== m.push_limit_per_hour ||
@@ -682,6 +687,7 @@ export async function applySync(
           keyword_inverted: m.keyword_inverted ? 1 : 0,
           json_path: m.json_path ?? null,
           json_value: m.json_value ?? null,
+          failures_for_down: m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
           group_name: m.group,
           copied_from: m.id,
           sync_alerts: m.alerts ? 1 : 0,

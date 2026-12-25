@@ -14,7 +14,8 @@ const WORDS = {
   up: (name: string) => `${name} is up. Take it down to see what Canary does.`,
   pausedUp: (name: string) => `${name} is paused. Take it down to see what Canary does.`,
   pausedDown: (name: string) => `${name} is paused. Bring it back to continue the tour.`,
-  failed: (name: string, type: "pull" | "push") => (type === "push" ? `${name} missed its deadline.` : `${name} failed two checks in a row.`),
+  failed: (name: string, type: "pull" | "push", checks = 2) =>
+    type === "push" ? `${name} missed its deadline.` : checks === 1 ? `${name} failed a check.` : `${name} failed ${checks === 2 ? "two" : checks} checks in a row.`,
   downTelegram: (base: string) => `${base} Canary would send you this on Telegram:`,
   downWebhook: (base: string) => `${base} Canary would send this to your webhook:`,
   downOther: (base: string, service: string) => `${base} Canary would send this to ${service}:`,
@@ -164,7 +165,7 @@ export function guideView(tour: TourState, route: Route, monitor: ApiMonitor | u
       if (monitor.paused) {
         return { n: 4, text: WORDS.pausedDown(name), messageLabel: telegram, action: { label: "Bring it back", kind: "primary" }, skip: "skip" };
       }
-      const base = WORDS.failed(name, monitor.type);
+      const base = WORDS.failed(name, monitor.type, monitor.failures_for_down ?? undefined);
       const text = monitor.notify_type === "telegram" ? WORDS.downTelegram(base) : monitor.notify_type === "webhook" ? WORDS.downWebhook(base) : monitor.notify_type === null ? WORDS.downNone(base) : WORDS.downOther(base, SERVICE[monitor.notify_type]);
       const message = monitor.notify_type === null ? undefined : messageText(monitor, alertFor(alerts, "4"));
       return {

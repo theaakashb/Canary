@@ -1,4 +1,5 @@
 import type { DbAdapter, DbStatement } from "../db/types.ts";
+import { DEFAULT_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
 
 export type MonitorState = "up" | "degraded" | "down";
 export type MonitorType = "push" | "pull";
@@ -30,8 +31,6 @@ export const DEDUPE_WINDOW_MS = 30_000;
  * than this is not seen, so a deadline that passed in it counts as missed.
  */
 export const OUTAGE_GAP_MS = 240_000;
-/** Consecutive pull failures that make a monitor `down`. */
-export const PULL_FAILURES_FOR_DOWN = 2;
 /**
  * How long past its next check a monitor without a result keeps its state:
  * one missed check changes nothing, the next one a minute later does.
@@ -134,6 +133,8 @@ export interface MonitorRecord {
   /** Dotted path into a JSON body, and the value it must have; both null or both set (0015). */
   json_path: string | null;
   json_value: string | null;
+  /** Failed checks in a row that make a pull monitor `down`, 1 to 10 (migration 0021). */
+  failures_for_down: number;
   /** 1 when the check skips TLS certificate verification for its own host (Docker/Node only). */
   ignore_tls: number;
   /** The admin list's group, or null for none (migration 0009). Never public. */
@@ -371,16 +372,17 @@ function changeMessage(draft: MonitorWrite, previous: MonitorState | null, messa
 }
 
 /**
- * A pull failure keeps the current state until `PULL_FAILURES_FOR_DOWN` in a
- * row; any other result is the state.
+ * A pull failure keeps the current state until `failuresForDown` in a row; any
+ * other result is the state.
  */
 export function pullOwnState(
   current: MonitorState | null,
   status: MonitorState,
   failCount: number,
+  failuresForDown: number,
 ): MonitorState | null {
   if (status !== "down") return status;
-  return failCount >= PULL_FAILURES_FOR_DOWN ? "down" : current;
+  return failCount >= failuresForDown ? "down" : current;
 }
 
 /** Every change between states alerts; a first known state alerts only when it is `down`. */
@@ -1110,7 +1112,7 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
   const previous = draft.row.state;
 
   const failCount = input.status === "down" ? row.fail_count + 1 : 0;
-  const ownState = pullOwnState(draft.row.own_state, input.status, failCount);
+  const ownState = pullOwnState(draft.row.own_state, input.status, failCount, row.failures_for_down);
   const kept = input.status === "down" && ownState !== "down";
 
   draft.row.fail_count = failCount;
@@ -1230,6 +1232,9 @@ function planSetPaused(
   }
   const draft = createDraft(row);
   if (paused) {
+    // With the default number a failure from before a pause goes on counting,
+    // as it did before the number could be chosen.
+    if (row.failures_for_down !== DEFAULT_FAILURES_FOR_DOWN && row.own_state !== "down") draft.row.fail_count = 0;
     draft.row.paused_until = until;
     draft.row.pause_reason = reason;
     if (reason === "maintenance" && draft.row.evaluated_at !== null) {

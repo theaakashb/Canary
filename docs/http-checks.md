@@ -17,7 +17,8 @@ Each check sends one request to the monitor's URL and records a result:
 
 - One failure does not change the monitor's state, raises no event and sends
   no alert; it shows as a failed result. A second failure in a row makes the
-  monitor `down`.
+  monitor `down`, unless you
+  [set another number](#failed-checks-until-down).
 - The latency is the time until the response headers arrive. Without a keyword
   Canary never reads the response body, so a large or endless body costs
   nothing. With a keyword, the body is read as a stream after the headers
@@ -55,6 +56,30 @@ A request that fails without a response stores "network error" and the cause.
   failure, even when 407 is the expected status.
 - On **Cloudflare** the runtime's own error text is stored, cut to 200
   characters.
+
+## Failed checks until down
+
+**Failed checks in a row until down** is a number from 1 to 10 on every web and
+port monitor. It is 2 unless you change it. The form says how long an outage
+takes to show with the number and interval you typed.
+
+- With **1**, the first failed check makes the monitor `down` and sends the
+  alert. A hiccup of a few seconds can do that too.
+- With **2 or more**, the monitor keeps its state while Canary counts, and
+  sends nothing. The failed checks are in its recent results. Above 2, the
+  monitor's page also shows the count, such as "2 of 5 failed checks".
+- The outage starts at the failed check that reaches the number. The time
+  before it counts as up.
+- Canary does not check more often after a failure. At one check a minute, 5
+  failed checks take 4 to 5 minutes from the start of an outage.
+- A check that works starts the count again, and so does a slow answer. A new
+  address or other check setting does too, and so does a pause or a maintenance
+  window. With the number at 2, a failure just before a pause still counts
+  after it.
+- You can change the number at any time. It applies from the next check, and a
+  monitor that is down stays down until a check works.
+
+A push monitor has no such number. It has its interval and extra wait.
 
 ## Keyword checks
 
