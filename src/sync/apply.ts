@@ -77,15 +77,11 @@ async function recordRefusal(
   adapter: DbAdapter,
   now: number,
   error: SyncError,
-  lockId: string | null,
 ): Promise<void> {
   try {
-    const state = await readSyncIn(adapter);
-    const statements = [syncInStatement(adapter, errorState(state, now, error))];
-    if (lockId !== null) statements.push(releaseSyncLockStatement(adapter, lockId));
-    await adapter.batch(statements);
+    await syncInStatement(adapter, errorState(await readSyncIn(adapter), now, error)).run();
   } catch {
-    if (lockId !== null) await releaseSyncLock(adapter, lockId);
+    // The answer still says why.
   }
 }
 
@@ -452,7 +448,7 @@ export async function applySync(
   const limits = limitsFor(options.target);
   const parsed = parseSyncPayload(rawBody, limits, options.homeRoutes);
   if (!parsed.ok) {
-    await recordRefusal(adapter, now, { code: parsed.code, message: parsed.message }, null);
+    await recordRefusal(adapter, now, { code: parsed.code, message: parsed.message });
     return refusal(400, parsed.code, parsed.message);
   }
   const payload = parsed.value;
