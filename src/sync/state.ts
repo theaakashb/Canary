@@ -25,11 +25,11 @@ export interface SyncError {
 
 export interface SkippedMonitor {
   name: string;
-  /** The last two are never sent: `port` is a port check a Worker may not make, `old-backup` one the backup's version does not know. */
-  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup";
+  /** The last three are never sent: `port` is a port check a Worker may not make, `old-backup` one the backup's version does not know, `login` a web check with a login or request headers. */
+  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup" | "login";
 }
 
-const SKIP_REASONS: ReadonlySet<unknown> = new Set<SkippedMonitor["reason"]>(["home", "self-signed", "backup", "unknown", "port", "old-backup"]);
+const SKIP_REASONS: ReadonlySet<unknown> = new Set<SkippedMonitor["reason"]>(["home", "self-signed", "backup", "unknown", "port", "old-backup", "login"]);
 
 export interface KeptCopy {
   name: string;

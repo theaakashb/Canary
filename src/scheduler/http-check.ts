@@ -4,6 +4,7 @@ import { certificateWarning } from "./certificate.ts";
 import { FAILURE, failureMessage } from "./failure.ts";
 import type { HomeRoutes } from "../home-routes.ts";
 import { BodyNotChecked, TOO_MANY_READS, checkJsonBody, hasBodyCheck, keywordBodyLimitLabel, scanBodyForKeyword, type JsonCheckResult } from "./keyword.ts";
+import { requestSecrets } from "./request-headers.ts";
 import { checkTarget, type TargetCheck } from "./target.ts";
 
 /** Extra choices a check makes of its request function. */
@@ -152,10 +153,11 @@ async function discardBody(response: Response): Promise<void> {
 }
 
 
-/** The runtime's own error text, cut to a bounded length. */
-export function errorText(error: unknown): string {
+/** The runtime's own error text, cut to a bounded length, without the texts in `hide`. */
+export function errorText(error: unknown, hide: readonly string[] = []): string {
   const cause = error instanceof Error && error.cause instanceof Error ? `: ${error.cause.message}` : "";
-  const text = error instanceof Error ? `${error.message}${cause}` : String(error);
+  let text = error instanceof Error ? `${error.message}${cause}` : String(error);
+  for (const secret of hide) text = text.replaceAll(secret, "[hidden]");
   return text.length > ERROR_MESSAGE_LIMIT ? `${text.slice(0, ERROR_MESSAGE_LIMIT)}…` : text;
 }
 
@@ -185,6 +187,10 @@ export function errorText(error: unknown): string {
  * certificate has 14 days or less left is `degraded`, where the request
  * function can read the date (Docker/Node). With redirects, the certificate
  * that ends first counts.
+ *
+ * The monitor's login and request headers go only to the origin of its own URL.
+ * The first redirect to another scheme, host or port ends that for the rest of
+ * the check, also if a later hop leads back: the other site chose that address.
  *
  * A hop whose exact origin has a home route goes through that route and
  * nothing else; every other hop follows the public rules. A copied monitor
@@ -250,6 +256,8 @@ export async function runHttpCheck(
   // A dead tunnel can also look like a slow answer.
   const timeout = (): CheckOutcome => ({ ...fail(`timeout after ${timeoutMs} ms`), ...(viaHome ? { needsTunnel: true } : {}) });
   const ownHost = target.url.hostname;
+  const secrets = requestSecrets(row);
+  let own = secrets;
   let validTo = Number.POSITIVE_INFINITY;
   const onCertificate = (end: number): void => {
     validTo = Math.min(validTo, end);
@@ -274,7 +282,7 @@ export async function runHttpCheck(
           // Never answered from Cloudflare's cache: a cached 200 would hide a dead target.
           cache: "no-store",
           signal: controller.signal,
-          headers: { "user-agent": "Canary uptime monitor", accept: "*/*" },
+          headers: { "user-agent": "Canary uptime monitor", accept: "*/*", ...Object.fromEntries(own) },
         },
         sendOptions,
       );
@@ -292,6 +300,7 @@ export async function runHttpCheck(
         if (routeGone(next.href)) return unclear(ROUTE_GONE);
         const checked = check(next.href);
         if (!checked.ok) return fail(`redirect refused: ${checked.reason}`, latencyMs);
+        if (checked.url.origin !== url.origin) own = [];
         url = checked.url;
         if (response.status === 303) method = "GET";
         continue;
@@ -335,7 +344,7 @@ export async function runHttpCheck(
     // same failure differently, so common failures get a fixed message (see
     // failure.ts). Elsewhere (Cloudflare) there is no path to hide, and the
     // runtime's text names the cause.
-    if (options.insecureFetch === undefined) return fail(`network error: ${errorText(error)}`);
+    if (options.insecureFetch === undefined) return fail(`network error: ${errorText(error, secrets.map(([, value]) => value))}`);
     return fail(failureMessage(error));
   } finally {
     clearTimeout(timer);

@@ -1027,10 +1027,12 @@ export function createStandin(options: StandinOptions = {}): Standin {
       notify_telegram_thread_id: m.notify_telegram_thread_id,
       notify_telegram_silent: m.notify_telegram_silent,
       remind_hours: m.remind_hours ?? null,
-      // The demo keeps no secrets, so no token is ever saved.
+      // The demo keeps no secrets, so no token, login or header is ever saved.
       notify_ntfy_token_set: false,
       // Gotify always needs one, and the form checks it.
       notify_gotify_token_set: m.notify_type === "gotify",
+      basic_auth_set: false,
+      request_header_names: [],
       paused,
       paused_until: active ? active.ends_at : m.manual_paused ? m.manual_paused_until : null,
       push_limit_per_hour: m.push_limit_per_hour,

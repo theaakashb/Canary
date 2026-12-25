@@ -177,6 +177,8 @@ API from another device. Use the API from the host itself, or set up
   [Push checks](push.md).
 - **Alert secrets:** the Telegram bot token, the ntfy and Gotify tokens and
   alert addresses are write-only. The API never returns them, only whether each is set.
+- **Logins and request headers** of web checks are write-only too. The API
+  returns only whether a login is set and the names of the headers.
 - **`.env`, `canary-data` and backups** hold these secrets. `.env` is readable
   only by you (mode 600), and `canary-data` and its backups only by the
   container's user (mode 700). `.dockerignore` keeps all three out of the

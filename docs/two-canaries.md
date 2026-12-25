@@ -243,7 +243,12 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
      not counted among the checks at home;
    - [port checks](port-checks.md) that Cloudflare does not allow, and all port
      checks while the backup runs a version without them. Only the main one
-     lists these.
+     lists these;
+   - web checks with a [login or request
+     headers](http-checks.md#pages-behind-a-login). These are secrets, so they
+     are never sent, and without them the backup would report the page as down.
+     This holds for devices with a home route too. Only the main one lists them.
+     A copy the backup already has is removed when you add a login.
 
    A backup on Cloudflare also does not warn
    [before a certificate expires](http-checks.md#certificate-expiry-docker--node-only).

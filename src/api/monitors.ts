@@ -22,6 +22,7 @@ import { channelOf, destinationOf, type Channel } from "../alerts/channels.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import { KEYWORD_MAX_LENGTH, hasBodyCheck, jsonPathProblem } from "../scheduler/keyword.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
+import { parseLogin, parseRequestHeaders, savedHeaders } from "../scheduler/request-headers.ts";
 import { checkPortTarget, checkTarget, isPortUrl } from "../scheduler/target.ts";
 import {
   PUSH_TOKEN_MAX_LENGTH,
@@ -49,6 +50,8 @@ const CREATE_FIELDS = new Set([
   "latency_threshold_ms",
   "follow_redirects",
   "ignore_tls",
+  "basic_auth",
+  "request_headers",
   "keyword",
   "keyword_inverted",
   "json_path",
@@ -83,6 +86,9 @@ export interface MonitorConfig {
   latency_threshold_ms: number | null;
   follow_redirects: number;
   ignore_tls: number;
+  /** Secrets, each stored with the origin it belongs to (see scheduler/request-headers.ts). */
+  basic_auth: string | null;
+  request_headers: string | null;
   /** Exact, case-sensitive text that must appear in the body; null means none. */
   keyword: string | null;
   keyword_inverted: number;
@@ -511,6 +517,8 @@ function applyFields(
 
   const crossError = validateCrossFields(config);
   if (crossError !== null) return fail(crossError);
+  const secretError = applyRequestSecrets(config, body);
+  if (secretError !== null) return fail(secretError);
   // A HEAD answer has no body to check. Refused when any of these fields is
   // part of the request (or on create), not on a rename of a row that already
   // held both.
@@ -528,6 +536,33 @@ function applyFields(
     if (channelError !== null) return fail(channelError);
   }
   return { ok: true, value: config };
+}
+
+/**
+ * The login and headers of a web check, stored like an ntfy token: with the
+ * origin they were typed for. One the address no longer belongs to is dropped.
+ */
+function applyRequestSecrets(config: MonitorConfig, body: Record<string, unknown>): string | null {
+  const url = isPortUrl(config.url) ? null : config.url;
+  if (body.basic_auth !== undefined) {
+    const login = parseLogin(body.basic_auth);
+    if (!login.ok) return `basic_auth: ${login.message}`;
+    if (login.value !== null && url === null) return "basic_auth is only for web checks";
+    config.basic_auth = login.value === null ? null : bindToken(url!, login.value);
+  }
+  if (body.request_headers !== undefined) {
+    const headers = parseRequestHeaders(body.request_headers, savedHeaders(config));
+    if (!headers.ok) return `request_headers: ${headers.message}`;
+    if (headers.value.length > 0 && url === null) return "request_headers is only for web checks";
+    config.request_headers = headers.value.length === 0 ? null : bindToken(url!, JSON.stringify(headers.value));
+  }
+  if (tokenFor(url, config.basic_auth) === null) config.basic_auth = null;
+  const names = savedHeaders(config).map(([name]) => name.toLowerCase());
+  if (names.length === 0) config.request_headers = null;
+  if (config.basic_auth !== null && names.includes("authorization")) {
+    return "request_headers: Use a login or an Authorization header, not both.";
+  }
+  return null;
 }
 
 /**
@@ -562,6 +597,8 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
   latency_threshold_ms: null,
   follow_redirects: 0,
   ignore_tls: 0,
+  basic_auth: null,
+  request_headers: null,
   keyword: null,
   keyword_inverted: 0,
   json_path: null,
@@ -642,6 +679,8 @@ export function parseUpdateBody(
     latency_threshold_ms: existing.latency_threshold_ms,
     follow_redirects: existing.follow_redirects,
     ignore_tls: existing.ignore_tls,
+    basic_auth: existing.basic_auth ?? null,
+    request_headers: existing.request_headers ?? null,
     keyword: existing.keyword ?? null,
     keyword_inverted: existing.keyword_inverted ?? 0,
     json_path: existing.json_path ?? null,
@@ -691,6 +730,10 @@ export interface AdminMonitor {
   follow_redirects: boolean;
   /** The check skips TLS certificate verification for the monitor's own host. */
   ignore_tls: boolean;
+  /** Whether a login is stored. */
+  basic_auth_set: boolean;
+  /** The names of the stored request headers, without their values. */
+  request_header_names: string[];
   /** Exact text that must appear in the body, or null. Never public. */
   keyword: string | null;
   /** The keyword must not appear. */
@@ -757,6 +800,8 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     latency_threshold_ms: row.latency_threshold_ms,
     follow_redirects: row.follow_redirects !== 0,
     ignore_tls: row.ignore_tls !== 0,
+    basic_auth_set: tokenFor(row.url, row.basic_auth ?? null) !== null,
+    request_header_names: savedHeaders(row).map(([name]) => name),
     keyword: row.keyword ?? null,
     keyword_inverted: Boolean(row.keyword_inverted),
     json_path: row.json_path ?? null,
@@ -849,12 +894,12 @@ export async function insertMonitorRow(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         keyword, keyword_inverted, json_path, json_value, failures_for_down, group_name, push_token,
+         basic_auth, request_headers, keyword, keyword_inverted, json_path, json_value, failures_for_down, group_name, push_token,
          notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent, remind_hours,
          visibility, paused, push_limit_per_hour, rev, created_at, updated_at
        ) VALUES (
-         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
        )`,
     )
@@ -871,6 +916,8 @@ export async function insertMonitorRow(
       config.latency_threshold_ms,
       config.follow_redirects,
       config.ignore_tls,
+      config.basic_auth,
+      config.request_headers,
       config.keyword,
       config.keyword_inverted,
       config.json_path,
@@ -915,7 +962,7 @@ export function updateMonitorStatement(
       `UPDATE monitors SET
          name = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?,
-         latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, keyword = ?,
+         latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, basic_auth = ?, request_headers = ?, keyword = ?,
          keyword_inverted = ?, json_path = ?, json_value = ?, failures_for_down = ?, group_name = ?,
          notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?, remind_hours = ?,
@@ -934,6 +981,8 @@ export function updateMonitorStatement(
       config.latency_threshold_ms,
       config.follow_redirects,
       config.ignore_tls,
+      config.basic_auth,
+      config.request_headers,
       config.keyword,
       config.keyword_inverted,
       config.json_path,
@@ -983,6 +1032,8 @@ export async function updateMonitorRow(
     config.latency_threshold_ms !== row.latency_threshold_ms ||
     config.follow_redirects !== row.follow_redirects ||
     config.ignore_tls !== row.ignore_tls ||
+    config.basic_auth !== (row.basic_auth ?? null) ||
+    config.request_headers !== (row.request_headers ?? null) ||
     config.keyword !== (row.keyword ?? null) ||
     config.keyword_inverted !== (row.keyword_inverted ?? 0) ||
     config.json_path !== (row.json_path ?? null) ||

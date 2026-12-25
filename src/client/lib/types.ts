@@ -51,6 +51,8 @@ export interface ApiMonitor {
   latency_threshold_ms: number | null;
   follow_redirects: boolean;
   ignore_tls: boolean;
+  basic_auth_set?: boolean;
+  request_header_names?: string[];
   keyword?: string | null;
   keyword_inverted?: boolean;
   json_path?: string | null;
@@ -162,7 +164,7 @@ export interface ApiInstallation {
 
 export interface ApiSyncSkipped {
   name: string;
-  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup";
+  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup" | "login";
 }
 
 export interface ApiSyncStatus {

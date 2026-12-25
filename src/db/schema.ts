@@ -385,6 +385,21 @@ export const MAINTENANCE_SWITCH_SCHEMA_SQL = `-- Migration number: 0018
 ALTER TABLE maintenance_windows ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
 `;
 
+/**
+ * The login and request headers of web checks. The same SQL is in
+ * `migrations/0019_request_headers.sql`; a test asserts the two stay identical.
+ */
+export const REQUEST_HEADERS_SCHEMA_SQL = `\
+-- A login and request headers for web checks. Both are secrets.
+-- basic_auth: the origin it belongs to, a space, and the base64 credentials.
+-- request_headers: the origin, a space, and a JSON list of [name, value].
+-- Null means none. The previous version ignores both columns, so it checks
+-- without them. Written only when a monitor is changed, never per check.
+
+ALTER TABLE monitors ADD COLUMN basic_auth TEXT;
+ALTER TABLE monitors ADD COLUMN request_headers TEXT;
+`;
+
 /** `migrations/0021_failures_for_down.sql`; a test asserts the two stay identical. */
 export const FAILURES_FOR_DOWN_SCHEMA_SQL = `-- Migration number: 0021
 -- How many failed checks in a row make a pull monitor down, 1 to 10. 2 is
@@ -425,6 +440,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0015_body_checks", sql: BODY_CHECKS_SCHEMA_SQL },
   { id: "0016_down_reminders", sql: DOWN_REMINDERS_SCHEMA_SQL },
   { id: "0018_maintenance_switch", sql: MAINTENANCE_SWITCH_SCHEMA_SQL },
+  { id: "0019_request_headers", sql: REQUEST_HEADERS_SCHEMA_SQL },
   { id: "0021_failures_for_down", sql: FAILURES_FOR_DOWN_SCHEMA_SQL },
 ];
 

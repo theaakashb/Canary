@@ -1,10 +1,12 @@
 // The settings snapshot the main Canary sends to its backup: every monitor it
 // can be watched by the backup, and every maintenance window. The Telegram
 // bot token and webhook address are never part of it: `alerts` only says
-// whether the main monitor has a channel. Push tokens must match on both
+// whether the main monitor has a channel. Nor are the login and headers of a
+// web check: without them it would fail on the backup, so it is left out. Push tokens must match on both
 // sides, so they travel in the HTTPS body and are never logged or returned.
 
 import type { DbAdapter } from "../db/types.ts";
+import { requestSecrets } from "../scheduler/request-headers.ts";
 import { checkPortTarget, checkTarget, isCloudflareAddress, isPortUrl, isPrivateHostname, isRefusedAddress } from "../scheduler/target.ts";
 import { parseAddress } from "../access/ip.ts";
 import { isValidPushToken } from "../push-token.ts";
@@ -185,7 +187,7 @@ export interface BuiltSnapshot {
   skipped: SkippedPayload[];
   home_routes?: string[];
   /**
-   * Port checks left out that the backup is not told about, because an older
+   * Monitors left out that the backup is not told about, because an older
    * version refuses a reason it does not know. Only this Canary lists them.
    */
   unsent: SkippedMonitor[];
@@ -232,6 +234,10 @@ export async function buildSnapshot(
     }
     if (isPortUrl(row.url) && options.portChecks !== true && (check === "copy" || check === "keep")) {
       unsent.push({ name: row.name, reason: "old-backup" });
+      continue;
+    }
+    if (row.type === "pull" && (check === "copy" || check === "keep") && requestSecrets(row).length > 0) {
+      unsent.push({ name: row.name, reason: "login" });
       continue;
     }
     if (check === "keep") {

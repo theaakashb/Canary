@@ -247,6 +247,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-agent .cn-field { gap: 10px; }
 .cn-field-row { display: flex; flex-wrap: wrap; gap: 18px; }
 .cn-field-row > * { flex: 1 1 200px; }
+.cn-header-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.cn-header-row .cn-input { flex: 1 1 160px; width: auto; }
 .cn-hint { font-size: 15px; color: var(--soft); }
 .cn-hint.cn-is-down { color: var(--down); }
 .cn-error { font-size: 15px; color: var(--down); }

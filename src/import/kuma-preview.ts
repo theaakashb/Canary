@@ -534,7 +534,7 @@ function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[], certificateW
     if (authMethod === "ntlm") {
       gaps.push('NTLM authentication (auth_method "ntlm") is not supported by Canary and was not imported.');
     } else if (authMethod === "" || authMethod === "none" || authMethod === "basic" || authMethod === null) {
-      gaps.push("HTTP basic auth is not supported by Canary and was not imported.");
+      gaps.push("HTTP basic auth was not imported. Add the login to the monitor in Canary.");
     }
   }
   if (authMethod === "oauth2-cc") {
@@ -971,7 +971,7 @@ function buildMonitorPreview(
       if (isRecord(parsedHeaders) && Object.keys(parsedHeaders).length > 0) {
         secrets.headers = true;
         if (includeSecrets) secretValues(secrets).headers = raw.headers;
-        gaps.push("Custom HTTP request headers are not supported by Canary and were not imported.");
+        gaps.push("Custom HTTP request headers were not imported. Add them to the monitor in Canary.");
       }
     }
   }

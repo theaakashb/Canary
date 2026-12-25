@@ -521,6 +521,9 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                       sync.skipped.filter((s) => s.reason === "old-backup").length
                         ? `${sync.skipped.filter((s) => s.reason === "old-backup").length} until the backup is updated`
                         : "",
+                      sync.skipped.filter((s) => s.reason === "login").length
+                        ? `${sync.skipped.filter((s) => s.reason === "login").length} with a login or request headers`
+                        : "",
                     ].filter(Boolean).join(", ")}
                   </dd>
                 </>
@@ -541,6 +544,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                               ? "Cloudflare does not allow this connection"
                               : s.reason === "old-backup"
                                 ? "port checks need a newer version on the backup"
+                                : s.reason === "login"
+                                  ? "its login or headers are never sent"
                                 : "couldn't look up its address yet"
                     })`,
                   )

@@ -90,13 +90,15 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `type` | required | `push` or `pull`. Cannot be changed later. |
 | `interval_seconds` | required | At least 60 on Cloudflare, 10 on Docker/Node; at most 31,536,000. |
 | `grace_seconds` | `0` | 0 to 31,536,000. |
-| `url` | pull only | `http` or `https` URL, or `tcp://host:port` for a [port check](port-checks.md), which refuses `method`, `expected_status`, `follow_redirects`, `ignore_tls`, `keyword` and `json_path`. Required for pull; refused for push. |
+| `url` | pull only | `http` or `https` URL, or `tcp://host:port` for a [port check](port-checks.md), which refuses `method`, `expected_status`, `follow_redirects`, `ignore_tls`, `basic_auth`, `request_headers`, `keyword` and `json_path`. Required for pull; refused for push. |
 | `method` | `GET` | Pull only: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. Only `GET` and `HEAD` are ever sent; a check with another method fails. |
 | `expected_status` | `null` | Pull only: HTTP status 100 to 599, or `null`. |
 | `timeout_ms` | `8000` | 1 to 8000 on Cloudflare, 1 to 30000 on Docker/Node: the scheduler's limit on each target. |
 | `latency_threshold_ms` | `null` | Pull only: non-negative integer, or `null`. |
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
 | `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Changing `url` keeps it: switch it off when the new host has a valid certificate. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
+| `basic_auth` | `null` | Write-only secret. Web checks only: `{"username", "password"}`, at most 512 characters each, sent as UTF-8 basic login. `null` removes it. See [Pages behind a login](http-checks.md#pages-behind-a-login). |
+| `request_headers` | `null` | Write-only secret. Web checks only: a list of at most 10 `{"name", "value"}`. The list replaces the stored one; an entry without `value` keeps the stored value of that name. `null` or `[]` removes all. Some names are refused, and so is `Authorization` together with `basic_auth`. |
 | `keyword` | `null` | Pull only. Exact, case-sensitive text that must appear in the response body; empty or `null` is no keyword. At most 200 Unicode characters; control characters and text that is not valid Unicode are refused. Not trimmed: spaces are part of the text. Refused on push monitors, and refused with `method: "HEAD"` when `method` or `keyword` is part of the request or the request turns on `keyword_inverted` (a `HEAD` answer has no body). Counts towards the keyword limit on Cloudflare. The public status endpoint never returns it. See [HTTP checks](http-checks.md#keyword-checks). |
 | `keyword_inverted` | `false` | Pull only, needs a keyword. The monitor is down when the text appears. Removing the keyword turns it off. |
 | `json_path` | `null` | Pull only, with `json_value`, without a keyword. Dotted keys and list indexes, such as `data.items.0.state`, at most 200 characters. See [JSON checks](http-checks.md#json-checks). |
@@ -131,6 +133,8 @@ White space in a `group` is trimmed and each run of it becomes one space. At mos
 ### Secrets
 
 `notify_webhook_url`, `notify_telegram_bot_token`, `notify_ntfy_token` and `notify_gotify_token` are write-only. Responses include `notify_webhook_url_set`, `notify_telegram_bot_token_set`, `notify_ntfy_token_set` and `notify_gotify_token_set` instead of the values, and the admin token is never returned. On `PATCH`, omitting a secret keeps it, `null` clears it, and setting `notify_type` to `null` clears the notification settings and secrets.
+
+`basic_auth` and `request_headers` are write-only too. Responses include `basic_auth_set` and `request_header_names` (a list of names) instead. Changing `url` to another scheme, host or port removes both, unless the same request sends new ones, so check these two fields in the answer. An error names a header by its place in the list and never quotes what was sent.
 
 ### Limits
 
@@ -301,7 +305,7 @@ The list is cheap to poll: the settled days of every monitor come from one store
 - A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed.
 - Pausing credits the time up to the pause to the state the monitor was in. A monitor already `down` after a missed push, or with a sub-check already expired, is credited up to the pause, less any time Canary was not running.
 
-Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`, `keyword`, `keyword_inverted`, `json_path`, `json_value`) resets its failure count, so a failure of the old target does not count against the new one. Changing `failures_for_down` keeps the count (`fail_count` in the answer), sends no alert by itself, and applies from the next check. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
+Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`, `basic_auth`, `request_headers`, `keyword`, `keyword_inverted`, `json_path`, `json_value`) resets its failure count, so a failure of the old target does not count against the new one. Changing `failures_for_down` keeps the count (`fail_count` in the answer), sends no alert by itself, and applies from the next check. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
 
 Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied). Then it moves a pending deadline to one full new interval plus grace from the change. So the change itself never causes a missed push, and a shorter interval takes effect at once.
 
