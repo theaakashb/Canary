@@ -26,7 +26,7 @@ the chat it should write to.
 
 Anyone who has the token can control the bot. Paste it into Canary and nowhere
 else: not into a chat, a web address or another website. If it leaks, send
-`/token` to BotFather to get a new one, then save the new one in Canary.
+`/revoke` to BotFather to cancel it, then save the new token in Canary.
 
 ### 2. Let the bot write to you
 
@@ -41,18 +41,23 @@ A bot cannot start a conversation.
 
 Canary does not look it up for you. In a browser, sign in to
 [Telegram Web](https://web.telegram.org/a/) and open one of these. The chat ID
-is what follows `#` in the address bar.
+is the number after `#` in the address bar, with its minus sign if it has one.
+If there is an underscore, stop before it: in `#-1001234567890_5` the chat ID
+is `-1001234567890`.
 
 | Alerts should go to | Open | The ID looks like |
 |---|---|---|
 | You | **Saved Messages** (this gives your own ID, which is also the ID of your chat with the bot) | `123456789` |
-| A group or channel | That group or channel | `-1001234567890`, with the minus sign |
+| A group or channel | That group or channel. If the group has topics, open one of them. | `-1001234567890`, or `-4012345678` for a small group. Copy it as it is. |
 
 For a public group or channel you can use its `@name` as the chat ID.
 
+A small group gets a new ID when Telegram upgrades it, for example when you
+turn on topics. Look the ID up again and save it in Canary.
+
 **Topics.** To post in one topic of a group, copy the link of a message in that
 topic. In a link such as `https://t.me/c/1234567890/5/42`, the topic ID is the
-middle number, `5`.
+middle number, `5`. For the **General** topic, leave **Topic ID** empty.
 
 ### 4. Save it in Canary
 
@@ -114,7 +119,8 @@ a service that expects its own format needs something in between.
 
 A test uses the saved settings, so save first. Press **Send test alert** on the
 monitor's edit page or in its side panel, or **Send test** on the **Alerts**
-page. You can test each monitor once every 30 seconds.
+page. A monitor marked **failed** there shows **Fix** instead, which opens its
+edit page. You can test each monitor once every 30 seconds.
 
 In Telegram the message reads:
 
@@ -132,7 +138,8 @@ If the test fails, the page says why. You can also
 |---|---|
 | A web check fails once | No. It takes 2 failures in a row to go down. |
 | A web check fails twice in a row | Yes, down |
-| A push monitor's push is late by more than its interval and extra wait | Yes, down |
+| No push arrives within the interval plus the extra wait, counted from the last push | Yes, down |
+| A push monitor has never had a push | No. Its first push starts the clock. |
 | A push reports `down` or `degraded` | Yes |
 | A monitor becomes degraded, for example by answering slower than **Slow after** | Yes |
 | A down or degraded monitor comes back up | Yes, with how long since it stopped being up |
@@ -190,8 +197,8 @@ To hear about it when Canary itself stops or cannot deliver alerts, set
 | The test says | Check |
 |---|---|
 | `Telegram answered HTTP 401` or `404` | The token. Copy it again from BotFather. |
-| `Telegram answered HTTP 400` | The chat ID, including the minus sign, and the topic ID. |
-| `Telegram answered HTTP 403` | Press **Start** in the bot's chat, or add the bot back to the group or channel. |
+| `Telegram answered HTTP 400` | Read the words after the number. `chat not found`: press **Start** in the bot's chat, or add the bot to the group or channel, then check the chat ID and its minus sign. `administrator rights`: let the bot post in the channel. `upgraded to a supergroup`: look up the group's new ID. `thread not found`: check the topic ID. |
+| `Telegram answered HTTP 403` | You blocked the bot, or it was removed from the group or channel. Unblock it or add it back. |
 | `webhook answered HTTP …` | The receiver's logs. `3xx` means it redirects: save the final address. |
 | `webhook URL refused` | On Cloudflare the address must be public. |
 | `no answer within …` or `network error` | The service is up and reachable from the machine that runs Canary. Canary waits 5 seconds on Cloudflare and 10 on Docker. |
