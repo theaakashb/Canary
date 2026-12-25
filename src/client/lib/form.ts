@@ -667,7 +667,7 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
       else if (/at most/.test(lower)) text = "Use 200 characters or fewer.";
       else if (/control/.test(lower)) text = "Remove control characters from the keyword.";
       else if (/valid unicode/.test(lower)) text = "This text is not valid Unicode. Type the keyword again.";
-      else if (/only allowed for pull/.test(lower)) text = "Keywords are only for web monitors.";
+      else if (/only allowed for pull|only for web checks/.test(lower)) text = "Keywords are only for web monitors.";
       else text = "Check the keyword.";
       break;
     case "jsonPath":
@@ -676,6 +676,7 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
       else if (/together with a keyword/.test(lower)) text = "Use a keyword or a JSON check, not both.";
       else if (/go together/.test(lower)) text = "A JSON check needs both the path and the expected value.";
       else if (/at most/.test(lower)) text = "Use 200 characters or fewer.";
+      else if (/only for web checks/.test(lower)) text = "JSON checks are only for web monitors.";
       else if (/bracket|dot/.test(lower)) text = "Put dots between keys and list numbers, such as items.0.name.";
       else text = "Check the JSON check.";
       break;

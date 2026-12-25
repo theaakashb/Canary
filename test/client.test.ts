@@ -572,6 +572,10 @@ test("keyword: sent exactly, cleared as null, validated at the field, and only s
     text: "Use 200 characters or fewer.",
   });
   assert.equal(apiProblem("invalid_request", "keyword must not contain control characters", "pull", CLOUDFLARE).field, "keyword");
+  assert.deepEqual(apiProblem("invalid_request", "keyword is only for web checks, not for a port check", "pull", CLOUDFLARE), {
+    field: "keyword",
+    text: "Keywords are only for web monitors.",
+  });
 
   // HEAD has no body: a keyword is refused at the field, in both orders of changing them.
   const headWithKeyword = buildBody(
