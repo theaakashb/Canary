@@ -280,6 +280,13 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-checks > * { min-width: 0; }
 .cn-checks .cn-choice { border-bottom: 0; padding: 8px 0; }
 
+/* Selecting several monitors */
+.cn-select-bar { display: flex; flex-direction: column; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--rule); }
+.cn-refused { display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow-y: auto; overflow-wrap: anywhere; }
+.cn-select-items .cn-choice > span { flex: 1; }
+.cn-select-items > li:last-child > .cn-choice { border-bottom: 0; }
+.cn-select-items > li > .cn-choice { border-bottom: 1px solid var(--line); }
+
 /* Switch: a checkbox drawn as a switch. On shows a tick, so it does not depend on colour. */
 .cn-switch { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; cursor: pointer; }
 .cn-switch > span { display: flex; flex-direction: column; }

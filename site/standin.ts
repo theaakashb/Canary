@@ -1356,6 +1356,33 @@ export function createStandin(options: StandinOptions = {}): Standin {
     return null;
   }
 
+  /** Several monitors: the stand-in runs its own single-monitor route for each. */
+  async function bulk(body: Record<string, unknown>): Promise<Response> {
+    const refused: { id: string; name: string | null; message: string }[] = [];
+    for (const id of body.ids as string[]) {
+      const m = find(id);
+      const now = nowFn();
+      const api = m ? toApi(m, now) : null;
+      if (api && body.action === "pause" && body.duration_seconds !== undefined && api.paused && api.paused_until === null && api.pause_reason !== "maintenance") {
+        refused.push({ id, name: api.name, message: "Already paused until resumed, and left that way." });
+        continue;
+      }
+      if (api && body.action === "resume" && !api.paused) continue;
+      const path = `/api/v1/monitors/${encodeURIComponent(id)}`;
+      const post = (suffix: string, sent?: unknown) => request(path + suffix, { method: "POST", body: sent === undefined ? undefined : JSON.stringify(sent) });
+      const answer = await (body.action === "delete"
+        ? request(path, { method: "DELETE" })
+        : body.action === "pause"
+          ? post("/pause", { duration_seconds: body.duration_seconds })
+          : body.action === "resume"
+            ? post("/resume")
+            : request(path, { method: "PATCH", body: JSON.stringify(body.action === "group" ? { group: body.group } : body.alerts) }));
+      if (!answer.ok) refused.push({ id, name: api?.name ?? null, message: ((await answer.json()) as { message: string }).message });
+    }
+    const list = await request("/api/v1/monitors", { method: "GET" });
+    return json({ ...((await list.json()) as object), refused });
+  }
+
   async function request(url: string, init: RequestInit): Promise<Response> {
     const method = (init.method ?? "GET").toUpperCase();
     const path = url.replace(/^\/api\/v1/, "").split("?")[0] || "/";
@@ -1472,6 +1499,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
         return json(publicWindow(w, now));
       }
     }
+    if (path === "/monitors/bulk" && method === "POST") return bulk(parseBody(init) ?? {});
     if (path.startsWith("/monitors/")) {
       const parts = path.slice("/monitors/".length).split("/").filter(Boolean).map((p) => decodeURIComponent(p));
       const m = find(parts[0]);

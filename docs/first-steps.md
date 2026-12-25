@@ -171,5 +171,9 @@ curl -sS "$CANARY_URL/api/v1/monitors" \
 ```
 
 This returns every monitor with its state, settings and `alert_failure` (the
-last delivery failure, if any). To pause or delete a monitor, use the
+last delivery failure, if any).
+
+In the web page, press **Select** above the list to tick several monitors and
+pause, resume, group, set alerts for or delete them together. Only ticked
+monitors that the search still shows are changed. To pause or delete one monitor, use the
 dashboard or the [endpoints](api.md#endpoints).

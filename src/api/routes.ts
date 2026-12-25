@@ -22,21 +22,23 @@ import {
   sessionCookieHeader,
 } from "./auth.ts";
 import { homeRouteOrigins } from "../home-routes.ts";
-import { budgetUsage, checkCheckBudget, limitsFor, type BudgetMonitor } from "./limits.ts";
+import { budgetUsage, checkCheckBudget, limitsFor } from "./limits.ts";
 import {
   adminMonitor,
   budgetMonitors,
   canonicalGroupName,
   checkMonitorBudget,
-  deleteMonitorRow,
+  deleteMonitorRows,
   getMonitorRow,
   insertMonitorRow,
   isPushTokenInUse,
   listMonitorRows,
   parseCreateBody,
   parseUpdateBody,
+  storedBudgetMonitor,
   updateMonitorRow,
 } from "./monitors.ts";
+import { applyBulk, isPauseDuration, MAX_PAUSE_SECONDS, parseBulkBody, resumeOperations } from "./bulk.ts";
 import {
   PublicUnavailable,
   markPublicSnapshotDirty,
@@ -224,18 +226,6 @@ async function setPausedRespectingMaintenance(
 }
 
 type PauseChange = { ok: true } | { ok: false; status: number; code: string; message: string };
-
-/** A stored monitor row as the budget sees it. */
-function storedBudgetMonitor(row: MonitorRecord): BudgetMonitor {
-  return {
-    type: row.type,
-    interval_seconds: row.interval_seconds,
-    follow_redirects: row.follow_redirects,
-    keyword: row.keyword !== null && row.keyword.length > 0,
-    paused: row.paused !== 0,
-    paused_until: row.paused_until ?? null,
-  };
-}
 
 /**
  * The one path for pausing and resuming one monitor, from the pause and
@@ -605,7 +595,7 @@ async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
     null,
   );
   if (budgetError !== null) return errorResponse(c, 400, "over_budget", budgetError);
-  const config = { ...parsed.value, group_name: await canonicalGroupName(db, parsed.value.group_name, null) };
+  const config = { ...parsed.value, group_name: await canonicalGroupName(db, parsed.value.group_name, []) };
   let id: string;
   try {
     id = await insertMonitorRow(db, config, Date.now());
@@ -646,7 +636,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
     if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
     const { config, changed, paused } = parsed.value;
     if (Object.prototype.hasOwnProperty.call(body.value, "group")) {
-      config.group_name = await canonicalGroupName(db, config.group_name, id);
+      config.group_name = await canonicalGroupName(db, config.group_name, [id]);
     }
     const effectivePaused = paused ?? row.paused !== 0;
     // An existing timed pause keeps counting towards the budget; a new pause
@@ -701,7 +691,7 @@ async function removeMonitor(c: Context<ApiEnv>): Promise<Response> {
   const row = await getMonitorRow(c.env.DB!, id);
   if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
   if (row.copied_from !== null && copyReadOnly(c)) return readOnly(c);
-  const deleted = await deleteMonitorRow(c.env.DB!, id);
+  const deleted = await deleteMonitorRows(c.env.DB!, [id]);
   if (!deleted) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.body(null, 204, { "Cache-Control": "no-store" });
 }
@@ -727,8 +717,6 @@ async function testAlert(c: Context<ApiEnv>): Promise<Response> {
   if (result.reason === "failed") return errorResponse(c, 502, "delivery_failed", result.error);
   return errorResponse(c, 409, result.reason, result.error);
 }
-
-const MAX_PAUSE_SECONDS = 31_536_000;
 
 type PauseRequest = { ok: true; durationSeconds: number | null } | { ok: false; response: Response };
 
@@ -756,7 +744,7 @@ async function parsePauseRequest(c: Context<ApiEnv>): Promise<PauseRequest> {
   }
   const duration = fields.duration_seconds;
   if (duration === undefined || duration === null) return { ok: true, durationSeconds: null };
-  if (!Number.isSafeInteger(duration) || (duration as number) < 1 || (duration as number) > MAX_PAUSE_SECONDS) {
+  if (!isPauseDuration(duration)) {
     return {
       ok: false,
       response: errorResponse(
@@ -767,7 +755,7 @@ async function parsePauseRequest(c: Context<ApiEnv>): Promise<PauseRequest> {
       ),
     };
   }
-  return { ok: true, durationSeconds: duration as number };
+  return { ok: true, durationSeconds: duration };
 }
 
 async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response> {
@@ -843,29 +831,31 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   const now = Date.now();
   const readOnlyCopies = copyReadOnly(c);
   const pausedRows = rows.filter((row) => row.paused !== 0 && (!readOnlyCopies || row.copied_from === null));
-  const windows = await readMaintenanceWindows(db);
-  const active = activeMaintenanceByMonitor(
-    windows,
-    pausedRows.map((row) => row.id),
-    now,
-  );
-  const outcomes = await commitOperations(
-    db,
-    pausedRows.map((row) => {
-      const window = active.get(row.id);
-      return {
-        monitorId: row.id,
-        operation: window
-          ? maintenancePause(window, now, true)
-          : ({ kind: "set_paused" as const, paused: false, at: now }),
-      };
-    }),
-    await engineContext(db),
-  );
+  const outcomes = await commitOperations(db, await resumeOperations(db, pausedRows, now), await engineContext(db));
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
   }
   return c.json({ monitors: await presentAll(db, copyReadOnly(c)) }, 200, { "Cache-Control": "no-store" });
+}
+
+/** One action on the chosen monitors; see bulk.ts. */
+async function bulkMonitors(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const db = c.env.DB!;
+  const body = await readJsonBody(c);
+  if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  const parsed = parseBulkBody(body.value);
+  if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
+  const refused = await applyBulk(db, parsed.value, {
+    rows: await listMonitorRows(db),
+    limits: limitsFor(c.env.TARGET ?? "cloudflare"),
+    readOnlyCopies: copyReadOnly(c),
+    readOnlyMessage: READ_ONLY_MESSAGE,
+    context: await engineContext(db),
+    now: Date.now(),
+  });
+  return c.json({ monitors: await presentAll(db, copyReadOnly(c)), refused }, 200, { "Cache-Control": "no-store" });
 }
 
 // -------------------------------------------------------- maintenance windows
@@ -1079,6 +1069,7 @@ export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => numb
   v1.post("/monitors", createMonitor);
   v1.post("/monitors/pause", pauseAllMonitors);
   v1.post("/monitors/resume", resumeAllMonitors);
+  v1.post("/monitors/bulk", bulkMonitors);
   v1.get("/monitors/:id", getMonitor);
   v1.patch("/monitors/:id", updateMonitor);
   v1.delete("/monitors/:id", removeMonitor);

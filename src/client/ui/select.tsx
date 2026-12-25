@@ -1,0 +1,260 @@
+// Choosing several monitors in the list and changing them together.
+
+import { useId, useRef, useState } from "preact/hooks";
+import { api, ApiError, problemText, type BulkAction, type Refusal } from "../lib/api.ts";
+import { KIND_NAME, kindOf, listing, stateLine, tone } from "../lib/monitor.ts";
+import type { ApiMonitor } from "../lib/types.ts";
+import type { Actions } from "./app.tsx";
+import { DeleteDialog, Modal, PauseDialog } from "./dialogs.tsx";
+import { Seg, Switch, TextField } from "./fields.tsx";
+import { Chip, Notice } from "./parts.tsx";
+
+const count = (n: number) => `${n} monitor${n === 1 ? "" : "s"}`;
+
+/**
+ * The monitors that match the search, as checkboxes, with what can be done to
+ * the ticked ones. A ticked monitor that the search hides is never changed.
+ */
+export function Selection({ monitors, shown, now, actions, maintenance }: {
+  monitors: readonly ApiMonitor[];
+  shown: readonly ApiMonitor[];
+  now: number;
+  actions: Actions;
+  maintenance: boolean;
+}) {
+  const [ticked, setTicked] = useState<Set<string>>(new Set());
+  const [dialog, setDialog] = useState<"pause" | "group" | "alerts" | "delete">();
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string>();
+  const [result, setResult] = useState<{ text: string; refused: Refusal[] }>();
+  const status = useRef<HTMLParagraphElement>(null);
+
+  const open = shown.filter((m) => !m.read_only);
+  const chosen = open.filter((m) => ticked.has(m.id));
+  const hidden = monitors.filter((m) => ticked.has(m.id)).length - chosen.length;
+  const { pinned, groups, loose } = listing(shown);
+  const ordered = [...new Set([...pinned, ...groups.flatMap((g) => g.monitors), ...loose])];
+  const groupNames = [...new Set(monitors.map((m) => m.group).filter((g): g is string => !!g))].sort();
+
+  const set = (ids: string[], on: boolean) => {
+    const next = new Set(ticked);
+    for (const id of ids) {
+      if (on) next.add(id);
+      else next.delete(id);
+    }
+    setTicked(next);
+  };
+
+  const show = (verb: string, asked: number, refused: Refusal[]) => {
+    setResult({ text: `${count(asked - refused.length)} ${verb}.`, refused });
+    setDialog(undefined);
+  };
+
+  async function run(action: BulkAction, verb: string) {
+    const ids = chosen.map((m) => m.id);
+    setBusy(true);
+    setProblem(undefined);
+    setResult(undefined);
+    try {
+      const { monitors: after, refused } = await api.bulk(ids, action);
+      const kept = new Set(after.map((m) => m.id));
+      after.filter((m) => ids.includes(m.id)).forEach(actions.put);
+      ids.filter((id) => !kept.has(id)).forEach(actions.drop);
+      show(verb, ids.length, refused);
+      if (action.action === "delete") {
+        set(ids, false);
+        // The Delete button is disabled now, so the dialog cannot give focus back to it.
+        requestAnimationFrame(() => status.current?.focus());
+      }
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else setProblem(problemText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const close = () => {
+    setDialog(undefined);
+    setProblem(undefined);
+  };
+  const off = busy || chosen.length === 0;
+  const button = (label: string, onClick: () => void, extra = "cn-btn-outline") => (
+    <button type="button" class={`cn-btn ${extra}`} disabled={off} onClick={onClick}>
+      {label}
+    </button>
+  );
+
+  return (
+    <div class="cn-select-list">
+      <div class="cn-select-bar" role="group" aria-label="Change the selected monitors">
+        <label class="cn-choice">
+          <input
+            type="checkbox"
+            checked={open.length > 0 && chosen.length === open.length}
+            disabled={open.length === 0}
+            onChange={(e) => set(open.map((m) => m.id), e.currentTarget.checked)}
+          />
+          <span>Select all shown ({open.length})</span>
+        </label>
+        <div class="cn-row-actions">
+          <span class="cn-data">{chosen.length} selected</span>
+          {button("Pause", () => setDialog("pause"))}
+          {button("Resume", () => void run({ action: "resume" }, "resumed or already running"))}
+          {button("Set group", () => setDialog("group"))}
+          {button("Set alerts", () => setDialog("alerts"))}
+          {button("Delete", () => setDialog("delete"), "cn-btn-danger")}
+        </div>
+        {hidden > 0 ? <p class="cn-hint">{count(hidden)} you selected {hidden === 1 ? "is" : "are"} hidden by the search and will not be changed.</p> : null}
+        {problem && !dialog ? <Notice lead="Nothing changed." problem alert>{problem}</Notice> : null}
+        <p class="cn-live cn-data" role="status" tabIndex={-1} ref={status}>{result?.text}</p>
+        {result?.refused.length ? (
+          <Notice lead={`${count(result.refused.length)} not changed.`} problem alert>
+            <span class="cn-refused">
+              {result.refused.map((r) => (
+                <span key={r.id}>
+                  {r.name ?? "Deleted monitor"}: {r.message}
+                </span>
+              ))}
+            </span>
+          </Notice>
+        ) : null}
+      </div>
+      <ul class="cn-select-items" aria-label="Monitors">
+        {ordered.map((m) => (
+          <li key={m.id}>
+            <label class="cn-choice">
+              <input type="checkbox" checked={!m.read_only && ticked.has(m.id)} disabled={m.read_only} onChange={(e) => set([m.id], e.currentTarget.checked)} />
+              <span>
+                {m.name}
+                <small class={tone(kindOf(m))}>
+                  {stateLine(m, now)} · {KIND_NAME[m.type]}
+                  {m.group ? ` · ${m.group}` : ""}
+                </small>
+              </span>
+              {m.read_only ? <Chip>Copied</Chip> : null}
+            </label>
+          </li>
+        ))}
+      </ul>
+      {dialog === "pause" ? (
+        <PauseDialog
+          targets={chosen}
+          onClose={close}
+          onChanged={(changed) => changed.forEach(actions.put)}
+          onBulk={(refused) => show("paused", chosen.length, refused)}
+          maintenance={maintenance}
+          onExpired={actions.sessionExpired}
+        />
+      ) : null}
+      {dialog === "group" ? (
+        <GroupDialog n={chosen.length} names={groupNames} busy={busy} problem={problem} onClose={close} onSave={(group) => void run({ action: "group", group }, "updated")} />
+      ) : null}
+      {dialog === "alerts" ? (
+        <AlertsDialog n={chosen.length} busy={busy} problem={problem} onClose={close} onSave={(alerts) => void run({ action: "alerts", alerts }, "updated")} />
+      ) : null}
+      {dialog === "delete" ? (
+        <DeleteDialog
+          title={`Delete ${count(chosen.length)}?`}
+          body="Their history and waiting alerts are deleted with them. This cannot be undone."
+          confirm={`Delete ${count(chosen.length)}`}
+          busy={busy}
+          problem={problem}
+          onClose={close}
+          onDelete={() => void run({ action: "delete" }, "deleted")}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function Buttons({ busy, onClose }: { busy: boolean; onClose(): void }) {
+  return (
+    <div class="cn-row-actions">
+      <button type="button" class="cn-btn cn-btn-text" onClick={onClose}>
+        Cancel
+      </button>
+      <button class="cn-btn cn-btn-primary" disabled={busy}>
+        {busy ? "Saving…" : "Save"}
+      </button>
+    </div>
+  );
+}
+
+function GroupDialog({ n, names, busy, problem, onClose, onSave }: { n: number; names: string[]; busy: boolean; problem?: string; onClose(): void; onSave(group: string | null): void }) {
+  const id = useId();
+  const [group, setGroup] = useState("");
+  return (
+    <Modal titleId={`${id}-t`} onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); onSave(group.trim() || null); }}>
+        <h2 class="cn-h2" id={`${id}-t`}>Set the group of {count(n)}</h2>
+        {problem ? <Notice lead="Not saved." problem alert>{problem}</Notice> : null}
+        <TextField id={`${id}-g`} label="Group" value={group} onInput={setGroup} list={`${id}-l`} hint="Leave it empty to take them out of their groups." />
+        <datalist id={`${id}-l`}>
+          {names.map((name) => <option key={name} value={name} />)}
+        </datalist>
+        <Buttons busy={busy} onClose={onClose} />
+      </form>
+    </Modal>
+  );
+}
+
+function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: boolean; problem?: string; onClose(): void; onSave(alerts: Record<string, unknown>): void }) {
+  const id = useId();
+  const [channel, setChannel] = useState<"none" | "telegram" | "webhook">("none");
+  const [bot, setBot] = useState("");
+  const [chat, setChat] = useState("");
+  const [thread, setThread] = useState("");
+  const [silent, setSilent] = useState(false);
+  const [hook, setHook] = useState("");
+  const [missing, setMissing] = useState<{ bot?: string; chat?: string; hook?: string }>({});
+  const submit = (e: Event) => {
+    e.preventDefault();
+    const empty =
+      channel === "telegram"
+        ? { bot: bot.trim() ? undefined : "Enter the bot token.", chat: chat.trim() ? undefined : "Enter the chat ID." }
+        : channel === "webhook"
+          ? { hook: hook.trim() ? undefined : "Enter the webhook address." }
+          : {};
+    setMissing(empty);
+    if (Object.values(empty).some(Boolean)) return;
+    if (channel === "none") onSave({ notify_type: null });
+    else if (channel === "webhook") onSave({ notify_type: "webhook", notify_webhook_url: hook.trim() });
+    else {
+      onSave({
+        notify_type: "telegram",
+        notify_telegram_bot_token: bot.trim(),
+        notify_telegram_chat_id: chat.trim(),
+        notify_telegram_thread_id: thread.trim() || null,
+        notify_telegram_silent: silent,
+      });
+    }
+  };
+  return (
+    <Modal titleId={`${id}-t`} onClose={onClose}>
+      <form onSubmit={submit} noValidate>
+        <h2 class="cn-h2" id={`${id}-t`}>Set alerts for {count(n)}</h2>
+        <p class="cn-soft">This replaces the alert settings they have now.</p>
+        {problem ? <Notice lead="Not saved." problem alert>{problem}</Notice> : null}
+        <Seg<"none" | "telegram" | "webhook">
+          id={`${id}-c`}
+          label="Tell me through"
+          value={channel}
+          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"]]}
+          onChange={setChannel}
+          hint={channel === "none" ? "Nobody is told when these monitors change state." : undefined}
+        />
+        {channel === "telegram" ? (
+          <div class="cn-stack">
+            <TextField id={`${id}-b`} label="Bot token" type="password" mono value={bot} onInput={setBot} problem={missing.bot} />
+            <TextField id={`${id}-h`} label="Chat ID" mono value={chat} onInput={setChat} problem={missing.chat} />
+            <TextField id={`${id}-r`} label="Topic ID" mono inputMode="numeric" placeholder="Optional" value={thread} onInput={setThread} />
+            <Switch label="Send silently" note="The message arrives without a sound." checked={silent} onChange={setSilent} />
+          </div>
+        ) : null}
+        {channel === "webhook" ? <TextField id={`${id}-w`} label="Webhook address" type="password" mono value={hook} onInput={setHook} problem={missing.hook} /> : null}
+        <Buttons busy={busy} onClose={onClose} />
+      </form>
+    </Modal>
+  );
+}

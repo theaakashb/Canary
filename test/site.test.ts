@@ -1296,3 +1296,14 @@ test("hour bars move on with time and saved hours are checked", async () => {
   assert.equal(later.hours.length, 168);
   assert.deepEqual(later.days.slice(-30), (await env.call("GET", "/monitors/shop")).data.days);
 });
+
+test("several monitors at once work against the stand-in", async () => {
+  const env = setup();
+  const list = async () => (await env.call("GET", "/monitors")).data.monitors as ApiMonitor[];
+  const ids = (await list()).slice(0, 2).map((m) => m.id);
+  const bulk = (action: Record<string, unknown>) => env.call("POST", "/monitors/bulk", { ids, ...action });
+  assert.equal((await bulk({ action: "group", group: "Moved" })).status, 200);
+  assert.ok((await list()).filter((m) => ids.includes(m.id)).every((m) => m.group === "Moved"));
+  await bulk({ action: "delete" });
+  assert.ok((await list()).every((m) => !ids.includes(m.id)));
+});

@@ -3,7 +3,7 @@
 
 import type { ComponentChildren } from "preact";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
-import { api, ApiError, problemText } from "../lib/api.ts";
+import { api, ApiError, problemText, type Refusal } from "../lib/api.ts";
 import { clock } from "../lib/format.ts";
 import { pauseSeconds, type Amount, type PauseChoice, type Unit } from "../lib/form.ts";
 import type { ApiMonitor } from "../lib/types.ts";
@@ -75,7 +75,15 @@ const CHOICES: { value: PauseChoice; word: string; note?: string }[] = [
 ];
 
 /** Pause one or more monitors: for a set time, or until resumed. */
-export function PauseDialog({ targets, onClose, onChanged, maintenance = false, onExpired }: { targets: ApiMonitor[]; onClose(): void; onChanged(changed: ApiMonitor[]): void; maintenance?: boolean; onExpired?: () => void }) {
+export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance = false, onExpired }: {
+  targets: ApiMonitor[];
+  onClose(): void;
+  onChanged(changed: ApiMonitor[]): void;
+  /** For several monitors: who was left as it was. Without it, they are listed in the dialog. */
+  onBulk?(refused: Refusal[]): void;
+  maintenance?: boolean;
+  onExpired?: () => void;
+}) {
   const id = useId();
   const [choice, setChoice] = useState<PauseChoice>("1h");
   const [custom, setCustom] = useState<Amount>({ n: "2", unit: "hours" });
@@ -94,27 +102,27 @@ export function PauseDialog({ targets, onClose, onChanged, maintenance = false, 
     }
     setFieldProblem(undefined);
     setBusy(true);
-    const done: ApiMonitor[] = [];
-    const failed: string[] = [];
-    let unauthorized = false;
-    await Promise.all(
-      targets.map((m) =>
-        api.pause(m.id, seconds ?? undefined).then(
-          (changed) => done.push(changed),
-          (error: unknown) => {
-            // The session ended: offer sign-in over this dialog instead of an error; press Pause again after.
-            if (error instanceof ApiError && error.status === 401) {
-              unauthorized = true;
-              onExpired?.();
-            } else failed.push(`${m.name}: ${problemText(error)}`);
-          },
-        ),
-      ),
-    );
-    setBusy(false);
-    onChanged(done);
-    if (failed.length) setProblem(failed.join(" "));
-    else if (!unauthorized) onClose();
+    try {
+      if (targets.length === 1 && !onBulk) {
+        onChanged([await api.pause(targets[0].id, seconds ?? undefined)]);
+      } else {
+        const ids = targets.map((m) => m.id);
+        const { monitors, refused } = await api.bulk(ids, { action: "pause", duration_seconds: seconds ?? undefined });
+        onChanged(monitors.filter((m) => ids.includes(m.id)));
+        if (onBulk) onBulk(refused);
+        else if (refused.length) {
+          setProblem(refused.map((r) => `${r.name ?? "Deleted monitor"}: ${r.message}`).join(" "));
+          return;
+        }
+      }
+      onClose();
+    } catch (error) {
+      // The session ended: offer sign-in over this dialog instead of an error; press Pause again after.
+      if (error instanceof ApiError && error.status === 401) onExpired?.();
+      else setProblem(`${targets.length === 1 ? targets[0].name : `${targets.length} monitors`}: ${problemText(error)}`);
+    } finally {
+      setBusy(false);
+    }
   }
 
   const ends = (c: PauseChoice) => {
