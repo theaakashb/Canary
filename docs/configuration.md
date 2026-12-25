@@ -61,7 +61,7 @@ These are stored in the database, not in the environment. Change them with
 - **Your own agent:** off by default. Its address, a shared secret and a daily
   limit of 1 to 10 requests (default 10). Set it up in Settings, under Your
   own agent; the daily limit is changed with `PATCH /api/v1/agent`. See
-  [Asking your own agent](api.md#asking-your-own-agent).
+  [Your own agent](agents.md).
 
 Notification settings and monitor options are per monitor; see
 [API and public status](api.md).

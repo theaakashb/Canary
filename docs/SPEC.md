@@ -221,7 +221,7 @@ Limits read from Cloudflare's docs on 2026-12-22. D1 quotas are shared by the wh
 | Worker requests | 100,000/day on the Free plan | With `runWorkerFirst: true`, every request runs the Worker, including static assets and refused requests, so one page load uses a request per file fetched. Cloudflare's docs do not say whether asset requests that invoke the Worker count; assume they do |
 | D1 rows written | 100,000/day | The binding limit. See Writes |
 | D1 rows read | 5 million/day | With `HEARTBEAT_URL` set, each tick also reads the one `heartbeat_degraded` settings row (1,440 rows a day); `alert_status` is read only when alerts wait, as for any waiting alert. The overview reads monitor rows and daily rollups only (see Admin page reads). Public status traffic reads at most about 760,000 rows a day at 50 monitors and 100,000 requests a day with the public page refreshing every minute (the default), about 530,000 every 5 minutes and 470,000 every 15 minutes, from one stored snapshot (see Public status snapshot) |
-| External subrequests | 50/invocation, redirects included | At most 40 checks per tick, and at most 40 subrequests for them, redirect hops reserved in advance, and with home routes at most one tunnel check; then at most 9 alert requests, never more than those left over, and the self-heartbeat: 50. Alerts and the heartbeat never follow redirects. A test alert uses one subrequest of its own request |
+| External subrequests | 50/invocation, redirects included | At most 40 checks per tick, and at most 40 subrequests for them, redirect hops reserved in advance, and with home routes at most one tunnel check; then at most 9 alert requests, never more than those left over, and the self-heartbeat: 50. The request to the owner's agent is made only if one is still left. Alerts and the heartbeat never follow redirects. A test alert uses one subrequest of its own request |
 | D1 queries | 50/invocation; one `batch()` counts as one | See D1 queries below |
 | Open connections | 6 waiting for headers | Checks queue, so at most 6 checks run at once, each timeout starts with its own check, and timeouts are at most 8 s: 40 dead targets then take 56 s, inside one tick |
 | CPU | 10 ms/invocation | See CPU below |
@@ -229,7 +229,8 @@ Limits read from Cloudflare's docs on 2026-12-22. D1 quotas are shared by the wh
 **D1 queries.**
 
 - A tick makes two: the read `batch()` (which also takes the lease and reads maintenance windows) and the write `batch()`. Add retries for lost races, one more to release the lease if the write fails, and one write when a home route is new.
-- Sending adds one read, and with alerts waiting a second read `batch()`, a claim `batch()` and a result `batch()`: 6 at most without races, as simulated without an agent (see Simulated day). A delivered `down` with a subrequest left then adds one read of the agent's settings while it is off (7), and when a request is made also a read `batch()`, a claim `batch()` and one write for its answer (10). On a backup after a recovery it told, add one batch of `events` reads (see Backup mode).
+- Sending adds one read, and with alerts waiting a second read `batch()`, a claim `batch()` and a result `batch()`: 6 at most without races. With `HEARTBEAT_URL` set, add the one read of `heartbeat_degraded` (7), and one write when that row changes, as after a give-up (8).
+- A delivered `down` with a subrequest left then adds one read of the agent's settings while it is off, and when a request is made also a read `batch()`, a claim `batch()` and one write for its answer. That is 7 at most while it is off and 10 with a request, or 9 and 12 with `HEARTBEAT_URL`. On a backup after a recovery it told, add one batch of `events` reads (see Backup mode).
 - A push uses 4 (as simulated, before maintenance windows), plus one read of `maintenance_windows` (without a sort). While any window is stored, add one read of its monitor row to bring the pause in line, and a write when that changes it.
 - A public snapshot rebuild adds one; window admin routes add their own reads and writes.
 - On a backup with the copy on, the channel rule after the checks adds 3 queries (the `standby_for` setting, its monitor row, and the copied rows whose channel differs), and 1 write `batch()` only when a channel differs. The copy off, or the main, adds none.
@@ -473,14 +474,14 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 
 ### Simulated day
 
-`node scripts/simulate-day.ts` runs 1,440 one-minute ticks through the real scheduled tick with Cloudflare's limits, and 10 pushes a minute through the real push routes, at 40 pull and 10 push monitors, on Miniflare's local D1 with injected time, from a database holding 90 days of history. It counts rows from D1's own result metadata. Results on 2026-12-23, against the Free plan's limits as stated that day in Cloudflare's [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/), [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) and [Workers limits](https://developers.cloudflare.com/workers/platform/limits/):
+`node scripts/simulate-day.ts` runs 1,440 one-minute ticks through the real scheduled tick with Cloudflare's limits, and 10 pushes a minute through the real push routes, at 40 pull and 10 push monitors, on Miniflare's local D1 with injected time, from a database holding 90 days of history, with `HEARTBEAT_URL` set and no agent. It counts rows from D1's own result metadata. Results on 2026-12-25, against the Free plan's limits as stated on 2026-12-23 in Cloudflare's [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/), [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) and [Workers limits](https://developers.cloudflare.com/workers/platform/limits/):
 
 | A day | All healthy | Ordinary failures | Bad day | Free plan |
 |---|---|---|---|---|
-| Rows written | 80,070 | 80,913 | 78,699 | 100,000 |
-| Rows read | 761,663 | 768,161 | 832,057 | 5,000,000 |
+| Rows written | 80,070 | 80,913 | 78,922 | 100,000 |
+| Rows read | 777,527 | 784,005 | 846,736 | 5,000,000 |
 | Subrequests a tick, highest | 41 | 42 | 50 | 50 |
-| Queries a tick, highest | 3 | 6 | 6 | 50 |
+| Queries a tick, highest | 4 | 8 | 8 | 50 |
 
 - Ordinary failures: three pull monitors down 5 minutes every 2 hours, one sender silent for 5 minutes every 6 hours and one pushing `down` for 3 minutes every 3 hours.
 - Bad day: in addition, from 00:30 a third of the monitors down and every alert webhook failing.
