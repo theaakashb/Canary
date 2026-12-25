@@ -15,6 +15,7 @@ import {
   MONITOR_GROUP_SCHEMA_SQL,
   KEYWORD_SCHEMA_SQL,
   SYNC_SCHEMA_SQL,
+  AGENT_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
   applyMigrations,
@@ -37,6 +38,7 @@ const ALL_IDS = [
   "0009_monitor_group",
   "0010_keyword",
   "0011_sync",
+  "0012_agent",
 ];
 
 test("the migration files match the shared schema SQL", async () => {
@@ -63,6 +65,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(keyword.trim(), KEYWORD_SCHEMA_SQL.trim());
   const sync = await readFile(join(dir, "0011_sync.sql"), "utf8");
   assert.equal(sync.trim(), SYNC_SCHEMA_SQL.trim());
+  const agent = await readFile(join(dir, "0012_agent.sql"), "utf8");
+  assert.equal(agent.trim(), AGENT_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
     ALL_IDS,
@@ -268,6 +272,7 @@ for (const backend of ["sqlite", "d1"] as const) {
         "0009_monitor_group",
         "0010_keyword",
         "0011_sync",
+        "0012_agent",
       ]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");
@@ -288,11 +293,11 @@ for (const backend of ["sqlite", "d1"] as const) {
 test("0005 applies after 0006 on D1, keeping stored alerts unsent", async () => {
   const d1 = await createD1Backend({ migrate: false });
   try {
-    // 0008 adds columns to 0005's table, so it waits for 0005 too.
-    await applyMigrations(d1.adapter, MIGRATIONS.filter((m) => m.id !== "0005_alerts" && m.id !== "0008_standby"));
+    // 0008 and 0012 add columns to 0005's table, so they wait for 0005 too.
+    await applyMigrations(d1.adapter, MIGRATIONS.filter((m) => m.id !== "0005_alerts" && m.id !== "0008_standby" && m.id !== "0012_agent"));
     await d1.adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES ('m', 'Watchdog - Example', 'push', 60, 'r', 0, 0)").run();
     await d1.adapter.prepare("INSERT INTO alerts (monitor_id, from_state, to_state, message, created_at, next_attempt_at) VALUES ('m', 'up', 'down', 'x', 1, 1)").run();
-    assert.deepEqual(await applyMigrations(d1.adapter), ["0005_alerts", "0008_standby"]);
+    assert.deepEqual(await applyMigrations(d1.adapter), ["0005_alerts", "0008_standby", "0012_agent"]);
     assert.deepEqual(await alertSchema(d1.adapter), { index: false, status: true });
     const row = await d1.adapter.prepare("SELECT sent_at FROM alerts").first<{ sent_at: number | null }>();
     assert.equal(row?.sent_at, 0);
@@ -302,14 +307,14 @@ test("0005 applies after 0006 on D1, keeping stored alerts unsent", async () => 
 });
 
 test("0005 applies after 0006, as on production, which has 0006 without 0005", async () => {
-  // 0008 adds columns to 0005's table, so it comes after 0005 in both cases.
-  const withoutFive = MIGRATIONS.filter((m) => m.id !== "0005_alerts" && m.id !== "0008_standby");
+  // 0008 and 0012 add columns to 0005's table, so they come after 0005 in both cases.
+  const withoutFive = MIGRATIONS.filter((m) => m.id !== "0005_alerts" && m.id !== "0008_standby" && m.id !== "0012_agent");
   const later = createSqliteAdapter(":memory:");
   const together = createSqliteAdapter(":memory:");
   try {
     // 0006 first, then 0005 lands with this version.
     await applyMigrations(later, withoutFive);
-    assert.deepEqual(await applyMigrations(later), ["0005_alerts", "0008_standby"]);
+    assert.deepEqual(await applyMigrations(later), ["0005_alerts", "0008_standby", "0012_agent"]);
     // Both in order on a new database.
     assert.deepEqual((await applyMigrations(together)).slice(4, 8), ["0005_alerts", "0006_ignore_tls", "0007_maintenance_windows", "0008_standby"]);
     for (const adapter of [later, together]) {

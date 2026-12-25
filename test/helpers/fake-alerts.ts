@@ -20,6 +20,7 @@ import type { AddressInfo, Socket } from "node:net";
 export interface FakeRequest {
   method: string;
   path: string;
+  headers: IncomingMessage["headers"];
   body: string;
   json: Record<string, unknown> | null;
 }
@@ -59,7 +60,7 @@ export async function startFakeAlerts(): Promise<FakeAlerts> {
       } catch {
         json = null;
       }
-      requests.push({ method: request.method ?? "", path: `${url.pathname}${url.search}`, body, json });
+      requests.push({ method: request.method ?? "", path: `${url.pathname}${url.search}`, headers: request.headers, body, json });
 
       if (/^\/bot[^/]+\/sendMessage$/.test(url.pathname)) {
         const chat = String(json?.chat_id ?? "ok");

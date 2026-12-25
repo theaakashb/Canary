@@ -328,6 +328,17 @@ export const KEYWORD_SCHEMA_SQL = `-- Migration number: 0010
 ALTER TABLE monitors ADD COLUMN keyword TEXT;
 `;
 
+/** `migrations/0012_agent.sql`; a test asserts the two stay identical. */
+export const AGENT_SCHEMA_SQL = `-- Migration number: 0012
+-- Asking the owner's own agent about an outage.
+-- alert_status.asked_at: when the agent was last asked about this monitor
+-- (epoch ms); NULL means never. It limits the requests to one per outage and
+-- one an hour for each monitor. Written only when the agent is asked, never
+-- per check. The agent's address, secret and switch are one settings row.
+
+ALTER TABLE alert_status ADD COLUMN asked_at INTEGER;
+`;
+
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -352,6 +363,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0009_monitor_group", sql: MONITOR_GROUP_SCHEMA_SQL },
   { id: "0010_keyword", sql: KEYWORD_SCHEMA_SQL },
   { id: "0011_sync", sql: SYNC_SCHEMA_SQL },
+  { id: "0012_agent", sql: AGENT_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */

@@ -6,7 +6,7 @@ import { safeLine } from "./format.ts";
 import { MAX_RETRY_AFTER_MS } from "./limits.ts";
 
 export const TELEGRAM_API = "https://api.telegram.org";
-const USER_AGENT = "Canary uptime monitor";
+export const USER_AGENT = "Canary uptime monitor";
 /** Bytes of a Telegram answer read, at most; its answers are small JSON. */
 const TELEGRAM_BODY_LIMIT = 16 * 1024;
 const ERROR_LIMIT = 200;
@@ -95,7 +95,7 @@ function retryAfterMs(seconds: unknown): number | undefined {
   return Math.min(Math.ceil(value) * 1000, MAX_RETRY_AFTER_MS);
 }
 
-async function discard(response: Response): Promise<void> {
+export async function discard(response: Response): Promise<void> {
   try {
     await response.body?.cancel();
   } catch {
@@ -137,7 +137,7 @@ function networkError(error: unknown): string {
 }
 
 /** Run `request` with its own timeout, also stopped by `signal`. */
-async function withTimeout<T>(
+export async function withTimeout<T>(
   options: Pick<SendOptions, "timeoutMs" | "signal">,
   request: (signal: AbortSignal) => Promise<T>,
 ): Promise<{ value: T } | { error: string }> {

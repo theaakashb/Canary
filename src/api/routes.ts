@@ -82,8 +82,10 @@ import {
   monitorUptime,
   type MonitorDays,
 } from "./history.ts";
-import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts";
+import { AGENT_MAX_PER_DAY, CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts";
 import { badgeHeaders, badgeNotFound, badgeSvg, badgeUnknownSvg } from "./badge.ts";
+import { changeAgentConfig, newAgentSecret, readAgent } from "../alerts/agent.ts";
+import { checkTarget } from "../scheduler/target.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
 import { confirmSyncHandler, getSyncStatusHandler, syncCopyHandler } from "./sync.ts";
 import { copiedAlertsEnabled, copyIsOn } from "../sync/active.ts";
@@ -395,6 +397,85 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
     getPublicRefreshSeconds(db),
   ]);
   return c.json({ visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds }, 200, { "Cache-Control": "no-store" });
+}
+
+// -------------------------------------------------------------------- agent
+
+/** The agent's settings and its last answer. Never the secret, and of the address only its origin. */
+async function getAgent(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const { config, last } = await readAgent(c.env.DB!);
+  return c.json(
+    {
+      enabled: config.enabled,
+      url_origin: config.url === null ? null : new URL(config.url).origin,
+      secret_set: config.secret !== null,
+      daily_limit: config.daily_limit,
+      last,
+    },
+    200,
+    { "Cache-Control": "no-store" },
+  );
+}
+
+async function patchAgent(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const body = await readJsonBody(c);
+  if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  if (typeof body.value !== "object" || body.value === null || Array.isArray(body.value)) {
+    return errorResponse(c, 400, "invalid_request", "Request body must be a JSON object");
+  }
+  const fields = body.value as Record<string, unknown>;
+  const unknown = Object.keys(fields).find((key) => key !== "url" && key !== "enabled" && key !== "daily_limit");
+  if (unknown !== undefined) return errorResponse(c, 400, "invalid_request", `unknown field: ${unknown}`);
+  const { url, enabled, daily_limit: dailyLimit } = fields;
+  if (url === undefined && enabled === undefined && dailyLimit === undefined) {
+    return errorResponse(c, 400, "invalid_request", "give url, enabled or daily_limit");
+  }
+  let address: string | null | undefined;
+  if (typeof url === "string" && url.length <= 2048) {
+    const target = checkTarget(url, c.env.TARGET === "node");
+    if (!target.ok) return errorResponse(c, 400, "invalid_request", `url is refused: ${target.reason}`);
+    address = target.url.href;
+  } else if (url === null || url === undefined) address = url;
+  else return errorResponse(c, 400, "invalid_request", "url must be a string of at most 2048 characters, or null");
+  if (enabled !== undefined && typeof enabled !== "boolean") {
+    return errorResponse(c, 400, "invalid_request", "enabled must be true or false");
+  }
+  if (
+    dailyLimit !== undefined &&
+    (typeof dailyLimit !== "number" || !Number.isInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > AGENT_MAX_PER_DAY)
+  ) {
+    return errorResponse(c, 400, "invalid_request", `daily_limit must be an integer between 1 and ${AGENT_MAX_PER_DAY}`);
+  }
+  const outcome = await changeAgentConfig(c.env.DB!, (config) => {
+    // Without an address there is nothing to share the secret with: forget both.
+    const base = address === null ? { ...config, url: null, secret: null, enabled: false } : config;
+    const next = {
+      ...base,
+      url: address === undefined ? base.url : address,
+      enabled: enabled ?? base.enabled,
+      daily_limit: dailyLimit ?? base.daily_limit,
+    };
+    return next.enabled && (next.url === null || next.secret === null) ? null : next;
+  });
+  if (outcome === "refused") {
+    return errorResponse(c, 400, "invalid_request", "set the agent's address and create a secret before switching it on");
+  }
+  if (outcome === "conflict") return errorResponse(c, 503, "conflict", "the agent settings were changed concurrently; try again");
+  return getAgent(c);
+}
+
+/** Make a new shared secret and return it, this once. It replaces the old one at once. */
+async function createAgentSecret(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const secret = newAgentSecret();
+  const outcome = await changeAgentConfig(c.env.DB!, (config) => ({ ...config, secret }));
+  if (outcome !== "ok") return errorResponse(c, 503, "conflict", "the agent settings were changed concurrently; try again");
+  return c.json({ secret }, 201, { "Cache-Control": "no-store" });
 }
 
 // ----------------------------------------------------------------- monitors
@@ -978,6 +1059,9 @@ export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => numb
   v1.get("/installation", getInstallation);
   v1.get("/settings", getSettings);
   v1.patch("/settings", patchSettings);
+  v1.get("/agent", getAgent);
+  v1.patch("/agent", patchAgent);
+  v1.post("/agent/secret", createAgentSecret);
   v1.get("/sync", (c) => getSyncStatusHandler(c, now()));
   v1.post("/sync/confirm", (c) => confirmSyncHandler(c, now()));
 
