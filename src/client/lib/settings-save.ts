@@ -1,19 +1,9 @@
 // Saving Settings. Only the fields the person changed on this page are sent, so
 // a change made elsewhere to any other field stays.
 
-import { api, ApiError, problemText, saveFailure as anyFailure } from "./api.ts";
-import type { PublicRefreshSeconds } from "../../public-refresh.ts";
-import type { PublicNotice } from "../../public-notice.ts";
-import type { PublicHistoryDays } from "../../public-history.ts";
-import type { Visibility } from "./types.ts";
+import { api, ApiError, problemText, saveFailure as anyFailure, type ApiSettings } from "./api.ts";
 
-export interface SavedSettings {
-  visibility: Visibility;
-  public_refresh_seconds: PublicRefreshSeconds;
-  standby_for?: string | null;
-  public_history_days?: PublicHistoryDays | null;
-  public_notice?: PublicNotice | null;
-}
+export type SavedSettings = ApiSettings;
 
 /** Nothing was marked, so nothing was sent, and reading the settings failed. */
 export class SettingsUnread extends Error {
