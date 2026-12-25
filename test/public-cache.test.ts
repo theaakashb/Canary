@@ -254,7 +254,7 @@ both("steady traffic over many isolates stays inside 1 million rows read a day",
   // midnight, round-robin over 200 isolates, so the day change is included.
   const isolates = Array.from({ length: 200 }, () => {
     const clock = { now: 0 };
-    return { clock, cache: new PublicStatusCache({ now: () => clock.now }) };
+    return { clock, cache: new PublicStatusCache({ now: () => clock.now, dbTimeoutMs: 60_000, rebuildTimeoutMs: 60_000 }) };
   });
   const start = MIDNIGHT + DAY_MS - 30 * 60_000;
   const requests = Math.floor(3_600_000 / 864);
@@ -516,7 +516,7 @@ test("a hung database is refused within the time limit", async () => {
 
 /**
  * An adapter whose first query matching `match` never settles, like a request cancelled mid-rebuild.
- * `stop` can end it another way.
+ * `stop` can end it another way: `failNow` ends it at once, so a test does not wait for a time limit.
  */
 function stoppingAdapter(adapter: DbAdapter, match: RegExp, stop = () => new Promise<never>(() => {})): DbAdapter {
   let stopped = false;
@@ -538,12 +538,14 @@ function stoppingAdapter(adapter: DbAdapter, match: RegExp, stop = () => new Pro
   };
 }
 
+const failNow = () => Promise.reject(new Error("stopped"));
+
 both("a rebuild that stops after the history scan keeps the history, so the next claim does not scan again", async (backend) => {
   await seedLarge(backend, 3, 30);
   await setVisibility(backend.adapter, "status");
   const now = MIDNIGHT + 12 * 3_600_000;
   // Fails at once rather than by a time limit, so a slow machine cannot end the rebuild before the history is stored.
-  const stops = stoppingAdapter(backend.adapter, CURRENT_QUERY, () => Promise.reject(new Error("stopped")));
+  const stops = stoppingAdapter(backend.adapter, CURRENT_QUERY, failNow);
   await assert.rejects(new PublicStatusCache({ now: () => now }).get(stops, { sharePending: false }), PublicUnavailable);
   const partial = await stored(backend.adapter);
   assert.equal(partial?.built_at, 0, "no snapshot was written");
@@ -568,6 +570,7 @@ both("a rebuild that stops right after its claim is taken over once the claim ru
   await setVisibility(backend.adapter, "status");
   const now = MIDNIGHT + 3_600_000;
   const stops = stoppingAdapter(backend.adapter, /WHERE key = 'visibility'/);
+  // The first step of the rebuild never settles, so only the time limit ends it, however busy the machine.
   await assert.rejects(
     new PublicStatusCache({ now: () => now, rebuildTimeoutMs: 50 }).get(stops, { sharePending: false }),
     PublicUnavailable,
@@ -745,9 +748,9 @@ for (const withSnapshot of [false, true]) {
     const slow = slowReadAdapter(meter.adapter);
     const x = new PublicStatusCache({ now: () => T - 50 }).get(slow.adapter, { sharePending: false });
     await slow.reading;
-    // Y claims, and is held right after its claim: the claim is 50 ms ahead of X.
-    const yHeld = stoppingAdapter(meter.adapter, CURRENT_QUERY);
-    const y = new PublicStatusCache({ now: () => T, rebuildTimeoutMs: 50 }).get(yHeld, { sharePending: false });
+    // Y claims, and stops right after its claim: the claim is 50 ms ahead of X.
+    const yHeld = stoppingAdapter(meter.adapter, CURRENT_QUERY, failNow);
+    const y = new PublicStatusCache({ now: () => T }).get(yHeld, { sharePending: false });
     await assert.rejects(y, PublicUnavailable);
     slow.release();
     const xResult = await x.then(
@@ -806,8 +809,8 @@ both("after midnight a stopped rebuild does not count yesterday twice", async (b
   // before its snapshot write.
   const after = MIDNIGHT + DAY_MS + 60_000;
   await assert.rejects(
-    new PublicStatusCache({ now: () => after, rebuildTimeoutMs: 50 }).get(
-      stoppingAdapter(backend.adapter, CURRENT_QUERY),
+    new PublicStatusCache({ now: () => after }).get(
+      stoppingAdapter(backend.adapter, CURRENT_QUERY, failNow),
       { sharePending: false },
     ),
     PublicUnavailable,
@@ -878,15 +881,24 @@ both("an old snapshot without a refresh setting is served as 60 s", async (backe
   assert.equal(new PublicStatusCache({ now: () => now + 1000 }).cacheControl(answer), "public, max-age=59");
 });
 
+/** The route reads the real clock, so max-age may be short by the time the request took, and no more. */
+function assertMaxAge(response: Response, limit: number, started: number): void {
+  const header = response.headers.get("cache-control") ?? "";
+  const seconds = Number(/^public, max-age=(\d+)$/.exec(header)?.[1]);
+  const least = Math.floor(limit - (Date.now() - started) / 1000);
+  assert.ok(seconds >= least && seconds <= limit, `${header}: expected ${least} to ${limit}`);
+}
+
 both("a changed refresh setting applies at once, and turning the page off takes effect at once at 900", async (backend) => {
   const env = envFor(backend);
   await admin(env, "PATCH", "/api/v1/settings", { visibility: "status", public_refresh_seconds: 900 });
   const created = (await (
     await admin(env, "POST", "/api/v1/monitors", { name: "First - Example", type: "push", interval_seconds: 60 })
   ).json()) as { id: string };
+  let started = Date.now();
   const first = await getStatus(env);
   assert.equal(first.status, 200);
-  assert.match(first.headers.get("cache-control") ?? "", /^public, max-age=(899|900)$/);
+  assertMaxAge(first, 900, started);
   const firstBody = (await first.json()) as { refresh_seconds: number; monitors: { name: string }[] };
   assert.equal(firstBody.refresh_seconds, 900);
   assert.deepEqual(firstBody.monitors.map((m) => m.name), ["First - Example"]);
@@ -904,8 +916,9 @@ both("a changed refresh setting applies at once, and turning the page off takes 
   // Changing the setting back to 60 applies at once in this isolate and in another.
   const changed = await admin(env, "PATCH", "/api/v1/settings", { public_refresh_seconds: 60, public_history_days: null });
   assert.deepEqual(await changed.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
+  started = Date.now();
   const after = await getStatus(env);
-  assert.match(after.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
+  assertMaxAge(after, 60, started);
   assert.equal(((await after.json()) as { refresh_seconds: number }).refresh_seconds, 60);
   const other = await new PublicStatusCache().get(backend.adapter, { sharePending: false });
   assert.equal(other.kind === "ok" && other.payload.refresh_seconds, 60);
@@ -932,7 +945,7 @@ test("steady traffic reads and writes fewer rows at 300 and 900, measured on loc
     const meter = meteredAdapter(d1.adapter);
     const isolates = Array.from({ length: 200 }, () => {
       const clock = { now: 0 };
-      return { clock, cache: new PublicStatusCache({ now: () => clock.now }) };
+      return { clock, cache: new PublicStatusCache({ now: () => clock.now, dbTimeoutMs: 60_000, rebuildTimeoutMs: 60_000 }) };
     });
     const start = MIDNIGHT + DAY_MS - 30 * 60_000;
     const requests = Math.floor(3_600_000 / 864);
@@ -988,7 +1001,7 @@ for (const refresh of [60, 300, 900] as const) {
     await changeSetup(backend, refresh, T);
     // The first rebuild after the change fails.
     await assert.rejects(
-      new PublicStatusCache({ now: () => T + 26_000, rebuildTimeoutMs: 50 }).get(stoppingAdapter(backend.adapter, CURRENT_QUERY), {
+      new PublicStatusCache({ now: () => T + 26_000 }).get(stoppingAdapter(backend.adapter, CURRENT_QUERY, failNow), {
         sharePending: false,
       }),
       PublicUnavailable,
@@ -1027,21 +1040,13 @@ for (const refresh of [60, 300, 900] as const) {
     // X claims and is still rebuilding; Y arrives at the same time and loses the claim.
     let claimed: () => void = () => {};
     const xClaimed = new Promise<void>((resolve) => (claimed = resolve));
-    const xAdapter: DbAdapter = {
-      prepare(query: string): DbStatement {
-        if (!CURRENT_QUERY.test(query)) return backend.adapter.prepare(query);
-        claimed();
-        const statement: DbStatement = {
-          bind: () => statement,
-          first: () => new Promise(() => {}),
-          all: () => new Promise(() => {}),
-          run: () => new Promise(() => {}),
-        };
-        return statement;
-      },
-      batch: (statements) => backend.adapter.batch(statements),
-    };
-    const x = new PublicStatusCache({ now: () => T + 20_000, rebuildTimeoutMs: 200 })
+    let stopX: () => void = () => {};
+    const held = new Promise<never>((_, reject) => (stopX = () => reject(new Error("stopped"))));
+    const xAdapter = stoppingAdapter(backend.adapter, CURRENT_QUERY, () => {
+      claimed();
+      return held;
+    });
+    const x = new PublicStatusCache({ now: () => T + 20_000, dbTimeoutMs: 60_000, rebuildTimeoutMs: 60_000 })
       .get(xAdapter, { sharePending: false })
       .then(() => "served", (error: unknown) => error);
     await xClaimed;
@@ -1057,6 +1062,7 @@ for (const refresh of [60, 300, 900] as const) {
       assert.equal(badge.payload.refresh_seconds, 60);
       assert.equal(maxAge(yCache, badge), 40);
     }
+    stopX();
     assert.ok((await x) instanceof PublicUnavailable, "X's rebuild never finished");
     // Past 60 s the badge is grey, whatever the setting.
     await backend.adapter
@@ -1181,7 +1187,8 @@ interface Shown {
 
 both("a chosen history length limits the shares and counts days without data", async (backend) => {
   const env = envFor(backend);
-  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const today = MIDNIGHT;
+  const now = today + 12 * 3_600_000;
   // Data on 3 days: today's open hour, 2 days ago (up) and 40 days ago (down). A second monitor has none.
   const seen = await insertMonitor(backend.adapter, { name: "A - Example", state: "up", open_hour: today, up_ms: 1000 });
   // Stopped 100 days ago: its old open hour is outside every chosen length.
@@ -1193,8 +1200,11 @@ both("a chosen history length limits the shares and counts days without data", a
       .run();
   }
   await setVisibility(backend.adapter, "status");
-  const read = async (): Promise<{ history_days?: number; monitors: Shown[] }> =>
-    (await getStatus(env)).json() as Promise<{ history_days?: number; monitors: Shown[] }>;
+  const read = async (): Promise<{ history_days?: number; monitors: Shown[] }> => {
+    const answer = await new PublicStatusCache({ now: () => now }).get(backend.adapter, { sharePending: false });
+    assert.equal(answer.kind, "ok");
+    return (answer.kind === "ok" ? answer.payload : undefined) as unknown as { history_days?: number; monitors: Shown[] };
+  };
 
   const all = await read();
   assert.equal("history_days" in all, false);
@@ -1217,6 +1227,8 @@ both("a chosen history length limits the shares and counts days without data", a
   assert.equal(asked.history_days, 90);
 
   await admin(env, "PATCH", "/api/v1/settings", { public_history_days: null });
+  // A changed length shows at once on the route, not after its in-memory copy expires.
+  assert.equal("history_days" in ((await (await getStatus(env)).json()) as object), false);
   assert.deepEqual((await read()).monitors, all.monitors);
 });
 
@@ -1236,7 +1248,8 @@ test("a chosen history length reads only its own days of rollups, measured on lo
 
 both("a chosen history length ends exactly there and reads its history once", async (backend) => {
   const env = envFor(backend);
-  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const today = MIDNIGHT;
+  const now = today + 12 * 3_600_000;
   const seen = await insertMonitor(backend.adapter, { name: "A - Example" });
   // For each length, its oldest day is up and the day before that is down.
   for (const days of [7, 30, 90]) {
@@ -1250,7 +1263,9 @@ both("a chosen history length ends exactly there and reads its history once", as
   await setVisibility(backend.adapter, "status");
   for (const [days, downDays] of [[7, 0], [30, 1], [90, 2]] as const) {
     await admin(env, "PATCH", "/api/v1/settings", { public_history_days: days });
-    const shown = (await (await getStatus(env)).json()) as { monitors: Shown[] };
+    const answer = await new PublicStatusCache({ now: () => now }).get(backend.adapter, { sharePending: false });
+    assert.equal(answer.kind, "ok");
+    const shown = (answer.kind === "ok" ? answer.payload : undefined) as unknown as { monitors: Shown[] };
     const upDays = downDays + 1;
     assert.equal(shown.monitors[0].uptime.down, downDays / (upDays + downDays), `${days}: shares`);
     assert.equal(shown.monitors[0].no_data_days, days - upDays - downDays, `${days}: days without data`);
@@ -1258,7 +1273,7 @@ both("a chosen history length ends exactly there and reads its history once", as
 
   // The next rebuild keeps the history it has.
   const meter = meteredAdapter(backend.adapter);
-  const later = Date.now() + 40_000;
+  const later = now + 40_000;
   await new PublicStatusCache({ now: () => later }).get(meter.adapter, { sharePending: false });
   assert.equal(meter.queries(CURRENT_QUERY), 1, "rebuilt");
   assert.equal(meter.queries(WINDOW_HISTORY_QUERY), 0, "history not read again");
