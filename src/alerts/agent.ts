@@ -9,7 +9,7 @@ import { checkTarget } from "../scheduler/target.ts";
 import { truncateMessage, type MonitorType, type ResultEntry } from "../state/engine.ts";
 import { USER_AGENT, discard, withTimeout } from "./channels.ts";
 import { NAME_LIMIT, safeLine } from "./format.ts";
-import { AGENT_INTERVAL_MS, AGENT_MAX_PER_DAY, AGENT_MONITOR_INTERVAL_MS, AGENT_TIMEOUT_MS, TEST_ALERT_INTERVAL_MS } from "./limits.ts";
+import { AGENT_INTERVAL_MS, AGENT_MAX_PER_DAY, AGENT_MONITOR_INTERVAL_MS, AGENT_TIMEOUT_MS, CLOCK_WENT_BACK_MS, TEST_ALERT_INTERVAL_MS } from "./limits.ts";
 
 const CONFIG_KEY = "agent";
 const STATE_KEY = "agent_state";
@@ -217,6 +217,9 @@ const CANDIDATE_SQL = `SELECT m.id, m.name, m.type, m.results, m.up_since, s.ask
   LEFT JOIN events e ON e.id =
     (SELECT id FROM events WHERE monitor_id = m.id AND to_state = 'down' ORDER BY created_at DESC, id DESC LIMIT 1)`;
 
+/** The id of the last request; null for none or a damaged row. Binds `STATE_KEY`. */
+const LAST_ID_SQL = "(SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.id') END FROM settings WHERE key = ?)";
+
 function downStatement(db: DbAdapter): DbStatement {
   return db.prepare("SELECT id, name FROM monitors WHERE state = 'down' AND paused = 0 ORDER BY name, id LIMIT ?").bind(OTHERS_SENT + 1);
 }
@@ -241,6 +244,15 @@ function lastAskedAt(last: AgentState | null): number | null {
   return last?.asked_at === undefined ? (last?.at ?? null) : last.asked_at;
 }
 
+/**
+ * The time to apply the limits at: `now`, or a stored request's time up to a
+ * minute ahead of it. Another run or test made that one meanwhile, so it
+ * counts as recent. Further ahead means the clock went back: it does not block.
+ */
+function limitTime(last: AgentState | null, now: number): number {
+  return Math.max(now, ...[last?.at ?? 0, lastAskedAt(last) ?? 0].filter((at) => at - now < CLOCK_WENT_BACK_MS));
+}
+
 /** Keep what came of the request, unless another one was made since. */
 async function storeAnswer(db: DbAdapter, state: AgentState, outcome: AgentOutcome): Promise<void> {
   await db
@@ -260,17 +272,15 @@ function mayAsk(row: Candidate, now: number): boolean {
  * delivered) that the limits allow; the message names the others. The request
  * is claimed before it is sent and never repeated, so a lost answer or a
  * stopped process costs one investigation, not a second request. A claim lost
- * to another write, such as a test, is tried once more; `readBefore` is then
- * the id of the request the first try read, null if there was none. Null when
- * nothing was asked. Never rejects.
+ * to another write, such as a test, is tried once more. Null when nothing was
+ * asked. Never rejects.
  */
 export async function askAgent(
   db: DbAdapter,
   toldDown: readonly string[],
   options: AskOptions,
-  readBefore?: string | null,
+  retry = false,
 ): Promise<AgentOutcome | null> {
-  let { now } = options;
   try {
     const rawConfig = (await settingStatement(db, CONFIG_KEY).first<{ value: string }>())?.value ?? null;
     const { url, secret, enabled, daily_limit: dailyLimit } = parseConfig(rawConfig);
@@ -286,10 +296,9 @@ export async function askAgent(
         .bind(...toldDown),
       downStatement(db),
     ]);
-    const rawState = (stateRows.results[0] as { value: string } | undefined)?.value ?? null;
-    const last = parseStored<AgentState>(rawState);
-    // A request made since the first try is recent, not from a clock that went back: the limits must count it.
-    if (readBefore !== undefined && last !== null && last.id !== readBefore) now = Math.max(now, last.at);
+    const last = parseStored<AgentState>((stateRows.results[0] as { value: string } | undefined)?.value ?? null);
+    const lastId = last?.id ?? null;
+    const now = limitTime(last, options.now);
     const day = new Date(now).toISOString().slice(0, 10);
     const today = requestsToday(last, day);
     const lastAsked = lastAskedAt(last);
@@ -303,26 +312,27 @@ export async function askAgent(
     const state: AgentState = { id, at: now, asked_at: now, day, count: today + 1, ok: null, error: null };
     const claimed = JSON.stringify(state);
     // Both rows or neither: the second statement needs the first one's result.
+    // The last request is compared by id, so storing its answer does not take the claim.
     const claims = await db.batch([
       db
         .prepare(
           `UPDATE alert_status SET asked_at = ? WHERE monitor_id = ? AND asked_at IS ?
-             AND (SELECT value FROM settings WHERE key = ?) IS ?
+             AND ${LAST_ID_SQL} IS ?
              AND (SELECT value FROM settings WHERE key = ?) IS ?
              AND EXISTS (SELECT 1 FROM monitors WHERE id = alert_status.monitor_id AND state = 'down' AND paused = 0)`,
         )
-        .bind(now, chosen.id, chosen.asked_at, STATE_KEY, rawState, CONFIG_KEY, rawConfig),
+        .bind(now, chosen.id, chosen.asked_at, STATE_KEY, lastId, CONFIG_KEY, rawConfig),
       db
         .prepare(
           `INSERT INTO settings (key, value) SELECT ?, ?
-           WHERE (SELECT value FROM settings WHERE key = ?) IS ?
+           WHERE ${LAST_ID_SQL} IS ?
              AND EXISTS (SELECT 1 FROM alert_status WHERE monitor_id = ? AND asked_at = ?)
            ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
         )
-        .bind(STATE_KEY, claimed, STATE_KEY, rawState, chosen.id, now),
+        .bind(STATE_KEY, claimed, STATE_KEY, lastId, chosen.id, now),
     ]);
     // Nothing was written: read again, so every limit applies to what is stored now.
-    if (claims[1].meta.changes === 0) return readBefore === undefined ? askAgent(db, toldDown, options, last?.id ?? null) : null;
+    if (claims[1].meta.changes === 0) return retry ? null : askAgent(db, toldDown, options, true);
 
     const subject = subjectOf(chosen, downRows.results);
     const outcome = await send({ url, secret }, id, JSON.stringify(agentPayload(subject, now)), { ...options, now });
@@ -368,12 +378,13 @@ export async function testAgent(db: DbAdapter, monitorId: string, options: Omit<
   if (url === null || secret === null) {
     return { ok: false, reason: "not_configured", error: "save the agent's address and create a secret first" };
   }
-  const payload = await previewAgentMessage(db, monitorId, now, true);
-  if (payload === null) return { ok: false, reason: "not_found", error: "monitor not found" };
-
   const rawState = stateRows.results[0]?.value ?? null;
   const last = parseStored<AgentState>(rawState);
-  const day = new Date(now).toISOString().slice(0, 10);
+  const at = limitTime(last, now);
+  const payload = await previewAgentMessage(db, monitorId, at, true);
+  if (payload === null) return { ok: false, reason: "not_found", error: "monitor not found" };
+
+  const day = new Date(at).toISOString().slice(0, 10);
   const today = requestsToday(last, day);
   if (today >= dailyLimit) {
     return {
@@ -383,8 +394,7 @@ export async function testAgent(db: DbAdapter, monitorId: string, options: Omit<
       retryAfterSeconds: Math.ceil((Date.parse(day) + 86_400_000 - now) / 1000),
     };
   }
-  // A last request in the future means the clock went back: it does not block.
-  if (last !== null && last.at <= now && now - last.at < TEST_ALERT_INTERVAL_MS) {
+  if (last !== null && last.at <= at && at - last.at < TEST_ALERT_INTERVAL_MS) {
     return {
       ok: false,
       reason: "rate_limited",
@@ -393,7 +403,7 @@ export async function testAgent(db: DbAdapter, monitorId: string, options: Omit<
     };
   }
   const id = `msg_${crypto.randomUUID()}`;
-  const state: AgentState = { id, at: now, asked_at: lastAskedAt(last), day, count: today + 1, ok: null, error: null };
+  const state: AgentState = { id, at, asked_at: lastAskedAt(last), day, count: today + 1, ok: null, error: null };
   // As for a real request: not claimed if the address or secret read above has been replaced.
   const claim = await db
     .prepare(
@@ -404,7 +414,7 @@ export async function testAgent(db: DbAdapter, monitorId: string, options: Omit<
     .bind(STATE_KEY, JSON.stringify(state), STATE_KEY, rawState, CONFIG_KEY, rawConfig)
     .run();
   if (claim.meta.changes === 0) return { ok: false, reason: "conflict", error: "the agent's settings or last request changed just now; try again" };
-  const outcome = await send({ url, secret }, id, JSON.stringify(payload), options);
+  const outcome = await send({ url, secret }, id, JSON.stringify(payload), { ...options, now: at });
   await storeAnswer(db, state, outcome);
   return outcome.ok ? { ok: true } : { ok: false, reason: "failed", error: outcome.error ?? "" };
 }
