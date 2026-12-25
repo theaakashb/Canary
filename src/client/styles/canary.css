@@ -392,7 +392,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-more-body { padding-top: 18px; }
 .cn-form-actions { justify-content: space-between; }
 /* The Now column keeps its width: without the left padding "Maintenance · until 03:00" fits it at 1440 px, and a longer state line wraps to a second line. */
-.cn-table .cn-col-now { padding-left: 0; }
+.cn-table .cn-col-now { padding-left: 0; overflow-wrap: anywhere; }
 /* Below this the 30-day bar under the uptime figure is wider than its column and reaches into Now. */
 @media (min-width: 721px) and (max-width: 900px) { .cn-table .cn-col-now { padding-left: 16px; } }
 .cn-w-uptime { width: 16%; }
@@ -420,6 +420,8 @@ dialog.cn-side::backdrop { background: var(--veil); }
 .cn-pname > span { min-width: 0; overflow-wrap: anywhere; }
 .cn-pname .cn-bird { width: 34px; }
 .cn-pnow, .cn-pup { justify-self: end; text-align: right; font: 400 15px var(--font-mono); }
+/* A sub-check's name can be long and hold no place to break. */
+.cn-pnow { overflow-wrap: anywhere; }
 .cn-pchips { display: flex; flex-wrap: wrap; gap: 8px; }
 @media (max-width: 720px) {
   .cn-only-wide { display: none; }
