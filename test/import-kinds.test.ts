@@ -7,6 +7,7 @@ import { after, before, beforeEach, test } from "node:test";
 import initSqlJs from "sql.js";
 import { app } from "../src/app.ts";
 import { REMIND_HOURS } from "../src/api/monitors.ts";
+import { api, setRequest } from "../src/client/lib/api.ts";
 import { ApiError } from "../src/client/lib/problem.ts";
 import { buildBody, emptyForm, type FormValues } from "../src/client/lib/form.ts";
 import { ImportController } from "../src/client/lib/import-page.ts";
@@ -522,6 +523,40 @@ test("what was typed for a refused monitor is gone after a retry, a cancel or an
     assert.deepEqual(body.basic_auth, { username: LOGIN.basic_auth_user, password: LOGIN.basic_auth_pass });
     assert.equal(body.request_headers?.length, 2);
   }
+});
+
+test("opted-in secrets leave the page only in the create calls to this Canary", async (t) => {
+  const requests: { url: string; init: RequestInit }[] = [];
+  setRequest(async (url, init) => {
+    requests.push({ url, init });
+    return Response.json(init.method === "POST" ? { id: "m1", ...(JSON.parse(String(init.body)) as object) } : { monitors: [] });
+  });
+  t.after(() => setRequest((url, init) => fetch(url, init)));
+  const c = new ImportController({
+    api: { create: (body) => api.create(body as unknown as Record<string, unknown>), pause: (id) => api.pause(id), list: () => api.monitors() },
+    target: "node", origin: "https://canary.example", existing: [],
+  });
+  c.setSnapshot(await readKumaSnapshot(JSON.stringify({
+    monitorList: [
+      { id: 1, name: "Site", type: "http", url: "https://site.example.test/?key=synthetic-query", active: true, interval: 60, maxretries: 0, timeout: 8, authMethod: LOGIN.auth_method, basic_auth_user: LOGIN.basic_auth_user, basic_auth_pass: LOGIN.basic_auth_pass, headers: HEADERS, notificationIDList: { 1: true } },
+      { id: 2, name: "Sender", type: "push", active: true, interval: 60, maxretries: 0, pushToken: "synthetic-push-token" },
+    ],
+    notificationList: [{ id: 1, name: "Phone", active: 1, config: JSON.stringify({ type: "telegram", telegramBotToken: "synthetic-bot-token", telegramChatID: "1" }) }],
+  }), { target: "node" }));
+  c.setIncludeSecrets(true);
+  c.setKeepPushTokens(true);
+  await c.start();
+  assert.equal(c.phase(), "finished");
+  assert.ok(requests.every(({ url }) => url === "/api/v1/monitors"), "no request leaves this Canary");
+  const bodies = requests.filter(({ init }) => init.method === "POST").map(({ init }) => JSON.parse(String(init.body)) as CreateMonitorRequest);
+  assert.equal(bodies.length, 2);
+  assert.ok(requests.every(({ init }) => init.method === "POST" || init.body === undefined));
+  const [site, sender] = bodies;
+  assert.deepEqual(site!.basic_auth, { username: LOGIN.basic_auth_user, password: LOGIN.basic_auth_pass });
+  assert.deepEqual(site!.request_headers, [{ name: "X-Api-Key", value: "synthetic-header-key" }, { name: "Accept-Language", value: "en" }]);
+  assert.equal(site!.url, "https://site.example.test/?key=synthetic-query");
+  assert.equal(site!.notify_telegram_bot_token, "synthetic-bot-token");
+  assert.equal(sender!.push_token, "synthetic-push-token");
 });
 
 test("hosts and servers of any length are read, and normal hosts as before", async () => {

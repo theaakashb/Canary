@@ -470,7 +470,6 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
   assert.equal(api.secrets.headers, true);
   assert.equal(api.secrets.telegramBotToken, true);
   assert.equal(api.secrets.pushToken, false, "leftover push token on an http monitor is ignored");
-  assert.equal(api.secrets.values, undefined);
 
   const watchdog = monitorByName(preview, "Watchdog - Example");
   assert.equal(watchdog.draft?.type, "push");
@@ -548,20 +547,44 @@ test("v1 database with secrets opted in includes supported secrets only", async 
   assert.equal(api.draft?.notify_telegram_silent, true);
   assertAllowedCreateFields(api.draft!);
   assert.ok(api.gaps.some((gap) => gap.includes("Telegram custom template")));
-  assert.equal(api.secrets.values?.telegramBotToken, "telegram-secret-token-1");
-  assert.deepEqual(api.secrets.values?.basicAuth, { user: "alice", password: "secret-pass" });
-  assert.equal(api.secrets.values?.headers, '{"Authorization":"Bearer secret-header-value"}');
-  assert.ok(!JSON.stringify(api.draft).includes("secret-header-value"));
-  assert.ok(!JSON.stringify(api.draft).includes("secret-pass"));
-  assert.ok(!JSON.stringify(api.draft).includes("leftover-token-must-be-ignored"));
+  assert.equal(api.secrets.basicAuth, true);
+  assert.equal(api.secrets.headers, true);
+  // A login beside an Authorization header is refused, so neither is anywhere in the preview.
+  for (const refused of ["secret-header-value", "secret-pass", "leftover-token-must-be-ignored"]) {
+    assert.ok(!JSON.stringify(preview).includes(refused), `refused secret in the preview: ${refused}`);
+  }
 
   const watchdog = monitorByName(preview, "Watchdog - Example");
   assert.equal(watchdog.draft?.notify_type, "webhook");
   assert.equal(watchdog.draft?.notify_webhook_url, "https://hooks.example.test/secret");
-  assert.equal(watchdog.secrets.values?.pushToken, "push-token-secret-one");
   assert.equal(watchdog.draft?.push_token, "push-token-secret-one", "the old token is kept when opted in");
   assert.ok(!watchdog.gaps.some((gap) => gap.includes("push token cannot be kept")));
   assertAllowedCreateFields(watchdog.draft!);
+
+  const sent = buildCreateRequests(preview).requests;
+  for (const [name, secret] of [
+    ["Example API", "telegram-secret-token-1"],
+    ["Watchdog - Example", "https://hooks.example.test/secret"],
+    ["Watchdog - Example", "push-token-secret-one"],
+    ["watchdog - example Health", "push-token-secret-two"],
+  ] as const) {
+    assert.deepEqual(sent.filter((r) => JSON.stringify(r.body).includes(secret)).map((r) => r.body.name), [name], secret);
+    // The draft is the only place in the preview that holds it.
+    assert.ok(!JSON.stringify({ ...preview, monitors: preview.monitors.map((m) => ({ ...m, draft: null })) }).includes(secret), secret);
+  }
+});
+
+test("an opted-in login and headers reach the request", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    const site = { type: "http", url: "https://api.example.test/" };
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Login", ...site, auth_method: "basic", basic_auth_user: "alice", basic_auth_pass: "secret-pass" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Headers", ...site, headers: '{"Authorization":"Bearer secret-header-value"}' }));
+  });
+  const [login, headers] = buildCreateRequests(await parseKumaDatabase(bytes, options({ includeSecrets: true }))).requests.map((r) => r.body);
+  assert.deepEqual(login?.basic_auth, { username: "alice", password: "secret-pass" });
+  assert.equal(login?.request_headers, undefined);
+  assert.deepEqual(headers?.request_headers, [{ name: "Authorization", value: "Bearer secret-header-value" }]);
+  assert.equal(headers?.basic_auth, undefined);
 });
 
 test("an old push token that Canary cannot accept is replaced and reported", async () => {
@@ -576,7 +599,7 @@ test("an old push token that Canary cannot accept is replaced and reported", asy
   ] as [string, string][]) {
     const monitor = monitorByName(preview, name);
     assert.equal(monitor.secrets.pushToken, true);
-    assert.equal(monitor.secrets.values?.pushToken, token);
+    assert.ok(!JSON.stringify(preview).includes(token), "a refused token is not in the preview");
     assert.ok(monitor.gaps.some((gap) => gap.includes("push token cannot be kept")));
     assert.ok(!("push_token" in (monitor.draft ?? {})));
   }
@@ -656,7 +679,7 @@ test("URL credentials and query values are secrets (finding 2)", async () => {
   assert.equal(monitorIn.draft?.url, "https://example.test/path?api_key=sekrit&x=1", "query kept on opt-in");
   assert.ok(!monitorIn.draft?.url.includes("alice:"), "credentials are never sent: fetch rejects them");
   assert.ok(monitorIn.warnings.some((warning) => warning.includes("username and password")));
-  assert.equal(monitorIn.secrets.values?.url, url);
+  assert.ok(!JSON.stringify(optedIn).includes("hunter2"), "a password that is not imported is not in the preview");
   const requestText = JSON.stringify(buildCreateRequests(optedIn));
   assert.ok(requestText.includes("sekrit"));
   assert.ok(!requestText.includes("hunter2"));
@@ -739,8 +762,10 @@ test("settings that change the result are listed or skipped (finding 3)", async 
   assert.equal(oauth.secrets.oauthClientSecret, true);
   assert.ok(!JSON.stringify(preview).includes("oauth-secret-value"));
   const oauthIn = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
-  assert.equal(monitorByName(oauthIn, "Oauth Watch").secrets.values?.oauthClientSecret, "oauth-secret-value");
-  assert.ok(!JSON.stringify(buildCreateRequests(oauthIn)).includes("oauth-secret-value"));
+  assert.equal(monitorByName(oauthIn, "Oauth Watch").secrets.oauthClientSecret, true);
+  for (const secret of ["oauth-secret-value", "ntlm-pass", "client-cert-data", "client-key-data"]) {
+    assert.ok(!JSON.stringify([oauthIn, buildCreateRequests(oauthIn)]).includes(secret), `a secret Canary cannot use is kept: ${secret}`);
+  }
 
   const mtls = monitorByName(preview, "Mtls Watch");
   assert.ok(mtls.gaps.some((gap) => gap.includes("Mutual TLS")));

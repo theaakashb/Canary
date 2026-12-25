@@ -55,12 +55,7 @@ export interface MonitorChange {
   reason: string;
 }
 
-export interface BasicAuthSecret {
-  user: string;
-  password: string;
-}
-
-/** Presence flags for secrets, with values only when the caller opted in. */
+/** Which secrets the file has for a monitor; an opted-in value is only in its draft. */
 export interface SecretReport {
   pushToken: boolean;
   telegramBotToken: boolean;
@@ -75,17 +70,6 @@ export interface SecretReport {
   urlQuery: boolean;
   oauthClientSecret: boolean;
   clientCertificate: boolean;
-  values?: {
-    pushToken?: string;
-    telegramBotToken?: string;
-    webhookUrl?: string;
-    basicAuth?: BasicAuthSecret;
-    headers?: string;
-    /** The full original URL, credentials and query included. */
-    url?: string;
-    oauthClientSecret?: string;
-    clientCertificate?: { cert: string; key: string };
-  };
 }
 
 export type PairRole = "main" | "health";

@@ -73,11 +73,6 @@ function emptySecrets(): SecretReport {
   };
 }
 
-function secretValues(secrets: SecretReport): NonNullable<SecretReport["values"]> {
-  if (secrets.values === undefined) secrets.values = {};
-  return secrets.values;
-}
-
 function lenientBoolean(value: unknown): boolean | null {
   if (typeof value === "boolean") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value !== 0;
@@ -492,12 +487,7 @@ function applyNotifications(
       const serverUrl = serverField.value;
       const useTemplate = useTemplateField.value;
       const tokenPresent = botToken.length > 0;
-      if (tokenPresent) {
-        secrets.telegramBotToken = true;
-        if (includeSecrets && secrets.values?.telegramBotToken === undefined) {
-          secretValues(secrets).telegramBotToken = botToken;
-        }
-      }
+      if (tokenPresent) secrets.telegramBotToken = true;
       if (protectField.value) {
         gaps.push(`Telegram protected content (telegramProtectContent) not imported for notification "${label}"; Canary's messages can be forwarded and saved.`);
       }
@@ -573,12 +563,7 @@ function applyNotifications(
     const customBodyText = customBodyField.value === null ? "" : customBodyField.value.trim();
     const headerText = headersField.value === null ? "" : headersField.value.trim();
     const urlPresent = webhookUrl.length > 0;
-    if (urlPresent) {
-      secrets.webhookUrl = true;
-      if (includeSecrets && secrets.values?.webhookUrl === undefined) {
-        secretValues(secrets).webhookUrl = webhookUrl;
-      }
-    }
+    if (urlPresent) secrets.webhookUrl = true;
     if (methodText.length > 0 && methodText.toLowerCase() !== "post") {
       gaps.push(`Webhook HTTP method "${methodText.toUpperCase()}" not imported for notification "${label}"; Canary sends POST.`);
     }
@@ -1057,7 +1042,6 @@ function buildMonitorPreview(
     if (typeof raw.pushToken === "string" && raw.pushToken.trim().length > 0) {
       const token = raw.pushToken.trim();
       secrets.pushToken = true;
-      if (keepPushTokens) secretValues(secrets).pushToken = token;
       if (!keepPushTokens) {
         gaps.push(
           "The Uptime Kuma push token cannot be kept because keeping push tokens was not chosen, so a new token will be issued and senders must be updated.",
@@ -1126,7 +1110,6 @@ function buildMonitorPreview(
 
   // URL secrets: credentials are always left out (Canary's fetch-based checks
   // cannot send them); query values are secrets and are kept only on opt-in.
-  const originalUrl = parsedUrl.href;
   const hasCredentials = parsedUrl.username !== "" || parsedUrl.password !== "";
   const hasQuery = parsedUrl.search !== "" && parsedUrl.search !== "?";
   const requestUrl = new URL(parsedUrl.href);
@@ -1148,13 +1131,10 @@ function buildMonitorPreview(
       "The URL contains a username and password; Canary's checks cannot send URL credentials, so this monitor may show as down.",
     );
     gaps.push("URL credentials are not imported.");
-    if (includeSecrets) secretValues(secrets).url = originalUrl;
   }
   if (hasQuery) {
     secrets.urlQuery = true;
-    if (includeSecrets) {
-      if (secrets.values?.url === undefined) secretValues(secrets).url = originalUrl;
-    } else {
+    if (!includeSecrets) {
       const stripped = new URL(requestUrl.href);
       stripped.search = "";
       changes.push({
@@ -1238,23 +1218,10 @@ function buildMonitorPreview(
     warnings.push(`Target host "${parsedUrl.hostname}" is a private or local address; Cloudflare cannot reach it.`);
   }
 
-  if (typeof raw.basicAuthUser === "string" && raw.basicAuthUser.length > 0) {
-    secrets.basicAuth = true;
-    if (includeSecrets) secretValues(secrets).basicAuth = { user: raw.basicAuthUser, password: typeof raw.basicAuthPass === "string" ? raw.basicAuthPass : "" };
-  } else if (typeof raw.basicAuthPass === "string" && raw.basicAuthPass.length > 0) {
-    secrets.basicAuth = true;
-    if (includeSecrets) secretValues(secrets).basicAuth = { user: "", password: raw.basicAuthPass };
-  }
-  if (typeof raw.oauthClientSecret === "string" && raw.oauthClientSecret.length > 0) {
-    secrets.oauthClientSecret = true;
-    if (includeSecrets) secretValues(secrets).oauthClientSecret = raw.oauthClientSecret;
-  }
-  const tlsCert = typeof raw.tlsCert === "string" ? raw.tlsCert : "";
-  const tlsKey = typeof raw.tlsKey === "string" ? raw.tlsKey : "";
-  if (tlsCert.length > 0 || tlsKey.length > 0) {
-    secrets.clientCertificate = true;
-    if (includeSecrets) secretValues(secrets).clientCertificate = { cert: tlsCert, key: tlsKey };
-  }
+  const filled = (value: unknown): boolean => typeof value === "string" && value.length > 0;
+  secrets.basicAuth = filled(raw.basicAuthUser) || filled(raw.basicAuthPass);
+  secrets.oauthClientSecret = filled(raw.oauthClientSecret);
+  secrets.clientCertificate = filled(raw.tlsCert) || filled(raw.tlsKey);
   let requestHeaders: Record<string, unknown> = {};
   if (raw.headers !== null && raw.headers !== undefined) {
     if (typeof raw.headers !== "string") {
@@ -1274,7 +1241,6 @@ function buildMonitorPreview(
       }
       if (isRecord(parsedHeaders) && Object.keys(parsedHeaders).length > 0) {
         secrets.headers = true;
-        if (includeSecrets) secretValues(secrets).headers = raw.headers;
         requestHeaders = parsedHeaders;
       }
     }
