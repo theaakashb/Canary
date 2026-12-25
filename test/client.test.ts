@@ -71,7 +71,7 @@ import {
 } from "../src/client/lib/session.ts";
 import { shortBudgetRate } from "../src/budget.ts";
 import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, toMsAmount, addressProblem, PUSH_UNITS, TIMEOUT_UNITS } from "../src/client/lib/form.ts";
-import { ago, duration, every, failureText, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
+import { ago, duration, every, failureText, meanShares, meter, ms as msText, names, NBSP, pct, sentence, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, certificateNote, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
 import { href, onUnauthorized, parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
@@ -141,8 +141,6 @@ test("shares: two decimals, 100% and 0% only when exact, tiny shares stay visibl
   assert.equal(pct(0.001), "0.01%");
   assert.equal(pct(50), "50.00%");
   assert.equal(pct(Number.NaN), "0%");
-  assert.deepEqual(sharesFromTime(0, 0, 0), null);
-  assert.deepEqual(sharesFromTime(3, 1, 0), [75, 25, 0]);
   assert.deepEqual(meanShares([[100, 0, 0], null, [98, 1, 1]]), [99, 0.5, 0.5]);
   assert.equal(meanShares([null, undefined]), null);
   assert.deepEqual(toShares({ up: 0.999, degraded: 0.0007, down: 0.0003 })?.map((x) => Math.round(x * 100) / 100), [99.9, 0.07, 0.03]);
