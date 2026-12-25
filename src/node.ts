@@ -1,5 +1,4 @@
 import { serve, type Http2Bindings, type HttpBindings } from "@hono/node-server";
-import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { pathToFileURL } from "node:url";
 import { isPublicStatusPagePath, publicStatusPageNotFound } from "./access/gate.ts";
@@ -13,6 +12,7 @@ import { app as apiApp } from "./app.ts";
 import { assetNotFound, isHashedAssetPath, publicPageFile, withPageHeaders } from "./page-headers.ts";
 import { applyMigrations } from "./db/schema.ts";
 import { createSqliteAdapter, type SqliteAdapter } from "./db/sqlite.ts";
+import { serveFiles } from "./static-files.ts";
 import { startNodeScheduler, type NodeScheduler } from "./scheduler/node-timer.ts";
 
 export const DEFAULT_STATIC_ROOT = "dist/client";
@@ -42,17 +42,17 @@ export function createNodeApp(staticRoot: string = DEFAULT_STATIC_ROOT): Hono {
   nodeApp.use("/*", async (c, next) => {
     if (!isPublicStatusPagePath(c.req.path)) return next();
     const { file } = publicPageFile(c.req.path);
-    const served = await serveStatic({ root: staticRoot, path: file })(c, async () => {});
+    const served = await serveFiles({ root: staticRoot, path: file })(c, async () => {});
     return served ?? publicStatusPageNotFound();
   });
-  nodeApp.use("/*", serveStatic({ root: staticRoot }));
+  nodeApp.use("/*", serveFiles({ root: staticRoot }));
   // Deep links fall back to the SPA entry, matching the Cloudflare target's
   // single-page-application asset handling. Unknown API paths stay 404.
   nodeApp.get("*", (c, next) => {
     if (isApiPath(c.req.path)) {
       return next();
     }
-    return serveStatic({ root: staticRoot, path: "index.html" })(c, next);
+    return serveFiles({ root: staticRoot, path: "index.html" })(c, next);
   });
   return nodeApp;
 }

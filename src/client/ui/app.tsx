@@ -11,13 +11,17 @@ import { href, parseRoute, section, type Route } from "../lib/route.ts";
 import { currentLocation, ownsLocation, pushRoute, routeTitle } from "../lib/router.ts";
 import { adminDisabled, dialogCancelled, dialogSignedIn, type SessionState } from "../lib/session.ts";
 import type { ApiMonitor } from "../lib/types.ts";
-import { AlertsPage, SettingsPage } from "./pages.tsx";
 import { EditPage } from "./edit.tsx";
-import { ImportPage } from "./import.tsx";
-import { MaintenancePage } from "./maintenance.tsx";
+import { lazyScreen } from "./lazy.tsx";
 import { MonitorsPage } from "./overview.tsx";
 import { Bird, Notice } from "./parts.tsx";
 import { SignIn, SignInDialog } from "./signin.tsx";
+
+// Screens people open now and then: their code is fetched on the first visit.
+const AlertsPage = lazyScreen(() => import("./pages.tsx").then((m) => m.AlertsPage));
+const SettingsPage = lazyScreen(() => import("./pages.tsx").then((m) => m.SettingsPage));
+const ImportPage = lazyScreen(() => import("./import.tsx").then((m) => m.ImportPage));
+const MaintenancePage = lazyScreen(() => import("./maintenance.tsx").then((m) => m.MaintenancePage));
 
 /** About once a minute while the page is visible: well inside the free database limits. */
 const REFRESH_MS = 60_000;
