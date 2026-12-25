@@ -723,3 +723,20 @@ both("a request from before the clock went back does not block a retry", async (
   assert.equal((await askAgent(racing, ["m1"], options))?.ok, true);
   assert.deepEqual(askedNames(), ["Watchdog - m1"]);
 });
+
+for (const [ahead, sends] of [[MIN - 1, false], [MIN, true]] as const) {
+  both(`a stored request ${ahead} ms ahead ${sends ? "means the clock went back" : "counts as recent"}`, async (adapter) => {
+    await monitor(adapter, "m1");
+    await push(adapter, "m1", H, "down");
+    await tick(adapter, H + SEC); // delivered while the agent is off
+    await switchOn(adapter);
+    const at = H + MIN + ahead;
+    await adapter
+      .prepare("INSERT INTO settings (key, value) VALUES ('agent_state', ?)")
+      .bind(JSON.stringify({ id: "msg_old", at, asked_at: at, day: "2023-11-15", count: 1, ok: true, error: null }))
+      .run();
+    const options = { fetch, now: H + MIN, timeoutMs: SHORT, allowPrivateTargets: true, log: () => undefined };
+    assert.equal((await askAgent(adapter, ["m1"], options))?.ok ?? null, sends ? true : null);
+    assert.equal(asked().length, sends ? 1 : 0);
+  });
+}
