@@ -21,7 +21,7 @@ import { bindToken, isDiscordWebhook, tokenFor } from "../alerts/address.ts";
 import { channelOf, destinationOf, type Channel } from "../alerts/channels.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import { KEYWORD_MAX_LENGTH, hasBodyCheck, jsonPathProblem } from "../scheduler/keyword.ts";
-import { checkTarget } from "../scheduler/target.ts";
+import { checkPortTarget, checkTarget, isPortUrl } from "../scheduler/target.ts";
 import {
   PUSH_TOKEN_MAX_LENGTH,
   PUSH_TOKEN_MIN_LENGTH,
@@ -196,6 +196,14 @@ function parseNullableUrl(value: unknown, label: string): ParseResult<string | n
   return parseUrlValue(value, label);
 }
 
+/** The address a pull monitor checks: a web address, or `tcp://host:port` for a port check. */
+function parseCheckUrl(value: unknown, limits: TargetLimits): ParseResult<string | null> {
+  const text = typeof value === "string" ? value.trim() : null;
+  if (!isPortUrl(text) || text.length > URL_MAX_LENGTH) return parseNullableUrl(value, "url");
+  const target = checkPortTarget(text, limits.target === "node");
+  return target.ok ? { ok: true, value: target.url } : fail(`url is refused: ${target.reason}`);
+}
+
 function parseSecret(value: unknown, label: string): ParseResult<string | null> {
   if (value === null) return { ok: true, value: null };
   if (typeof value !== "string") return fail(`${label} must be a string or null`);
@@ -332,6 +340,23 @@ function parseNotifyType(value: unknown): ParseResult<Channel | null> {
   return fail("notify_type must be 'telegram', 'webhook', 'discord', 'ntfy' or null");
 }
 
+/** The first setting of a pull monitor that means nothing on a port check, or null. */
+export function webOnlyField(config: {
+  method: unknown;
+  expected_status: unknown;
+  follow_redirects?: unknown;
+  ignore_tls?: unknown;
+  keyword?: unknown;
+  json_path?: unknown;
+}): string | null {
+  if (config.method !== "GET") return "method";
+  if (config.expected_status !== null) return "expected_status";
+  if (config.follow_redirects) return "follow_redirects";
+  if (config.ignore_tls) return "ignore_tls";
+  if (config.keyword) return "keyword";
+  return config.json_path ? "json_path" : null;
+}
+
 function validateCrossFields(config: MonitorConfig): string | null {
   if (config.type === "push") {
     if (config.url !== null) return "url is only allowed for pull monitors";
@@ -346,6 +371,9 @@ function validateCrossFields(config: MonitorConfig): string | null {
     if (config.method !== "GET") return "method is only configurable for pull monitors";
   } else if (config.url === null) {
     return "pull monitors need a url";
+  } else if (isPortUrl(config.url)) {
+    const unused = webOnlyField(config);
+    if (unused !== null) return `${unused} is only for web checks, not for a port check`;
   }
   if (config.keyword === null && config.keyword_inverted !== 0) return "keyword_inverted needs a keyword";
   if ((config.json_path === null) !== (config.json_value === null)) return "json_path and json_value go together";
@@ -396,7 +424,7 @@ function applyFields(
     }, (value) => (config.type = value)),
     apply("interval_seconds", (value) => parseInterval(value, limits), (value) => (config.interval_seconds = value)),
     apply("grace_seconds", parseGrace, (value) => (config.grace_seconds = value)),
-    apply("url", (value) => parseNullableUrl(value, "url"), (value) => (config.url = value)),
+    apply("url", (value) => parseCheckUrl(value, limits), (value) => (config.url = value)),
     apply("method", parseMethod, (value) => (config.method = value)),
     apply("expected_status", parseExpectedStatus, (value) => (config.expected_status = value)),
     apply("timeout_ms", (value) => parseTimeout(value, limits), (value) => (config.timeout_ms = value)),

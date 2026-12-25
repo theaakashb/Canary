@@ -25,8 +25,11 @@ export interface SyncError {
 
 export interface SkippedMonitor {
   name: string;
-  reason: "home" | "self-signed" | "backup" | "unknown";
+  /** The last two are never sent: `port` is a port check a Worker may not make, `old-backup` one the backup's version does not know. */
+  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup";
 }
+
+const SKIP_REASONS: ReadonlySet<unknown> = new Set<SkippedMonitor["reason"]>(["home", "self-signed", "backup", "unknown", "port", "old-backup"]);
 
 export interface KeptCopy {
   name: string;
@@ -62,6 +65,8 @@ export interface SyncOutState {
   unknown: UnknownLookup[];
   /** Home origins the backup has routes for, from its last answer. Never shown or logged. */
   home_routes?: string[];
+  /** Whether the backup said, in its last answer, that it knows port checks. */
+  port_checks?: boolean;
   /** Set while the copy is off or misconfigured, so the first copy after it works again sends all. */
   needs_copy: boolean;
 }
@@ -131,8 +136,8 @@ function parseSkipped(value: unknown): SkippedMonitor[] {
   return value.flatMap((entry) => {
     if (!isObject(entry)) return [];
     if (typeof entry.name !== "string") return [];
-    if (entry.reason !== "home" && entry.reason !== "self-signed" && entry.reason !== "backup" && entry.reason !== "unknown") return [];
-    return [{ name: entry.name.slice(0, 200), reason: entry.reason }];
+    if (!SKIP_REASONS.has(entry.reason)) return [];
+    return [{ name: entry.name.slice(0, 200), reason: entry.reason as SkippedMonitor["reason"] }];
   });
 }
 
@@ -244,6 +249,7 @@ export function parseSyncOut(raw: string | null | undefined): SyncOutState | nul
       last_copy: parseCopySummary(value.last_copy),
       unknown: parseUnknown(value.unknown),
       home_routes: parseHomeOrigins(value.home_routes),
+      port_checks: value.port_checks === true,
       needs_copy: value.needs_copy === true,
     };
   } catch {

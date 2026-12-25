@@ -9,6 +9,7 @@
 
 import { isDiscordWebhook } from "../../alerts/address.ts";
 import { shortBudgetRate } from "../../budget.ts";
+import { checkPortTarget, isPortUrl } from "../../scheduler/target.ts";
 import { every } from "./format.ts";
 import type { ApiInstallation, ApiMonitor } from "./types.ts";
 
@@ -56,11 +57,16 @@ export function amountMs(a: Amount): number | null {
   return n === null ? null : n * UNITS[a.unit] * 1000;
 }
 
+/** What the form asks for. A port check is stored as a pull monitor with a `tcp://` address. */
+export type FormKind = "pull" | "port" | "push";
+
 export interface FormValues {
-  kind: "pull" | "push";
+  kind: FormKind;
   name: string;
   group: string;
   url: string;
+  host: string;
+  port: string;
   every: Amount;
   slow: Amount;
   method: string;
@@ -88,12 +94,14 @@ export interface FormValues {
 export type Field = keyof FormValues;
 export type Problems = Partial<Record<Field, string>>;
 
-export function emptyForm(kind: "pull" | "push" = "pull"): FormValues {
+export function emptyForm(kind: FormKind = "pull"): FormValues {
   return {
     kind,
     name: "",
     group: "",
     url: "",
+    host: "",
+    port: "",
     every: { n: "1", unit: "minutes" },
     slow: { n: "", unit: "milliseconds" },
     method: "GET",
@@ -127,12 +135,15 @@ export const GRACE_UNITS: Unit[] = ["seconds", "minutes", "hours", "days"];
 
 /** The form as a monitor opens it, showing every stored value exactly. */
 export function formFrom(m: ApiMonitor): FormValues {
-  const base = emptyForm(m.type);
+  const base = emptyForm(isPortUrl(m.url) ? "port" : m.type);
+  const [, host = "", port = ""] = isPortUrl(m.url) ? (/^tcp:\/\/(.*):(\d+)$/.exec(m.url) ?? []) : [];
   return {
     ...base,
     name: m.name,
     group: m.group ?? "",
-    url: m.url ?? "",
+    url: isPortUrl(m.url) ? "" : (m.url ?? ""),
+    host,
+    port,
     every: m.type === "pull" ? toAmount(m.interval_seconds, EVERY_UNITS) : base.every,
     slow: m.latency_threshold_ms === null ? base.slow : toMsAmount(m.latency_threshold_ms),
     method: m.method,
@@ -191,10 +202,31 @@ export function addressProblem(text: string, platform?: ApiInstallation["platfor
   }
   if (u.username || u.password) return "Take the user name and password out of the address.";
   if (platform === "cloudflare" && isPrivateHost(u.hostname) && !homeRoutes.includes(u.origin)) {
-    return "Cloudflare cannot reach addresses on a private network. Use a public address, or run Canary on Docker.";
+    return PRIVATE_HOST;
   }
   return undefined;
 }
+
+/** The host and port as `tcp://host:port`, or the problem with one of them. */
+function portAddress(v: Pick<FormValues, "host" | "port">, platform?: ApiInstallation["platform"]): { url: string } | { problems: Problems } {
+  // An IPv6 address may be typed without its brackets.
+  const typed = v.host.trim();
+  const host = /^[0-9a-f:.]*:[0-9a-f:.]*:[0-9a-f:.]*$/i.test(typed) ? `[${typed}]` : typed;
+  const port = whole(v.port);
+  const p: Problems = {};
+  if (!host) p.host = "Type the host Canary should connect to.";
+  else if (!checkPortTarget(`tcp://${host}:1`, true).ok) p.host = "Type only a host name or an IP address, without http:// or a port.";
+  if (port === null || port < 1 || port > 65_535) p.port = "Use a port from 1 to 65535.";
+  if (Object.keys(p).length) return { problems: p };
+  const target = checkPortTarget(`tcp://${host}:${port}`, platform !== "cloudflare");
+  if (target.ok) return { url: target.url };
+  if (/port 25/.test(target.reason)) return { problems: { port: PORT_25 } };
+  return { problems: { host: /its own addresses/.test(target.reason) ? CLOUDFLARE_HOST : PRIVATE_HOST } };
+}
+
+const PRIVATE_HOST = "Cloudflare cannot reach addresses on a private network. Use a public address, or run Canary on Docker.";
+const PORT_25 = "Cloudflare blocks port 25. Use another port, or run Canary on Docker.";
+const CLOUDFLARE_HOST = "This address belongs to Cloudflare, which blocks port checks to itself. Use a web monitor instead.";
 
 const TOKEN = /^[A-Za-z0-9_-]{10,32}$/;
 const BOT_TOKEN = /^\d+:[A-Za-z0-9_-]{20,100}$/;
@@ -222,6 +254,8 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     name: v.name.trim() !== initial.name.trim(),
     group: tidy(v.group) !== tidy(initial.group),
     url: v.url.trim() !== initial.url.trim(),
+    host: v.host.trim() !== initial.host.trim(),
+    port: v.port.trim() !== initial.port.trim(),
     every: amount(v.every) !== amount(initial.every),
     slow: amount(v.slow) !== amount(initial.slow),
     method: v.method !== initial.method,
@@ -289,10 +323,15 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
     if (Array.from(group).length > 64) p.group = "Use 64 characters or fewer.";
     else body.group = group || null;
   }
-  if (!edit) body.type = v.kind;
+  if (!edit) body.type = v.kind === "push" ? "push" : "pull";
 
-  if (v.kind === "pull") {
-    if (send("url")) {
+  if (v.kind === "port" && (send("host") || send("port"))) {
+    const address = portAddress(v, inst?.platform);
+    if ("problems" in address) Object.assign(p, address.problems);
+    else body.url = address.url;
+  }
+  if (v.kind !== "push") {
+    if (v.kind === "pull" && send("url")) {
       const problem = addressProblem(v.url, inst?.platform, inst?.home_routes);
       if (problem) p.url = problem;
       else body.url = v.url.trim();
@@ -309,6 +348,15 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
         else body.latency_threshold_ms = Math.round(n);
       }
     }
+    if (send("timeout")) {
+      const maxMs = inst?.max_timeout_ms ?? 30_000;
+      const maxS = maxMs % 1000 === 0 ? String(maxMs / 1000) : String(maxMs / 1000);
+      const ms = amountMs(v.timeout);
+      if (ms === null || ms < 1 || ms > maxMs) p.timeout = `Give up after 1 to ${maxS} seconds${inst ? " here" : ""}.`;
+      else body.timeout_ms = Math.round(ms);
+    }
+  }
+  if (v.kind === "pull") {
     if (send("method")) body.method = v.method;
     if (send("expected")) {
       if (v.expected.trim() === "") body.expected_status = null;
@@ -317,13 +365,6 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
         if (n === null || n < 100 || n > 599) p.expected = "Use a status code from 100 to 599, or leave it empty for any 2xx.";
         else body.expected_status = n;
       }
-    }
-    if (send("timeout")) {
-      const maxMs = inst?.max_timeout_ms ?? 30_000;
-      const maxS = maxMs % 1000 === 0 ? String(maxMs / 1000) : String(maxMs / 1000);
-      const ms = amountMs(v.timeout);
-      if (ms === null || ms < 1 || ms > maxMs) p.timeout = `Give up after 1 to ${maxS} seconds${inst ? " here" : ""}.`;
-      else body.timeout_ms = Math.round(ms);
     }
     if (send("follow")) body.follow_redirects = v.follow;
     if (send("ignoreTls")) {
@@ -355,7 +396,7 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
     }
     if (send("jsonPath") && (edit || path !== "")) body.json_path = path || null;
     if (send("jsonValue") && (edit || v.jsonValue !== "")) body.json_value = v.jsonValue || null;
-  } else {
+  } else if (v.kind === "push") {
     if (send("pushEvery")) {
       const s = interval(v.pushEvery, "Expect a push every", min, p, "pushEvery");
       if (s !== undefined) body.interval_seconds = s;
@@ -468,7 +509,7 @@ const API_FIELD: Record<string, Field | "interval"> = {
  * shows, otherwise in the notice at the top. The server's words are rewritten
  * in the page's wording.
  */
-export function apiProblem(code: string, message: string, kind: "pull" | "push", inst?: ApiInstallation): ApiProblem {
+export function apiProblem(code: string, message: string, kind: FormKind, inst?: ApiInstallation): ApiProblem {
   if (code === "push_token_in_use") return { field: "token", text: "Another monitor already uses this push token. Type a different one, or leave it empty." };
   if (code === "over_budget") {
     if (/keyword checks per minute/.test(message)) return { field: "keyword", text: saveProblem(code, message) };
@@ -478,10 +519,16 @@ export function apiProblem(code: string, message: string, kind: "pull" | "push",
   let field: Field | undefined;
   if (named) {
     const key = API_FIELD[named[1]];
-    field = key === "interval" ? (kind === "pull" ? "every" : "pushEvery") : key;
+    field = key === "interval" ? (kind === "push" ? "pushEvery" : "every") : key;
   }
   // Cross-field refusals that still belong to one field.
   if (/^pull monitors need a url/.test(message)) field = "url";
+  if (field === "url" && kind === "port") {
+    if (/port 25/.test(message)) return { field: "port", text: PORT_25 };
+    if (/its own addresses/.test(message)) return { field: "host", text: CLOUDFLARE_HOST };
+    if (/private-network/.test(message)) return { field: "host", text: PRIVATE_HOST };
+    return { field: "host", text: "Check the host and the port." };
+  }
   if (field === undefined) return { text: saveProblem(code, message) };
   const lower = message.toLowerCase();
   let text: string;
@@ -606,7 +653,7 @@ export function pauseSeconds(choice: PauseChoice, now: number, custom: Amount): 
 }
 
 /** The first field with a problem, in the order the form shows them. */
-export const FIELD_ORDER: Field[] = ["name", "group", "url", "every", "slow", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken"];
+export const FIELD_ORDER: Field[] = ["name", "group", "url", "host", "port", "every", "slow", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken"];
 
 /** Whether text is valid Unicode: no lone surrogate code units (String.prototype.isWellFormed is newer than Safari 16.4). */
 export function wellFormed(text: string): boolean {

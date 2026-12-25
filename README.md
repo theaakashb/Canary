@@ -1,10 +1,10 @@
 # Canary
 
-Canary is a small uptime monitor. It checks web addresses and listens for
+Canary is a small uptime monitor. It checks web addresses and ports and listens for
 reports from your jobs. Each monitor is `up`, `degraded` or `down`, and uptime
 is kept as those three shares, never folded into one score.
 
-**Status: early.** The dashboard, HTTP checks, push monitors, maintenance
+**Status: early.** The dashboard, HTTP and port checks, push monitors, maintenance
 windows, Telegram, webhook, Discord and ntfy alerts, the Uptime Kuma import page and a public
 status page work. There is no numbered release yet.
 

@@ -14,6 +14,8 @@ import {
   type OperationRequest,
 } from "../state/engine.ts";
 import { HOME_UNREACHABLE, effectiveTimeoutMs, runHttpCheck, tunnelAlive, type CheckResult, type FetchLike } from "./http-check.ts";
+import { runPortCheck, type ConnectLike, type PortCheckOutcome } from "./port-check.ts";
+import { isPortUrl } from "./target.ts";
 import { hasBodyCheck } from "./keyword.ts";
 import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
@@ -51,6 +53,8 @@ export interface TickOptions {
    * are `down`.
    */
   insecureFetch?: FetchLike;
+  /** Opens the connections of port checks; without it those monitors are `down`. */
+  connect?: ConnectLike;
   /** Routes to devices at home (Cloudflare only); without them nothing changes. */
   homeRoutes?: HomeRoutes;
   /** Aborting it stops the tick: no new checks start, running ones are dropped, the rest is written. */
@@ -139,6 +143,30 @@ function waitsForHome(row: MonitorRecord): number {
   return row.own_state === null && row.own_message !== null ? 1 : 0;
 }
 
+/**
+ * Where port checks wait behind web checks (Cloudflare, see `maxSilentPorts`):
+ * 0 for a web check, 1 for a port whose last check worked, 2 for a failing
+ * one. Always 0 on Docker/Node.
+ */
+function portTurn(row: MonitorRecord, limits: Pick<TickLimits, "maxSilentPorts">): number {
+  if (!isPortUrl(row.url) || limits.maxSilentPorts === Number.POSITIVE_INFINITY) return 0;
+  return row.fail_count > 0 ? 2 : 1;
+}
+
+/**
+ * On Cloudflare home checks on "no data" go before all ports for the first
+ * `HOME_FIRST_MINUTES` of every `HOME_FIRST_EVERY` minutes. Web checks and
+ * these are then chosen as if there were no ports, so a home check that would
+ * always find a place within 5 minutes without ports finds one within
+ * `HOME_FIRST_EVERY` with them: in this turn if 5 minutes of it are left, else
+ * in the first 5 minutes of the next. A single minute has no such bound: monitors
+ * that fall due together can fill it every time. Not the age of the last
+ * result: while a tunnel stays down every home check is old, and they would
+ * keep ports out for good.
+ */
+export const HOME_FIRST_MINUTES = 10;
+export const HOME_FIRST_EVERY = 29;
+
 function compareKeywordDue(a: MonitorRecord, b: MonitorRecord): number {
   const waits = waitsForHome(a) - waitsForHome(b);
   if (waits !== 0) return waits;
@@ -158,12 +186,22 @@ function compareKeywordDue(a: MonitorRecord, b: MonitorRecord): number {
  * the cap is left for the next tick without blocking the monitors behind it.
  * For the subrequest budget, selection stops at the first monitor that does
  * not fit, so one that follows redirects is not passed over by cheaper ones
- * and goes first on the next tick.
+ * and goes first on the next tick. Ports may use the places it leaves empty.
+ *
+ * On Cloudflare the order is: web checks, ports that worked, the first
+ * `maxSilentPorts` failing ports, home checks on "no data", the other failing
+ * ports. A tick meets no more silent ports than that, so the others would only
+ * hold places a home check needs to recover. In some minutes the home checks
+ * go before all ports (see `HOME_FIRST_MINUTES`).
  */
 export function planChecks(rows: readonly MonitorRecord[], now: number, limits: TickLimits): TickPlan {
+  const homeTurn = Math.floor(now / 60_000) % HOME_FIRST_EVERY < HOME_FIRST_MINUTES ? 0.5 : 3;
+  const turn = (row: MonitorRecord): number => portTurn(row, limits) || waitsForHome(row) * homeTurn;
   const base = rows
     .filter((row) => isCheckDue(row, now, limits))
-    .sort((a, b) => waitsForHome(a) - waitsForHome(b) || (a.own_at ?? -1) - (b.own_at ?? -1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    .sort((a, b) => turn(a) - turn(b) || (a.own_at ?? -1) - (b.own_at ?? -1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const later = new Set(base.filter((row) => portTurn(row, limits) === 2).slice(limits.maxSilentPorts));
+  base.sort((a, b) => Number(later.has(a)) - Number(later.has(b)));
   // Put the keyword monitors in due order into the keyword positions of the
   // base order; monitors without a keyword stay exactly where they were.
   const keywordRows = base.filter((row) => hasBodyCheck(row)).sort(compareKeywordDue);
@@ -173,9 +211,9 @@ export function planChecks(rows: readonly MonitorRecord[], now: number, limits: 
   const deferred: MonitorRecord[] = [];
   let reserved = 0;
   let keywordChecks = 0;
-  for (let index = 0; index < due.length; index++) {
-    const row = due[index];
-    if (checks.length >= limits.maxChecks) {
+  let webFull = false;
+  for (const row of due) {
+    if (checks.length >= limits.maxChecks || (webFull && portTurn(row, limits) === 0)) {
       deferred.push(row);
       continue;
     }
@@ -186,8 +224,9 @@ export function planChecks(rows: readonly MonitorRecord[], now: number, limits: 
     }
     const cost = checkSubrequestCost(Boolean(row.follow_redirects), limits);
     if (reserved + cost > limits.subrequests) {
-      deferred.push(...due.slice(index));
-      break;
+      deferred.push(row);
+      webFull = true;
+      continue;
     }
     reserved += cost;
     if (keyword) keywordChecks += 1;
@@ -196,17 +235,22 @@ export function planChecks(rows: readonly MonitorRecord[], now: number, limits: 
   return { checks, deferred, reserved };
 }
 
-/** Run `work` on every item, at most `concurrency` at once, in order of the list. */
-async function runPool<T>(items: readonly T[], concurrency: number, work: (item: T) => Promise<void>): Promise<void> {
+/**
+ * Run `work` on every item, at most `concurrency` at once, in order of the
+ * list. An item whose work answers false takes its place in the pool with it.
+ * Returns how many items never started.
+ */
+async function runPool<T>(items: readonly T[], concurrency: number, work: (item: T) => Promise<boolean>): Promise<number> {
   let next = 0;
   const runner = async (): Promise<void> => {
     while (next < items.length) {
       const item = items[next];
       next += 1;
-      await work(item);
+      if (!(await work(item))) return;
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, runner));
+  return items.length - next;
 }
 
 /**
@@ -399,27 +443,34 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     /** Failures that count only if the tunnel works. */
     const doubted = new Map<string, { result: CheckResult; key: string }>();
     const unclear = new Map<string, string>();
-    await runPool(plan.checks, limits.concurrency, async (row) => {
+    /** False when the check may still hold its connection. */
+    const runCheck = async (row: MonitorRecord): Promise<boolean> => {
       const timeoutMs = effectiveTimeoutMs(row, limits);
       if (options.signal?.aborted || clock() - wallStart + timeoutMs > limits.deadlineMs) {
         report.deferred += 1;
-        return;
+        return true;
       }
       report.checks += 1;
-      const outcome = await runHttpCheck(row, limits, {
-        fetch: doFetch,
-        insecureFetch: options.insecureFetch,
-        homeRoutes: options.homeRoutes,
-        goneRoutes: goneRoutes(row.id),
-        signal: options.signal,
-        now: clock,
-      });
+      const outcome: PortCheckOutcome = isPortUrl(row.url)
+        ? await runPortCheck(row, limits, { connect: options.connect, signal: options.signal, now: clock })
+        : await runHttpCheck(row, limits, {
+            fetch: doFetch,
+            insecureFetch: options.insecureFetch,
+            homeRoutes: options.homeRoutes,
+            goneRoutes: goneRoutes(row.id),
+            signal: options.signal,
+            now: clock,
+          });
       report.subrequests += outcome.subrequests;
       if (outcome.result) {
         (outcome.needsTunnel ? doubted : results).set(row.id, { result: outcome.result, key: pullCheckKey(row) });
       } else if (outcome.unclear !== undefined) unclear.set(row.id, outcome.unclear);
       else report.deferred += 1;
-    });
+      return outcome.silent !== true || limits.maxSilentPorts === Number.POSITIVE_INFINITY;
+    };
+    const last = (row: MonitorRecord): boolean => portTurn(row, limits) > 0;
+    await runPool(plan.checks.filter((row) => !last(row)), limits.concurrency, runCheck);
+    report.deferred += await runPool(plan.checks.filter(last), limits.maxSilentPorts, runCheck);
     if (doubted.size > 0 && options.signal?.aborted) report.deferred += doubted.size;
     else if (doubted.size > 0) {
       // Once for all of them, and after the last check: a tunnel that went

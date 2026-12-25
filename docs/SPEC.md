@@ -59,7 +59,7 @@ Both targets share the UI (Vite SPA), schema, API and state logic. Target differ
 
 **Missed push.** A push monitor with no push of its own within interval + grace becomes `down` **(default)**. A sub-check push does not count: senders must also push the monitor itself, without `check=`. The UI and docs say so next to every sub-check example.
 
-**Pull.** HTTP(S).
+**Pull.** HTTP(S), or a TCP port (see Port check).
 
 - Unexpected status, timeout or network error is a failure. A success slower than the latency threshold is `degraded`, and so is one whose certificate is about to expire (see Certificate expiry). Success is a 2xx status, or exactly the expected status when one is set.
 - `down` needs 2 consecutive failures **(default)**. The first failure keeps the current state and raises no event or alert, and the recent results record it as a failure, not as a slow success.
@@ -69,6 +69,19 @@ Both targets share the UI (Vite SPA), schema, API and state logic. Target differ
 - Requests are sent with `cache: "no-store"`, so Cloudflare never answers a check from its cache (a cached 200 would hide a dead target).
 - Target URLs are hostile input: http and https only, no credentials in the URL. On Cloudflare, no private-network or local host without a home route (see Home routes): literal private, loopback, link-local, CGNAT, multicast or reserved addresses, including NAT64 and 6to4 forms; `localhost`, single-label names and local suffixes such as `.local`, `.lan`, `.internal`, `.home.arpa`. This is checked again on every redirect hop. A refused target is a failure and makes no request.
 - Cloudflare cannot resolve names without a subrequest, so a public name that resolves to a private address is not caught; Cloudflare's network does not route to private addresses either.
+
+### Port check
+
+A pull monitor whose `url` is `tcp://host:port` opens a TCP connection, times it and closes it. It sends and reads nothing. There is no new type or column: a copy, an export and the state engine treat it as any pull monitor, and no database write is added.
+
+- An open connection is `up` with `port open`, or `degraded` over the latency threshold. A refusal, an error or a timeout is a failure. The latency is the time until the connection is open, name lookup included.
+- The API stores the address in one spelling (`tcp://`, the host as a URL parser reads it, the port) and refuses `method` other than `GET`, `expected_status`, `follow_redirects`, `ignore_tls`, `keyword` and `json_path` with it.
+- The target is hostile input. No credentials, path or query. The host is read by the URL parser before the address rules, so `0x7f.1` is `127.0.0.1`. On Cloudflare the private-network rules of web checks apply, and port 25 and Cloudflare's own address ranges are refused as well, because `connect()` blocks them. After connecting, the peer's address is checked by the same rules where the runtime tells it. The Workers runtime gives back the name instead, so there a name that leads to a private address is left to Cloudflare, which refuses such connections.
+- Home routes are for web checks only.
+- Docker/Node uses `node:net` and the fixed failure messages of web checks. The Workers runtime has one text for a closed port, an unknown name and a blocked address, so Canary's message names all three.
+- The socket is closed on every way out. In the Workers runtime `close()` first waits until the connection is open or has failed, so a silent port can hold one of the 6 connections until the run ends. On Cloudflare port checks therefore start after the tick's web checks, at most 3 at once, and each timeout takes one of those 3 places for the rest of the tick. The port checks left wait for the next tick. This keeps 3 connections for alerts and the heartbeat.
+- On Cloudflare ports go after web checks (see Order of a tick on Cloudflare). Within the check budget web checks always leave places over time, so no port waits for ever. With N failing ports, each gets a turn about every N / 3 minutes, or at its interval if that is longer. The exception is time: when 37 or more web checks time out at 8 s in one tick, they take 56 s, and a port check with an 8 s timeout no longer fits before the 58 s deadline.
+- Each check counts as one pull check and is counted as one subrequest. Cloudflare's documentation counts `connect()` toward the open connections and does not say whether it is a subrequest.
 
 ### Keyword check
 
@@ -206,10 +219,10 @@ One tick a minute on Cloudflare (the Cron Trigger), every 10 s on Node: an in-pr
 1. **Read:** one `batch()` takes the lease and reads the last-run time and every unpaused monitor.
    - The lease is a single row. A tick takes it only if it is free or expired (90 s on Cloudflare, 75 s on Node); a tick that cannot take it does nothing. Overlapping ticks, from a retried Cron Trigger, a slow tick or a second process on the same SQLite file, therefore never run a check twice.
    - A tick that dies leaves the lease to expire, and the next tick after that runs.
-2. **Choose:** a pull monitor is due when `interval` has passed since its last result, less 10 s on Cloudflare (2 s on Node) for jitter in the tick's start. Due monitors go oldest result first, never-checked first.
+2. **Choose:** a pull monitor is due when `interval` has passed since its last result, less 10 s on Cloudflare (2 s on Node) for jitter in the tick's start. Due monitors go oldest result first, never-checked first; the order on Cloudflare is under Order of a tick on Cloudflare.
    - On Cloudflare a tick takes at most 40, and their subrequests must fit in 40: a monitor that follows redirects reserves 1 + 3.
    - At most 4 of them may be keyword checks, chosen as described under Keyword check.
-   - Choosing stops at the first monitor that does not fit the subrequest budget, so the rest go first on later ticks and none starves. This also staggers checks: 100 monitors that fall due together are checked in three ticks and stay spread over the minute.
+   - Choosing web checks stops at the first monitor that does not fit the subrequest budget, so the rest go first on later ticks and none starves. This also staggers checks: 100 monitors that fall due together are checked in three ticks and stay spread over the minute.
 3. **Check:** a pool of 6 on Cloudflare (16 on Node). Each timeout starts when its own check starts and is cut to 8 s on Cloudflare (30 s on Node). A check starts only if its timeout ends within 58 s of the tick's start on Cloudflare (45 s on Node); otherwise it waits for the next tick with no result. A full Cloudflare tick of 40 dead targets takes ⌈40 / 6⌉ × 8 = 56 s.
 4. **Write:** one `batch()` with every pull result, the monitors due for evaluation (push deadline, sub-check expiry, hour end, and every monitor after a gap, see `isEvaluationDue`), the new last-run time, which also releases the lease, and, in the first tick of each clock hour, the retention deletes. All use the tick's start time. A monitor that is not due is not written.
    - A tick evaluates at most 60 monitors on Cloudflare (1,000 on Node), oldest `evaluated_at` first, so its CPU time stays bounded; the rest go first on the next tick, and none starves.
@@ -220,6 +233,26 @@ One tick a minute on Cloudflare (the Cron Trigger), every 10 s on Node: an in-pr
 5. **Send:** only after the write `batch()` succeeded: the stored alerts, then the self-heartbeat (see Alerts). The heartbeat follows the alerts so it can say whether they could be delivered. After it, the owner's agent may be asked about a `down` just delivered (see Asking your own agent). A tick whose write failed, or that did not get the lease, sends neither.
 
 On Node, stopping the process stops the timer: the running tick starts no new checks, drops the ones in flight without a result, writes the rest, releases the lease and sends nothing.
+
+**Order of a tick on Cloudflare.** Due checks take the 40 places from the top of this table, oldest result first within a row. A check left out stays due. Web checks also start before port checks.
+
+| Order | Kind of check | When it may wait |
+|---|---|---|
+| 1 | Web checks, home devices that give results included | Over 40 checks or 40 subrequests. The first web check that does not fit stops the web checks behind it and goes first next tick; ports may use the places left |
+| 1 | Keyword and JSON checks | As above, and at most 4 a tick; among themselves by when they were due |
+| 2 | Ports whose last check worked, or never checked | Until web checks leave places, and after 3 silent ports in the tick |
+| 3 | The first 3 failing ports | As above |
+| 4 | Home checks on "no data" because home, or the route, can't be reached | Until the rows above leave places. For 10 of every 29 minutes they go before all ports (see below) |
+| 5 | The other failing ports | They move up as the ones before them are checked, 3 a tick |
+
+**The bound for row 4.** In those 10 minutes web and home checks are chosen as if there were no ports. So a home check that without ports would get a place within 5 minutes, at whatever moment the wait starts, gets one within 29 minutes with them: a wait that starts in the first 5 minutes of a turn ends in it, and a later one ends in the first 5 minutes of the next turn. The condition matters only close to the 40-a-minute limit. A home check that can wait longer than 5 minutes without ports can wait longer than 29 with them: one tested setup takes 8 minutes without and 35 with. With several home devices, ports can also change which one recovers first. In rare cases near the limit, a device then stays on "no data" behind one that never comes back, as can happen without ports. The turn is 10 minutes in a row because monitors that fall due together can fill the same single minute every time. It is not decided by the age of the last result: while a tunnel stays down every home check is old, and they would keep ports out for good. The cost is that ports can then wait up to 10 minutes, if home checks fill every place left.
+
+These have no row of their own:
+
+- **After a pause or maintenance:** a monitor keeps its last result, so it is usually the oldest of its row. It is checked from the tick after the one that resumes it.
+- **Already late, or after a gap:** the same order. The oldest result makes a late check first in its row.
+- **Certificate expiry:** part of the web check on Docker/Node, not a check of its own. A Worker cannot read a certificate.
+- **A backup, on duty or not:** the same order. Being on duty changes alerts only.
 
 **Retention.** Hourly rollups are kept 7 days, daily rollups 1 year, events 90 days.
 
@@ -241,7 +274,7 @@ Limits read from Cloudflare's docs on 2026-12-22. D1 quotas are shared by the wh
 | D1 rows read | 5 million/day | With `HEARTBEAT_URL` set, each tick also reads the one `heartbeat_degraded` settings row (1,440 rows a day); `alert_status` is read only when alerts wait, as for any waiting alert. The overview reads monitor rows and daily rollups only (see Admin page reads). Public status traffic reads at most about 760,000 rows a day at 50 monitors and 100,000 requests a day with the public page refreshing every minute (the default), about 530,000 every 5 minutes and 470,000 every 15 minutes, from one stored snapshot (see Public status snapshot) |
 | External subrequests | 50/invocation, redirects included | At most 40 checks per tick, and at most 40 subrequests for them, redirect hops reserved in advance, and with home routes at most one tunnel check; then at most 9 alert requests, never more than those left over, and the self-heartbeat: 50. The request to the owner's agent is made only if one is still left. Alerts and the heartbeat never follow redirects. A test alert uses one subrequest of its own request |
 | D1 queries | 50/invocation; one `batch()` counts as one | See D1 queries below |
-| Open connections | 6 waiting for headers | Checks queue, so at most 6 checks run at once, each timeout starts with its own check, and timeouts are at most 8 s: 40 dead targets then take 56 s, inside one tick |
+| Open connections | 6 waiting for headers | Checks queue, so at most 6 checks run at once (3 port checks, after the others), each timeout starts with its own check, and timeouts are at most 8 s: 40 dead targets then take 56 s, inside one tick |
 | CPU | 10 ms/invocation | See CPU below |
 
 **D1 queries.**
@@ -646,6 +679,7 @@ The inverted switch and JSON check are sent only when set, so a backup on an old
 
 - Skipped and listed: pull checks at private or local addresses, names resolving to one (resolved on the main Canary), the backup's own origin, and `ignore_tls` checks. The exception is a check whose exact origin the backup has a home route for: it is copied, also with `ignore_tls`.
 - The backup lists the origins of its home routes as `home_routes` in its answer to every authorized copy it can read, refusals included, when it has any. The main stores the list and uses it from its next copy on, so no home address leaves before the backup has listed it. A backup without the list, such as an older version, gets no home check. The main keeps at most 100 entries, and only `http` and `https` origins.
+- The backup also answers `port_checks: true`. Without it, as from an older version, the main leaves port checks out, so the rest of the copy still goes through; an old backup would refuse all of it. A port check a Worker may not make (port 25, or a host that is or resolves to a Cloudflare address) is left out too. Neither is in the payload's `skipped`, because an old backup refuses a reason it does not know: only the main lists them (`old-backup`, `port`), and they count in the fingerprint.
 - A copy with monitors sent because of a route lists their origins as `home_routes`; a copy without any has no such field.
 - When a route is gone, the backup refuses a copy that still lists it (400 `invalid_copy`), and the main leaves the monitor out a minute later. Until then the copied monitor gives no result ("This Canary has no route to this device"). A failure that says nothing about routes, such as a 503 or 409 without the list, keeps the stored list.
 - A pull check whose origin is `SYNC_URL`'s or `HEARTBEAT_URL`'s is skipped as the backup itself, with reason `backup`. It is listed as "this is the backup itself" and is not counted among the home checks. The guide explains a backup reachable under a second hostname.
@@ -996,4 +1030,4 @@ In the dark, the alerts of copied push monitors that missed their push wait, but
 
 ## Not in v1
 
-TCP, ping and DNS checks; keyword patterns or regular expressions, JSON expression languages; multiple users; multiple regions; cron-style maintenance schedules and notifications about windows; other notification providers.
+Ping and DNS checks; keyword patterns or regular expressions, JSON expression languages; multiple users; multiple regions; cron-style maintenance schedules and notifications about windows; other notification providers.

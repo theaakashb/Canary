@@ -4,7 +4,7 @@
 import { useMemo, useState } from "preact/hooks";
 import { ago, clock, meanShares, pct, type Shares } from "../lib/format.ts";
 import {
-  KIND_NAME,
+  kindName,
   MOOD,
   dayDots,
   hero,
@@ -69,6 +69,12 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
             <h2 class="cn-h2">Canary visits an address</h2>
             <p class="cn-soft">For websites and APIs. Canary asks the address on a schedule and tells you when it is slow or does not answer.</p>
             <a class="cn-btn cn-btn-outline" href="/add">Add a web monitor</a>
+          </div>
+          <div class="cn-card">
+            <Chip>Port</Chip>
+            <h2 class="cn-h2">Canary connects to a port</h2>
+            <p class="cn-soft">For databases, mail and game servers. Canary opens a connection, sends nothing and closes it again.</p>
+            <a class="cn-btn cn-btn-outline" href="/add?type=port">Add a port monitor</a>
           </div>
           <div class="cn-card">
             <Chip>Push</Chip>
@@ -277,7 +283,7 @@ function Table({ list, now, isOpen, toggle, showDays, showUptime }: ListProps & 
           </a>
         </th>
         <td class="cn-col-type">
-          <Chip>{KIND_NAME[m.type]}</Chip>
+          <Chip>{kindName(m)}</Chip>
         </td>
         {showDays ? <td class="cn-col-days">{dots ? <Days dots={dots} /> : null}</td> : null}
         {showUptime ? (
@@ -346,7 +352,7 @@ function PhoneList({ list, now, isOpen, toggle, showUptime }: ListProps) {
           </span>
           <span class={`cn-pnow ${tone(kind)}`}>{stateLine(m, now)}</span>
           <span class="cn-pchips">
-            <Chip>{KIND_NAME[m.type]}</Chip>
+            <Chip>{kindName(m)}</Chip>
             <Flags m={m} />
           </span>
           {showUptime ? (
@@ -408,7 +414,7 @@ function Tiles({ list, now }: { list: Listing; now: number }) {
                     </span>
                     <span class="cn-tile-foot">
                       <span class="cn-row-actions">
-                        <Chip>{KIND_NAME[m.type]}</Chip>
+                        <Chip>{kindName(m)}</Chip>
                         <Flags m={m} />
                       </span>
                       {m.uptime_30d !== undefined ? <Uptime shares={uptimeOf(m) ?? null} /> : null}

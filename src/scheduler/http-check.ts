@@ -148,7 +148,7 @@ async function discardBody(response: Response): Promise<void> {
 
 
 /** The runtime's own error text, cut to a bounded length. */
-function errorText(error: unknown): string {
+export function errorText(error: unknown): string {
   const cause = error instanceof Error && error.cause instanceof Error ? `: ${error.cause.message}` : "";
   const text = error instanceof Error ? `${error.message}${cause}` : String(error);
   return text.length > ERROR_MESSAGE_LIMIT ? `${text.slice(0, ERROR_MESSAGE_LIMIT)}…` : text;

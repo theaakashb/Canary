@@ -15,6 +15,15 @@ export interface TickLimits {
   maxEvaluations: number;
   /** Checks running at once. */
   concurrency: number;
+  /**
+   * Port checks running at once, and silent ports one tick may meet, before
+   * its other port checks wait for the next tick. A Worker cannot give up a
+   * connection that is still being opened: `close()` waits for it. So a silent
+   * port can hold one of the 6 connections until the tick ends. Port checks
+   * therefore run after the web checks, and leave 3 connections for the alerts.
+   * Infinity: port checks run among the others (Docker/Node, where closing works at once).
+   */
+  maxSilentPorts: number;
   /** A monitor's `timeout_ms` is cut to this. */
   maxTimeoutMs: number;
   /** Redirect hops a check follows at most, when its monitor enables them. */
@@ -68,6 +77,7 @@ export const CLOUDFLARE_LIMITS: TickLimits = {
   subrequests: CLOUDFLARE_SUBREQUESTS - CLOUDFLARE_RESERVED_SUBREQUESTS,
   maxEvaluations: 60,
   concurrency: 6,
+  maxSilentPorts: 3,
   maxTimeoutMs: 8_000,
   maxRedirects: 3,
   keywordBodyLimitBytes: CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES,
@@ -84,6 +94,7 @@ export const NODE_LIMITS: TickLimits = {
   subrequests: Number.POSITIVE_INFINITY,
   maxEvaluations: 1000,
   concurrency: 16,
+  maxSilentPorts: Number.POSITIVE_INFINITY,
   maxTimeoutMs: 30_000,
   maxRedirects: 3,
   keywordBodyLimitBytes: NODE_KEYWORD_BODY_LIMIT_BYTES,

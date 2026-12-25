@@ -3,6 +3,7 @@
 // browser's storage and survives a reload. The monitors, history, checks and
 // maintenance windows are invented.
 
+import { isPortUrl } from "../src/scheduler/target.ts";
 import type {
   ApiFigure,
   ApiHistory,
@@ -883,7 +884,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
     credit(m, at, active);
     const random = seededRandom(`${m.id}:${at}`);
     const latency = m.type === "pull" ? (status === "up" ? Math.max(8, Math.round(m.base_ms * (0.9 + 0.2 * random()))) : status === "degraded" ? Math.max((m.latency_threshold_ms ?? 800) + 50, 1200) : null) : null;
-    const message = status === "down" ? (m.type === "push" ? "No push arrived" : "HTTP 503") : m.type === "push" ? "OK" : "";
+    const message = status === "down" ? (m.type === "push" ? "No push arrived" : isPortUrl(m.url) ? "connection refused" : "HTTP 503") : m.type === "push" ? "OK" : "";
     m.results.push({ at, status, message, latency_ms: latency });
     if (m.results.length > 60) m.results = m.results.slice(-60);
     m.own_state = status;
@@ -1184,7 +1185,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
     if (interval > 31_536_000) return apiFailure(400, "invalid_request", "interval_seconds must be at most 31536000");
     let url: string | null = null;
     if (type === "pull") {
-      if (typeof body.url !== "string" || !/^https?:\/\//i.test(body.url)) return apiFailure(400, "invalid_request", "url must start with http:// or https://");
+      if (typeof body.url !== "string" || !/^(https?|tcp):\/\//i.test(body.url)) return apiFailure(400, "invalid_request", "url must start with http://, https:// or tcp://");
       if (body.url.trim().length > 2048) return apiFailure(400, "invalid_request", "url must be at most 2048 characters");
       url = body.url.trim();
     }

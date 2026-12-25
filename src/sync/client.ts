@@ -109,6 +109,7 @@ export async function prepareSync(
     resolveHost: options.resolveHost,
     backupOrigins: [url.origin, heartbeatOrigin],
     homeRoutes: state?.home_routes,
+    portChecks: state?.port_checks,
     unknownSince,
     now: options.now,
   });
@@ -155,7 +156,7 @@ function summarySkipped(value: unknown, fallback: SkippedMonitor[]): SkippedMoni
   return out;
 }
 
-function copySummaryFrom(response: Record<string, unknown>, payload: SyncPayload) {
+function copySummaryFrom(response: Record<string, unknown>, payload: SyncPayload, unsent: readonly SkippedMonitor[]) {
   const unheard = Array.isArray(response.unheard_push)
     ? response.unheard_push.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 200))
     : [];
@@ -173,7 +174,7 @@ function copySummaryFrom(response: Record<string, unknown>, payload: SyncPayload
   return {
     monitors: typeof response.monitors === "number" ? response.monitors : payload.monitors.length,
     windows: typeof response.windows === "number" ? response.windows : payload.windows.length,
-    skipped: summarySkipped(response.skipped, payload.skipped),
+    skipped: [...summarySkipped(response.skipped, payload.skipped), ...unsent],
     unheard_push: unheard,
     keep,
   };
@@ -193,7 +194,7 @@ export async function runPreparedSync(
   const base = prepared.state ?? emptySyncOut(prepared.mainId);
   const firstAttempt = base.first_attempt_at ?? now;
   const unknown = prepared.snapshot.keep.map((entry) => ({ id: entry.id, name: entry.name, since: entry.since }));
-  const failed = async (error: SyncError, homeRoutes = base.home_routes): Promise<SyncOutState> => {
+  const failed = async (error: SyncError, known: Pick<SyncOutState, "home_routes" | "port_checks"> = {}): Promise<SyncOutState> => {
     const secrets = [options.token];
     const safe = { code: error.code.slice(0, 80), message: redactSecrets(error.message, secrets).slice(0, 500) };
     const next: SyncOutState = {
@@ -202,7 +203,7 @@ export async function runPreparedSync(
       first_attempt_at: firstAttempt,
       last_attempt_at: now,
       last_error: safe,
-      home_routes: homeRoutes,
+      ...known,
     };
     await syncOutStatement(adapter, next).run();
     options.log?.(`settings copy failed: ${safe.message}`);
@@ -240,10 +241,11 @@ export async function runPreparedSync(
       error.message = redactSecrets(error.message, secrets);
       // A backup that refuses what it was sent and lists no routes has none
       // (any more), also one put back to a version that does not know the
-      // field; any other failure says nothing about them.
-      const answer = (parsedBody ?? {}) as { home_routes?: unknown };
+      // field; any other failure says nothing about them. The same goes for
+      // port checks.
+      const answer = (parsedBody ?? {}) as { home_routes?: unknown; port_checks?: unknown };
       const told = answer.home_routes !== undefined || error.code === "invalid_copy" || error.code === "unsupported_field";
-      return await failed(error, told ? parseHomeOrigins(answer.home_routes) : undefined);
+      return await failed(error, told ? { home_routes: parseHomeOrigins(answer.home_routes), port_checks: answer.port_checks === true } : {});
     }
     if (typeof parsedBody !== "object" || parsedBody === null || (parsedBody as { ok?: unknown }).ok !== true) {
       return await failed({ code: "bad_response", message: "The backup gave an answer this Canary does not understand." });
@@ -266,8 +268,9 @@ export async function runPreparedSync(
       last_success_at: now,
       last_success_fingerprint: prepared.snapshot.fingerprint,
       last_error: null,
-      last_copy: copySummaryFrom(record, payload),
+      last_copy: copySummaryFrom(record, payload, prepared.snapshot.unsent),
       home_routes: parseHomeOrigins(record.home_routes),
+      port_checks: record.port_checks === true,
       needs_copy: false,
     };
     await syncOutStatement(adapter, next).run();

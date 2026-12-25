@@ -479,6 +479,12 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                       sync.skipped.filter((s) => s.reason === "unknown").length
                         ? `${sync.skipped.filter((s) => s.reason === "unknown").length} couldn't be looked up`
                         : "",
+                      sync.skipped.filter((s) => s.reason === "port").length
+                        ? `${sync.skipped.filter((s) => s.reason === "port").length} blocked by Cloudflare`
+                        : "",
+                      sync.skipped.filter((s) => s.reason === "old-backup").length
+                        ? `${sync.skipped.filter((s) => s.reason === "old-backup").length} until the backup is updated`
+                        : "",
                     ].filter(Boolean).join(", ")}
                   </dd>
                 </>
@@ -495,7 +501,11 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                           ? "unverified certificate"
                           : s.reason === "backup"
                             ? "this is the backup itself"
-                            : "couldn't look up its address yet"
+                            : s.reason === "port"
+                              ? "Cloudflare does not allow this connection"
+                              : s.reason === "old-backup"
+                                ? "port checks need a newer version on the backup"
+                                : "couldn't look up its address yet"
                     })`,
                   )
                   .join(", ")}

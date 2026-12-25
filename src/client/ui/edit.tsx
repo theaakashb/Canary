@@ -15,6 +15,7 @@ import {
   buildBody,
   emptyForm,
   formFrom,
+  type FormKind,
   type FormValues,
   type Problems,
 } from "../lib/form.ts";
@@ -33,7 +34,7 @@ const HOOK = {
   ntfy: { label: "Topic address", hint: "The server and your topic, as in https://ntfy.sh/your-topic. Anyone who knows the topic on a public server can read it, so pick one that is hard to guess. Canary never shows a saved address again." },
 } as const;
 
-export function EditPage({ data, actions, existing, kind }: { data: Data; actions: Actions; existing?: ApiMonitor; kind: "pull" | "push" }) {
+export function EditPage({ data, actions, existing, kind }: { data: Data; actions: Actions; existing?: ApiMonitor; kind: FormKind }) {
   // The values the form opened with: an edit compares against these, so a
   // field nobody touched is never sent, even after a refresh changes the monitor.
   const [initial] = useState<FormValues>(() => (existing ? formFrom(existing) : emptyForm(kind)));
@@ -203,9 +204,9 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
             id="f-kind"
             label="Kind"
             value={v.kind}
-            options={[["pull", "Web"], ["push", "Push"]]}
+            options={[["pull", "Web"], ["port", "Port"], ["push", "Push"]]}
             onChange={(k) => set("kind", k)}
-            hint={v.kind === "pull" ? "Canary visits an address on a schedule. For websites and APIs." : "Your job calls Canary when it finishes. For backups, scripts and devices."}
+            hint={v.kind === "pull" ? "Canary visits an address on a schedule. For websites and APIs." : v.kind === "port" ? "Canary opens a connection to a port on a schedule and closes it again. For databases, mail and game servers." : "Your job calls Canary when it finishes. For backups, scripts and devices."}
           />
         )}
         <div class="cn-field-row">
@@ -222,19 +223,35 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
           ) : null}
         </div>
 
-        {v.kind === "pull" ? (
+        {v.kind !== "push" ? (
           <div class="cn-stack">
-            <TextField
-              id="f-url"
-              label="Address"
-              type="url"
-              inputMode="url"
-              mono
-              value={v.url}
-              onInput={(x) => set("url", x)}
-              problem={p.url}
-              hint="Starts with http:// or https://. No user name or password in the address."
-            />
+            {v.kind === "pull" ? (
+              <TextField
+                id="f-url"
+                label="Address"
+                type="url"
+                inputMode="url"
+                mono
+                value={v.url}
+                onInput={(x) => set("url", x)}
+                problem={p.url}
+                hint="Starts with http:// or https://. No user name or password in the address."
+              />
+            ) : (
+              <div class="cn-field-row">
+                <TextField
+                  id="f-host"
+                  label="Host"
+                  inputMode="url"
+                  mono
+                  value={v.host}
+                  onInput={(x) => set("host", x)}
+                  problem={p.host}
+                  hint={cloudflare ? "A name or an IP address. Hosts behind Cloudflare's proxy cannot be reached this way." : "A name or an IP address."}
+                />
+                <TextField id="f-port" label="Port" inputMode="numeric" mono value={v.port} onInput={(x) => set("port", x)} problem={p.port} hint={cloudflare ? "1 to 65535, except 25." : "1 to 65535."} />
+              </div>
+            )}
             <div class="cn-field-row">
               <UnitField id="f-every" label="Check every" value={v.every} units={EVERY_UNITS} onInput={(x) => set("every", x)} problem={p.every} hint={minText ? `${minText} or more here.` : undefined} />
               <UnitField id="f-slow" label="Slow after" value={v.slow} units={SLOW_UNITS} onInput={(x) => set("slow", x)} problem={p.slow} hint="A slower answer counts as degraded. Leave it empty to turn this off." />
@@ -243,40 +260,48 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
               <summary class="cn-btn cn-btn-text">More options</summary>
               <div class="cn-stack cn-more-body">
                 <div class="cn-field-row">
-                  <Seg
-                    id="f-method"
-                    label="Method"
-                    value={v.method}
-                    options={(["GET", "HEAD"].includes(v.method) ? ["GET", "HEAD"] : ["GET", "HEAD", v.method]).map((x) => [x, x] as const)}
-                    onChange={(x) => set("method", x)}
-                  />
-                  <TextField id="f-expected" label="Expected answer" inputMode="numeric" placeholder="Any 2xx" value={v.expected} onInput={(x) => set("expected", x)} problem={p.expected} hint="Leave empty for any success (200 to 299)." />
+                  {v.kind === "pull" ? (
+                    <>
+                      <Seg
+                        id="f-method"
+                        label="Method"
+                        value={v.method}
+                        options={(["GET", "HEAD"].includes(v.method) ? ["GET", "HEAD"] : ["GET", "HEAD", v.method]).map((x) => [x, x] as const)}
+                        onChange={(x) => set("method", x)}
+                      />
+                      <TextField id="f-expected" label="Expected answer" inputMode="numeric" placeholder="Any 2xx" value={v.expected} onInput={(x) => set("expected", x)} problem={p.expected} hint="Leave empty for any success (200 to 299)." />
+                    </>
+                  ) : null}
                   <UnitField id="f-timeout" label="Give up after" value={v.timeout} units={TIMEOUT_UNITS} onInput={(x) => set("timeout", x)} problem={p.timeout} hint={maxTimeout ? `${maxTimeout} seconds at most here.` : undefined} />
                 </div>
-                <TextField
-                  id="f-keyword"
-                  label="Keyword"
-                  placeholder="Optional"
-                  value={v.keyword}
-                  onInput={(x) => set("keyword", x)}
-                  problem={p.keyword}
-                  hint={keywordHint}
-                />
-                {v.keyword !== "" ? (
-                  <Switch label="Down when the text appears" note="For an error message that should never be on the page." checked={v.inverted} onChange={(x) => set("inverted", x)} />
+                {v.kind === "pull" ? (
+                  <>
+                    <TextField
+                      id="f-keyword"
+                      label="Keyword"
+                      placeholder="Optional"
+                      value={v.keyword}
+                      onInput={(x) => set("keyword", x)}
+                      problem={p.keyword}
+                      hint={keywordHint}
+                    />
+                    {v.keyword !== "" ? (
+                      <Switch label="Down when the text appears" note="For an error message that should never be on the page." checked={v.inverted} onChange={(x) => set("inverted", x)} />
+                    ) : null}
+                    <div class="cn-field-row">
+                      <TextField id="f-jsonPath" label="JSON path" mono placeholder="Optional" value={v.jsonPath} onInput={(x) => set("jsonPath", x)} problem={p.jsonPath} hint="For an address that answers with JSON. Dots go between keys and list numbers: data.items.0.state" />
+                      <TextField id="f-jsonValue" label="Expected value" mono value={v.jsonValue} onInput={(x) => set("jsonValue", x)} problem={p.jsonValue} hint="The monitor is down unless the value is this. Write text without quotes." />
+                    </div>
+                    <Switch label="Follow redirects" note={cloudflare ? "Up to 3 redirects. Counts as 4 checks toward the limit." : "Up to 3 redirects."} checked={v.follow} onChange={(x) => set("follow", x)} />
+                    <Switch
+                      label="Accept unverified certificates"
+                      note={inst?.unverified_certificates === false ? "Only on Docker. Cloudflare always verifies certificates." : "For self-signed certificates on your own network. Anyone who can intercept the connection can then answer for the host. Canary won't warn you before the certificate expires."}
+                      checked={v.ignoreTls}
+                      disabled={inst?.unverified_certificates === false && !v.ignoreTls}
+                      onChange={(x) => set("ignoreTls", x)}
+                    />
+                  </>
                 ) : null}
-                <div class="cn-field-row">
-                  <TextField id="f-jsonPath" label="JSON path" mono placeholder="Optional" value={v.jsonPath} onInput={(x) => set("jsonPath", x)} problem={p.jsonPath} hint="For an address that answers with JSON. Dots go between keys and list numbers: data.items.0.state" />
-                  <TextField id="f-jsonValue" label="Expected value" mono value={v.jsonValue} onInput={(x) => set("jsonValue", x)} problem={p.jsonValue} hint="The monitor is down unless the value is this. Write text without quotes." />
-                </div>
-                <Switch label="Follow redirects" note={cloudflare ? "Up to 3 redirects. Counts as 4 checks toward the limit." : "Up to 3 redirects."} checked={v.follow} onChange={(x) => set("follow", x)} />
-                <Switch
-                  label="Accept unverified certificates"
-                  note={inst?.unverified_certificates === false ? "Only on Docker. Cloudflare always verifies certificates." : "For self-signed certificates on your own network. Anyone who can intercept the connection can then answer for the host. Canary won't warn you before the certificate expires."}
-                  checked={v.ignoreTls}
-                  disabled={inst?.unverified_certificates === false && !v.ignoreTls}
-                  onChange={(x) => set("ignoreTls", x)}
-                />
               </div>
             </details>
           </div>

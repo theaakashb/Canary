@@ -9,7 +9,7 @@ import { copyContainerFor, copyText } from "../lib/copy.ts";
 import { routeNotice } from "../lib/router.ts";
 import { clock, duration, every, ms, pct, sentence, thousands, when } from "../lib/format.ts";
 import {
-  KIND_NAME,
+  kindName,
   certificateNote,
   MOOD,
   WORD,
@@ -335,7 +335,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
             </h2>
             <p class={`cn-data ${tone(kind)}`}>{stateLine(m, now, changes)}</p>
             <p class="cn-data cn-soft">
-              <Chip>{KIND_NAME[m.type]}</Chip>{" "}
+              <Chip>{kindName(m)}</Chip>{" "}
               {!push && linkable(m.url) ? (
                 <a href={m.url} rel="noopener noreferrer nofollow" referrerpolicy="no-referrer" target="_blank">
                   {m.url}
