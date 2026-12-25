@@ -11,7 +11,7 @@ Each check sends one request to the monitor's URL and records a result:
 | Result | When |
 |---|---|
 | `up` | The response has a 2xx status, or exactly the expected status if the monitor sets one, and, if the monitor sets a keyword, the body contains it. |
-| `degraded` | As `up`, but slower than the monitor's latency threshold. |
+| `degraded` | As `up`, but slower than the monitor's latency threshold, or its certificate has 14 days or less left (Docker / Node only, see below). |
 | failure | Any other status, a timeout, a network error, a missing keyword, or a target Canary refuses to check. |
 
 - One failure does not change the monitor's state, raises no event and sends
@@ -126,6 +126,31 @@ Real CPU time on Cloudflare is not measured; the local measurements are in
 - An empty body, a `204`, `205` or `304` answer, or a `HEAD` answer contains
   no keyword.
 
+## Certificate expiry (Docker / Node only)
+
+On Docker / Node, an `https` monitor becomes `degraded` when its certificate has
+14 days or less left. The message says how long, as
+`HTTP 200, certificate expires in 9 days`. This is always on and has no setting.
+
+- You get one alert when the monitor becomes `degraded` and one when a check
+  sees the renewed certificate, like for any other change. The alert names the
+  states; the days are in the dashboard. If the monitor is already `degraded`
+  because it is slow, the certificate adds no second alert.
+- A check that fails is still a failure. Once the certificate has expired, new
+  connections fail with `certificate error (CERT_HAS_EXPIRED)` and the monitor
+  goes `down`.
+- If the monitor follows redirects, Canary looks at the certificate of every
+  `https` address on the way and warns about the one that ends first.
+- There is no warning for a monitor whose URL starts with `http://`, or for one
+  with `ignore_tls`.
+- The date comes from the connection the check already uses, so it costs no
+  extra request.
+
+On **Cloudflare** there is no warning, because a Worker cannot read the
+certificate of a site it calls. A backup there shows a copied monitor as `up`
+while the main Canary on Docker shows it as `degraded`. It sends nothing about
+the certificate, neither a warning nor a recovery.
+
 ## Self-signed certificates (Docker / Node only)
 
 A pull monitor with `ignore_tls: true` accepts a certificate Canary cannot
@@ -135,7 +160,7 @@ applies to that one monitor only.
 **The risk.** With verification off, Canary cannot tell the real host from
 anyone who can intercept the connection on the way to it. `up` then only means
 "something answered at that address", and an expired certificate or one for
-the wrong name goes unnoticed too. Turn it on only for hosts you control on a
+the wrong name goes unnoticed too. Canary also does not warn before it expires. Turn it on only for hosts you control on a
 network you trust, and prefer a valid certificate where you can.
 
 What it does and does not change:

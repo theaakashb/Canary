@@ -541,6 +541,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
               <dd>{cloudflare ? "Not reachable" : "Reachable"}</dd>
               <dt>Unverified certificates</dt>
               <dd>{inst.unverified_certificates ? "Can be accepted per monitor" : "Never accepted"}</dd>
+              <dt>Certificate expiry</dt>
+              <dd>{cloudflare ? "No warning, only on Docker" : "Warns from 14 days before"}</dd>
               <dt>Who may open Canary</dt>
               <dd>ALLOWED_CLIENTS, where Canary is installed</dd>
             </dl>

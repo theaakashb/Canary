@@ -61,7 +61,7 @@ Both targets share the UI (Vite SPA), schema, API and state logic. Target differ
 
 **Pull.** HTTP(S).
 
-- Unexpected status, timeout or network error is a failure. A success slower than the latency threshold is `degraded`. Success is a 2xx status, or exactly the expected status when one is set.
+- Unexpected status, timeout or network error is a failure. A success slower than the latency threshold is `degraded`, and so is one whose certificate is about to expire (see Certificate expiry). Success is a 2xx status, or exactly the expected status when one is set.
 - `down` needs 2 consecutive failures **(default)**. The first failure keeps the current state and raises no event or alert, and the recent results record it as a failure, not as a slow success.
 - Redirects are not followed unless enabled on the monitor **(default)**, because each hop uses the subrequest budget. When enabled, at most 3 hops **(default)**; more is a failure.
 - Only `GET` and `HEAD` are sent.
@@ -113,6 +113,17 @@ A Canary on Cloudflare can check chosen devices in the owner's home through Work
 - **Privacy.** Origins are returned only to the admin (`GET /api/v1/installation`) and in the answer to a settings copy, and service ids nowhere. The stored messages are fixed texts without an address. `npm run deploy:production` leaves the lines that contain either out of its log, for the new build and for the Worker that is live, and says where it left something out.
 - **Deploy after a dashboard change.** `cf deploy` then stops for every setting that differs. The routes come from the build alone, so when only `HOME_ROUTES` and the `HOME_*` services differ, `npm run deploy:production` runs `cf deploy` again with `--force`. For any other difference it stops, and names the settings.
 - **Known limit.** A tunnel that recovers between a failed check and the tunnel check in the same tick gives one false failure. `down` needs two in a row.
+
+### Certificate expiry
+
+Docker/Node only, always on for pull monitors with an `https:` URL that verify certificates. There is no setting.
+
+- A check that would be `up` or slow is `degraded` when the certificate has 14 days or less left. The message is the usual one plus `, certificate expires in N days` (rounded to whole days), `less than 1 day`, or `certificate has expired` on a connection opened before the end. A failure stays a failure: an expired certificate on a new connection is `certificate error (CERT_HAS_EXPIRED)`.
+- Events and alerts follow the normal rules: one when the monitor becomes `degraded`, one when it is `up` again after the renewal. A monitor already `degraded` for another reason raises nothing new.
+- With redirects, the certificate that ends first among the `https:` hops counts. A monitor with an `http:` URL or with `ignore_tls` gets no warning, wherever it redirects.
+- **Where the date comes from.** `nodeFetch` reads it from the TLS socket that carries the check's own request, through the `undici:request:create` and `undici:client:sendHeaders` diagnostics channels of Node's `fetch`. These checks use their own connection pool with TLS session caching off: on a resumed session Node shows no certificate, and a renewed one could go unseen. So each new connection makes a full handshake. A connection kept open from a check moments before is still reused. No extra request, no extra row or query: the result is the same one write as before.
+- **Cloudflare cannot do this.** A Worker's `fetch` response has no certificate, `connect()` sockets do not show one, and in local workerd `getPeerCertificate` and `getPeerX509Certificate` of `node:tls` throw "not implemented" (compatibility date 2026-12-22).
+- **On a backup.** A copied monitor keeps its own state on the backup; the main Canary's state is not copied. On Cloudflare it therefore stays `up`, with no event and no alert, when the warning starts and when it ends. A backup on Docker/Node sees the certificate itself and holds its alert like any other while the main one is alive.
 
 ### Unverified certificates
 

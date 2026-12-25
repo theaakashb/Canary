@@ -59,7 +59,7 @@ The page offers two choices, and only when the file has something for them.
 
 - Canary has one alert channel per monitor. When Uptime Kuma has several on one monitor, the first supported one is imported and the row sits under Needs a look with a short note such as "1 of 2 alert channels imported"; Details name the channel that was left out.
 - An unsupported service (for example Discord), an inactive channel, an incomplete channel, a Telegram template, a changed webhook format, a repeat-alert setting or a domain-expiry alert also puts the row under Needs a look with its own short sentence, and stays in Details and in What's different.
-- Certificate expiry alerts are on by default in Uptime Kuma and are not imported. That is said once in a visible line above the list with the number of monitors, and those rows stay Ready.
+- Certificate expiry alerts are on by default in Uptime Kuma and the setting is not imported. On Docker, Canary itself warns 14 days before the certificate of an `https` monitor expires, unless the monitor accepts unverified certificates. For the other monitors, and for all of them on Cloudflare, there is no warning. That is said once in a visible line above the list with the number of monitors, and those rows stay Ready.
 
 **Keep push tokens** keeps each push monitor's Uptime Kuma token, so senders only change the host to Canary. Without it, Canary issues new tokens and every sender must be updated.
 
