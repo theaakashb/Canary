@@ -375,11 +375,11 @@ for (const backend of ["sqlite", "d1"] as const) {
     const insert = (id: string) =>
       adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES (?, 'Example', 'pull', 60, 'r', 0, 0)").bind(id).run();
     try {
-      const later = (id: string, column: string) => ({ id, sql: `ALTER TABLE monitors ADD COLUMN ${column} INTEGER;` });
-      await applyMigrations(adapter, [...MIGRATIONS.filter((m) => m.id < "0019"), later("0021_example", "example_a")]);
+      const later = { id: "0022_example", sql: "ALTER TABLE monitors ADD COLUMN example INTEGER;" };
+      await applyMigrations(adapter, MIGRATIONS.filter((m) => m.id !== "0019_request_headers"));
       await insert("before");
       assert.deepEqual(await applyMigrations(adapter), ["0019_request_headers"]);
-      assert.deepEqual(await applyMigrations(adapter, [...MIGRATIONS, later("0022_example", "example_b")]), ["0022_example"]);
+      assert.deepEqual(await applyMigrations(adapter, [...MIGRATIONS, later]), ["0022_example"]);
       await insert("after");
       const rows = await adapter.prepare("SELECT basic_auth, request_headers FROM monitors").all<Record<string, unknown>>();
       assert.deepEqual(rows.results.map((row) => ({ ...row })), Array(2).fill({ basic_auth: null, request_headers: null }));

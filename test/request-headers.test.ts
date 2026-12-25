@@ -260,7 +260,7 @@ test("the real Workers runtime sends them and drops them on a redirect elsewhere
        const { row, limits } = await request.json();
        return Response.json(await runHttpCheck(row, { ...limits, allowPrivateTargets: true }, { fetch: workerFetch }));
      } };`,
-    ["scheduler/http-check.ts", "scheduler/worker-fetch.ts", "scheduler/certificate.ts", "scheduler/failure.ts", "scheduler/keyword.ts", "scheduler/target.ts", "scheduler/request-headers.ts", "state/engine.ts", "access/ip.ts", "alerts/address.ts"],
+    ["scheduler/http-check.ts", "scheduler/worker-fetch.ts", "scheduler/certificate.ts", "scheduler/failure.ts", "scheduler/keyword.ts", "scheduler/limits.ts", "scheduler/target.ts", "scheduler/request-headers.ts", "state/engine.ts", "access/ip.ts", "alerts/address.ts"],
   );
   try {
     const check = async (path: string) =>
