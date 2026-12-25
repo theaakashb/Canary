@@ -530,6 +530,18 @@ export function planWindowSave(v: WindowForm, opened: WindowForm | null, existin
 }
 
 /**
+ * The form after the window was changed elsewhere: the window as it is stored
+ * now, with every field the person had changed since opening it.
+ */
+export function rebaseWindowForm(typed: WindowForm, opened: WindowForm, stored: WindowForm): WindowForm {
+  const changed = (key: keyof WindowForm) => JSON.stringify(typed[key]) !== JSON.stringify(opened[key]);
+  const edits = Object.fromEntries((Object.keys(typed) as (keyof WindowForm)[]).filter(changed).map((key) => [key, typed[key]]));
+  const next: WindowForm = { ...stored, ...edits };
+  // The choice and its list belong together.
+  return changed("scope") || changed("monitorIds") ? { ...next, scope: typed.scope, monitorIds: typed.monitorIds } : next;
+}
+
+/**
  * What an automatic read of the windows does when it fails: an ended session is
  * reported through the quiet refresh (so a cancelled sign-in dialog stays
  * closed), anything else as a load problem.
@@ -624,6 +636,7 @@ const WINDOW_FIELDS: Record<string, WindowField> = {
 export function windowProblem(code: string, message: string): WindowApiProblem {
   if (code === "not_active") return { text: "This window is not running now. It may have just ended." };
   if (code === "not_found") return { text: "This window no longer exists. It may have been deleted by someone else." };
+  if (code === "conflict") return { text: "This window was changed elsewhere at the same moment. Reload the page to see the change, then try again." };
   if (/unknown monitor/.test(message)) return { field: "monitors", text: "One of the chosen monitors no longer exists. Choose again." };
   if (/at most \d+ .*maintenance windows/.test(message)) {
     return { text: "You can plan at most 20 windows that have not ended yet. Delete or shorten another window first." };

@@ -373,6 +373,8 @@ A window answer has the stored fields plus `current`: `{"starts_at", "ends_at"}`
 
 `POST /api/v1/maintenance-windows/:id/end` ends the occurrence active now early. For a once window, `ends_at` becomes now. For a repeating window, every occurrence that has already started ends now, and future occurrences are unchanged. The early end stays in force after any edit; after a change of schedule, an occurrence that starts later than the early end is active. Ending when no occurrence is active answers 409 `not_active`.
 
+**Two changes at the same moment.** An edit of when a window runs (`mode`, `starts_at`, `ends_at`, `weekdays`, `local_start`, `duration_seconds` or `timezone`) answers 503 `conflict` if one of these was changed by another request at the same moment. `/end` does the same, also when the window was switched on or off. Nothing is changed; read the window again, then retry if you still want the change.
+
 **Switching a window off and on.** `PATCH {"enabled": false}` keeps the window but stops it pausing anything, also with the switch on the Maintenance page.
 
 - Switched off while it is running, its monitors resume at once, as at the window's end. A monitor covered by another running window stays paused until that one ends.

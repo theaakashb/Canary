@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { after, before, beforeEach, mock, test } from "node:test";
 import { app } from "../src/app.ts";
 import { resetPublicStatusCache } from "../src/api/public-cache.ts";
+import { limitsFor } from "../src/api/limits.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
 import {
   insertMaintenanceWindow,
@@ -12,6 +13,7 @@ import {
 } from "../src/api/maintenance.ts";
 import { NODE_LIMITS } from "../src/scheduler/limits.ts";
 import { runTick } from "../src/scheduler/tick.ts";
+import { buildSnapshot, parseSyncPayload, payloadOf } from "../src/sync/snapshot.ts";
 import { applyPush, setMonitorPaused, type EngineContext } from "../src/state/engine.ts";
 import { activeOccurrence, getMaintenanceWindow } from "../src/state/maintenance.ts";
 import {
@@ -216,6 +218,97 @@ both("two changes of a window saved at the same moment are both kept, or the sec
     assert.deepEqual(expected.map(([key]) => [key, stored![key]]), expected, label);
     if (status === 503) assert.equal(stored!.name, "Work", "nothing of a refused change is stored");
     await adapter.prepare("DELETE FROM maintenance_windows").run();
+  }
+});
+
+both("no order of an edit, a switch, a delete and End now stores a window a backup refuses", async (adapter) => {
+  const token = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
+  const now = Date.now();
+  // One clock for every request, so that crossed and separate requests can be compared.
+  const clock = mock.method(Date, "now", () => now);
+  const once = { mode: "once", starts_at: now - 100 * SEC, ends_at: now + 100 * SEC };
+  const daily = { mode: "repeating", weekdays: [0, 1, 2, 3, 4, 5, 6], local_start: "00:00", duration_seconds: 86_400, timezone: "UTC" };
+  type Change = [method: string, path: string, body?: object];
+  const shared: Change[] = [["PATCH", "", { name: "Renamed" }], ["PATCH", "", { enabled: false }], ["DELETE", ""], ["POST", "/end"]];
+  const cases: [stored: object, changes: Change[]][] = [
+    [once, [["PATCH", "", { starts_at: now + 500 * SEC, ends_at: now + 900 * SEC }], ["PATCH", "", daily], ...shared]],
+    [daily, [["PATCH", "", { duration_seconds: 3600 }], ["PATCH", "", { ...once, starts_at: now + 500 * SEC, ends_at: now + 900 * SEC }], ...shared]],
+  ];
+  const send = (id: string, [method, path, body]: Change, DB: Adapter = adapter) =>
+    app.fetch(
+      new Request(`https://canary.example/api/v1/maintenance-windows/${id}${path}`, {
+        method,
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+      { DB, ADMIN_TOKEN: token, TARGET: "node" as const },
+    );
+  const stored = async (id: string) => {
+    const row = await adapter.prepare("SELECT * FROM maintenance_windows WHERE id = ?").bind(id).first<Record<string, unknown>>();
+    return row === null ? null : { ...row, id: "" };
+  };
+  /** The adapter, with `other` sent right before or right after the first write to a window. */
+  const crossing = (when: "before" | "after", other: () => Promise<unknown>): Adapter => ({
+    batch: (statements) => adapter.batch(statements),
+    prepare: (query) => {
+      const statement = adapter.prepare(query);
+      if (!/^(UPDATE|DELETE FROM) maintenance_windows/.test(query)) return statement;
+      return {
+        ...statement,
+        bind: (...values) => {
+          const bound = statement.bind(...values);
+          return {
+            ...bound,
+            run: async <T>() => {
+              if (when === "before") await other();
+              const result = await bound.run<T>();
+              if (when === "after") await other();
+              return result;
+            },
+          };
+        },
+      };
+    },
+  });
+  try {
+    for (const [body, changes] of cases) {
+      for (const first of changes) {
+        for (const second of changes) {
+          // D1 is slow here: only the orders with End now. SQLite runs them all.
+          if (adapter === d1.adapter && first[1] !== "/end" && second[1] !== "/end") continue;
+          for (const when of ["before", "after"] as const) {
+            const label = JSON.stringify([body, first, when, second]);
+            const add = () => addWindow(adapter, { name: "Work", ...body }, now);
+            // What the same two requests store one after the other.
+            const apart = await add();
+            const order = when === "before" ? [first, second] : [second, first];
+            await send(apart, order[0]);
+            const afterOne = await stored(apart);
+            await send(apart, order[1]);
+            const afterBoth = await stored(apart);
+            await adapter.prepare("DELETE FROM maintenance_windows").run();
+
+            const id = await add();
+            let crossed = 0;
+            const answer = await send(id, second, crossing(when, async () => {
+              crossed += 1;
+              await send(id, first);
+            }));
+            assert.equal(crossed, 1, label);
+            const refused = answer.status >= 400;
+            if (refused) assert.ok([404, 503].includes(answer.status), `${label}: ${answer.status}`);
+            assert.deepEqual(await stored(id), refused && when === "before" ? afterOne : afterBoth, label);
+            if (answer.status === 200) assert.equal(((await answer.json()) as { id?: string }).id, id, label);
+            const payload = JSON.parse(JSON.stringify(payloadOf(await buildSnapshot(adapter, "main-1")))) as unknown;
+            const accepted = parseSyncPayload(payload, limitsFor("node"));
+            assert.ok(accepted.ok, `${label}: ${JSON.stringify(accepted)}`);
+            await adapter.prepare("DELETE FROM maintenance_windows").run();
+          }
+        }
+      }
+    }
+  } finally {
+    clock.mock.restore();
   }
 });
 

@@ -940,6 +940,7 @@ async function endMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> 
   const ended = await endMaintenanceWindowEarly(db, id, now);
   if (!ended.ok) {
     if (ended.reason === "not_found") return errorResponse(c, 404, "not_found", "maintenance window not found");
+    if (ended.reason === "conflict") return errorResponse(c, 503, "conflict", "maintenance window was changed concurrently; try again");
     return errorResponse(c, 409, "not_active", "maintenance window is not active now");
   }
   await reconcileMaintenance(db, now, await readSchedulerContext(db));
