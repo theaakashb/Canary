@@ -73,8 +73,6 @@ tr[data-ring] { outline-offset: 6px; border-radius: 14px; }
   .st-msgs { margin: 2px 0 4px; }
   .st-msg { max-width: none; }
   .st-skip { margin-left: 0; justify-self: start; }
-  /* Tour over (only then is "Run your own" shown): the sheet stops following and waits after the demo. */
-  .st-guide:has(> a.cn-btn:not([hidden])) { position: static; }
   .st-part { padding-top: 56px; }
   .st-points li { display: block; padding: 16px 0; font-size: 23px; text-wrap: balance; }
   .st-states { display: flex; margin-top: 8px; }
