@@ -239,7 +239,7 @@ function toBudgetMonitor(monitor: ApiMonitor): BudgetMonitor {
     paused: monitor.paused,
     paused_until: monitor.paused_until,
     follow_redirects: monitor.follow_redirects,
-    keyword: monitor.keyword ?? null,
+    keyword: Boolean(monitor.keyword || monitor.json_path),
   };
 }
 

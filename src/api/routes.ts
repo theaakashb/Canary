@@ -88,6 +88,7 @@ import { AGENT_MAX_PER_DAY, CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from ".
 import { badgeHeaders, badgeNotFound, badgeSvg, badgeUnknownSvg } from "./badge.ts";
 import { changeAgentConfig, newAgentSecret, previewAgentMessage, readAgent, testAgent } from "../alerts/agent.ts";
 import { checkTarget } from "../scheduler/target.ts";
+import { hasBodyCheck } from "../scheduler/keyword.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
 import { confirmSyncHandler, getSyncStatusHandler, syncCopyHandler } from "./sync.ts";
 import { copiedAlertsEnabled, copyIsOn } from "../sync/active.ts";
@@ -252,7 +253,7 @@ async function changePause(
         type: row.type,
         interval_seconds: row.interval_seconds,
         follow_redirects: row.follow_redirects,
-        keyword: row.keyword !== null && row.keyword.length > 0,
+        keyword: hasBodyCheck(row),
         paused,
         paused_until: paused ? until : null,
       },
@@ -589,7 +590,7 @@ async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
       type: parsed.value.type,
       interval_seconds: parsed.value.interval_seconds,
       follow_redirects: parsed.value.follow_redirects,
-      keyword: parsed.value.keyword !== null,
+      keyword: hasBodyCheck(parsed.value),
       paused: false,
     },
     null,
@@ -651,7 +652,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
         type: row.type,
         interval_seconds: config.interval_seconds,
         follow_redirects: config.follow_redirects,
-        keyword: config.keyword !== null,
+        keyword: hasBodyCheck(config),
         paused: effectivePaused,
         paused_until: effectivePaused ? pausedUntil : null,
       },
@@ -820,7 +821,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
       type: row.type,
       interval_seconds: row.interval_seconds,
       follow_redirects: row.follow_redirects,
-      keyword: row.keyword !== null && row.keyword.length > 0,
+      keyword: hasBodyCheck(row),
       paused: false,
       paused_until: null,
     })),

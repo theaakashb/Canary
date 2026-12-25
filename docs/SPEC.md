@@ -72,12 +72,14 @@ Both targets share the UI (Vite SPA), schema, API and state logic. Target differ
 
 ### Keyword check
 
-An optional `keyword` per pull monitor (column `keyword`, migration 0010): exact, case-sensitive text that must appear in the final response's body, as in Uptime Kuma. No patterns, no "must not appear", no JSON paths.
+An optional `keyword` per pull monitor (column `keyword`, migration 0010): exact, case-sensitive text that must appear in the final response's body, as in Uptime Kuma. No patterns. With `keyword_inverted` (migration 0015) the text must not appear instead. A pull monitor can have a JSON check in place of a keyword (see JSON check below); "keyword" limits and budgets count both.
 
 - Empty or null is none. At most 200 Unicode characters, no control characters, not trimmed.
 - A `HEAD` monitor cannot have a keyword: a create, or a change of `method` or `keyword`, that leaves both is refused with 400.
 - The status is judged first. Only when the response would be `up` or `degraded` is the body read; an unexpected status is reported as without a keyword, and its body is not read.
-- Missing text is `down` with `HTTP <status>, keyword not found`.
+- Missing text is `down` with `HTTP <status>, keyword not found`. An inverted keyword that is found is `down` with `HTTP <status>, keyword found`.
+- An inverted check is `up` only when the whole body was read without a match. A body that reaches the limit is `down` with `HTTP <status>, only the first 64 KB could be checked for the keyword`, for the same reason as below: the rest was never seen. An empty body does not contain the text.
+- An inverted check passes whenever Canary cannot read the text: a page in another charset with letters beyond plain English, or an encoding the runtime does not decode.
 - The body is read as a stream, decoded as UTF-8 with streaming `TextDecoder`, as `fetch().text()` does: matches span chunk borders and multi-byte characters, and invalid bytes become `U+FFFD`. Other charsets are not transcoded, and Workers can decode only UTF-8.
 - Reading stops at the first match, and reads at most **64 KB** of decoded body on Cloudflare and **1 MB** on Docker/Node (`TickLimits.keywordBodyLimitBytes`). At the limit without a match the result is `down` with `HTTP <status>, keyword not found in the first 64 KB` (or `first 1 MB`). Canary reports only what it verified and says how much it read, rather than calling it `up` on text it did not see, or `degraded` as if it were merely slow.
 - `gzip` and `brotli` are decoded before matching on both request paths. On the `ignore_tls` path, `node:https` does not decode them itself, so `insecureFetch` streams the body through `node:zlib` when, and only when, the monitor has a keyword. Node's `fetch` also decodes `deflate`; local workerd did not decode `deflate`; the `ignore_tls` path decodes zlib-wrapped `deflate` only.
@@ -92,12 +94,22 @@ An optional `keyword` per pull monitor (column `keyword`, migration 0010): exact
 - At most **4 keyword checks a minute** for the whole installation, counted like web checks a minute: a 5-minute monitor counts one fifth, and each keyword monitor counts one keyword check per run, whatever its redirects. The API refuses a create, change, resume or resume-all that raises the use over it with 400 `over_budget`.
 - The scheduler also starts at most **4 keyword checks in one tick**, after a gap too (`TickLimits.keywordChecksPerTick`). It chooses them by when they were due: last result plus interval, rounded to the minute; shorter interval first on a tie; monitors never checked first. So a 1-minute keyword monitor does not lose its turns to slower ones. The rest are deferred to later ticks without blocking monitors without a keyword. Near a full budget, keyword checks that fall due together can therefore run a tick or more late.
 
+#### JSON check
+
+`json_path` and `json_value` (migration 0015), set together, on a pull monitor without a keyword. Same status rule, reader, limits, budget, timeout and redirect handling as a keyword.
+
+- The path is dotted keys and array indexes (`data.items.0.state`), at most 200 characters. No brackets, wildcards or expressions, so a key that holds a dot cannot be addressed. Only the document's own properties are found: `__proto__` or `constructor` find nothing unless the answer holds such a key. An array takes indexes only.
+- The expected value is 1 to 200 characters of text. A string must equal it exactly, case included. A number matches an expected JSON number of the same value (`1`, `1.0` and `1e0` are equal, compared as IEEE doubles). `true`, `false` and `null` match only that word. A missing value never matches, not even `null`; objects and arrays never match.
+- Failures are `down` with `HTTP <status>, ` and `JSON value does not match`, `JSON value not found`, `answer is not JSON`, or `JSON not checked, the answer is longer than the first 64 KB`. A body that reaches the limit is never parsed. No message holds the path or a value.
+
 **CPU cost, measured.** Real CPU time on Cloudflare is unmeasured; a real Cloudflare deployment still needs measuring. The 64 KB limit, the 4-a-minute budget and the 4-a-tick cap bound the work per run.
 
 - In local workerd (miniflare, workerd process CPU from `/proc/<pid>/schedstat`, 40 checks of 64 KB with 6 at once, median of 5 runs), adding keyword scans to the same 40 checks added 11.4 to 17.9 ms on a quiet machine: ASCII uncompressed 16.3, CJK 12.3, gzip 17.9, brotli 11.4, CJK gzip 14.9.
 - The independent review measured 25 to 68 ms added on a busy machine, and a V8 profile 10 to 65 ms.
 - The scanner alone took about 56 µs CPU per 64 KB check (87 µs with 4 KB chunks), so reading and decoding through `fetch` is most of the cost.
 - On Node, 40 checks of 1 MB took about 85 to 95 ms CPU in total in a local run (about 2 to 2.5 ms per check); the review measured 30 to 300 ms total.
+- JSON checks, measured the same way on a busy machine (load about 7 to 11; CPU added to 40 checks of 64 KB, against cancelling the body; median of 5): a keyword scan without a match 21 ms; JSON of one long string 23 ms; of many small objects 32 to 41 ms, 30 to 32 ms gzipped; of CJK text 41 to 45 ms; nested 30,000 levels deep 98 to 105 ms. So an ordinary JSON check costs up to about 1 ms, and an unusually nested one about 2.6 ms: four of those in one tick would take all of Cloudflare's 10 ms.
+- On Node, 40 checks of 1 MB took 149 ms CPU in total for one long string and 373 ms for many small objects, against 93 ms for a keyword scan and 56 ms for cancelling the body.
 
 ### Home routes
 
@@ -196,7 +208,7 @@ One tick a minute on Cloudflare (the Cron Trigger), every 10 s on Node: an in-pr
 4. **Write:** one `batch()` with every pull result, the monitors due for evaluation (push deadline, sub-check expiry, hour end, and every monitor after a gap, see `isEvaluationDue`), the new last-run time, which also releases the lease, and, in the first tick of each clock hour, the retention deletes. All use the tick's start time. A monitor that is not due is not written.
    - A tick evaluates at most 60 monitors on Cloudflare (1,000 on Node), oldest `evaluated_at` first, so its CPU time stays bounded; the rest go first on the next tick, and none starves.
    - When those include monitors still to be taken through a gap, the tick also stores the gap's window in `scheduler_state`, so they get it on later ticks after the last-run time has moved on. The last tick that closes it clears it.
-   - A pull result is dropped, and the monitor stays due, when the monitor's check settings (type, URL, method, expected status, timeout, threshold, redirects, `ignore_tls`, `keyword`) changed during the check, or when it already holds a newer result.
+   - A pull result is dropped, and the monitor stays due, when the monitor's check settings (type, URL, method, expected status, timeout, threshold, redirects, `ignore_tls`, `keyword`, `keyword_inverted`, `json_path`, `json_value`) changed during the check, or when it already holds a newer result.
    - Monitors that lost their race are read again and retried (see Concurrent results).
    - If the batch fails, the tick releases the lease and the last-run time stays where it was. Finishing a tick never moves the last-run time back, and never releases or overwrites a lease or gap that a newer tick holds.
 5. **Send:** only after the write `batch()` succeeded: the stored alerts, then the self-heartbeat (see Alerts). The heartbeat follows the alerts so it can say whether they could be delivered. After it, the owner's agent may be asked about a `down` just delivered (see Asking your own agent). A tick whose write failed, or that did not get the lease, sends neither.
@@ -558,6 +570,7 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - `push_limit_per_hour` 1 to 120 on Cloudflare and 1 to 86,400 on Docker/Node.
 - `timeout_ms` 1 to 8000 on Cloudflare and 1 to 30,000 on Docker/Node (the scheduler's limits).
 - `keyword`: at most 200 Unicode characters, no control characters, valid Unicode, empty or `null` for none. Refused on push monitors, and refused together with `HEAD` when `method` or `keyword` is part of the request (on create or update).
+- `keyword_inverted` needs a keyword; removing the keyword turns it off. `json_path` and `json_value` take the same text rules as `keyword`, go together, and are refused with a keyword, with `HEAD` and on push monitors.
 
 **Budget on Cloudflare.** A create, update, resume or resume-all that would take pull checks over 40 a minute, pull and push together over 50 results a minute, or keyword checks over 4 a minute is refused with 400 `over_budget` and the reason.
 
@@ -613,7 +626,9 @@ The main Canary copies its monitors and maintenance windows to its backup, in on
 - No notification setting is copied: `alerts` says only whether the main monitor has a channel, and the backup uses its own channel from its `Home Canary` monitor (`standby_for`).
 - Push tokens travel in the HTTPS body because senders use the same token on both Canaries. They are never logged or returned by the copy.
 
-**What is copied:** monitor name, type, interval (at least 60 s), grace, URL, method, expected status, timeout (at most 8 s), latency threshold, redirects, keyword, group, push token, push limit (at most 120), manual pause and its end time, maintenance pause (with the windows), and whether it alerts.
+The inverted switch and JSON check are sent only when set, so a backup on an older version refuses a copy only while a monitor uses them.
+
+**What is copied:** monitor name, type, interval (at least 60 s), grace, URL, method, expected status, timeout (at most 8 s), latency threshold, redirects, keyword and whether it is inverted, JSON check, group, push token, push limit (at most 120), manual pause and its end time, maintenance pause (with the windows), and whether it alerts.
 
 - Skipped and listed: pull checks at private or local addresses, names resolving to one (resolved on the main Canary), the backup's own origin, and `ignore_tls` checks. The exception is a check whose exact origin the backup has a home route for: it is copied, also with `ignore_tls`.
 - The backup lists the origins of its home routes as `home_routes` in its answer to every authorized copy it can read, refusals included, when it has any. The main stores the list and uses it from its next copy on, so no home address leaves before the backup has listed it. A backup without the list, such as an older version, gets no home check. The main keeps at most 100 entries, and only `http` and `https` origins.
@@ -960,4 +975,4 @@ In the dark, the alerts of copied push monitors that missed their push wait, but
 
 ## Not in v1
 
-TCP, ping and DNS checks; keyword patterns or regular expressions, "must not appear" checks and JSON path checks; multiple users; multiple regions; cron-style maintenance schedules and notifications about windows; other notification providers.
+TCP, ping and DNS checks; keyword patterns or regular expressions, JSON expression languages; multiple users; multiple regions; cron-style maintenance schedules and notifications about windows; other notification providers.

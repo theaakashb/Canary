@@ -727,7 +727,7 @@ function buildMonitorPreview(
     return skip("This monitor is inverted (upside_down): up and down are swapped in Uptime Kuma, and Canary cannot express that.");
   }
   if (type === "keyword" && lenientBoolean(raw.invertKeyword) === true) {
-    return skip("This monitor is inverted (invert_keyword): it alerts when the keyword is missing, and Canary only checks that a keyword appears.");
+    return skip("This monitor is inverted (invert_keyword): it goes down when the keyword appears. Canary does not import these; add it by hand.");
   }
   if (typeof raw.name !== "string" || raw.name.trim().length === 0) {
     return skip("Monitor has no readable name.");

@@ -19,7 +19,7 @@ import {
 } from "./limits.ts";
 import { destinationOf } from "../alerts/channels.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
-import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
+import { KEYWORD_MAX_LENGTH, hasBodyCheck, jsonPathProblem } from "../scheduler/keyword.ts";
 import { checkTarget } from "../scheduler/target.ts";
 import {
   PUSH_TOKEN_MAX_LENGTH,
@@ -48,6 +48,9 @@ const CREATE_FIELDS = new Set([
   "follow_redirects",
   "ignore_tls",
   "keyword",
+  "keyword_inverted",
+  "json_path",
+  "json_value",
   "push_limit_per_hour",
   "notify_type",
   "notify_webhook_url",
@@ -76,6 +79,9 @@ export interface MonitorConfig {
   ignore_tls: number;
   /** Exact, case-sensitive text that must appear in the body; null means none. */
   keyword: string | null;
+  keyword_inverted: number;
+  json_path: string | null;
+  json_value: string | null;
   /** Null means no group. */
   group_name: string | null;
   notify_type: "telegram" | "webhook" | null;
@@ -244,16 +250,24 @@ function parseLatencyThreshold(value: unknown): ParseResult<number | null> {
  * body. Empty or null is no keyword. At most 200 Unicode characters, no
  * control characters, valid Unicode. Not trimmed: spaces are part of the text.
  */
-export function parseKeyword(value: unknown): ParseResult<string | null> {
+export function parseKeyword(value: unknown, field = "keyword"): ParseResult<string | null> {
   if (value === null) return { ok: true, value: null };
-  if (typeof value !== "string") return fail("keyword must be a string or null");
-  if (!value.isWellFormed()) return fail("keyword must be valid Unicode text");
-  if (/\p{Cc}/u.test(value)) return fail("keyword must not contain control characters");
+  if (typeof value !== "string") return fail(`${field} must be a string or null`);
+  if (!value.isWellFormed()) return fail(`${field} must be valid Unicode text`);
+  if (/\p{Cc}/u.test(value)) return fail(`${field} must not contain control characters`);
   if (value.length === 0) return { ok: true, value: null };
   if (Array.from(value).length > KEYWORD_MAX_LENGTH) {
-    return fail(`keyword must be at most ${KEYWORD_MAX_LENGTH} characters`);
+    return fail(`${field} must be at most ${KEYWORD_MAX_LENGTH} characters`);
   }
   return { ok: true, value };
+}
+
+/** A dotted path into a JSON body, with the same text limits as a keyword. */
+export function parseJsonPath(value: unknown): ParseResult<string | null> {
+  const text = parseKeyword(value, "json_path");
+  if (!text.ok || text.value === null) return text;
+  const problem = jsonPathProblem(text.value);
+  return problem === null ? text : fail(problem);
 }
 
 function parsePushToken(value: unknown): ParseResult<string> {
@@ -324,10 +338,14 @@ function validateCrossFields(config: MonitorConfig): string | null {
     if (config.follow_redirects !== 0) return "follow_redirects is only allowed for pull monitors";
     if (config.ignore_tls !== 0) return "ignore_tls is only allowed for pull monitors";
     if (config.keyword !== null) return "keyword is only allowed for pull monitors";
+    if (config.json_path !== null || config.json_value !== null) return "json_path is only allowed for pull monitors";
     if (config.method !== "GET") return "method is only configurable for pull monitors";
   } else if (config.url === null) {
     return "pull monitors need a url";
   }
+  if (config.keyword === null && config.keyword_inverted !== 0) return "keyword_inverted needs a keyword";
+  if ((config.json_path === null) !== (config.json_value === null)) return "json_path and json_value go together";
+  if (config.keyword !== null && config.json_path !== null) return "json_path cannot be used together with a keyword";
   if (config.notify_type === "telegram") {
     if (config.notify_telegram_bot_token === null) {
       return "notify_telegram_bot_token is required when notify_type is telegram";
@@ -381,7 +399,10 @@ function applyFields(
     apply("latency_threshold_ms", parseLatencyThreshold, (value) => (config.latency_threshold_ms = value)),
     apply("follow_redirects", (value) => parseBoolean(value, "follow_redirects"), (value) => (config.follow_redirects = value ? 1 : 0)),
     apply("ignore_tls", (value) => parseBoolean(value, "ignore_tls"), (value) => (config.ignore_tls = value ? 1 : 0)),
-    apply("keyword", parseKeyword, (value) => (config.keyword = value)),
+    apply("keyword", (value) => parseKeyword(value), (value) => (config.keyword = value)),
+    apply("keyword_inverted", (value) => parseBoolean(value, "keyword_inverted"), (value) => (config.keyword_inverted = value ? 1 : 0)),
+    apply("json_path", parseJsonPath, (value) => (config.json_path = value)),
+    apply("json_value", (value) => parseKeyword(value, "json_value"), (value) => (config.json_value = value)),
     apply("group", parseGroup, (value) => (config.group_name = value)),
     apply("push_limit_per_hour", (value) => parsePushLimit(value, limits), (value) => (config.push_limit_per_hour = value)),
     apply("notify_type", parseNotifyType, (value) => (config.notify_type = value)),
@@ -403,13 +424,17 @@ function applyFields(
     config.notify_telegram_silent = 0;
   }
 
+  // Removing the keyword removes its switch with it.
+  if (config.keyword === null && !has("keyword_inverted")) config.keyword_inverted = 0;
+
   const crossError = validateCrossFields(config);
   if (crossError !== null) return fail(crossError);
-  // A HEAD answer has no body, so a keyword could never match. Refused when
-  // either field is part of the request (or on create), not on a rename of a
-  // row that already held both.
-  if (config.keyword !== null && config.method === "HEAD" && (has("keyword") || has("method"))) {
-    return fail("keyword cannot be checked with method HEAD; use GET or clear the keyword");
+  // A HEAD answer has no body to check. Refused when any of these fields is
+  // part of the request (or on create), not on a rename of a row that already
+  // held both.
+  if (config.method === "HEAD" && (has("keyword") || has("json_path") || has("method"))) {
+    if (config.keyword !== null) return fail("keyword cannot be checked with method HEAD; use GET or clear the keyword");
+    if (config.json_path !== null) return fail("json_path cannot be checked with method HEAD; use GET or clear the JSON check");
   }
   // Only a request that turns it on is refused, so a row that already has it
   // (moved from Docker/Node) can still be renamed, paused or switched off.
@@ -450,6 +475,9 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
   follow_redirects: 0,
   ignore_tls: 0,
   keyword: null,
+  keyword_inverted: 0,
+  json_path: null,
+  json_value: null,
   group_name: null,
   notify_type: null,
   notify_webhook_url: null,
@@ -523,6 +551,9 @@ export function parseUpdateBody(
     follow_redirects: existing.follow_redirects,
     ignore_tls: existing.ignore_tls,
     keyword: existing.keyword ?? null,
+    keyword_inverted: existing.keyword_inverted ?? 0,
+    json_path: existing.json_path ?? null,
+    json_value: existing.json_value ?? null,
     group_name: existing.group_name ?? null,
     notify_type: existing.notify_type,
     notify_webhook_url: existing.notify_webhook_url,
@@ -566,6 +597,11 @@ export interface AdminMonitor {
   ignore_tls: boolean;
   /** Exact text that must appear in the body, or null. Never public. */
   keyword: string | null;
+  /** The keyword must not appear. */
+  keyword_inverted: boolean;
+  /** The JSON check, or nulls. Never public. */
+  json_path: string | null;
+  json_value: string | null;
   /** The admin list's group, or null. Never public. */
   group: string | null;
   /** True when this row was copied from the main Canary. */
@@ -619,6 +655,9 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     follow_redirects: row.follow_redirects !== 0,
     ignore_tls: row.ignore_tls !== 0,
     keyword: row.keyword ?? null,
+    keyword_inverted: Boolean(row.keyword_inverted),
+    json_path: row.json_path ?? null,
+    json_value: row.json_value ?? null,
     group: row.group_name ?? null,
     copied: row.copied_from !== null,
     read_only: row.copied_from !== null,
@@ -703,13 +742,13 @@ export async function insertMonitorRow(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         keyword, group_name, push_token,
+         keyword, keyword_inverted, json_path, json_value, group_name, push_token,
          notify_type, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, push_limit_per_hour, rev, created_at, updated_at
        ) VALUES (
          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-         ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
        )`,
     )
     .bind(
@@ -726,6 +765,9 @@ export async function insertMonitorRow(
       config.follow_redirects,
       config.ignore_tls,
       config.keyword,
+      config.keyword_inverted,
+      config.json_path,
+      config.json_value,
       config.group_name,
       pushToken,
       config.notify_type,
@@ -762,7 +804,8 @@ export function updateMonitorStatement(
       `UPDATE monitors SET
          name = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?,
-         latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, keyword = ?, group_name = ?,
+         latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, keyword = ?,
+         keyword_inverted = ?, json_path = ?, json_value = ?, group_name = ?,
          notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -781,6 +824,9 @@ export function updateMonitorStatement(
       config.follow_redirects,
       config.ignore_tls,
       config.keyword,
+      config.keyword_inverted,
+      config.json_path,
+      config.json_value,
       config.group_name,
       config.notify_type,
       config.notify_webhook_url,
@@ -822,7 +868,10 @@ export async function updateMonitorRow(
     config.latency_threshold_ms !== row.latency_threshold_ms ||
     config.follow_redirects !== row.follow_redirects ||
     config.ignore_tls !== row.ignore_tls ||
-    config.keyword !== (row.keyword ?? null);
+    config.keyword !== (row.keyword ?? null) ||
+    config.keyword_inverted !== (row.keyword_inverted ?? 0) ||
+    config.json_path !== (row.json_path ?? null) ||
+    config.json_value !== (row.json_value ?? null);
   const alertsOff = row.notify_type !== null && config.notify_type === null;
   if (!timingChanged) {
     const update = updateMonitorStatement(
@@ -869,13 +918,14 @@ export async function budgetMonitors(
   excludeId: string | null,
 ): Promise<BudgetMonitor[]> {
   const result = await db
-    .prepare("SELECT id, type, interval_seconds, follow_redirects, keyword, paused, paused_until FROM monitors")
+    .prepare("SELECT id, type, interval_seconds, follow_redirects, keyword, json_path, paused, paused_until FROM monitors")
     .all<{
       id: string;
       type: MonitorType;
       interval_seconds: number;
       follow_redirects: number;
       keyword: string | null;
+      json_path: string | null;
       paused: number;
       paused_until: number | null;
     }>();
@@ -885,7 +935,7 @@ export async function budgetMonitors(
       type: row.type,
       interval_seconds: row.interval_seconds,
       follow_redirects: row.follow_redirects,
-      keyword: row.keyword !== null && row.keyword.length > 0,
+      keyword: hasBodyCheck(row),
       paused: row.paused !== 0,
       paused_until: row.paused_until ?? null,
     }));
@@ -918,7 +968,7 @@ export function storedBudgetMonitor(row: MonitorRecord): BudgetMonitor {
     type: row.type,
     interval_seconds: row.interval_seconds,
     follow_redirects: row.follow_redirects,
-    keyword: row.keyword !== null && row.keyword.length > 0,
+    keyword: hasBodyCheck(row),
     paused: row.paused !== 0,
     paused_until: row.paused_until ?? null,
   };

@@ -10,9 +10,9 @@ Each check sends one request to the monitor's URL and records a result:
 
 | Result | When |
 |---|---|
-| `up` | The response has a 2xx status, or exactly the expected status if the monitor sets one, and, if the monitor sets a keyword, the body contains it. |
+| `up` | The response has a 2xx status, or exactly the expected status if the monitor sets one, and the body passes the monitor's [keyword](#keyword-checks) or [JSON check](#json-checks), if it has one. |
 | `degraded` | As `up`, but slower than the monitor's latency threshold, or its certificate has 14 days or less left (Docker / Node only, see below). |
-| failure | Any other status, a timeout, a network error, a missing keyword, or a target Canary refuses to check. |
+| failure | Any other status, a timeout, a network error, a failed keyword or JSON check, or a target Canary refuses to check. |
 
 - One failure does not change the monitor's state, raises no event and sends
   no alert; it shows as a failed result. A second failure in a row makes the
@@ -59,7 +59,7 @@ A request that fails without a response stores "network error" and the cause.
 
 A pull monitor may set an optional `keyword`: a text that must appear in the
 response body. The match is exact and case-sensitive, as in Uptime Kuma: no
-patterns or regular expressions, no "must not appear" and no JSON paths.
+patterns or regular expressions.
 Canary looks at the page's source, not at the page as a browser draws it, so
 text that scripts add later is not seen.
 
@@ -72,6 +72,13 @@ text that scripts add later is not seen.
   body is not read.
 - If the text is missing, the result is `down` with the message
   `HTTP 200, keyword not found` (with the response's own status).
+- With `keyword_inverted` (in the form: **Down when the text appears**) it is
+  the other way round, for an error message that should never be on the page.
+  Finding it gives `HTTP 200, keyword found`. Canary calls the page clean only
+  after reading all of it: a page longer than the limit is `down` with
+  `HTTP 200, only the first 64 KB could be checked for the keyword`. It also
+  cannot see a text it cannot decode (another charset, see below), so such a
+  page passes.
 - The body is read as a stream and reading stops at the first match.
   Cloudflare reads at most **64 KB** of decoded body; Docker / Node reads at
   most **1 MB**. If the limit is reached without a match, the result is `down`
@@ -89,10 +96,35 @@ text that scripts add later is not seen.
   or the keyword. The admin API shows the keyword; the public status endpoint
   never returns it. Without a keyword, the body is not read.
 
+## JSON checks
+
+For an API that answers JSON, a pull monitor can check one value instead of a
+keyword: `json_path` and `json_value` (in the form: **JSON path** and
+**Expected value**).
+
+For the answer `{"data":{"items":[{"state":"ready","count":3}]}}`:
+
+| Path | Expected value |
+|---|---|
+| `data.items.0.state` | `ready` |
+| `data.items.0.count` | `3` |
+
+- Put dots between keys and use numbers for list items. There are no brackets,
+  wildcards or expressions, and a key with a dot in it cannot be reached.
+- Write text without quotes; capital letters matter. Numbers match by value,
+  so `3` and `3.0` are the same. `true`, `false` and `null` match those words.
+  A missing value, an object or a list never matches.
+- The result is `down` with `HTTP 200, JSON value does not match`,
+  `JSON value not found`, `answer is not JSON`, or
+  `JSON not checked, the answer is longer than the first 64 KB` (1 MB on
+  Docker / Node). No message quotes the answer.
+- Everything else is as for keywords: `GET` only, the status is judged first,
+  the same size limit, and the same limit on Cloudflare.
+
 ### Keyword limit on Cloudflare
 
 On Cloudflare, Canary allows at most **4 keyword checks a minute** for the
-whole installation. This is Canary's own limit, not a Cloudflare quota.
+whole installation, JSON checks included. This is Canary's own limit, not a Cloudflare quota.
 Docker / Node has no keyword budget.
 
 - It is counted like web checks a minute: a monitor checked every 5 minutes

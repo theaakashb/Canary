@@ -3,7 +3,7 @@ import type { TickLimits } from "./limits.ts";
 import { certificateWarning } from "./certificate.ts";
 import { FAILURE, failureMessage } from "./failure.ts";
 import type { HomeRoutes } from "../home-routes.ts";
-import { hasKeyword, keywordBodyLimitLabel, scanBodyForKeyword } from "./keyword.ts";
+import { checkJsonBody, hasBodyCheck, keywordBodyLimitLabel, scanBodyForKeyword, type JsonCheckResult } from "./keyword.ts";
 import { checkTarget, type TargetCheck } from "./target.ts";
 
 /** Extra choices a check makes of its request function. */
@@ -11,7 +11,7 @@ export interface FetchOptions {
   /**
    * The caller will read the response body. `fetch` always returns it;
    * `insecureFetch` otherwise closes the connection at the headers and
-   * returns no body, as it always has. True only for monitors with a keyword.
+   * returns no body, as it always has. True only for monitors with a keyword or JSON check.
    */
   readBody?: boolean;
   /**
@@ -106,6 +106,30 @@ function isExpected(status: number, expected: number | null): boolean {
   return expected === null ? status >= 200 && status <= 299 : status === expected;
 }
 
+const JSON_FAILURES: Record<Exclude<JsonCheckResult, "match" | "too_large">, string> = {
+  mismatch: "JSON value does not match",
+  missing: "JSON value not found",
+  not_json: "answer is not JSON",
+};
+
+/** Why the body fails the monitor's check, or null. Never quotes the body, the text, the path or a value. */
+async function bodyFailure(row: MonitorRecord, body: Response["body"], limitBytes: number): Promise<string | null> {
+  const within = `the first ${keywordBodyLimitLabel(limitBytes)}`;
+  if (row.json_path) {
+    const result = await checkJsonBody(body, row.json_path, row.json_value ?? "", limitBytes);
+    if (result === "match") return null;
+    return result === "too_large" ? `JSON not checked, the answer is longer than ${within}` : JSON_FAILURES[result];
+  }
+  const scan = await scanBodyForKeyword(body, row.keyword!, limitBytes);
+  if (row.keyword_inverted) {
+    if (scan.found) return "keyword found";
+    // The rest was never seen, so it is not reported as clean.
+    return scan.reachedLimit ? `only ${within} could be checked for the keyword` : null;
+  }
+  if (scan.found) return null;
+  return scan.reachedLimit ? `keyword not found in ${within}` : "keyword not found";
+}
+
 /** Discard a response body without reading it into memory. */
 async function discardBody(response: Response): Promise<void> {
   try {
@@ -128,11 +152,12 @@ function errorText(error: unknown): string {
  * starts, and covers every redirect hop. Redirects are followed only when the
  * monitor enables them, at most `limits.maxRedirects` hops, each target
  * checked again. The latency is the time to the final response's headers.
- * Without a keyword the body is never read; with one it is read as a stream
- * only when the status is the expected one, at most `limits.keywordBodyLimitBytes`
- * decoded bytes (64 KB on Cloudflare, 1 MB on Docker/Node), stopping at the
- * first exact, case-sensitive match. A missing keyword is
- * `down`, with a message that never quotes the body. An unexpected status, a
+ * Without a keyword or JSON check the body is never read; with one it is read as
+ * a stream only when the status is the expected one, at most `limits.keywordBodyLimitBytes`
+ * decoded bytes (64 KB on Cloudflare, 1 MB on Docker/Node). A missing keyword,
+ * a found one when inverted, a JSON value that differs, or a body cut off
+ * before it could be judged is `down`, with a message that never quotes the
+ * body. An unexpected status, a
  * timeout or a network error is `down`; a success slower than the monitor's
  * threshold is `degraded`. The timeout covers the body read too. Aborting
  * `signal` (the tick stopping) drops the check without a result.
@@ -188,7 +213,7 @@ export async function runHttpCheck(
   let method = row.method.toUpperCase();
   if (!CHECKED_METHODS.has(method)) return fail(`method ${row.method} is not supported; use GET or HEAD`);
   const ignoreTls = Boolean(row.ignore_tls);
-  const keyword = hasKeyword(row) ? row.keyword! : null;
+  const bodyCheck = hasBodyCheck(row);
   if (ignoreTls && options.insecureFetch === undefined) {
     // Neutral on purpose: this message can be public at `details` visibility.
     return fail("this check is not supported on this target");
@@ -217,7 +242,7 @@ export async function runHttpCheck(
     validTo = Math.min(validTo, end);
   };
   const sendOptions: FetchOptions = {
-    ...(keyword === null ? {} : { readBody: true }),
+    ...(bodyCheck ? { readBody: true } : {}),
     ...(target.url.protocol === "https:" && !ignoreTls ? { onCertificate } : {}),
   };
   try {
@@ -262,18 +287,13 @@ export async function runHttpCheck(
         await discardBody(response);
         return fail(`HTTP ${response.status}, expected ${expectedText(row.expected_status)}`, latencyMs);
       }
-      if (keyword === null) {
+      if (!bodyCheck) {
         await discardBody(response);
       } else {
-        const scan = await scanBodyForKeyword(response.body, keyword, limits.keywordBodyLimitBytes);
+        const failure = await bodyFailure(row, response.body, limits.keywordBodyLimitBytes);
         if (timedOut) return timeout();
         if (options.signal?.aborted) return { result: null, subrequests };
-        if (!scan.found) {
-          const message = scan.reachedLimit
-            ? `HTTP ${response.status}, keyword not found in the first ${keywordBodyLimitLabel(limits.keywordBodyLimitBytes)}`
-            : `HTTP ${response.status}, keyword not found`;
-          return fail(message, latencyMs);
-        }
+        if (failure !== null) return fail(`HTTP ${response.status}, ${failure}`, latencyMs);
       }
       const slow = row.latency_threshold_ms !== null && latencyMs > row.latency_threshold_ms;
       const answer = `HTTP ${response.status}${slow ? ` in ${latencyMs} ms, over ${row.latency_threshold_ms} ms` : ""}`;

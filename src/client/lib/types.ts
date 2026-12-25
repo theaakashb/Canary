@@ -52,6 +52,9 @@ export interface ApiMonitor {
   follow_redirects: boolean;
   ignore_tls: boolean;
   keyword?: string | null;
+  keyword_inverted?: boolean;
+  json_path?: string | null;
+  json_value?: string | null;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url_set: boolean;

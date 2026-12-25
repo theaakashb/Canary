@@ -1,5 +1,7 @@
-// Keyword checks for pull monitors: an exact, case-sensitive text that must
-// appear in the response body.
+// Body checks for pull monitors: an exact, case-sensitive text that must (or,
+// inverted, must not) appear in the response body, or a value at a dotted path
+// in a JSON body. All share one reader, one byte limit and one budget, called
+// "keyword checks" after the first of them.
 //
 // The body is read as a stream and scanning stops at the first match. The
 // scheduler's limits set how many decoded bytes a check reads at most: 64 KB
@@ -17,9 +19,9 @@
 /** Longest keyword accepted, in Unicode characters (code points). */
 export const KEYWORD_MAX_LENGTH = 200;
 
-/** Whether a monitor row has a keyword check. */
-export function hasKeyword(row: { keyword?: string | null }): boolean {
-  return typeof row.keyword === "string" && row.keyword.length > 0;
+/** Whether a monitor row reads the body: a keyword or a JSON check. */
+export function hasBodyCheck(row: { keyword?: string | null; json_path?: string | null }): boolean {
+  return Boolean(row.keyword) || Boolean(row.json_path);
 }
 
 /** `64 KB` or `1 MB` for messages: the limit is a whole number of KB or MB. */
@@ -33,41 +35,35 @@ export type KeywordScanResult =
   | { found: false; reachedLimit: boolean };
 
 /**
- * Stream `body` looking for the exact, case-sensitive `keyword`. Reads at
- * most `limitBytes` decoded bytes and cancels the stream as soon as it finds
- * a match or reaches the limit. Text spanning two chunks still matches: the
- * last `keyword.length - 1` UTF-16 code units of each chunk are carried into
- * the next. The caller owns timeout and abort handling; a read that fails
- * (for example because the response was aborted) rejects.
+ * Stream `body` as decoded UTF-8 text into `onText`, reading at most
+ * `limitBytes` decoded bytes. Stops, cancelling the stream, as soon as
+ * `onText` returns true or the limit is reached. The caller owns timeout and
+ * abort handling; a read that fails (for example because the response was
+ * aborted) rejects.
  */
-export async function scanBodyForKeyword(
+async function readBody(
   body: ReadableStream<Uint8Array> | null,
-  keyword: string,
   limitBytes: number,
-): Promise<KeywordScanResult> {
-  if (body === null) return { found: false, reachedLimit: false };
+  onText: (text: string) => boolean,
+): Promise<{ stopped: boolean; reachedLimit: boolean }> {
+  if (body === null) return { stopped: false, reachedLimit: false };
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
-  const overlap = keyword.length - 1;
-  let carry = "";
   let total = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) {
         const tail = decoder.decode();
-        if (tail.length > 0 && (carry + tail).indexOf(keyword) !== -1) return { found: true };
-        return { found: false, reachedLimit: false };
+        return { stopped: tail.length > 0 && onText(tail), reachedLimit: false };
       }
       if (value === undefined || value.length === 0) continue;
       const remaining = limitBytes - total;
       const atLimit = value.length >= remaining;
       const chunk = atLimit ? value.subarray(0, remaining) : value;
       total += chunk.length;
-      const text = carry + decoder.decode(chunk, { stream: true });
-      if (text.indexOf(keyword) !== -1) return { found: true };
-      carry = overlap > 0 ? text.slice(-overlap) : "";
-      if (atLimit || total >= limitBytes) return { found: false, reachedLimit: true };
+      if (onText(decoder.decode(chunk, { stream: true }))) return { stopped: true, reachedLimit: false };
+      if (atLimit || total >= limitBytes) return { stopped: false, reachedLimit: true };
     }
   } finally {
     try {
@@ -76,4 +72,90 @@ export async function scanBodyForKeyword(
       // The stream is already gone; nothing is left to release.
     }
   }
+}
+
+/**
+ * Look for the exact, case-sensitive `keyword`, stopping at the first match.
+ * Text spanning two chunks still matches: the last `keyword.length - 1` UTF-16
+ * code units of each chunk are carried into the next.
+ */
+export async function scanBodyForKeyword(
+  body: ReadableStream<Uint8Array> | null,
+  keyword: string,
+  limitBytes: number,
+): Promise<KeywordScanResult> {
+  const overlap = keyword.length - 1;
+  let carry = "";
+  const read = await readBody(body, limitBytes, (chunk) => {
+    const text = carry + chunk;
+    if (text.indexOf(keyword) !== -1) return true;
+    carry = overlap > 0 ? text.slice(-overlap) : "";
+    return false;
+  });
+  return read.stopped ? { found: true } : { found: false, reachedLimit: read.reachedLimit };
+}
+
+export type JsonCheckResult = "match" | "mismatch" | "missing" | "not_json" | "too_large";
+
+/**
+ * Why `path` cannot be used, or null. Dotted keys and array indexes only
+ * (`data.items.0.state`), so a key that holds a dot cannot be addressed.
+ */
+export function jsonPathProblem(path: string): string | null {
+  if (/[[\]]/.test(path)) return "json_path uses dots for array indexes, such as items.0.name, not brackets";
+  if (path.split(".").includes("")) return "json_path must not start or end with a dot or hold two in a row";
+  return null;
+}
+
+/** The value at `path`, or undefined. Own properties only; arrays take indexes only. */
+export function valueAtPath(document: unknown, path: string): unknown {
+  let node = document;
+  for (const key of path.split(".")) {
+    if (typeof node !== "object" || node === null || !Object.hasOwn(node, key)) return undefined;
+    if (Array.isArray(node) && !/^(0|[1-9]\d*)$/.test(key)) return undefined;
+    node = (node as Record<string, unknown>)[key];
+  }
+  return node;
+}
+
+/**
+ * Whether a found value equals the expected text. A string compares exactly
+ * and case-sensitively. A number compares by value with an expected JSON
+ * number (`1`, `1.0` and `1e0` are equal), `true`, `false` and `null` only
+ * with that word. A missing value, an object or an array never matches.
+ */
+export function jsonValueMatches(found: unknown, expected: string): boolean {
+  if (typeof found === "string") return found === expected;
+  if (typeof found === "number") {
+    return /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(expected) && Number(expected) === found;
+  }
+  if (typeof found === "boolean" || found === null) return String(found) === expected;
+  return false;
+}
+
+/**
+ * Read the whole body, parse it as JSON and compare the value at `path`. A
+ * body that reaches the limit is never parsed: a cut-off answer proves nothing.
+ */
+export async function checkJsonBody(
+  body: ReadableStream<Uint8Array> | null,
+  path: string,
+  expected: string,
+  limitBytes: number,
+): Promise<JsonCheckResult> {
+  const parts: string[] = [];
+  const read = await readBody(body, limitBytes, (chunk) => {
+    parts.push(chunk);
+    return false;
+  });
+  if (read.reachedLimit) return "too_large";
+  let document: unknown;
+  try {
+    document = JSON.parse(parts.join(""));
+  } catch {
+    return "not_json";
+  }
+  const found = valueAtPath(document, path);
+  if (found === undefined) return "missing";
+  return jsonValueMatches(found, expected) ? "match" : "mismatch";
 }

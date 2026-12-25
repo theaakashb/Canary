@@ -68,6 +68,9 @@ export interface FormValues {
   follow: boolean;
   ignoreTls: boolean;
   keyword: string;
+  inverted: boolean;
+  jsonPath: string;
+  jsonValue: string;
   pushEvery: Amount;
   grace: Amount;
   token: string;
@@ -96,6 +99,9 @@ export function emptyForm(kind: "pull" | "push" = "pull"): FormValues {
     follow: false,
     ignoreTls: false,
     keyword: "",
+    inverted: false,
+    jsonPath: "",
+    jsonValue: "",
     pushEvery: { n: "1", unit: "hours" },
     grace: { n: "1", unit: "minutes" },
     token: "",
@@ -130,6 +136,9 @@ export function formFrom(m: ApiMonitor): FormValues {
     follow: m.follow_redirects,
     ignoreTls: m.ignore_tls,
     keyword: m.keyword ?? "",
+    inverted: m.keyword_inverted ?? false,
+    jsonPath: m.json_path ?? "",
+    jsonValue: m.json_value ?? "",
     pushEvery: m.type === "push" ? toAmount(m.interval_seconds, PUSH_UNITS) : base.pushEvery,
     grace: toAmount(m.grace_seconds, GRACE_UNITS),
     channel: m.notify_type ?? "none",
@@ -207,6 +216,9 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     follow: v.follow !== initial.follow,
     ignoreTls: v.ignoreTls !== initial.ignoreTls,
     keyword: v.keyword !== initial.keyword,
+    inverted: v.inverted !== initial.inverted,
+    jsonPath: v.jsonPath.trim() !== initial.jsonPath.trim(),
+    jsonValue: v.jsonValue !== initial.jsonValue,
     pushEvery: amount(v.pushEvery) !== amount(initial.pushEvery),
     grace: amount(v.grace) !== amount(initial.grace),
     token: v.token.trim() !== initial.token.trim(),
@@ -313,6 +325,20 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
     if ((send("keyword") || send("method")) && v.method === "HEAD" && v.keyword !== "" && !p.keyword) {
       p.keyword = "A HEAD request has no body. Use GET or clear the keyword.";
     }
+    // The switch only means something with a keyword; without one the server turns it off.
+    if (v.keyword !== "" && (edit ? t!.inverted : v.inverted)) body.keyword_inverted = v.inverted;
+    const path = v.jsonPath.trim();
+    if (edit ? t!.jsonPath || t!.jsonValue || t!.keyword || t!.method : path !== "" || v.jsonValue !== "") {
+      if (path === "" && v.jsonValue !== "") p.jsonPath = "Type the path to the value, or clear the expected value.";
+      else if (path !== "" && v.jsonValue === "") p.jsonValue = "Type the value this path should have.";
+      else if (path !== "" && v.keyword !== "") p.jsonPath = "Use a keyword or a JSON check, not both.";
+      else if (path !== "" && v.method === "HEAD") p.jsonPath = "A HEAD request has no body. Use GET or clear the JSON check.";
+      else if (/[[\]]/.test(path) || (path !== "" && path.split(".").includes(""))) p.jsonPath = "Put dots between keys and list numbers, such as items.0.name.";
+      else if (Array.from(path).length > 200) p.jsonPath = "Use 200 characters or fewer.";
+      else if (Array.from(v.jsonValue).length > 200) p.jsonValue = "Use 200 characters or fewer.";
+    }
+    if (send("jsonPath") && (edit || path !== "")) body.json_path = path || null;
+    if (send("jsonValue") && (edit || v.jsonValue !== "")) body.json_value = v.jsonValue || null;
   } else {
     if (send("pushEvery")) {
       const s = interval(v.pushEvery, "Expect a push every", min, p, "pushEvery");
@@ -405,6 +431,8 @@ const API_FIELD: Record<string, Field | "interval"> = {
   expected_status: "expected",
   timeout_ms: "timeout",
   keyword: "keyword",
+  json_path: "jsonPath",
+  json_value: "jsonValue",
   grace_seconds: "grace",
   push_token: "token",
   notify_telegram_bot_token: "bot",
@@ -483,6 +511,15 @@ export function apiProblem(code: string, message: string, kind: "pull" | "push",
       else if (/only allowed for pull/.test(lower)) text = "Keywords are only for web monitors.";
       else text = "Check the keyword.";
       break;
+    case "jsonPath":
+    case "jsonValue":
+      if (/head/.test(lower)) text = "A HEAD request has no body. Use GET or clear the JSON check.";
+      else if (/together with a keyword/.test(lower)) text = "Use a keyword or a JSON check, not both.";
+      else if (/go together/.test(lower)) text = "A JSON check needs both the path and the expected value.";
+      else if (/at most/.test(lower)) text = "Use 200 characters or fewer.";
+      else if (/bracket|dot/.test(lower)) text = "Put dots between keys and list numbers, such as items.0.name.";
+      else text = "Check the JSON check.";
+      break;
     case "token":
       text = "Use 10 to 32 letters, digits, _ or -, or leave it empty.";
       break;
@@ -543,7 +580,7 @@ export function pauseSeconds(choice: PauseChoice, now: number, custom: Amount): 
 }
 
 /** The first field with a problem, in the order the form shows them. */
-export const FIELD_ORDER: Field[] = ["name", "group", "url", "every", "slow", "expected", "timeout", "keyword", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook"];
+export const FIELD_ORDER: Field[] = ["name", "group", "url", "every", "slow", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook"];
 
 /** Whether text is valid Unicode: no lone surrogate code units (String.prototype.isWellFormed is newer than Safari 16.4). */
 export function wellFormed(text: string): boolean {

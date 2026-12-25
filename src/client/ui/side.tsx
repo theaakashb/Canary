@@ -315,7 +315,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
         ["Slow after", m.latency_threshold_ms === null ? "never" : ms(m.latency_threshold_ms)],
         ["Gives up after", duration(m.timeout_ms)],
         ["Redirects", m.follow_redirects ? "followed, up to 3" : "not followed"],
-        ...(m.keyword ? [["Keyword", `"${m.keyword}"`] as [string, string]] : []),
+        ...(m.keyword ? [["Keyword", `"${m.keyword}"${m.keyword_inverted ? " must not appear" : ""}`] as [string, string]] : []),
+        ...(m.json_path ? [["JSON check", `${m.json_path} is ${m.json_value}`] as [string, string]] : []),
         ...(m.ignore_tls ? [["Certificates", "unverified accepted"] as [string, string]] : []),
         ["Alerts", m.notify_type ? CHANNEL[m.notify_type] : "None"],
       ];

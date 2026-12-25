@@ -70,6 +70,10 @@ interface StoredMonitor {
   follow_redirects: boolean;
   ignore_tls: boolean;
   keyword: string | null;
+  // Optional: state saved by an older demo lacks them.
+  keyword_inverted?: boolean;
+  json_path?: string | null;
+  json_value?: string | null;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_webhook_url_set: boolean;
@@ -986,6 +990,9 @@ export function createStandin(options: StandinOptions = {}): Standin {
       follow_redirects: m.follow_redirects,
       ignore_tls: m.ignore_tls,
       keyword: m.keyword,
+      keyword_inverted: m.keyword_inverted ?? false,
+      json_path: m.json_path ?? null,
+      json_value: m.json_value ?? null,
       push_token: m.push_token,
       notify_type: m.notify_type,
       notify_webhook_url_set: m.notify_webhook_url_set,
@@ -1043,7 +1050,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       total += rate;
       if (m.type === "pull") {
         pull += rate;
-        if (m.keyword !== null && m.keyword.length > 0) keyword += 60 / m.interval_seconds;
+        if (m.keyword || m.json_path) keyword += 60 / m.interval_seconds;
       }
     }
     return { pull: round6(pull), total: round6(total), keyword: round6(keyword) };
@@ -1177,6 +1184,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
     const keyword = parsedKeyword.value;
     if (type === "push" && keyword !== null) return apiFailure(400, "invalid_request", "keyword is only allowed for pull monitors");
     if (keyword !== null && method === "HEAD") return apiFailure(400, "invalid_request", "keyword cannot be checked with method HEAD; use GET or clear the keyword");
+    const jsonPath = typeof body.json_path === "string" && body.json_path ? body.json_path : null;
+    const jsonValue = typeof body.json_value === "string" && body.json_value ? body.json_value : null;
     const id = `m${state.next_id++}`;
     const rawGroup = typeof body.group === "string" && body.group.trim() ? body.group.trim().slice(0, 64) : null;
     const group = canonicalGroup(rawGroup);
@@ -1194,6 +1203,9 @@ export function createStandin(options: StandinOptions = {}): Standin {
       follow_redirects: body.follow_redirects === true,
       ignore_tls: false,
       keyword,
+      keyword_inverted: keyword !== null && body.keyword_inverted === true,
+      json_path: jsonPath,
+      json_value: jsonValue,
       push_token: type === "push" ? (typeof body.push_token === "string" && body.push_token ? body.push_token : `demo-new-${id}-token`) : null,
       notify_type: notify,
       notify_webhook_url_set: notify === "webhook" && typeof body.notify_webhook_url === "string" && body.notify_webhook_url !== "",
@@ -1266,6 +1278,10 @@ export function createStandin(options: StandinOptions = {}): Standin {
       m.keyword = parsedKeyword.value;
     }
     if (touchesMethod) m.method = body.method as string;
+    if (typeof body.keyword_inverted === "boolean") m.keyword_inverted = body.keyword_inverted;
+    if (m.keyword === null) m.keyword_inverted = false;
+    if ("json_path" in body) m.json_path = typeof body.json_path === "string" && body.json_path ? body.json_path : null;
+    if ("json_value" in body) m.json_value = typeof body.json_value === "string" && body.json_value ? body.json_value : null;
     if (m.type === "push" && m.keyword !== null) return apiFailure(400, "invalid_request", "keyword is only allowed for pull monitors");
     if (m.keyword !== null && m.method === "HEAD" && (touchesKeyword || touchesMethod)) {
       return apiFailure(400, "invalid_request", "keyword cannot be checked with method HEAD; use GET or clear the keyword");

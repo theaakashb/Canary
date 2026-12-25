@@ -31,7 +31,7 @@ export interface BudgetMonitor {
    * counts as `1 + maxRedirects` checks (4).
    */
   follow_redirects?: boolean | number;
-  /** A pull monitor with a keyword reads its body, so it counts in the keyword budget. */
+  /** Set for a pull monitor that reads its body (keyword or JSON check): it counts in the keyword budget. */
   keyword?: string | null | boolean;
 }
 
