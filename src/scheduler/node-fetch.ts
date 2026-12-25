@@ -12,18 +12,24 @@ type OnCertificate = NonNullable<FetchOptions["onCertificate"]>;
 // known socket, new or kept open from an earlier check.
 const caller = new AsyncLocalStorage<OnCertificate>();
 const waiting = new WeakMap<object, OnCertificate>();
+// Before 24.22.0 Node gives a socket's certificate only once, so its end date is kept.
+const endDates = new WeakMap<TLSSocket, number>();
 
 subscribe("undici:request:create", (message) => {
   const onCertificate = caller.getStore();
-  if (onCertificate) waiting.set((message as { request: object }).request, onCertificate);
+  const { request } = message as { request: { method: string } };
+  // CONNECT opens a tunnel through a proxy: that certificate is the proxy's own.
+  if (onCertificate && request.method !== "CONNECT") waiting.set(request, onCertificate);
 });
 
 subscribe("undici:client:sendHeaders", (message) => {
   const { request, socket } = message as { request: object; socket: unknown };
   const onCertificate = waiting.get(request);
   if (!onCertificate || !(socket instanceof TLSSocket)) return;
-  const validTo = socket.getPeerX509Certificate()?.validToDate.getTime();
-  if (validTo !== undefined) onCertificate(validTo);
+  const validTo = endDates.get(socket) ?? socket.getPeerX509Certificate()?.validToDate.getTime();
+  if (validTo === undefined) return;
+  endDates.set(socket, validTo);
+  onCertificate(validTo);
 });
 
 new Headers(); // Node loads fetch, and creates the global dispatcher, on first use.
@@ -43,4 +49,5 @@ const dispatcher = new globalDispatcher.constructor({ connect: noSessions, reque
 
 /** `fetch`, which also reports the end date of the certificate on the connection it uses. */
 export const nodeFetch: FetchLike = (input, init, options) =>
-  options?.onCertificate ? caller.run(options.onCertificate, () => fetch(input, { ...init, dispatcher } as RequestInit)) : fetch(input, init);
+  // An http:// hop can go out on the connection to an https:// proxy, whose certificate does not count.
+  options?.onCertificate && input.startsWith("https:") ? caller.run(options.onCertificate, () => fetch(input, { ...init, dispatcher } as RequestInit)) : fetch(input, init);

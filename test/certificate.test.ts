@@ -2,11 +2,16 @@
 // whose certificates are made by openssl when the suite starts.
 
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttp } from "node:http";
 import { createServer, type Server } from "node:https";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import tls from "node:tls";
+import { promisify } from "node:util";
 import { certificateWarning } from "../src/scheduler/certificate.ts";
 import { runHttpCheck, type CheckResult } from "../src/scheduler/http-check.ts";
 import { insecureFetch } from "../src/scheduler/insecure-fetch.ts";
@@ -182,6 +187,76 @@ test("checks at the same time each read their own connection, new or kept open",
       ),
     );
     assert.deepEqual(outcomes.map((o) => o.result?.status), Array.from({ length: 12 }, (_, i) => (i % 2 ? "degraded" : "up")));
+  }
+});
+
+test("a kept connection still gives its end date where Node shows its certificate only once", async (t) => {
+  // As Node does before 24.22.0.
+  const given = new WeakSet<tls.TLSSocket>();
+  const real = tls.TLSSocket.prototype.getPeerX509Certificate;
+  t.mock.method(tls.TLSSocket.prototype, "getPeerX509Certificate", function (this: tls.TLSSocket) {
+    if (given.has(this)) return undefined;
+    given.add(this);
+    return real.call(this);
+  });
+  const target = await startTarget("days9");
+  let connections = 0;
+  target.server.on("secureConnection", () => (connections += 1));
+  const ends: number[] = [];
+  // The body is read to its end: dropping it, as a check does, can close the connection.
+  for (let i = 0; i < 6; i++) await (await nodeFetch(target.base, {}, { onCertificate: (end) => ends.push(end) })).text();
+  assert.equal(ends.length, 6);
+  assert.equal(new Set(ends).size, 1);
+  assert.ok(connections < 6, "a connection was used again");
+});
+
+test("the certificate of an https:// proxy does not count", async () => {
+  const far = await startTarget("days90");
+  const near = await startTarget("days9");
+  const plain = createHttp((_, response) => response.end("ok"));
+  await new Promise<void>((resolve) => plain.listen(0, "127.0.0.1", resolve));
+  let tunnels = 0;
+  const proxy = createServer(certificates.days9, (_, response) => response.end("ok"));
+  proxy.on("connect", (request, socket) => {
+    tunnels += 1;
+    const upstream = connect(Number(request.url!.split(":")[1]), "127.0.0.1", () => {
+      socket.write("HTTP/1.1 200 OK\r\n\r\n");
+      upstream.pipe(socket).pipe(upstream);
+    });
+    upstream.on("error", () => socket.destroy());
+    socket.on("error", () => upstream.destroy());
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const dir = mkdtempSync(join(tmpdir(), "canary-ca-"));
+  try {
+    const ca = join(dir, "ca.pem");
+    writeFileSync(ca, certificates.days9.cert + certificates.days90.cert);
+    const address = `https://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    const urls = [far.base, near.base, `http://127.0.0.1:${(plain.address() as AddressInfo).port}`];
+    // Node reads proxy settings only when it starts.
+    const script = `
+      const { nodeFetch } = await import(${JSON.stringify(new URL("../src/scheduler/node-fetch.ts", import.meta.url).href)});
+      const counts = [];
+      for (const url of ${JSON.stringify(urls)}) {
+        const days = [];
+        const response = await nodeFetch(url, {}, { onCertificate: (end) => days.push(Math.round((end - Date.now()) / 86400000)) });
+        await response.text();
+        counts.push(days);
+      }
+      console.log(JSON.stringify(counts));
+      process.exit();`;
+    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
+      env: { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: address, HTTP_PROXY: address, NODE_EXTRA_CA_CERTS: ca },
+      timeout: 20_000,
+    });
+    assert.deepEqual(JSON.parse(stdout), [[90], [9], []]);
+    assert.ok(tunnels >= 2, "the requests went through the proxy");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    proxy.closeAllConnections();
+    proxy.close();
+    plain.closeAllConnections();
+    plain.close();
   }
 });
 
