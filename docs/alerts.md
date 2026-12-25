@@ -115,6 +115,12 @@ Answer with any `2xx` status. Canary does not follow redirects.
 A webhook gets this JSON only. Canary cannot change the body or add headers, so
 a service that expects its own format needs something in between.
 
+## Set alerts on several monitors
+
+In the list, press **Select**, tick the monitors and press **Set alerts**. What
+you enter replaces their alert settings. Choosing **Nothing** turns alerts off
+and removes the saved token or address.
+
 ## Send a test alert
 
 A test uses the saved settings, so save first. Press **Send test alert** on the
