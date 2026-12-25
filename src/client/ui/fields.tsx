@@ -31,7 +31,7 @@ function Below({ id, hint, problem }: { id: string; hint?: ComponentChildren; pr
   );
 }
 
-export function TextField({ id, label, hint, problem, value, onInput, mono, type = "text", placeholder, list, inputMode }: FieldProps & {
+export function TextField({ id, label, hint, problem, value, onInput, mono, type = "text", placeholder, list, inputMode, disabled }: FieldProps & {
   value: string;
   onInput(v: string): void;
   mono?: boolean;
@@ -39,6 +39,7 @@ export function TextField({ id, label, hint, problem, value, onInput, mono, type
   placeholder?: string;
   list?: string;
   inputMode?: "numeric" | "url" | "text";
+  disabled?: boolean;
 }) {
   // Preact's types tie `list` to some input types only; both are plain attributes here.
   const kind = { type, list } as Record<string, string | undefined>;
@@ -50,6 +51,7 @@ export function TextField({ id, label, hint, problem, value, onInput, mono, type
         class={`cn-input${mono ? " cn-mono" : ""}`}
         id={id}
         value={value}
+        disabled={disabled}
         placeholder={placeholder}
         inputMode={inputMode}
         autoComplete="off"

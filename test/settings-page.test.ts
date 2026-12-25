@@ -1,120 +1,45 @@
 // The Settings page itself, rendered and driven: what a change marks, what a
-// save sends, and what the page shows afterwards. The DOM below is only what
-// Preact touches, so no DOM library is needed.
+// save sends, and what the page shows afterwards.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
-import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import ts from "typescript";
-
-registerHooks({
-  load(url, context, next) {
-    if (!url.endsWith(".tsx")) return next(url, context);
-    const source = ts.transpileModule(readFileSync(fileURLToPath(url), "utf8"), {
-      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext, jsx: ts.JsxEmit.ReactJSX, jsxImportSource: "preact" },
-    }).outputText;
-    return { format: "module", source, shortCircuit: true };
-  },
-});
-
-let focused: string | undefined;
-const page = { activeElement: null as El | null, body: null as El | null };
-
-class El {
-  childNodes: El[] = [];
-  parentNode: El | null = null;
-  attributes: { name: string; value: string }[] = [];
-  style: Record<string, string> = {};
-  value = "";
-  checked = false;
-  disabled = false;
-  listeners: [string, (this: El, event: object) => void][] = [];
-  readonly nodeType: number;
-  readonly localName: string;
-  data: string;
-  constructor(localName: string, data = "") {
-    this.localName = localName;
-    this.nodeType = localName === "#text" ? 3 : 1;
-    this.data = data;
-  }
-  get firstChild(): El | null {
-    return this.childNodes[0] ?? null;
-  }
-  get nextSibling(): El | null {
-    return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this) + 1] ?? null;
-  }
-  insertBefore(node: El, before: El | null): El {
-    node.remove();
-    node.parentNode = this;
-    this.childNodes.splice(before ? this.childNodes.indexOf(before) : this.childNodes.length, 0, node);
-    return node;
-  }
-  appendChild(node: El): El {
-    return this.insertBefore(node, null);
-  }
-  removeChild(node: El): void {
-    node.remove();
-  }
-  remove(): void {
-    this.parentNode?.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1);
-    this.parentNode = null;
-  }
-  setAttribute(name: string, value: unknown): void {
-    this.removeAttribute(name);
-    this.attributes.push({ name, value: String(value) });
-  }
-  removeAttribute(name: string): void {
-    this.attributes = this.attributes.filter((a) => a.name !== name);
-  }
-  attr(name: string): string | undefined {
-    return this.attributes.find((a) => a.name === name)?.value;
-  }
-  addEventListener(type: string, listener: (this: El, event: object) => void): void {
-    this.listeners.push([type, listener]);
-  }
-  removeEventListener(type: string): void {
-    this.listeners = this.listeners.filter(([t]) => t !== type);
-  }
-  focus(): void {
-    focused = this.text;
-    page.activeElement = this;
-  }
-  get text(): string {
-    return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.text).join("");
-  }
-  all(match: (el: El) => boolean): El[] {
-    return [...(match(this) ? [this] : []), ...this.childNodes.flatMap((c) => c.all(match))];
-  }
-}
-
-const stored = new Map<string, string>();
-page.body = new El("body");
-Object.assign(globalThis, {
-  document: Object.assign(page, {
-    createElement: (name: string) => new El(name),
-    createElementNS: (_ns: string, name: string) => new El(name),
-    createTextNode: (data: string) => new El("#text", data),
-    documentElement: Object.assign(new El("html"), { dataset: {} }),
-    querySelector: () => null,
-  }),
-  localStorage: { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => void stored.set(k, v) },
-  requestAnimationFrame: (run: () => void) => setTimeout(run, 0),
-  cancelAnimationFrame: clearTimeout,
-});
+import { El, page as dom } from "./helpers/dom.ts";
 
 const { h, render } = await import(String("preact"));
 // Computed paths: the server type check must not pull in browser code or its DOM types.
 const { SettingsPage } = await import(new URL("../src/client/ui/pages.tsx", import.meta.url).href);
 
-/** Lets answers arrive and Preact render and run its effects. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
+// Requests out, and how often that has changed. A held answer counts as neither.
+let pending = 0;
+let moved = 0;
+function count(by: 1 | -1) {
+  pending += by;
+  moved++;
+}
+
+/** Until every answer has arrived and 60 ms have passed for Preact to render and run its effects. */
+async function settle() {
+  let before: number;
+  do {
+    before = moved;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  } while (pending > 0 || moved !== before);
+}
+
+async function held<T>(answer: Promise<T>): Promise<T> {
+  count(-1);
+  try {
+    return await answer;
+  } finally {
+    count(1);
+  }
+}
 
 interface Settings {
   visibility: string;
   public_refresh_seconds: number;
   standby_for?: string | null;
+  public_notice?: { text: string; level: string; ends_at: number | null } | null;
 }
 type Outcome = "ok" | "refused" | "lost" | "signed-out" | "held";
 
@@ -131,9 +56,12 @@ async function open(start: Partial<Settings> = {}, copy: object = {}) {
   };
   const seen = { said: [] as string[], refreshed: 0, expired: 0 };
   const real = globalThis.fetch;
-  globalThis.fetch = (async (url: string, init: RequestInit) => {
+  const answer = async (url: string, init: RequestInit) => {
     if (url.endsWith("/sync")) return Response.json({ configured: true, role: "backup", show: false, last_copy_at: null, skipped: [], unheard_push: [], ...copy });
-    if (url.includes("/agent")) return server.agent(url, init);
+    if (url.includes("/agent")) {
+      const given = server.agent(url, init) as Response | Promise<Response>;
+      return given instanceof Promise ? held(given) : given;
+    }
     if (init.method !== "PATCH") {
       server.reads++;
       if (server.unreadable) throw new TypeError("connection lost");
@@ -145,8 +73,16 @@ async function open(start: Partial<Settings> = {}, copy: object = {}) {
     if (server.next === "signed-out") return Response.json({ error: "unauthorized", message: "sign in" }, { status: 401 });
     Object.assign(server.has, body);
     if (server.next === "lost") throw new TypeError("connection lost");
-    if (server.next === "held") await new Promise<void>((resolve) => (server.release = resolve));
+    if (server.next === "held") await held(new Promise<void>((resolve) => (server.release = resolve)));
     return Response.json(server.has);
+  };
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    count(1);
+    try {
+      return await answer(url, init);
+    } finally {
+      count(-1);
+    }
   }) as typeof fetch;
 
   const data = {
@@ -296,7 +232,7 @@ test("two failures in a row keep the change, and success clears the mark", async
       assert.ok(!page.seen.said.includes("Saved."));
       assert.equal(page.seen.said.at(-1), "", "an old Saved. is cleared");
       assert.equal(page.shown().public_refresh_seconds, 300);
-      assert.equal(focused, page.alert(), "the error has focus");
+      assert.equal(dom.focused, page.alert(), "the error has focus");
       assert.deepEqual(page.locks().filter(Boolean), [], "free again");
     }
     assert.equal(page.seen.refreshed, 2, "a failure reads the monitors again");
@@ -373,10 +309,10 @@ test("after a save, focus goes back to the control that had it, unless the perso
       view.server.next = "held";
       await view.save();
       // What a browser does when the focused control is disabled.
-      page.activeElement = movedOn ? elsewhere : page.body;
+      dom.activeElement = movedOn ? elsewhere : dom.body;
       view.server.release();
       await settle();
-      assert.ok(page.activeElement === (movedOn ? elsewhere : from));
+      assert.ok(dom.activeElement === (movedOn ? elsewhere : from));
     });
   }
 });
@@ -513,4 +449,51 @@ test("the agent: while an action is out the switch refuses clicks, and text type
   } finally {
     page.close();
   }
+});
+
+test("the announcement: a change to its text or level keeps the saved end time, and clearing the text takes it down", async (t) => {
+  const zone = process.env.TZ;
+  process.env.TZ = "America/Los_Angeles";
+  t.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  // 01:30:15.500 on the night the clocks go back, the second time round: the field shows neither.
+  const ends_at = Date.UTC(2027, 10, 7, 9, 30, 15, 500);
+  await onPage(async (page) => {
+    const type = async (id: string, value: string) => {
+      const el = page.byId(id)!;
+      el.value = value;
+      page.fire(el, "input");
+      await settle();
+    };
+    const sent = () => page.server.sent.at(-1)!.public_notice;
+    assert.equal(page.byId("notice-ends")!.value, "2027-11-07T01:30");
+
+    await type("notice", "Second words");
+    await page.save();
+    assert.deepEqual(sent(), { text: "Second words", level: "info", ends_at });
+
+    await page.pick("notice-level", "problem");
+    page.server.next = "held";
+    await page.save();
+    assert.deepEqual(sent(), { text: "Second words", level: "problem", ends_at });
+    const locks = () => [page.byId("notice")!, page.byId("notice-ends")!].map((el) => el.disabled);
+    assert.deepEqual(locks(), [true, true]);
+    page.server.release();
+    await settle();
+    assert.deepEqual(locks(), [false, false]);
+    page.server.next = "ok";
+
+    await type("notice-ends", "2027-12-01T10:00");
+    await page.save();
+    assert.deepEqual(sent(), { text: "Second words", level: "problem", ends_at: Date.UTC(2027, 11, 1, 18) });
+    await type("notice-ends", "");
+    await page.save();
+    assert.deepEqual(sent(), { text: "Second words", level: "problem", ends_at: null });
+
+    await type("notice", "");
+    await page.save();
+    assert.deepEqual(page.server.sent.at(-1), { public_notice: null });
+  }, { public_notice: { text: "First words", level: "info", ends_at } });
 });

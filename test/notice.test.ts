@@ -215,3 +215,41 @@ test("an open page takes the announcement down at its end time, also while hidde
     }
   }
 });
+
+test("a far-off end time never asks for a timer longer than a browser can keep", async () => {
+  const SERVER = 1_800_000_000_000;
+  const delays: number[] = [];
+  let due = () => {};
+  let t = 0;
+  let release: ((response: Response) => void) | undefined;
+  let asked = 0;
+  // Already out of date, with an end 30 days away; the next request hangs.
+  const body = { refresh_seconds: 60, updated_at: SERVER - 3_600_000, monitors: [], notice: notice({ ends_at: SERVER + 30 * 86_400_000 }) };
+  const flush = async () => {
+    for (let i = 0; i < 10; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  startPublicPage({
+    fetch: async () => {
+      if (asked++ > 0) return new Promise<Response>((resolve) => (release = resolve));
+      return new Response(JSON.stringify(body), { status: 200, headers: { date: new Date(SERVER).toUTCString() } });
+    },
+    show: () => {},
+    setTimer: (run, ms) => {
+      delays.push(ms);
+      due = run;
+      return 1;
+    },
+    clearTimer: () => {},
+    now: () => SERVER + t,
+    mono: () => t,
+    doc: { hidden: false, addEventListener: () => {} },
+  });
+  await flush();
+  t = 60_000;
+  due();
+  await flush();
+  assert.equal(asked, 2, "a request is running");
+  assert.ok(Math.max(...delays) <= 60_000, `asked for ${Math.max(...delays)} ms`);
+  release!(new Response("{}", { status: 503 }));
+  await flush();
+});

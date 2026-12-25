@@ -203,7 +203,8 @@ export function startPublicPage(deps: PublicPageDeps): void {
     if (Number.isFinite(next)) timer = deps.setTimer(() => {
       timer = undefined;
       if (loading) armMark();
-    }, next);
+      // Capped as in arm(): a browser runs a delay past about 25 days at once.
+    }, Math.min(next, PUBLIC_MIN_WAIT_MS));
   };
 
   function ask(): void {

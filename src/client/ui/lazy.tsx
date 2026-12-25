@@ -14,7 +14,6 @@ export function lazyScreen<P extends object>(load: () => Promise<ComponentType<P
     const [, setDone] = useState(0);
     const [failed, setFailed] = useState(false);
     useEffect(() => {
-      if (Loaded) return;
       let open = true;
       load().then(
         (screen) => {
