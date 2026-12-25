@@ -210,16 +210,6 @@ async function readJsonBody(c: Context<ApiEnv>): Promise<{ ok: true; value: unkn
 }
 
 /**
- * The engine context for an admin write: the scheduler's last run and any gap
- * it has not closed for every monitor yet, so an edit or pause after Canary
- * was not running credits no state across the gap and cannot raise a false
- * `down`.
- */
-async function engineContext(db: NonNullable<ApiBindings["DB"]>): Promise<EngineContext> {
-  return readSchedulerContext(db);
-}
-
-/**
  * Pause or resume through the engine, but a monitor under an active
  * maintenance window stays paused for maintenance instead of resuming: a
  * manual resume clears a manual pause and takes effect when the window ends.
@@ -641,7 +631,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
 
-  const context = await engineContext(db);
+  const context = await readSchedulerContext(db);
   const typedFor = (body.value as { secrets_server_mark?: unknown } | null)?.secrets_server_mark;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const row = await getMonitorRow(db, id);
@@ -787,7 +777,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
     until = parsed.durationSeconds === null ? null : now + parsed.durationSeconds * 1000;
   }
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
-  const change = await changePause(db, limits, row, paused, until, now, await engineContext(db));
+  const change = await changePause(db, limits, row, paused, until, now, await readSchedulerContext(db));
   if (!change.ok) return errorResponse(c, change.status, change.code, change.message);
   const updated = await presentOne(c, id);
   if (updated === null) return errorResponse(c, 404, "not_found", "monitor not found");
@@ -812,7 +802,7 @@ async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
         // until resumed, and are not put back into the budget.
         operation: { kind: "set_paused" as const, paused: true, until, at: now, keepOpenEnded: true },
       })),
-    await engineContext(db),
+    await readSchedulerContext(db),
   );
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
@@ -840,7 +830,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   const now = Date.now();
   const readOnlyCopies = copyReadOnly(c);
   const pausedRows = rows.filter((row) => row.paused !== 0 && (!readOnlyCopies || row.copied_from === null));
-  const outcomes = await commitOperations(db, await resumeOperations(db, pausedRows, now), await engineContext(db));
+  const outcomes = await commitOperations(db, await resumeOperations(db, pausedRows, now), await readSchedulerContext(db));
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
   }
@@ -860,7 +850,7 @@ async function bulkMonitors(c: Context<ApiEnv>): Promise<Response> {
     limits,
     readOnlyCopies: copyReadOnly(c),
     readOnlyMessage: READ_ONLY_MESSAGE,
-    context: await engineContext(db),
+    context: await readSchedulerContext(db),
     now: Date.now(),
   });
   return c.json({ monitors: await presentAll(c), refused }, 200, { "Cache-Control": "no-store" });
@@ -898,7 +888,7 @@ async function createMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
   if (!inserted.ok) {
     return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} active or upcoming maintenance windows, and ${MAX_STORED_MAINTENANCE_WINDOWS} stored in all (ended once windows are deleted a day after they end)`);
   }
-  await reconcileMaintenance(db, now, await engineContext(db));
+  await reconcileMaintenance(db, now, await readSchedulerContext(db));
   return c.json(maintenanceWindowView(inserted.window, now, copyReadOnly(c)), 201, { "Cache-Control": "no-store" });
 }
 
@@ -923,7 +913,7 @@ async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Respons
     if (updated.reason === "not_found") return errorResponse(c, 404, "not_found", "maintenance window not found");
     return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} maintenance windows that have not ended`);
   }
-  await reconcileMaintenance(db, now, await engineContext(db));
+  await reconcileMaintenance(db, now, await readSchedulerContext(db));
   return c.json(maintenanceWindowView(updated.window, now, copyReadOnly(c)), 200, { "Cache-Control": "no-store" });
 }
 
@@ -935,7 +925,7 @@ async function removeMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
   if (existing.copiedFrom !== null && copyReadOnly(c)) return readOnly(c);
   const deleted = await deleteMaintenanceWindow(db, id);
   if (!deleted) return errorResponse(c, 404, "not_found", "maintenance window not found");
-  await reconcileMaintenance(db, Date.now(), await engineContext(db));
+  await reconcileMaintenance(db, Date.now(), await readSchedulerContext(db));
   return c.body(null, 204, { "Cache-Control": "no-store" });
 }
 
@@ -951,7 +941,7 @@ async function endMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> 
     if (ended.reason === "not_found") return errorResponse(c, 404, "not_found", "maintenance window not found");
     return errorResponse(c, 409, "not_active", "maintenance window is not active now");
   }
-  await reconcileMaintenance(db, now, await engineContext(db));
+  await reconcileMaintenance(db, now, await readSchedulerContext(db));
   return c.json(maintenanceWindowView(ended.window, now, copyReadOnly(c)), 200, { "Cache-Control": "no-store" });
 }
 
