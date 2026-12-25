@@ -62,7 +62,7 @@ export function parseBearer(header: string | undefined): string | null {
   return match === null ? null : match[1];
 }
 
-function bytesToBase64Url(bytes: Uint8Array): string {
+export function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -225,7 +225,6 @@ export async function requireAdmin(c: Context<ApiEnv>, next: Next): Promise<Resp
     if (bearer === null || !(await constantTimeEqual(bearer, configured.token))) {
       return unauthorized(c);
     }
-    c.set("authVia", "bearer");
     return next();
   }
   const cookie = readCookie(c.req.header("cookie"), SESSION_COOKIE_NAME);
@@ -239,7 +238,6 @@ export async function requireAdmin(c: Context<ApiEnv>, next: Next): Promise<Resp
         403,
       );
     }
-    c.set("authVia", "cookie");
     return next();
   }
   return unauthorized(c);

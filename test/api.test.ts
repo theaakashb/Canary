@@ -120,6 +120,87 @@ async function createMonitor(
 
 // -------------------------------------------------------------- authentication
 
+/**
+ * What each route answers to no sign-in, a wrong token and the right one:
+ * without a database, then with an empty one. The routes come from the router,
+ * so a new route fails here until its answers are written down.
+ */
+const ROUTE_ANSWERS: Record<string, string> = {
+  "GET /api/health": "503 503 503, 503 503 503",
+  "GET /api/status": "503 503 503, 404 404 404",
+  "GET /api/badge/:file": "503 503 503, 404 404 404",
+  "POST /api/v1/session": "401 401 200, 401 401 200",
+  "POST /api/v1/sync": "503 503 503, 503 503 503",
+  "DELETE /api/v1/session": "401 401 204, 401 401 204",
+  "GET /api/v1/monitors": "401 401 503, 401 401 200",
+  "POST /api/v1/monitors": "401 401 503, 401 401 400",
+  "POST /api/v1/monitors/pause": "401 401 503, 401 401 200",
+  "POST /api/v1/monitors/resume": "401 401 503, 401 401 200",
+  "POST /api/v1/monitors/bulk": "401 401 503, 401 401 400",
+  "GET /api/v1/monitors/:id": "401 401 503, 401 401 404",
+  "PATCH /api/v1/monitors/:id": "401 401 503, 401 401 400",
+  "DELETE /api/v1/monitors/:id": "401 401 503, 401 401 404",
+  "POST /api/v1/monitors/:id/pause": "401 401 503, 401 401 404",
+  "POST /api/v1/monitors/:id/resume": "401 401 503, 401 401 404",
+  "POST /api/v1/monitors/:id/test-alert": "401 401 503, 401 401 404",
+  "GET /api/v1/maintenance-windows": "401 401 503, 401 401 200",
+  "POST /api/v1/maintenance-windows": "401 401 503, 401 401 400",
+  "GET /api/v1/maintenance-windows/:id": "401 401 503, 401 401 404",
+  "PATCH /api/v1/maintenance-windows/:id": "401 401 503, 401 401 404",
+  "DELETE /api/v1/maintenance-windows/:id": "401 401 503, 401 401 404",
+  "POST /api/v1/maintenance-windows/:id/end": "401 401 503, 401 401 404",
+  "GET /api/v1/monitors/:id/uptime": "401 401 503, 401 401 404",
+  "GET /api/v1/monitors/:id/history": "401 401 503, 401 401 404",
+  "GET /api/v1/installation": "401 401 503, 401 401 200",
+  "GET /api/v1/settings": "401 401 503, 401 401 200",
+  "PATCH /api/v1/settings": "401 401 503, 401 401 400",
+  "GET /api/v1/agent": "401 401 503, 401 401 200",
+  "PATCH /api/v1/agent": "401 401 503, 401 401 400",
+  "POST /api/v1/agent/secret": "401 401 503, 401 401 201",
+  "GET /api/v1/agent/preview": "401 401 503, 401 401 404",
+  "POST /api/v1/agent/test": "401 401 503, 401 401 400",
+  "GET /api/v1/sync": "401 401 503, 401 401 200",
+  "POST /api/v1/sync/confirm": "401 401 503, 401 401 400",
+  "GET /api/push/:token": "404 404 404, 404 404 404",
+  "GET /api/push/:token/": "404 404 404, 404 404 404",
+  "POST /api/push/:token": "404 404 404, 404 404 404",
+  "POST /api/push/:token/": "404 404 404, 404 404 404",
+  "POST /api/push": "404 404 404, 404 404 404",
+  "POST /api/push/": "404 404 404, 404 404 404",
+  "GET /api/v1/unknown": "401 401 404, 401 401 404",
+  "PUT /api/v1/monitors": "401 401 404, 401 401 404",
+  "GET /api/v1/monitors/some-id/unknown": "401 401 404, 401 401 404",
+};
+
+test("every route keeps its answer without a sign-in and without a database", async () => {
+  const routes = app.routes.filter((route) => route.method !== "ALL").map((route) => `${route.method} ${route.path}`);
+  const answers: Record<string, string> = {};
+  for (const route of new Set([...routes, ...Object.keys(ROUTE_ANSWERS)])) {
+    const [method, path] = route.split(" ");
+    const seen: string[] = [];
+    const signedOut: string[] = [];
+    for (const DB of [undefined, sqlite.adapter]) {
+      const env = envFor(sqlite, { DB });
+      for (const token of [null, "wrong-token", ADMIN_TOKEN]) {
+        const response = await call(env, method, path, { token });
+        const text = await response.text();
+        seen.push(String(response.status));
+        if (token !== ADMIN_TOKEN) signedOut.push(text);
+        else if (DB === undefined && response.status === 503 && path.startsWith("/api/v1/") && path !== "/api/v1/sync") {
+          assert.equal((JSON.parse(text) as { error: string }).error, "database_unavailable", route);
+        }
+      }
+    }
+    answers[route] = `${seen.slice(0, 3).join(" ")}, ${seen.slice(3).join(" ")}`;
+    // Signed out, neither the route nor the database shows: an unknown path answers the same.
+    if (path.startsWith("/api/v1/") && route !== "POST /api/v1/session" && route !== "POST /api/v1/sync") {
+      const unknown = await (await call(envFor(sqlite), "GET", "/api/v1/unknown")).text();
+      assert.deepEqual(signedOut, Array(4).fill(unknown), route);
+    }
+  }
+  assert.deepEqual(answers, ROUTE_ANSWERS);
+});
+
 both("every /api/v1 route rejects a missing or wrong token", async (backend) => {
   const env = envFor(backend);
   const routes: [string, string][] = [

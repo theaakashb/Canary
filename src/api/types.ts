@@ -22,11 +22,6 @@ export interface ApiBindings {
   HOME_ROUTES?: unknown;
 }
 
-export type AdminAuthVia = "bearer" | "cookie";
-
 export interface ApiEnv {
   Bindings: ApiBindings;
-  Variables: {
-    authVia: AdminAuthVia;
-  };
 }

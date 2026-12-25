@@ -1722,20 +1722,3 @@ export async function resumeDueMonitors(
     context,
   );
 }
-
-/** Delete rollups and events past their retention window in one batch. */
-export async function pruneRetention(
-  adapter: DbAdapter,
-  now: number,
-): Promise<{ hourly: number; daily: number; events: number }> {
-  const results = await adapter.batch([
-    adapter.prepare("DELETE FROM rollup_hourly WHERE hour < ?").bind(now - RETENTION.hourlyMs),
-    adapter.prepare("DELETE FROM rollup_daily WHERE day < ?").bind(now - RETENTION.dailyMs),
-    adapter.prepare("DELETE FROM events WHERE created_at < ?").bind(now - RETENTION.eventsMs),
-  ]);
-  return {
-    hourly: results[0]?.meta.changes ?? 0,
-    daily: results[1]?.meta.changes ?? 0,
-    events: results[2]?.meta.changes ?? 0,
-  };
-}

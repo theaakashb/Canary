@@ -13,7 +13,6 @@ import {
   hourStart,
   isEvaluationDue,
   nextEvaluationAt,
-  pruneRetention,
   pushAllowancePerHour,
   readMonitors,
   subcheckRowsPerHour,
@@ -1682,43 +1681,6 @@ both("a first known state of down alerts", async (adapter) => {
   const quiet = await insertMonitor(adapter, { id: "first-degraded", ...WEBHOOK });
   await push(adapter, quiet.id, H, { status: "degraded" });
   assert.equal((await getAlerts(adapter, quiet.id)).length, 0);
-});
-
-both("retention prunes old rollups and events only", async (adapter) => {
-  const monitor = await insertMonitor(adapter, { id: "retention" });
-  const now = H + 500 * DAY;
-  const insertHourly = adapter.prepare(
-    "INSERT INTO rollup_hourly (monitor_id, hour, up_ms, degraded_ms, down_ms) VALUES (?, ?, ?, 0, 0)",
-  );
-  const insertDaily = adapter.prepare(
-    "INSERT INTO rollup_daily (monitor_id, day, up_ms, degraded_ms, down_ms) VALUES (?, ?, ?, 0, 0)",
-  );
-  const insertEvent = adapter.prepare(
-    "INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'up', 'down', 'old', ?)",
-  );
-
-  await adapter.batch([
-    insertHourly.bind(monitor.id, now - 7 * DAY - HOUR, 1),
-    insertHourly.bind(monitor.id, now - 7 * DAY, 1),
-    insertDaily.bind(monitor.id, now - 365 * DAY - DAY, 1),
-    insertDaily.bind(monitor.id, now - 365 * DAY, 1),
-    insertEvent.bind(monitor.id, now - 90 * DAY - 1),
-    insertEvent.bind(monitor.id, now - 90 * DAY),
-  ]);
-
-  assert.deepEqual(await pruneRetention(adapter, now), { hourly: 1, daily: 1, events: 1 });
-  assert.deepEqual(
-    (await getHourlyRollups(adapter, monitor.id)).map((row) => row.hour),
-    [now - 7 * DAY],
-  );
-  assert.deepEqual(
-    (await getDailyRollups(adapter, monitor.id)).map((row) => row.day),
-    [now - 365 * DAY],
-  );
-  assert.deepEqual(
-    (await getEvents(adapter, monitor.id)).map((row) => row.created_at),
-    [now - 90 * DAY],
-  );
 });
 
 test("hourStart rounds down to a UTC hour", () => {

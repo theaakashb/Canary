@@ -14,6 +14,7 @@ import {
   createD1Backend,
   createSqliteBackend,
   getAlerts,
+  getDailyRollups,
   getEvents,
   getHourlyRollups,
   getMonitor,
@@ -678,6 +679,43 @@ both("retention deletes run once an hour, bounded, and keep recent rows", async 
     assert.equal(recorder.rowsWritten(), 2 + deleted);
     assert.equal(deleted, 58);
   }
+});
+
+both("retention keeps a row exactly at its age limit and deletes the next older one", async (adapter) => {
+  const monitor = await insertMonitor(adapter, { id: "retention", paused: 1 });
+  const now = H + 500 * DAY;
+  const insertHourly = adapter.prepare(
+    "INSERT INTO rollup_hourly (monitor_id, hour, up_ms, degraded_ms, down_ms) VALUES (?, ?, ?, 0, 0)",
+  );
+  const insertDaily = adapter.prepare(
+    "INSERT INTO rollup_daily (monitor_id, day, up_ms, degraded_ms, down_ms) VALUES (?, ?, ?, 0, 0)",
+  );
+  const insertEvent = adapter.prepare(
+    "INSERT INTO events (monitor_id, from_state, to_state, message, created_at) VALUES (?, 'up', 'down', 'old', ?)",
+  );
+
+  await adapter.batch([
+    insertHourly.bind(monitor.id, now - 7 * DAY - HOUR_MS, 1),
+    insertHourly.bind(monitor.id, now - 7 * DAY, 1),
+    insertDaily.bind(monitor.id, now - 365 * DAY - DAY, 1),
+    insertDaily.bind(monitor.id, now - 365 * DAY, 1),
+    insertEvent.bind(monitor.id, now - 90 * DAY - 1),
+    insertEvent.bind(monitor.id, now - 90 * DAY),
+  ]);
+
+  assert.equal((await tick(adapter, now, CF)).retention, true);
+  assert.deepEqual(
+    (await getHourlyRollups(adapter, monitor.id)).map((row) => row.hour),
+    [now - 7 * DAY],
+  );
+  assert.deepEqual(
+    (await getDailyRollups(adapter, monitor.id)).map((row) => row.day),
+    [now - 365 * DAY],
+  );
+  assert.deepEqual(
+    (await getEvents(adapter, monitor.id)).map((row) => row.created_at),
+    [now - 90 * DAY],
+  );
 });
 
 // ------------------------------------------------------------- last run

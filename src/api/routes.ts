@@ -1,6 +1,6 @@
 // HTTP routes: the admin API under /api/v1 and the public status endpoint.
 
-import { Hono, type Context } from "hono";
+import { Hono, type Context, type Next } from "hono";
 import type { DbAdapter } from "../db/types.ts";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
 import {
@@ -127,6 +127,11 @@ function databaseUnavailable(c: Context<ApiEnv>): Response | null {
     : null;
 }
 
+/** Named on each route, not for every path, so an unknown path stays 404 without a database. */
+async function needsDatabase(c: Context<ApiEnv>, next: Next): Promise<Response | void> {
+  return databaseUnavailable(c) ?? next();
+}
+
 /**
  * Monitors as the admin API shows them, each with its last given-up alert
  * delivery (`alert_failure`, or null): one more read. `days` holds each
@@ -202,16 +207,6 @@ async function readJsonBody(c: Context<ApiEnv>): Promise<{ ok: true; value: unkn
   } catch {
     return { ok: false };
   }
-}
-
-/**
- * The engine context for an admin write: the scheduler's last run and any gap
- * it has not closed for every monitor yet, so an edit or pause after Canary
- * was not running credits no state across the gap and cannot raise a false
- * `down`.
- */
-async function engineContext(db: NonNullable<ApiBindings["DB"]>): Promise<EngineContext> {
-  return readSchedulerContext(db);
 }
 
 /**
@@ -331,14 +326,10 @@ function signOut(c: Context<ApiEnv>): Response {
 // ----------------------------------------------------------------- settings
 
 async function getSettings(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   return settingsAnswer(c, c.env.DB!);
 }
 
 async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
   if (typeof body.value !== "object" || body.value === null || Array.isArray(body.value)) {
@@ -430,8 +421,6 @@ async function settingsAnswer(c: Context<ApiEnv>, db: DbAdapter): Promise<Respon
 
 /** The agent's settings and its last answer. Never the secret, and of the address only its origin. */
 async function getAgent(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const { config, last } = await readAgent(c.env.DB!);
   return c.json(
     {
@@ -447,8 +436,6 @@ async function getAgent(c: Context<ApiEnv>): Promise<Response> {
 }
 
 async function patchAgent(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
   if (typeof body.value !== "object" || body.value === null || Array.isArray(body.value)) {
@@ -497,8 +484,6 @@ async function patchAgent(c: Context<ApiEnv>): Promise<Response> {
 
 /** Make a new shared secret and return it, this once. It replaces the old one at once. */
 async function createAgentSecret(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const secret = newAgentSecret();
   const outcome = await changeAgentConfig(c.env.DB!, (config) => ({ ...config, secret }));
   if (outcome !== "ok") return errorResponse(c, 503, "conflict", "the agent settings were changed concurrently; try again");
@@ -507,16 +492,12 @@ async function createAgentSecret(c: Context<ApiEnv>): Promise<Response> {
 
 /** The message for one monitor, as the agent would get it. */
 async function previewAgent(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const message = await previewAgentMessage(c.env.DB!, c.req.query("monitor_id") ?? "", Date.now());
   if (message === null) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.json(message, 200, { "Cache-Control": "no-store" });
 }
 
 async function sendAgentTest(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
   const id = (body.value as Record<string, unknown> | null)?.monitor_id;
@@ -545,14 +526,10 @@ async function sendAgentTest(c: Context<ApiEnv>): Promise<Response> {
 // ----------------------------------------------------------------- monitors
 
 async function listMonitors(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   return c.json({ monitors: await presentAll(c) }, 200, { "Cache-Control": "no-store" });
 }
 
 async function getMonitor(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const monitor = await presentOne(c, c.req.param("id") ?? "");
   if (monitor === null) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.json(monitor, 200, { "Cache-Control": "no-store" });
@@ -560,8 +537,6 @@ async function getMonitor(c: Context<ApiEnv>): Promise<Response> {
 
 /** Uptime over 24 hours, 7 and 30 days, and the latest state changes. */
 async function getMonitorUptime(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const answer = await monitorUptime(c.env.DB!, c.req.param("id") ?? "", Date.now());
   if (answer === null) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.json(answer, 200, { "Cache-Control": "no-store" });
@@ -569,8 +544,6 @@ async function getMonitorUptime(c: Context<ApiEnv>): Promise<Response> {
 
 /** Hourly bars for 7 days and daily bars for a year. */
 async function getMonitorHistory(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const answer = await monitorHistory(c.env.DB!, c.req.param("id") ?? "", Date.now());
   if (answer === null) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.json(answer, 200, { "Cache-Control": "no-store" });
@@ -581,8 +554,6 @@ async function getMonitorHistory(c: Context<ApiEnv>): Promise<Response> {
  * whether the self-heartbeat is configured, never its URL.
  */
 async function getInstallation(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
   const used = budgetUsage(await budgetMonitors(c.env.DB!, null));
   const homeOrigins = homeRouteOrigins(c.env);
@@ -606,8 +577,6 @@ async function getInstallation(c: Context<ApiEnv>): Promise<Response> {
 }
 
 async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
   const body = await readJsonBody(c);
@@ -656,15 +625,13 @@ function isUniquePushTokenError(error: unknown): boolean {
 }
 
 async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const id = c.req.param("id") ?? "";
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
 
-  const context = await engineContext(db);
+  const context = await readSchedulerContext(db);
   const typedFor = (body.value as { secrets_server_mark?: unknown } | null)?.secrets_server_mark;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const row = await getMonitorRow(db, id);
@@ -727,8 +694,6 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
 }
 
 async function removeMonitor(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const id = c.req.param("id") ?? "";
   const row = await getMonitorRow(c.env.DB!, id);
   if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
@@ -744,8 +709,6 @@ async function removeMonitor(c: Context<ApiEnv>): Promise<Response> {
  * error, never the bot token or the webhook URL.
  */
 async function testAlert(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const limits = c.env.TARGET === "node" ? NODE_ALERT_LIMITS : CLOUDFLARE_ALERT_LIMITS;
   const result = await sendTestAlert(c.env.DB!, c.req.param("id") ?? "", { limits, signal: c.req.raw.signal });
   if (result.ok) return c.json({ ok: true }, 200, { "Cache-Control": "no-store" });
@@ -801,8 +764,6 @@ async function parsePauseRequest(c: Context<ApiEnv>): Promise<PauseRequest> {
 }
 
 async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const id = c.req.param("id") ?? "";
   const row = await getMonitorRow(db, id);
@@ -816,7 +777,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
     until = parsed.durationSeconds === null ? null : now + parsed.durationSeconds * 1000;
   }
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
-  const change = await changePause(db, limits, row, paused, until, now, await engineContext(db));
+  const change = await changePause(db, limits, row, paused, until, now, await readSchedulerContext(db));
   if (!change.ok) return errorResponse(c, change.status, change.code, change.message);
   const updated = await presentOne(c, id);
   if (updated === null) return errorResponse(c, 404, "not_found", "monitor not found");
@@ -824,8 +785,6 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
 }
 
 async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const parsed = await parsePauseRequest(c);
   if (!parsed.ok) return parsed.response;
@@ -843,7 +802,7 @@ async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
         // until resumed, and are not put back into the budget.
         operation: { kind: "set_paused" as const, paused: true, until, at: now, keepOpenEnded: true },
       })),
-    await engineContext(db),
+    await readSchedulerContext(db),
   );
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
@@ -852,8 +811,6 @@ async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
 }
 
 async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const rows = await listMonitorRows(db);
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
@@ -873,7 +830,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   const now = Date.now();
   const readOnlyCopies = copyReadOnly(c);
   const pausedRows = rows.filter((row) => row.paused !== 0 && (!readOnlyCopies || row.copied_from === null));
-  const outcomes = await commitOperations(db, await resumeOperations(db, pausedRows, now), await engineContext(db));
+  const outcomes = await commitOperations(db, await resumeOperations(db, pausedRows, now), await readSchedulerContext(db));
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
   }
@@ -882,8 +839,6 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
 
 /** One action on the chosen monitors; see bulk.ts. */
 async function bulkMonitors(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
@@ -895,7 +850,7 @@ async function bulkMonitors(c: Context<ApiEnv>): Promise<Response> {
     limits,
     readOnlyCopies: copyReadOnly(c),
     readOnlyMessage: READ_ONLY_MESSAGE,
-    context: await engineContext(db),
+    context: await readSchedulerContext(db),
     now: Date.now(),
   });
   return c.json({ monitors: await presentAll(c), refused }, 200, { "Cache-Control": "no-store" });
@@ -904,8 +859,6 @@ async function bulkMonitors(c: Context<ApiEnv>): Promise<Response> {
 // -------------------------------------------------------- maintenance windows
 
 async function listMaintenanceWindows(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const now = Date.now();
   const windows = await readMaintenanceWindows(c.env.DB!);
   return c.json(
@@ -916,16 +869,12 @@ async function listMaintenanceWindows(c: Context<ApiEnv>): Promise<Response> {
 }
 
 async function getMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const window = await getMaintenanceWindow(c.env.DB!, c.req.param("id") ?? "");
   if (window === null) return errorResponse(c, 404, "not_found", "maintenance window not found");
   return c.json(maintenanceWindowView(window, Date.now(), copyReadOnly(c)), 200, { "Cache-Control": "no-store" });
 }
 
 async function createMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const body = await readJsonBody(c);
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
@@ -939,13 +888,11 @@ async function createMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
   if (!inserted.ok) {
     return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} active or upcoming maintenance windows, and ${MAX_STORED_MAINTENANCE_WINDOWS} stored in all (ended once windows are deleted a day after they end)`);
   }
-  await reconcileMaintenance(db, now, await engineContext(db));
+  await reconcileMaintenance(db, now, await readSchedulerContext(db));
   return c.json(maintenanceWindowView(inserted.window, now, copyReadOnly(c)), 201, { "Cache-Control": "no-store" });
 }
 
 async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const id = c.req.param("id") ?? "";
   const existing = await getMaintenanceWindow(db, id);
@@ -966,13 +913,11 @@ async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Respons
     if (updated.reason === "not_found") return errorResponse(c, 404, "not_found", "maintenance window not found");
     return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} maintenance windows that have not ended`);
   }
-  await reconcileMaintenance(db, now, await engineContext(db));
+  await reconcileMaintenance(db, now, await readSchedulerContext(db));
   return c.json(maintenanceWindowView(updated.window, now, copyReadOnly(c)), 200, { "Cache-Control": "no-store" });
 }
 
 async function removeMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const id = c.req.param("id") ?? "";
   const existing = await getMaintenanceWindow(db, id);
@@ -980,13 +925,11 @@ async function removeMaintenanceWindow(c: Context<ApiEnv>): Promise<Response> {
   if (existing.copiedFrom !== null && copyReadOnly(c)) return readOnly(c);
   const deleted = await deleteMaintenanceWindow(db, id);
   if (!deleted) return errorResponse(c, 404, "not_found", "maintenance window not found");
-  await reconcileMaintenance(db, Date.now(), await engineContext(db));
+  await reconcileMaintenance(db, Date.now(), await readSchedulerContext(db));
   return c.body(null, 204, { "Cache-Control": "no-store" });
 }
 
 async function endMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> {
-  const unavailable = databaseUnavailable(c);
-  if (unavailable) return unavailable;
   const db = c.env.DB!;
   const now = Date.now();
   const id = c.req.param("id") ?? "";
@@ -998,7 +941,7 @@ async function endMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Response> 
     if (ended.reason === "not_found") return errorResponse(c, 404, "not_found", "maintenance window not found");
     return errorResponse(c, 409, "not_active", "maintenance window is not active now");
   }
-  await reconcileMaintenance(db, now, await engineContext(db));
+  await reconcileMaintenance(db, now, await readSchedulerContext(db));
   return c.json(maintenanceWindowView(ended.window, now, copyReadOnly(c)), 200, { "Cache-Control": "no-store" });
 }
 
@@ -1108,33 +1051,33 @@ export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => numb
     }
   });
   v1.delete("/session", signOut);
-  v1.get("/monitors", listMonitors);
-  v1.post("/monitors", createMonitor);
-  v1.post("/monitors/pause", pauseAllMonitors);
-  v1.post("/monitors/resume", resumeAllMonitors);
-  v1.post("/monitors/bulk", bulkMonitors);
-  v1.get("/monitors/:id", getMonitor);
-  v1.patch("/monitors/:id", updateMonitor);
-  v1.delete("/monitors/:id", removeMonitor);
-  v1.post("/monitors/:id/pause", (c) => setPaused(c, true));
-  v1.post("/monitors/:id/resume", (c) => setPaused(c, false));
-  v1.post("/monitors/:id/test-alert", testAlert);
-  v1.get("/maintenance-windows", listMaintenanceWindows);
-  v1.post("/maintenance-windows", createMaintenanceWindow);
-  v1.get("/maintenance-windows/:id", getMaintenanceWindowRoute);
-  v1.patch("/maintenance-windows/:id", updateMaintenanceWindowRoute);
-  v1.delete("/maintenance-windows/:id", removeMaintenanceWindow);
-  v1.post("/maintenance-windows/:id/end", endMaintenanceWindowRoute);
-  v1.get("/monitors/:id/uptime", getMonitorUptime);
-  v1.get("/monitors/:id/history", getMonitorHistory);
-  v1.get("/installation", getInstallation);
-  v1.get("/settings", getSettings);
-  v1.patch("/settings", patchSettings);
-  v1.get("/agent", getAgent);
-  v1.patch("/agent", patchAgent);
-  v1.post("/agent/secret", createAgentSecret);
-  v1.get("/agent/preview", previewAgent);
-  v1.post("/agent/test", sendAgentTest);
+  v1.get("/monitors", needsDatabase, listMonitors);
+  v1.post("/monitors", needsDatabase, createMonitor);
+  v1.post("/monitors/pause", needsDatabase, pauseAllMonitors);
+  v1.post("/monitors/resume", needsDatabase, resumeAllMonitors);
+  v1.post("/monitors/bulk", needsDatabase, bulkMonitors);
+  v1.get("/monitors/:id", needsDatabase, getMonitor);
+  v1.patch("/monitors/:id", needsDatabase, updateMonitor);
+  v1.delete("/monitors/:id", needsDatabase, removeMonitor);
+  v1.post("/monitors/:id/pause", needsDatabase, (c) => setPaused(c, true));
+  v1.post("/monitors/:id/resume", needsDatabase, (c) => setPaused(c, false));
+  v1.post("/monitors/:id/test-alert", needsDatabase, testAlert);
+  v1.get("/maintenance-windows", needsDatabase, listMaintenanceWindows);
+  v1.post("/maintenance-windows", needsDatabase, createMaintenanceWindow);
+  v1.get("/maintenance-windows/:id", needsDatabase, getMaintenanceWindowRoute);
+  v1.patch("/maintenance-windows/:id", needsDatabase, updateMaintenanceWindowRoute);
+  v1.delete("/maintenance-windows/:id", needsDatabase, removeMaintenanceWindow);
+  v1.post("/maintenance-windows/:id/end", needsDatabase, endMaintenanceWindowRoute);
+  v1.get("/monitors/:id/uptime", needsDatabase, getMonitorUptime);
+  v1.get("/monitors/:id/history", needsDatabase, getMonitorHistory);
+  v1.get("/installation", needsDatabase, getInstallation);
+  v1.get("/settings", needsDatabase, getSettings);
+  v1.patch("/settings", needsDatabase, patchSettings);
+  v1.get("/agent", needsDatabase, getAgent);
+  v1.patch("/agent", needsDatabase, patchAgent);
+  v1.post("/agent/secret", needsDatabase, createAgentSecret);
+  v1.get("/agent/preview", needsDatabase, previewAgent);
+  v1.post("/agent/test", needsDatabase, sendAgentTest);
   v1.get("/sync", (c) => getSyncStatusHandler(c, now()));
   v1.post("/sync/confirm", (c) => confirmSyncHandler(c, now()));
 
