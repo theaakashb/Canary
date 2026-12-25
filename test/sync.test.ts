@@ -565,6 +565,96 @@ both("unknown formats, fields, over-budget copies and token clashes keep the las
   assert.equal(state.last_success_at, before.last_success_at);
 });
 
+both("every refusal stores its reason and frees the lock in one batch, and the next copy works", async (backend) => {
+  const { main, backup } = sides(backend);
+  await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });
+  const good = payloadOf(await buildSnapshot(main, "main-1"));
+  const job = good.monitors[0];
+  const site = { ...job, type: "pull" as const, url: "https://example.com/", push_token: null };
+  const window = {
+    monitor_ids: ["m1"], mode: "once" as const, starts_at: H + 1000 * MIN, ends_at: H + 1060 * MIN,
+    weekdays: null, local_start: null, duration_seconds: null, timezone: null, early_end_at: null,
+  };
+  const cases: { payload: unknown; status: number; code: string; message: string; pending?: object }[] = [
+    { payload: { ...good, main_id: "main-2" }, status: 409, code: "confirmation_required", pending: { main_id: "main-2", empty: false, at: H + MIN }, message: "A different main Canary wants to copy its settings. Confirm it on the backup Canary." },
+    { payload: { ...good, monitors: [] }, status: 409, code: "confirmation_required", pending: { main_id: "main-1", empty: true, at: H + MIN }, message: "The main Canary sent an empty copy. Confirm it on the backup Canary to remove the copied monitors." },
+    { payload: { ...good, monitors: [{ ...job, push_token: "home-token-00000001" }] }, status: 400, code: "push_token_in_use", message: 'A copied push token is already used by the monitor "Home Canary - Example" made on this backup. Delete that monitor first.' },
+    { payload: { ...good, monitors: [job, { ...job, id: "m2" }] }, status: 400, code: "push_token_in_use", message: "Two copied push monitors share a push token. Give them different tokens on the main Canary." },
+    { payload: { ...good, monitors: Array.from({ length: 41 }, (_, i) => ({ ...site, id: `p${i}` })) }, status: 400, code: "over_budget", message: "Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run 41 per minute." },
+    { payload: { ...good, windows: Array.from({ length: 21 }, (_, i) => ({ ...window, id: `w${i}`, name: `Window ${i} - Example` })) }, status: 400, code: "over_window_limit", message: "The backup cannot hold these maintenance windows: at most 20 active or upcoming and 40 stored in all." },
+    { payload: { ...good, monitors: [{ ...job, name: "Renamed - Example" }] }, status: 409, code: "conflict", message: "The copy changed while it was being saved. It will be tried again." },
+  ];
+  const locked = async (): Promise<boolean> =>
+    (JSON.parse((await backup.prepare("SELECT value FROM settings WHERE key = 'sync_lock'").first<{ value: string }>())!.value) as { id: string }).id !== "";
+  for (const { payload, status, code, message, pending = null } of cases) {
+    await reset(backup);
+    await insertMonitor(backup, { id: "home", name: "Home Canary - Example", type: "push", push_token: "home-token-00000001" });
+    await setStandbyForStatement(backup, "home").run();
+    assert.equal((await applySync(backup, good, { target: "cloudflare", now: H })).status, 200);
+    const before = await readSyncIn(backup);
+    // For the conflict, another writer changes the monitor just before the copy is written.
+    const race = (): Promise<unknown> | null =>
+      code === "conflict" ? backup.prepare("UPDATE monitors SET rev = ? WHERE copied_from = 'm1'").bind(crypto.randomUUID()).run() : null;
+
+    // Each batch, with what it left behind: the reason and the free lock arrive together.
+    const batches: { size: number; error: string | null; locked: boolean }[] = [];
+    const watched: DbAdapter = {
+      prepare: (query) => backup.prepare(query),
+      async batch(statements) {
+        if (batches.length === 0) await race();
+        const results = await backup.batch<never>(statements);
+        batches.push({ size: statements.length, error: (await readSyncIn(backup)).last_error?.code ?? null, locked: await locked() });
+        return results;
+      },
+    };
+    const refused = await applySync(watched, payload, { target: "cloudflare", now: H + MIN });
+    assert.deepEqual(refused, { status, body: { ok: false, error: code, message } });
+    const expected = { ...before, last_attempt_at: H + MIN, last_error: { code, message }, pending_confirm: pending };
+    assert.deepEqual(await readSyncIn(backup), expected);
+    assert.equal(batches.length, code === "conflict" ? 2 : 1, code);
+    assert.deepEqual(batches.at(-1), { size: 2, error: code, locked: false });
+    assert.equal((await applySync(backup, good, { target: "cloudflare", now: H + MIN })).status, 200, `${code}: the next copy works`);
+
+    // If that batch cannot be written, the copy answers as failed and the lock is still freed.
+    let left = code === "conflict" ? 2 : 1;
+    const failing: DbAdapter = {
+      prepare: (query) => backup.prepare(query),
+      async batch(statements) {
+        left -= 1;
+        if (left === 0) throw new Error("connection cut");
+        if (left > 0) await race();
+        return backup.batch(statements);
+      },
+    };
+    const failed = await applySync(failing, payload, { target: "cloudflare", now: H + 2 * MIN });
+    assert.equal(failed.status, 500, code);
+    assert.equal((await readSyncIn(backup)).last_error?.code, "apply_failed");
+    assert.equal(await locked(), false, code);
+    assert.equal((await applySync(backup, good, { target: "cloudflare", now: H + 2 * MIN })).status, 200);
+  }
+});
+
+both("a backup that is too slow, unreachable or late with its answer is told apart", async (backend) => {
+  const { main } = sides(backend);
+  await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });
+  const attempt = async (fetchLike: FetchLike, timeoutMs: number) => {
+    await main.prepare("DELETE FROM settings WHERE key = 'sync_out'").run();
+    const options = { token: SYNC_TOKEN, syncUrl: "https://backup.example", fetch: fetchLike, now: H, timeoutMs, allowPrivateTargets: false };
+    const state = await runPreparedSync(main, await prepareSync(main, options), options);
+    assert.deepEqual((await readSyncOut(main))?.last_error, state?.last_error);
+    return state?.last_error;
+  };
+  const onAbort = (signal: AbortSignal | null | undefined, run: () => void): void => signal!.addEventListener("abort", run, { once: true });
+  const slow: FetchLike = (_url, init) => new Promise((_, reject) => onAbort(init?.signal, () => reject(new Error("aborted"))));
+  assert.deepEqual(await attempt(slow, 20), { code: "backup_unreachable", message: "The backup did not answer in time." });
+  const down: FetchLike = () => Promise.reject(new Error("refused"));
+  assert.deepEqual(await attempt(down, 60_000), { code: "backup_unreachable", message: "The backup could not be reached." });
+  // The answer starts in time, but its body does not end.
+  const halfway: FetchLike = async (_url, init) =>
+    new Response(new ReadableStream({ start: (body) => onAbort(init?.signal, () => body.error(new Error("aborted"))) }), { status: 200 });
+  assert.deepEqual(await attempt(halfway, 20), { code: "bad_response", message: "The backup gave an answer this Canary does not understand." });
+});
+
 both("a copy cut off before its write batch leaves the last copy whole", async (backend) => {
   const { main, backup } = sides(backend);
   await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });

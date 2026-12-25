@@ -7,6 +7,7 @@
 
 import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "../scheduler/http-check.ts";
+import { withTimeout } from "../alerts/channels.ts";
 import { checkSyncToken } from "./token.ts";
 import { checkSyncUrl, hasSyncUrl, originOf } from "./url.ts";
 import { buildSnapshot, payloadOf, type BuiltSnapshot, type ResolveHost, type SyncPayload } from "./snapshot.ts";
@@ -191,10 +192,11 @@ export async function runPreparedSync(
   options: SyncOptions,
 ): Promise<SyncOutState | null> {
   if (!prepared.configured || !prepared.due || prepared.snapshot === undefined) return prepared.state;
+  const { snapshot } = prepared;
   const now = options.now;
   const base = prepared.state ?? emptySyncOut(prepared.mainId);
   const firstAttempt = base.first_attempt_at ?? now;
-  const unknown = prepared.snapshot.keep.map((entry) => ({ id: entry.id, name: entry.name, since: entry.since }));
+  const unknown = snapshot.keep.map((entry) => ({ id: entry.id, name: entry.name, since: entry.since }));
   const failed = async (error: SyncError, known: Pick<SyncOutState, "home_routes" | "port_checks" | "reminders"> = {}): Promise<SyncOutState> => {
     const secrets = [options.token];
     const safe = { code: error.code.slice(0, 80), message: redactSecrets(error.message, secrets).slice(0, 500) };
@@ -210,20 +212,14 @@ export async function runPreparedSync(
     options.log?.(`settings copy failed: ${safe.message}`);
     return next;
   };
-  const payload = payloadOf(prepared.snapshot);
+  const payload = payloadOf(snapshot);
   const secrets = [options.token, ...payload.monitors.map((monitor) => monitor.push_token)];
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, options.timeoutMs);
-  try {
+  const answer = await withTimeout({ timeoutMs: options.timeoutMs }, async (signal) => {
     const response = await options.fetch(prepared.targetUrl!, {
       method: "POST",
       redirect: "manual",
       cache: "no-store",
-      signal: controller.signal,
+      signal,
       headers: {
         authorization: `Bearer ${options.token}`,
         "content-type": "application/json",
@@ -261,7 +257,7 @@ export async function runPreparedSync(
         message: "The backup uses a copy format this Canary does not understand. Update this Canary.",
       });
     }
-    if (record.fingerprint !== prepared.snapshot.fingerprint) {
+    if (record.fingerprint !== snapshot.fingerprint) {
       return await failed({ code: "bad_response", message: "The backup gave an answer for a different copy. Try again." });
     }
     const next: SyncOutState = {
@@ -270,9 +266,9 @@ export async function runPreparedSync(
       first_attempt_at: firstAttempt,
       last_attempt_at: now,
       last_success_at: now,
-      last_success_fingerprint: prepared.snapshot.fingerprint,
+      last_success_fingerprint: snapshot.fingerprint,
       last_error: null,
-      last_copy: copySummaryFrom(record, payload, prepared.snapshot.unsent),
+      last_copy: copySummaryFrom(record, payload, snapshot.unsent),
       home_routes: parseHomeOrigins(record.home_routes),
       port_checks: record.port_checks === true,
       reminders: record.reminders === true,
@@ -280,13 +276,10 @@ export async function runPreparedSync(
     };
     await syncOutStatement(adapter, next).run();
     return next;
-  } catch (error) {
-    void error;
-    return await failed({
-      code: "backup_unreachable",
-      message: timedOut ? "The backup did not answer in time." : "The backup could not be reached.",
-    });
-  } finally {
-    clearTimeout(timer);
-  }
+  });
+  if ("value" in answer) return answer.value;
+  return failed({
+    code: "backup_unreachable",
+    message: answer.timedOut ? "The backup did not answer in time." : "The backup could not be reached.",
+  });
 }

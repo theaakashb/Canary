@@ -17,6 +17,7 @@ import {
 import { runScheduledTick } from "../src/alerts/run.ts";
 import { sendTestAlert } from "../src/alerts/test-alert.ts";
 import type { DbAdapter, DbResult, DbStatement } from "../src/db/types.ts";
+import type { FetchLike } from "../src/scheduler/http-check.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS, type TickLimits } from "../src/scheduler/limits.ts";
 import { ROW_COST, applyPush, setMonitorPaused, type EngineContext, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
 import {
@@ -567,6 +568,21 @@ test("the heartbeat has a timeout, no redirects, and never reports its URL", asy
     allowPrivateTargets: false,
   });
   assert.equal(redirect, "manual");
+});
+
+test("the heartbeat says why it failed, clears its timer, and still goes when the tick was stopped just before", async () => {
+  const beat = (fetchLike: FetchLike, signal?: AbortSignal) =>
+    sendHeartbeat("https://example.invalid/beat", { fetch: fetchLike, timeoutMs: 60_000, allowPrivateTargets: false, signal });
+  const timers = (): number => process.getActiveResourcesInfo().filter((kind) => kind === "Timeout").length;
+  const before = timers();
+  assert.deepEqual(await beat(async () => new Response("no", { status: 503 })), { ok: false, requested: true, error: "heartbeat answered HTTP 503" });
+  assert.deepEqual(await beat(() => Promise.reject(new Error("refused"))), { ok: false, requested: true, error: "heartbeat network error" });
+  const stop = new AbortController();
+  const stopped = beat((_url, init) => new Promise((_, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("aborted")))), stop.signal);
+  stop.abort();
+  assert.deepEqual(await stopped, { ok: false, requested: true, error: "heartbeat network error" });
+  assert.deepEqual(await beat(async () => new Response(null, { status: 204 }), AbortSignal.abort()), { ok: true, requested: true });
+  assert.equal(timers(), before);
 });
 
 test("the heartbeat URL is optional on Cloudflare: never declared as a required secret", () => {

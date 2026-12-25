@@ -15,7 +15,7 @@ import type { DbAdapter, DbStatement } from "../db/types.ts";
 import { limitsFor } from "../api/limits.ts";
 import { checkCheckBudget, type BudgetMonitor } from "../budget.ts";
 import type { ApiTarget } from "../api/types.ts";
-import { listMonitorRows } from "../api/monitors.ts";
+import { listMonitorRows, storedBudgetMonitor } from "../api/monitors.ts";
 import { getStandbyFor } from "../api/settings.ts";
 import { markPublicSnapshotDirty } from "../api/public-cache.ts";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
@@ -77,18 +77,15 @@ async function recordRefusal(
   adapter: DbAdapter,
   now: number,
   error: SyncError,
-  lockId: string | null,
 ): Promise<void> {
   try {
-    const state = await readSyncIn(adapter);
-    const statements = [syncInStatement(adapter, errorState(state, now, error))];
-    if (lockId !== null) statements.push(releaseSyncLockStatement(adapter, lockId));
-    await adapter.batch(statements);
+    await syncInStatement(adapter, errorState(await readSyncIn(adapter), now, error)).run();
   } catch {
-    if (lockId !== null) await releaseSyncLock(adapter, lockId);
+    // The answer still says why.
   }
 }
 
+/** Return it with `await`: a write that fails must reach the `catch` that frees the lock. */
 async function refuseCopy(
   adapter: DbAdapter,
   state: SyncInState,
@@ -318,13 +315,46 @@ function checkConfigChanged(existing: MonitorRecord, payload: SyncMonitorPayload
   );
 }
 
+/** In the column order of both statements below: `name` to `notify_telegram_silent`. */
+function configValues({ payload: m, channel }: MonitorTarget): unknown[] {
+  return [
+    m.name,
+    m.type,
+    m.interval_seconds,
+    m.grace_seconds,
+    m.url,
+    m.method,
+    m.expected_status,
+    m.timeout_ms,
+    m.latency_threshold_ms,
+    m.follow_redirects ? 1 : 0,
+    m.keyword,
+    m.keyword_inverted ? 1 : 0,
+    m.json_path ?? null,
+    m.json_value ?? null,
+    m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
+    m.group,
+    m.id,
+    m.alerts ? 1 : 0,
+    m.remind_hours ?? null,
+    m.push_token,
+    channel.notify_type,
+    channel.notify_service,
+    channel.notify_ntfy_token,
+    channel.notify_webhook_url,
+    channel.notify_telegram_bot_token,
+    channel.notify_telegram_chat_id,
+    channel.notify_telegram_thread_id,
+    channel.notify_telegram_silent,
+  ];
+}
+
 function insertMonitorStatement(
   adapter: DbAdapter,
   target: MonitorTarget,
   now: number,
 ): DbStatement {
   const m = target.payload;
-  const channel = target.channel;
   const paused = target.desired.paused ? 1 : 0;
   const id = target.localId;
   return adapter
@@ -340,34 +370,7 @@ function insertMonitorStatement(
     )
     .bind(
       id,
-      m.name,
-      m.type,
-      m.interval_seconds,
-      m.grace_seconds,
-      m.url,
-      m.method,
-      m.expected_status,
-      m.timeout_ms,
-      m.latency_threshold_ms,
-      m.follow_redirects ? 1 : 0,
-      m.keyword,
-      m.keyword_inverted ? 1 : 0,
-      m.json_path ?? null,
-      m.json_value ?? null,
-      m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
-      m.group,
-      m.id,
-      m.alerts ? 1 : 0,
-      m.remind_hours ?? null,
-      m.push_token,
-      channel.notify_type,
-      channel.notify_service,
-      channel.notify_ntfy_token,
-      channel.notify_webhook_url,
-      channel.notify_telegram_bot_token,
-      channel.notify_telegram_chat_id,
-      channel.notify_telegram_thread_id,
-      channel.notify_telegram_silent,
+      ...configValues(target),
       paused,
       target.desired.until,
       target.desired.reason,
@@ -386,7 +389,6 @@ function configUpdateStatement(
   rev: string,
 ): DbStatement {
   const m = target.payload;
-  const channel = target.channel;
   const resetFailures = checkConfigChanged(existing, m) ? 1 : 0;
   return adapter
     .prepare(
@@ -401,34 +403,7 @@ function configUpdateStatement(
        WHERE id = ? AND copied_from IS NOT NULL AND rev = ?`,
     )
     .bind(
-      m.name,
-      m.type,
-      m.interval_seconds,
-      m.grace_seconds,
-      m.url,
-      m.method,
-      m.expected_status,
-      m.timeout_ms,
-      m.latency_threshold_ms,
-      m.follow_redirects ? 1 : 0,
-      m.keyword,
-      m.keyword_inverted ? 1 : 0,
-      m.json_path ?? null,
-      m.json_value ?? null,
-      m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
-      m.group,
-      m.id,
-      m.alerts ? 1 : 0,
-      m.remind_hours ?? null,
-      m.push_token,
-      channel.notify_type,
-      channel.notify_service,
-      channel.notify_ntfy_token,
-      channel.notify_webhook_url,
-      channel.notify_telegram_bot_token,
-      channel.notify_telegram_chat_id,
-      channel.notify_telegram_thread_id,
-      channel.notify_telegram_silent,
+      ...configValues(target),
       m.push_limit_per_hour,
       resetFailures,
       rev,
@@ -451,7 +426,7 @@ export async function applySync(
   const limits = limitsFor(options.target);
   const parsed = parseSyncPayload(rawBody, limits, options.homeRoutes);
   if (!parsed.ok) {
-    await recordRefusal(adapter, now, { code: parsed.code, message: parsed.message }, null);
+    await recordRefusal(adapter, now, { code: parsed.code, message: parsed.message });
     return refusal(400, parsed.code, parsed.message);
   }
   const payload = parsed.value;
@@ -478,14 +453,8 @@ export async function applySync(
       const message = newMain
         ? "A different main Canary wants to copy its settings. Confirm it on the backup Canary."
         : "The main Canary sent an empty copy. Confirm it on the backup Canary to remove the copied monitors.";
-      const next = errorState(
-        state,
-        now,
-        { code: "confirmation_required", message },
-        { main_id: payload.main_id, empty: payload.monitors.length === 0, at: now },
-      );
-      await adapter.batch([syncInStatement(adapter, next), releaseSyncLockStatement(adapter, lockId)]);
-      return refusal(409, "confirmation_required", message);
+      const pending = { main_id: payload.main_id, empty: payload.monitors.length === 0, at: now };
+      return await refuseCopy(adapter, state, now, lockId, 409, "confirmation_required", message, pending);
     }
 
     // A copy that should alert needs the backup's own channel: the Home Canary
@@ -529,33 +498,18 @@ export async function applySync(
         const owner = handMade.find((row) => row.push_token === monitor.push_token);
         const ownerName = owner === undefined ? "a monitor" : `the monitor "${safeLine(owner.name, 128)}"`;
         const message = `A copied push token is already used by ${ownerName} made on this backup. Delete that monitor first.`;
-        await adapter.batch([
-          syncInStatement(adapter, errorState(state, now, { code: "push_token_in_use", message })),
-          releaseSyncLockStatement(adapter, lockId),
-        ]);
-        return refusal(400, "push_token_in_use", message);
+        return await refuseCopy(adapter, state, now, lockId, 400, "push_token_in_use", message);
       }
       if (copiedTokens.has(monitor.push_token)) {
         const message = "Two copied push monitors share a push token. Give them different tokens on the main Canary.";
-        await adapter.batch([
-          syncInStatement(adapter, errorState(state, now, { code: "push_token_in_use", message })),
-          releaseSyncLockStatement(adapter, lockId),
-        ]);
-        return refusal(400, "push_token_in_use", message);
+        return await refuseCopy(adapter, state, now, lockId, 400, "push_token_in_use", message);
       }
       copiedTokens.add(monitor.push_token);
     }
 
     // The whole set the backup would run must fit its check budget.
     const budgetMonitors: BudgetMonitor[] = [
-      ...handMade.map((row) => ({
-        type: row.type,
-        interval_seconds: row.interval_seconds,
-        follow_redirects: row.follow_redirects !== 0,
-        keyword: hasBodyCheck(row),
-        paused: row.paused !== 0,
-        paused_until: row.paused_until ?? null,
-      })),
+      ...handMade.map(storedBudgetMonitor),
       ...payload.monitors.map((monitor) => ({
         type: monitor.type,
         interval_seconds: monitor.interval_seconds,
@@ -564,23 +518,11 @@ export async function applySync(
         paused: monitor.paused,
         paused_until: monitor.paused_until,
       })),
-      ...keepExisting.map((row) => ({
-        type: row.type,
-        interval_seconds: row.interval_seconds,
-        follow_redirects: row.follow_redirects !== 0,
-        keyword: hasBodyCheck(row),
-        paused: row.paused !== 0,
-        paused_until: row.paused_until ?? null,
-      })),
+      ...keepExisting.map(storedBudgetMonitor),
     ];
     const budget = checkCheckBudget(budgetMonitors, limits);
     if (!budget.ok) {
-      const message = budget.message;
-      await adapter.batch([
-        syncInStatement(adapter, errorState(state, now, { code: "over_budget", message })),
-        releaseSyncLockStatement(adapter, lockId),
-      ]);
-      return refusal(400, "over_budget", message);
+      return await refuseCopy(adapter, state, now, lockId, 400, "over_budget", budget.message);
     }
 
     const targetWindows = targetWindowsFor(payload, localIdByMain, copiedWindows, keepLocalIds);
@@ -589,11 +531,7 @@ export async function applySync(
       handWindows.filter((w) => w.mode === "repeating" || (w.endsAt ?? 0) > now).length;
     if (allWindows > MAX_STORED_MAINTENANCE_WINDOWS || upcoming > MAX_MAINTENANCE_WINDOWS) {
       const message = `The backup cannot hold these maintenance windows: at most ${MAX_MAINTENANCE_WINDOWS} active or upcoming and ${MAX_STORED_MAINTENANCE_WINDOWS} stored in all.`;
-      await adapter.batch([
-        syncInStatement(adapter, errorState(state, now, { code: "over_window_limit", message })),
-        releaseSyncLockStatement(adapter, lockId),
-      ]);
-      return refusal(400, "over_window_limit", message);
+      return await refuseCopy(adapter, state, now, lockId, 400, "over_window_limit", message);
     }
 
     const targetMaintenance = targetWindows.map((target) => asMaintenanceWindow(target, now));
@@ -827,6 +765,17 @@ export async function applySync(
       ...payload.skipped,
       ...missingKeep.map((entry) => ({ name: entry.name, reason: "unknown" as const })),
     ];
+    const copy = {
+      monitors: payload.monitors.length,
+      windows: targetWindows.length,
+      skipped: skippedOut,
+      unheard_push: unheardPush,
+      keep: payload.keep.map((entry) => ({
+        name: entry.name,
+        since: entry.since,
+        kept: existingByMain.has(entry.id),
+      })),
+    };
     const next: SyncInState = {
       main_id: payload.main_id,
       allow_empty: false,
@@ -834,17 +783,7 @@ export async function applySync(
       last_success_at: now,
       last_success_fingerprint: payload.fingerprint,
       last_error: null,
-      last_copy: {
-        monitors: payload.monitors.length,
-        windows: targetWindows.length,
-        skipped: skippedOut,
-        unheard_push: unheardPush,
-        keep: payload.keep.map((entry) => ({
-          name: entry.name,
-          since: entry.since,
-          kept: existingByMain.has(entry.id),
-        })),
-      },
+      last_copy: copy,
       pending_confirm: null,
       confirmed_awaiting_copy: null,
     };
@@ -861,11 +800,7 @@ export async function applySync(
       copied.every((row) => wanted.has(row.copied_from ?? "") || !afterRows.has(row.id));
     if (!written) {
       const message = "The copy changed while it was being saved. It will be tried again.";
-      await adapter.batch([
-        syncInStatement(adapter, errorState(state, now, { code: "conflict", message })),
-        releaseSyncLockStatement(adapter, lockId),
-      ]);
-      return refusal(409, "conflict", message);
+      return await refuseCopy(adapter, state, now, lockId, 409, "conflict", message);
     }
     // The main has now decided about every monitor without the routes that are
     // gone, except the copies kept because their name could not be looked up:
@@ -896,19 +831,11 @@ export async function applySync(
         version: 1,
         fingerprint: payload.fingerprint,
         at: now,
-        monitors: payload.monitors.length,
-        windows: targetWindows.length,
-        skipped: skippedOut,
-        unheard_push: unheardPush,
-        keep: payload.keep.map((entry) => ({
-          name: entry.name,
-          since: entry.since,
-          kept: existingByMain.has(entry.id),
-        })),
+        ...copy,
         changed,
       },
     };
-  } catch (error) {
+  } catch {
     const message = "The copy could not be saved. The backup kept its last copy.";
     try {
       const state = await readSyncIn(adapter);
@@ -919,7 +846,6 @@ export async function applySync(
     } catch {
       await releaseSyncLock(adapter, lockId);
     }
-    void error;
     return refusal(500, "apply_failed", message);
   }
 }
