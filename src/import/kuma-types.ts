@@ -19,6 +19,8 @@ export interface CreateMonitorRequest {
   method?: string;
   expected_status?: number | null;
   timeout_ms?: number;
+  /** Sent only when it differs from Canary's default. */
+  failures_for_down?: number;
   follow_redirects?: boolean;
   /** Exact, case-sensitive text that must appear in the response body. */
   keyword?: string;

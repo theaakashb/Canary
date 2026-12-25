@@ -1,3 +1,4 @@
+import { DEFAULT_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
 import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 
 /*
@@ -15,9 +16,9 @@ import type { MonitorRecord, MonitorState } from "../state/engine.ts";
  * without this backup knowing: the larger of 5 minutes and the main-watching
  * monitor's own interval + grace, plus 30 s for the stored push lag (a
  * repeated push is not written, so the backup's last stored push can be up to
- * 30 s earlier than the last real one). With H = D for a push monitor and the
- * monitor's interval + D for a pull check (the main one may notice up to one
- * interval later):
+ * 30 s earlier than the last real one). With H = D for a push monitor and, for
+ * a pull check, D + the monitor's interval once for each failed check it needs
+ * after the first, at least once (the main one may notice that much later):
  *
  * - Main not alive: send now, except rule 2.
  * - Main alive: hold until it has been alive without a break for H, counted
@@ -91,6 +92,7 @@ export type StandbyMonitor = Pick<
 > & {
   /** Present on monitor rows; optional for callers that build the view by hand. */
   copied_from?: string | null;
+  failures_for_down?: number;
 };
 
 /** The main one missed its own push deadline: it is silent, not pushed `down`. */
@@ -116,7 +118,7 @@ export interface StandbyView {
   /**
    * D: the larger of 5 minutes and the main-watching monitor's interval +
    * grace, plus the stored push lag. A push monitor's hold is D; a web
-   * check's is its interval + D.
+   * check's adds its interval, once for each failed check it needs after the first.
    */
   holdMs: number;
 }
@@ -286,7 +288,10 @@ export function holdDecision(input: HoldInput): HoldDecision {
   if (sentState !== null && sentState !== "up") return SEND;
   if (view.alive) {
     const aliveSince = input.aliveSince ?? Number.NEGATIVE_INFINITY;
-    const hold = monitor.type === "push" ? view.holdMs : monitor.interval_seconds * 1000 + view.holdMs;
+    // A main one that just returned counts every failure itself, the first at
+    // once; one that was there all along can be a whole interval behind.
+    const intervals = monitor.type === "push" ? 0 : Math.max(1, (monitor.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN) - 1);
+    const hold = intervals * monitor.interval_seconds * 1000 + view.holdMs;
     const failing = monitor.state !== "up";
     // This backup's last message about the monitor said it recovered. The
     // main one has seen that recovery only once it was alive, with the

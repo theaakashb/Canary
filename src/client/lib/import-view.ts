@@ -15,6 +15,7 @@ import {
   type ImportRun,
 } from "./import.ts";
 import type { ApiMonitor } from "./types.ts";
+import { DEFAULT_FAILURES_FOR_DOWN } from "../../scheduler/limits.ts";
 import {
   importLimitsFor,
   type ImportTarget,
@@ -133,6 +134,8 @@ function translateChange(change: MonitorChange, target: ImportTarget): string {
       if (String(change.from).includes("query")) return "Query values are left out; the address is checked without them.";
       if (String(change.from).includes("fragment")) return "The part of the address after # is dropped.";
       return "The address was changed.";
+    case "failures_for_down":
+      return `Down after ${String(change.to)} failed checks in a row instead of ${String(change.from)}, the most Canary counts.`;
     case "grace_seconds":
       if (Number(change.to) === 0) return "No grace period after a missed push.";
       return `Waits ${String(change.to)} s longer before a missed push counts as down.`;
@@ -300,14 +303,6 @@ function translateGap(gap: string): string {
   if (gap.includes("Query parameter values are treated as secrets")) {
     return "Query values are left out; the address is checked without them.";
   }
-  if (gap.startsWith("maxretries ")) {
-    const n = /^maxretries (\d+)/.exec(gap)?.[1];
-    if (gap.includes("pull monitor")) {
-      const failures = Number(n) + 1;
-      return `Uptime Kuma alerted after ${failures} failed ${failures === 1 ? "check" : "checks"}; Canary marks down after two failed checks in a row.`;
-    }
-    return "Uptime Kuma waited through retries before alerting; Canary alerts on the first failed push.";
-  }
   if (gap.startsWith("maxredirects ")) {
     const n = /^maxredirects (\d+)/.exec(gap)?.[1];
     return `Follows at most 3 redirects instead of ${n ?? "more"}.`;
@@ -333,7 +328,7 @@ function translateGap(gap: string): string {
   if (gap.includes("authentication") || gap.includes("auth_method")) return "This login method is not imported.";
   if (gap.startsWith("Custom certificate authority")) return "A custom certificate authority is not imported; a certificate it signed may show as down.";
   if (gap.startsWith("Proxy")) return "A proxy is not imported; the address may only be reachable through it.";
-  if (gap.startsWith("Retry interval")) return "A separate retry interval is not imported.";
+  if (gap.startsWith("Retry interval")) return "A separate retry interval is not imported; Canary checks again at the normal interval.";
   if (gap.startsWith("Result conditions")) return "Result conditions are not imported.";
   if (gap.startsWith("Cache busting")) return "Cache busting is not imported; the address is checked without it.";
   if (gap.startsWith("IP family preference")) return "An IP family preference is not imported.";
@@ -442,6 +437,8 @@ function shortNote(
   if (intervalChange !== undefined) return `Every ${interval(Number(intervalChange.to))} instead of ${String(intervalChange.from)} s`;
   const timeoutChange = monitor.changes.find((c) => c.field === "timeout_ms");
   if (timeoutChange !== undefined) return `Gives up after ${secondsText(Number(timeoutChange.to))} instead of ${secondsText(Number(timeoutChange.from))}`;
+  const failuresChange = monitor.changes.find((c) => c.field === "failures_for_down");
+  if (failuresChange !== undefined) return `Down after ${String(failuresChange.to)} failed checks instead of ${String(failuresChange.from)}`;
   if (monitor.changes.some((c) => c.field === "method")) return "Checks with GET";
   if (monitor.changes.some((c) => c.field === "url")) return "Query values left out";
   if (monitor.changes.some((c) => c.field === "name")) return "Name shortened";
@@ -526,6 +523,8 @@ function detailsFor(
       label: "Timeout",
       text: `${secondsText(d.timeout_ms ?? 0)}. The longest wait here is ${secondsText(limits.maxTimeoutMs)}.`,
     });
+    const failures = d.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN;
+    lines.push({ label: "Down after", text: failures === 1 ? "1 failed check." : `${failures} failed checks in a row.` });
     const redirects = d.follow_redirects === true && !ctx.noRedirect.has(monitor.sourceId);
     const weight = monitorBudgetWeight({ ...d, follow_redirects: redirects });
     if (redirects) {
@@ -1019,6 +1018,7 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   changeKind("method", { field: "method", from: "POST", to: "GET", reason: "" }, "row note, Details, What's different", "Checks with GET instead of POST"),
   changeKind("expected_status", { field: "expected_status", from: '["200-299","401"]', to: null, reason: "" }, "Needs a look row note, Details, What's different", "Uptime Kuma accepted 200-299 and 401; Canary will accept any 2xx response and show other answers as down."),
   changeKind("grace_seconds", { field: "grace_seconds", from: { maxretries: 1, retry_interval: 10 }, to: 10, reason: "" }, "rhythm line, Details, What's different", "Waits 10 s longer before a missed push counts as down."),
+  changeKind("failures_for_down", { field: "failures_for_down", from: 16, to: 10, reason: "" }, "row note, Details, What's different", "Down after 10 failed checks in a row instead of 16, the most Canary counts."),
   gapKind("notification-missing", "Notification", "Notification 9 linked to this monitor was not found in the import source.", "Details, What's different", "An alert channel linked to a monitor was not found in the file.", "was not found in the import source"),
   gapKind("notification-unreadable", 'Notification "', 'Notification "Example" could not be read (config is not valid JSON) and was not imported.', "Details, What's different", 'Alert channel "Example" could not be read and was not imported.', "could not be read"),
   gapKind("notification-inactive", 'Notification "', 'Notification "Example" is inactive and was not imported.', "Details, What's different", 'Alert channel "Example" is inactive and was not imported.', "is inactive"),
@@ -1062,7 +1062,7 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   gapKind("proxy", "Proxy (proxy_id) is not imported", "Proxy (proxy_id) is not imported; the target may be reachable only through the proxy.", "Needs a look note, Details, What's different", "A proxy is not imported"),
   gapKind("proxy-unreadable", "Proxy (proxy_id) could not be read", "Proxy (proxy_id) could not be read and was not imported.", "Needs a look note, Details, What's different", "The proxy setting could not be read and was not imported."),
   gapKind("certificate-expiry", "Certificate expiry alerts", "Certificate expiry alerts (expiry_notification) are not imported; Canary does not watch this certificate.", "Details, What's different", "Certificate expiry alerts are not imported; Canary does not watch this certificate."),
-  gapKind("retry-interval", "Retry interval", "Retry interval 10 s (retry_interval) is not imported.", "Details, What's different", "A separate retry interval is not imported."),
+  gapKind("retry-interval", "Retry interval", "Retry interval 10 s (retry_interval) is not imported.", "Details, What's different", "A separate retry interval is not imported; Canary checks again at the normal interval."),
   gapKind("retry-interval-unreadable", "retry_interval could not be read and was not imported.", "retry_interval could not be read and was not imported.", "Details, What's different", "The retry interval could not be read and was not imported."),
   gapKind("request-body", "Request body is not imported", "Request body is not imported; Canary does not send request bodies.", "Details, What's different", "Request bodies are not imported."),
   gapKind("request-body-unreadable", "Request body could not be read", "Request body could not be read and was not imported.", "Details, What's different", "The request body could not be read and was not imported."),
@@ -1088,7 +1088,6 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   warningKind("ignore-tls-cloudflare", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary cannot skip", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary cannot skip certificate verification on Cloudflare, so a self-signed or invalid certificate will show as down. Only the Docker/Node target can import it with ignore_tls. The plan marks it with ignoreTls.", "Needs a look note, Details, What's different", "Cloudflare always checks certificates, so a self-signed certificate will show as down."),
   warningKind("private-host", 'Target host "', 'Target host "192.168.1.50" is a private or local address; Cloudflare cannot reach it.', "Needs a look note, Details, What's different", "a private or local address; Cloudflare cannot reach it."),
   gapKind("headers", "Custom HTTP request headers are not supported", "Custom HTTP request headers are not supported by Canary and were not imported.", "Needs a look note, Details, What's different", "Custom request headers are not imported."),
-  gapKind("maxretries", "maxretries ", "maxretries 1 is not imported: Uptime Kuma alerted after 2 failed checks in a row; Canary marks a pull monitor down after 2 consecutive failures.", "Details, What's different", "Uptime Kuma alerted after 2 failed checks; Canary marks down after two failed checks in a row.", "is not imported: Uptime Kuma alerted"),
   gapKind("maxretries-unreadable", "maxretries could not be read and is not imported", "maxretries could not be read and is not imported; Canary marks a pull monitor down after 2 consecutive failures.", "Details, What's different", "The retries could not be read; Canary marks a web monitor down after two failed checks in a row.", "could not be read and is not imported"),
   warningKind("multiple-pairs", "Multiple push monitors match", 'Multiple push monitors match "watchdog - example" and its "Health" suffix; no pair was suggested. Confirm names before merging.', "What's different", "no pair was suggested"),
   warningKind("url-paths", "URL paths are imported as written", "URL paths are imported as written; if a path contains a token, it is sent with the monitor.", "What's different", "URL paths are imported as written; a token in a path is sent with the monitor."),

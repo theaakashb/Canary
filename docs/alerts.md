@@ -248,8 +248,8 @@ You can also
 
 | What happens | Alert |
 |---|---|
-| A web check fails once | No. It takes 2 failures in a row to go down. |
-| A web check fails twice in a row | Yes, down |
+| A web or port check fails once | No, unless you set the monitor to go down after 1 failed check. |
+| As many checks fail in a row as the monitor needs, 2 unless you [change it](http-checks.md#failed-checks-until-down) | Yes, down |
 | No push arrives within the interval plus the extra wait, counted from the last push | Yes, down |
 | A push monitor has never had a push | No. Its first push starts the clock. |
 | A push reports `down` or `degraded` | Yes |

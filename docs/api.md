@@ -101,6 +101,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `keyword_inverted` | `false` | Pull only, needs a keyword. The monitor is down when the text appears. Removing the keyword turns it off. |
 | `json_path` | `null` | Pull only, with `json_value`, without a keyword. Dotted keys and list indexes, such as `data.items.0.state`, at most 200 characters. See [JSON checks](http-checks.md#json-checks). |
 | `json_value` | `null` | The value `json_path` must have, at most 200 characters. |
+| `failures_for_down` | `2` | Pull only: how many failed checks in a row make the monitor `down`, a whole number from 1 to 10. Refused on push monitors, whose answers have `null`. See [HTTP checks](http-checks.md#failed-checks-until-down). |
 | `push_limit_per_hour` | `120` | 1 to 120 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. A supplied token must be random (the push endpoint has no other protection), not a guessable value such as `aaaaaaaaaa` or `1234567890`, which Canary does not detect and accepts. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook`, `discord`, `ntfy` or `null`. See [Alerts](alerts.md). |
@@ -299,7 +300,7 @@ The list is cheap to poll: the settled days of every monitor come from one store
 - A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed.
 - Pausing credits the time up to the pause to the state the monitor was in. A monitor already `down` after a missed push, or with a sub-check already expired, is credited up to the pause, less any time Canary was not running.
 
-Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`, `keyword`, `keyword_inverted`, `json_path`, `json_value`) resets its failure count, so a failure of the old target does not count against the new one. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
+Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`, `keyword`, `keyword_inverted`, `json_path`, `json_value`) resets its failure count, so a failure of the old target does not count against the new one. Changing `failures_for_down` keeps the count (`fail_count` in the answer), sends no alert by itself, and applies from the next check. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
 
 Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied). Then it moves a pending deadline to one full new interval plus grace from the change. So the change itself never causes a missed push, and a shorter interval takes effect at once.
 

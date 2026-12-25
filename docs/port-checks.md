@@ -29,8 +29,9 @@ only make sense for a web address (`method`, `expected_status`,
 | `degraded` | It opened, but slower than the monitor's latency threshold. |
 | failure | The port is closed or silent, the name does not exist, or Canary refuses the target. |
 
-Two failures in a row make the monitor `down`, as for a
-[web check](http-checks.md). History, alerts, pauses and the schedule are the
+Two failures in a row make the monitor `down`, or
+[the number you set](http-checks.md#failed-checks-until-down), as for a web
+check. History, alerts, pauses and the schedule are the
 same too. The latency includes looking up the name.
 
 ## On Docker / Node

@@ -419,7 +419,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     adapter.prepare(
       `SELECT id, name, notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
               notify_telegram_thread_id, notify_telegram_silent,
-              type, paused, state, own_state, own_message, own_at, interval_seconds, grace_seconds, up_since,
+              type, paused, state, own_state, own_message, own_at, interval_seconds, grace_seconds, failures_for_down, up_since,
               copied_from, sync_alerts FROM monitors`,
     ),
     adapter.prepare(

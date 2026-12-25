@@ -639,6 +639,24 @@ test("saved state with the wrong version, a missing field or a broken shape star
   }
 });
 
+test("the demo takes a monitor down after the number of failed checks it is set to", async () => {
+  for (const [n, words] of [[1, "failed a check"], [3, "failed 3 checks in a row"]] as const) {
+    const env = setup();
+    const made = (await env.call("POST", "/monitors", { name: "My site", type: "pull", url: "https://my-site.example.com/", interval_seconds: 60, failures_for_down: n })).data as unknown as ApiMonitor;
+    assert.equal(made.failures_for_down, n);
+    env.advance(1200);
+    env.standin.takeDown(made.id);
+    for (let i = 1; i <= n; i++) {
+      env.advance(i === 1 ? 800 : 1000);
+      const now = env.standin.getMonitor(made.id)!;
+      assert.deepEqual([now.fail_count, now.state], [i, i === n ? "down" : "up"]);
+    }
+    const view = guideView({ step: "4", monitorId: made.id }, parseRoute("/", ""), env.standin.getMonitor(made.id), env.standin.getAlerts(made.id));
+    assert.ok(view.text.startsWith(`My site ${words}.`), view.text);
+    assert.equal((await env.call("PATCH", `/monitors/${made.id}`, { failures_for_down: 11 })).status, 400);
+  }
+});
+
 test("tour steps follow the stand-in, including failures, recovery, pause, channel and deletion", async () => {
   const env = setup();
   const route = (path: string) => parseRoute(path, "");

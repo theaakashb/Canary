@@ -20,6 +20,7 @@ import {
   BODY_CHECKS_SCHEMA_SQL,
   DOWN_REMINDERS_SCHEMA_SQL,
   MAINTENANCE_SWITCH_SCHEMA_SQL,
+  FAILURES_FOR_DOWN_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
   applyMigrations,
@@ -47,6 +48,7 @@ const ALL_IDS = [
   "0015_body_checks",
   "0016_down_reminders",
   "0018_maintenance_switch",
+  "0021_failures_for_down",
 ];
 
 test("the migration files match the shared schema SQL", async () => {
@@ -83,6 +85,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(reminders.trim(), DOWN_REMINDERS_SCHEMA_SQL.trim());
   const maintenanceSwitch = await readFile(join(dir, "0018_maintenance_switch.sql"), "utf8");
   assert.equal(maintenanceSwitch.trim(), MAINTENANCE_SWITCH_SCHEMA_SQL.trim());
+  const failuresForDown = await readFile(join(dir, "0021_failures_for_down.sql"), "utf8");
+  assert.equal(failuresForDown.trim(), FAILURES_FOR_DOWN_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
     ALL_IDS,
@@ -293,6 +297,7 @@ for (const backend of ["sqlite", "d1"] as const) {
         "0015_body_checks",
         "0016_down_reminders",
         "0018_maintenance_switch",
+        "0021_failures_for_down",
       ]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");
@@ -408,6 +413,27 @@ test("0018 keeps stored windows on, also ones the previous version stores afterw
     await insert("after");
     const rows = await adapter.prepare("SELECT enabled FROM maintenance_windows").all<{ enabled: number }>();
     assert.deepEqual(rows.results.map((row) => row.enabled), [1, 1]);
+  } finally {
+    adapter.close();
+  }
+});
+
+test("0021 gives every stored monitor 2, also one the previous version adds or edits afterwards", async () => {
+  const adapter = createSqliteAdapter(":memory:");
+  try {
+    await applyMigrations(adapter, MIGRATIONS.filter((m) => m.id !== "0021_failures_for_down"));
+    const insert = (id: string) =>
+      adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, url, fail_count, rev, created_at, updated_at) VALUES (?, 'Site - Example', 'pull', 60, 'https://example.com/', 1, 'r', 0, 0)").bind(id).run();
+    await insert("before");
+    // 0016 to 0020 are not there yet and come later; migrations are recorded by id.
+    assert.deepEqual(await applyMigrations(adapter), ["0021_failures_for_down"]);
+    await insert("after");
+    await adapter.prepare("UPDATE monitors SET failures_for_down = 5 WHERE id = 'before'").run();
+    await adapter.prepare("UPDATE monitors SET name = 'Renamed', fail_count = 0 WHERE id = 'before'").run();
+    const rows = await adapter.prepare("SELECT id, failures_for_down AS n FROM monitors ORDER BY id").all<{ id: string; n: number }>();
+    assert.deepEqual(rows.results.map((row) => [row.id, row.n]), [["after", 2], ["before", 5]]);
+    const later = { id: "0016_later", sql: "ALTER TABLE monitors ADD COLUMN later_column TEXT;" };
+    assert.deepEqual(await applyMigrations(adapter, [...MIGRATIONS.slice(0, -1), later, MIGRATIONS.at(-1)!]), ["0016_later"]);
   } finally {
     adapter.close();
   }

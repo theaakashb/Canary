@@ -241,6 +241,7 @@ export async function insertMonitor(
     keyword_inverted: 0,
     json_path: null,
     json_value: null,
+    failures_for_down: 2,
     group_name: null,
     copied_from: null,
     sync_alerts: 0,

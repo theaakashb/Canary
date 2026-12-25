@@ -49,7 +49,8 @@ The list has three groups: **Needs a look**, **Ready**, and **Can't be imported*
 - A monitor already in Canary is marked and unticked, so reading the same file twice does not create it twice.
 - Unsupported monitors are listed with the reason and left out.
 - Open **Details** on a row for every difference, including changed intervals or timeouts, redirects, the alert destination, and what was left out.
-- Each row shows the address or push rhythm, and at most one short note about a change. Notes that apply to several monitors (such as Canary marking a web monitor down after two failed checks) are shown once below the list.
+- A web monitor's retries are taken over: 2 retries in Uptime Kuma become 3 failed checks in a row. Canary counts at most 10, and the row says when a number was cut. Canary has no separate retry interval. It checks again at the monitor's normal interval, so an alert can come later than in Uptime Kuma.
+- Each row shows the address or push rhythm, and at most one short note about a change. Notes that apply to several monitors (such as a push monitor showing no data until its first push) are shown once below the list.
 
 ### Alert channels and push tokens
 

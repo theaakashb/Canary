@@ -91,6 +91,10 @@ Before rolling back, check what the older version would read wrongly:
   off. That version ignores the switch and treats every window as on, so it
   pauses their monitors without any error: no checks and no alerts while those
   windows run. Any you keep are off again once you return to a newer version.
+- **Without migration `0021`:** nothing stops, but that version makes every web
+  and port monitor go down after 2 failed checks. A monitor set to 1 alerts one
+  check later. A monitor set to 3 or more goes down and alerts sooner. Your
+  numbers stay in the database and apply again on a newer version.
 - **Without Discord, ntfy or reminders:** see
   [Going back to an older version](alerts.md#going-back-to-an-older-version).
 

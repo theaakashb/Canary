@@ -21,6 +21,7 @@ import { bindToken, isDiscordWebhook, tokenFor } from "../alerts/address.ts";
 import { channelOf, destinationOf, type Channel } from "../alerts/channels.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import { KEYWORD_MAX_LENGTH, hasBodyCheck, jsonPathProblem } from "../scheduler/keyword.ts";
+import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
 import { checkPortTarget, checkTarget, isPortUrl } from "../scheduler/target.ts";
 import {
   PUSH_TOKEN_MAX_LENGTH,
@@ -52,6 +53,7 @@ const CREATE_FIELDS = new Set([
   "keyword_inverted",
   "json_path",
   "json_value",
+  "failures_for_down",
   "push_limit_per_hour",
   "notify_type",
   "notify_webhook_url",
@@ -85,6 +87,7 @@ export interface MonitorConfig {
   keyword_inverted: number;
   json_path: string | null;
   json_value: string | null;
+  failures_for_down: number;
   /** Null means no group. */
   group_name: string | null;
   notify_type: "telegram" | "webhook" | null;
@@ -267,6 +270,13 @@ function parseLatencyThreshold(value: unknown): ParseResult<number | null> {
   return { ok: true, value: value as number };
 }
 
+function parseFailuresForDown(value: unknown): ParseResult<number> {
+  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > MAX_FAILURES_FOR_DOWN) {
+    return fail(`failures_for_down must be an integer between 1 and ${MAX_FAILURES_FOR_DOWN}`);
+  }
+  return { ok: true, value: value as number };
+}
+
 /**
  * A keyword: exact, case-sensitive text that must appear in the response
  * body. Empty or null is no keyword. At most 200 Unicode characters, no
@@ -379,6 +389,7 @@ function validateCrossFields(config: MonitorConfig): string | null {
     if (config.keyword !== null) return "keyword is only allowed for pull monitors";
     if (config.json_path !== null || config.json_value !== null) return "json_path is only allowed for pull monitors";
     if (config.method !== "GET") return "method is only configurable for pull monitors";
+    if (config.failures_for_down !== DEFAULT_FAILURES_FOR_DOWN) return "failures_for_down is only allowed for pull monitors";
   } else if (config.url === null) {
     return "pull monitors need a url";
   } else if (isPortUrl(config.url)) {
@@ -445,6 +456,7 @@ function applyFields(
     apply("keyword_inverted", (value) => parseBoolean(value, "keyword_inverted"), (value) => (config.keyword_inverted = value ? 1 : 0)),
     apply("json_path", parseJsonPath, (value) => (config.json_path = value)),
     apply("json_value", (value) => parseKeyword(value, "json_value"), (value) => (config.json_value = value)),
+    apply("failures_for_down", parseFailuresForDown, (value) => (config.failures_for_down = value)),
     apply("group", parseGroup, (value) => (config.group_name = value)),
     apply("push_limit_per_hour", (value) => parsePushLimit(value, limits), (value) => (config.push_limit_per_hour = value)),
     apply("notify_type", parseNotifyType, (value) => {
@@ -548,6 +560,7 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
   keyword_inverted: 0,
   json_path: null,
   json_value: null,
+  failures_for_down: DEFAULT_FAILURES_FOR_DOWN,
   group_name: null,
   notify_type: null,
   notify_service: null,
@@ -627,6 +640,7 @@ export function parseUpdateBody(
     keyword_inverted: existing.keyword_inverted ?? 0,
     json_path: existing.json_path ?? null,
     json_value: existing.json_value ?? null,
+    failures_for_down: existing.failures_for_down,
     group_name: existing.group_name ?? null,
     notify_type: existing.notify_type,
     notify_service: existing.notify_service,
@@ -678,6 +692,8 @@ export interface AdminMonitor {
   /** The JSON check, or nulls. Never public. */
   json_path: string | null;
   json_value: string | null;
+  /** Failed checks in a row that make the monitor `down`; null on a push monitor, which has no such setting. */
+  failures_for_down: number | null;
   /** The admin list's group, or null. Never public. */
   group: string | null;
   /** True when this row was copied from the main Canary. */
@@ -736,6 +752,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     keyword_inverted: Boolean(row.keyword_inverted),
     json_path: row.json_path ?? null,
     json_value: row.json_value ?? null,
+    failures_for_down: row.type === "pull" ? row.failures_for_down : null,
     group: row.group_name ?? null,
     copied: row.copied_from !== null,
     read_only: row.copied_from !== null,
@@ -822,12 +839,12 @@ export async function insertMonitorRow(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         keyword, keyword_inverted, json_path, json_value, group_name, push_token,
+         keyword, keyword_inverted, json_path, json_value, failures_for_down, group_name, push_token,
          notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent, remind_hours,
          visibility, paused, push_limit_per_hour, rev, created_at, updated_at
        ) VALUES (
-         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
        )`,
     )
@@ -848,6 +865,7 @@ export async function insertMonitorRow(
       config.keyword_inverted,
       config.json_path,
       config.json_value,
+      config.failures_for_down,
       config.group_name,
       pushToken,
       config.notify_type,
@@ -888,7 +906,7 @@ export function updateMonitorStatement(
          name = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?,
          latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, keyword = ?,
-         keyword_inverted = ?, json_path = ?, json_value = ?, group_name = ?,
+         keyword_inverted = ?, json_path = ?, json_value = ?, failures_for_down = ?, group_name = ?,
          notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?, remind_hours = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -910,6 +928,7 @@ export function updateMonitorStatement(
       config.keyword_inverted,
       config.json_path,
       config.json_value,
+      config.failures_for_down,
       config.group_name,
       config.notify_type,
       config.notify_service,

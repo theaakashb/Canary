@@ -256,7 +256,19 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </Notice>,
     );
   }
-  if (kind === "nodata" && !push && m.own_message) {
+  // Counting failures: with 1 there is nothing to count, and at 2 the next check decides.
+  const needed = m.failures_for_down ?? 2;
+  const counting = !push && needed > 2 && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
+  if (counting) {
+    notices.push(
+      <Notice key="count" lead={`${m.fail_count} of ${needed} failed checks.`}>
+        {`Down after ${needed} in a row.${last?.message ? ` Last check: ${sentence(last.message)}` : ""}`}
+      </Notice>,
+    );
+  }
+  if (counting && kind === "nodata") {
+    // The count above says more than "Waiting for the first check".
+  } else if (kind === "nodata" && !push && m.own_message) {
     notices.push(<Notice key="nd" lead={`${m.own_message}.`}>{last ? `Last result: ${when(last.at, now)}.` : "No check has worked yet."}</Notice>);
   } else if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : "Waiting for the first check."}</Notice>);
   if (m.alert_failure) {
@@ -316,6 +328,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
         ["Method", m.method],
         ["Expected answer", m.expected_status === null ? "any 2xx" : String(m.expected_status)],
         ["Slow after", m.latency_threshold_ms === null ? "never" : ms(m.latency_threshold_ms)],
+        ...(m.failures_for_down ? [["Down after", m.failures_for_down === 1 ? "1 failed check" : `${m.failures_for_down} failed checks in a row`] as [string, string]] : []),
         ["Gives up after", duration(m.timeout_ms)],
         ["Redirects", m.follow_redirects ? "followed, up to 3" : "not followed"],
         ...(m.keyword ? [["Keyword", `"${m.keyword}"${m.keyword_inverted ? " must not appear" : ""}`] as [string, string]] : []),

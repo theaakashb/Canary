@@ -55,6 +55,9 @@ export interface ApiMonitor {
   keyword_inverted?: boolean;
   json_path?: string | null;
   json_value?: string | null;
+  /** Failed checks in a row until down; null for a push monitor. */
+  failures_for_down?: number | null;
+  fail_count?: number;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | "discord" | "ntfy" | null;
   notify_webhook_url_set: boolean;

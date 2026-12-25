@@ -10,6 +10,7 @@ import { parseAddress } from "../access/ip.ts";
 import { isValidPushToken } from "../push-token.ts";
 import { MAX_GRACE_SECONDS, MAX_INTERVAL_SECONDS, type TargetLimits } from "../api/limits.ts";
 import { KEYWORD_MAX_LENGTH, jsonPathProblem } from "../scheduler/keyword.ts";
+import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
 import { readMaintenanceWindows, type MaintenanceWindow } from "../state/maintenance.ts";
 import { REMIND_HOURS, listMonitorRows, webOnlyField } from "../api/monitors.ts";
 import type { MonitorRecord } from "../state/engine.ts";
@@ -40,6 +41,8 @@ export interface SyncMonitorPayload {
   keyword_inverted?: true;
   json_path?: string;
   json_value?: string;
+  /** Sent only when it is not the default, for the same reason. */
+  failures_for_down?: number;
   group: string | null;
   push_token: string | null;
   push_limit_per_hour: number;
@@ -99,7 +102,7 @@ export type ResolveHost = (hostname: string) => Promise<readonly string[]>;
 
 const MONITOR_FIELDS = new Set([
   "id", "name", "type", "interval_seconds", "grace_seconds", "url", "method", "expected_status",
-  "timeout_ms", "latency_threshold_ms", "follow_redirects", "keyword", "keyword_inverted", "json_path", "json_value", "group", "push_token",
+  "timeout_ms", "latency_threshold_ms", "follow_redirects", "keyword", "keyword_inverted", "json_path", "json_value", "failures_for_down", "group", "push_token",
   "push_limit_per_hour", "paused", "paused_until", "pause_reason", "alerts", "remind_hours",
 ]);
 const WINDOW_FIELDS = new Set([
@@ -260,6 +263,7 @@ export async function buildSnapshot(
       keyword: row.type === "pull" ? (row.keyword ?? null) : null,
       ...(row.type === "pull" && row.keyword_inverted ? { keyword_inverted: true as const } : {}),
       ...(row.type === "pull" && row.json_path ? { json_path: row.json_path, json_value: row.json_value ?? "" } : {}),
+      ...(row.type === "pull" && row.failures_for_down !== DEFAULT_FAILURES_FOR_DOWN ? { failures_for_down: row.failures_for_down } : {}),
       group: row.group_name ?? null,
       push_token: row.type === "push" ? row.push_token : null,
       push_limit_per_hour: Math.min(BACKUP_MAX_PUSH_LIMIT_PER_HOUR, row.push_limit_per_hour),
@@ -370,7 +374,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
   const bad = (field: string) => ({ ok: false as const, code: "invalid_copy", message: `${where} has an invalid field: ${field}` });
   const { id, name, type, interval_seconds, grace_seconds, url, method, expected_status, timeout_ms,
     latency_threshold_ms, follow_redirects, keyword, group, push_token, push_limit_per_hour, paused, paused_until,
-    pause_reason, alerts, keyword_inverted, json_path, json_value, remind_hours } = raw;
+    pause_reason, alerts, keyword_inverted, json_path, json_value, failures_for_down, remind_hours } = raw;
   if (typeof id !== "string" || id.length === 0 || id.length > 128) return bad("id");
   if (typeof name !== "string" || name.trim().length === 0 || name.length > NAME_MAX) return bad("name");
   if (type !== "push" && type !== "pull") return bad("type");
@@ -386,6 +390,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
   if (keyword_inverted !== undefined && (keyword_inverted !== true || keyword === null)) return bad("keyword_inverted");
   if (json_path !== undefined && (type !== "pull" || method === "HEAD" || keyword !== null || !text(json_path) || jsonPathProblem(json_path) !== null)) return bad("json_path");
   if ((json_path === undefined) !== (json_value === undefined) || (json_value !== undefined && !text(json_value))) return bad("json_value");
+  if (failures_for_down !== undefined && (type !== "pull" || !Number.isSafeInteger(failures_for_down) || (failures_for_down as number) < 1 || (failures_for_down as number) > MAX_FAILURES_FOR_DOWN)) return bad("failures_for_down");
   if (group !== null && (typeof group !== "string" || !group.isWellFormed() || /\p{Cc}|(?!\u200D)\p{Cf}/u.test(group) || group.replace(/[\s\u200D]/gu, "").length === 0 || Array.from(group).length > GROUP_MAX)) return bad("group");
   if (!Number.isSafeInteger(push_limit_per_hour) || (push_limit_per_hour as number) < 1 || (push_limit_per_hour as number) > limits.maxPushLimitPerHour) return bad("push_limit_per_hour");
   if (typeof paused !== "boolean") return bad("paused");
@@ -428,6 +433,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
       follow_redirects: follow_redirects as boolean, keyword: keyword as string | null,
       ...(keyword_inverted === true ? { keyword_inverted } : {}),
       ...(json_path === undefined ? {} : { json_path: json_path as string, json_value: json_value as string }),
+      ...(failures_for_down === undefined ? {} : { failures_for_down: failures_for_down as number }),
       group: group as string | null,
       push_token: push_token as string | null, push_limit_per_hour: push_limit_per_hour as number,
       paused: paused as boolean, paused_until: paused_until as number | null,

@@ -891,8 +891,7 @@ test("alert destinations are shown without secrets, and the preview words stay p
   for (const banned of ["ignore_tls", "maxretries", "plan marks", "opted in", "create API", "48000 ms", "maxredirects", "expiry_notification", "basic_auth", "pull monitor", "consecutive failures", "joined monitor"]) {
     assert.ok(!allText.includes(banned), `no internal word in preview: ${banned}`);
   }
-  assert.ok(commonNotes.some((n) => n.includes("two failed checks in a row")), "repeated retry note is said once");
-  assert.equal(commonNotes.filter((n) => n.includes("two failed checks in a row")).length, 1);
+  assert.ok(details.includes("failed checks in a row."), "the number of failed checks is under Details");
   assert.ok(commonNotes.some((n) => n.includes("A push monitor shows no data until its sender pushes once.")));
   assert.ok(notes.includes("Monitor history is not imported."));
   assert.ok(notes.some((n) => n.includes("Example Group")));
@@ -1055,7 +1054,7 @@ test("differences are said once for all, in plain words, with no monitor prefixe
   const differences = differencesFor(preview, { target: "cloudflare", includeSecrets: true, keepPushTokens: true });
   assert.ok(differences.includes("Monitor history is not imported."));
   assert.ok(differences.includes("Follows at most 3 redirects instead of 10."));
-  assert.ok(differences.some((d) => d.includes("two failed checks in a row")));
+  assert.ok(!differences.some((d) => d.includes("failed checks")), "retries are taken over");
   assert.ok(differences.some((d) => d.includes("custom Telegram message template")));
   assert.ok(differences.some((d) => d.includes("Example Group")));
   const expiryPreview = backupPreview([httpBackup(1, "Expiry Site", { expiryNotification: true })], { includeSecrets: true, includePushTokens: true });

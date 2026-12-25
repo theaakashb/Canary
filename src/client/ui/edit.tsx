@@ -16,6 +16,7 @@ import {
   apiProblem,
   buildBody,
   emptyForm,
+  failuresHint,
   formFrom,
   type FormKind,
   type FormValues,
@@ -258,6 +259,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
               <UnitField id="f-every" label="Check every" value={v.every} units={EVERY_UNITS} onInput={(x) => set("every", x)} problem={p.every} hint={minText ? `${minText} or more here.` : undefined} />
               <UnitField id="f-slow" label="Slow after" value={v.slow} units={SLOW_UNITS} onInput={(x) => set("slow", x)} problem={p.slow} hint="A slower answer counts as degraded. Leave it empty to turn this off." />
             </div>
+            <TextField id="f-failures" label="Failed checks in a row until down" inputMode="numeric" value={v.failures} onInput={(x) => set("failures", x)} problem={p.failures} hint={failuresHint(v, inst?.platform)} />
             <details class="cn-more" open={!!(p.expected || p.timeout || p.keyword || p.jsonPath || p.jsonValue || existing?.keyword || existing?.json_path)}>
               <summary class="cn-btn cn-btn-text">More options</summary>
               <div class="cn-stack cn-more-body">

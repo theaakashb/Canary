@@ -65,6 +65,10 @@ export const NODE_KEYWORD_BODY_LIMIT_BYTES = 1024 * 1024;
 /** Keyword checks one Cloudflare tick starts at most. */
 export const CLOUDFLARE_KEYWORD_CHECKS_PER_TICK = 4;
 
+/** Failed checks in a row that make a pull monitor `down`: the default, and the most one can be set to. */
+export const DEFAULT_FAILURES_FOR_DOWN = 2;
+export const MAX_FAILURES_FOR_DOWN = 10;
+
 /** Subrequests per Cloudflare invocation, and those kept for alerts and the self-heartbeat. */
 export const CLOUDFLARE_SUBREQUESTS = 50;
 export const CLOUDFLARE_RESERVED_SUBREQUESTS = 10;

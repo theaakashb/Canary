@@ -73,7 +73,8 @@ curl -sS "$CANARY_URL/api/v1/monitors/$MONITOR_ID" \
 ```
 
 `state` is `null` until the first check runs, then `up`, `degraded` or `down`.
-One failure does not change the state; two in a row make the monitor `down`.
+One failure does not change the state; two in a row make the monitor `down`,
+unless you [set another number](http-checks.md#failed-checks-until-down).
 The scheduler runs once a minute on Cloudflare and every 10 seconds on Docker.
 See [HTTP checks](http-checks.md).
 
