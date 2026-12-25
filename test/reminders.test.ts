@@ -428,7 +428,8 @@ test("the settings copy carries it, only to a backup that knows it", async () =>
         }
         const response = await app.fetch(new Request(url, init), { DB: backup, SYNC_TOKEN, ADMIN_TOKEN, TARGET: "cloudflare" } as ApiBindings);
         if (!old) return response;
-        const { reminders: _, ...answer } = (await response.json()) as Record<string, unknown>;
+        const answer = (await response.json()) as Record<string, unknown>;
+        delete answer.reminders;
         return Response.json(answer, { status: response.status });
       }) as FetchLike,
     };

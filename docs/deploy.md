@@ -91,6 +91,8 @@ Before rolling back, check what the older version would read wrongly:
   off. That version ignores the switch and treats every window as on, so it
   pauses their monitors without any error: no checks and no alerts while those
   windows run. Any you keep are off again once you return to a newer version.
+- **Without Discord, ntfy or reminders:** see
+  [Going back to an older version](alerts.md#going-back-to-an-older-version).
 
 If two production builds overlap, the slower one can fail with
 `UNIQUE constraint failed: d1_migrations.name`. The data stays correct, but if

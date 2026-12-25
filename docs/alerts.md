@@ -9,6 +9,7 @@ page, under **Alerts**, so two monitors can use different channels.
 - [Set up Discord](#set-up-discord)
 - [Set up ntfy](#set-up-ntfy)
 - [Set alerts on several monitors](#set-alerts-on-several-monitors)
+- [Get a reminder while a monitor is down](#get-a-reminder-while-a-monitor-is-down)
 - [Send a test alert](#send-a-test-alert)
 - [What sends an alert](#what-sends-an-alert)
 - [If nothing arrives](#if-nothing-arrives)
@@ -112,8 +113,35 @@ Canary sends a `POST` with `Content-Type: application/json`:
 - `since_change_seconds` is set on a recovery and `null` otherwise.
 - `skipped` counts earlier changes that were dropped without being delivered.
 - A [backup Canary](two-canaries.md) adds `backup` and `note`.
+- A [reminder](#get-a-reminder-while-a-monitor-is-down) has `"event": "reminder"`
+  (see below).
 - A test has `"event": "test"`, `"state": null`, an empty `alerts` list and the
   time in `at`.
+
+A reminder is sent only for a monitor that has reminders turned on. Its `event`
+is different and its `alerts` list is empty, so a receiver that acts on
+`state_change`, or on the entries of `alerts`, does not take it for a new outage:
+
+```json
+{
+  "event": "reminder",
+  "monitor": { "id": "…", "name": "Website" },
+  "state": "down",
+  "skipped": 0,
+  "alerts": [],
+  "reminder": {
+    "down_since": "2026-12-25T18:00:00.000Z",
+    "down_seconds": 10800,
+    "every_hours": 3,
+    "text": "still down, 3 h after it went down"
+  },
+  "at": "2026-12-25T21:00:00.000Z"
+}
+```
+
+A receiver that looks only at `state` cannot tell them apart. Check `event`
+before you turn reminders on. `down_since` and `down_seconds` are `null` after
+90 days, when Canary has deleted the record of the change.
 
 Answer with any `2xx` status. Canary does not follow redirects.
 
@@ -168,6 +196,35 @@ and removes the saved tokens and addresses.
 For Discord and ntfy the dialog asks for the address, with the same rules as for
 one monitor. For ntfy, the access token you type is saved on each monitor. Leave
 it empty to have none.
+
+The dialog also sets the [reminder](#get-a-reminder-while-a-monitor-is-down) for
+all of them. It starts at **Off**, so choose it again if they had one.
+
+## Get a reminder while a monitor is down
+
+Under **Alerts** on the monitor's edit page, **Remind me while it is down** is
+**Off** unless you change it. Choose 1, 3, 6, 12 or 24 hours and Canary repeats
+the alert that often, through the same channel, until the monitor is up again:
+
+```
+Website
+still down, 3 h after it went down, 2026-12-25 21:00 UTC
+```
+
+- The time counts from the last message about the monitor. If Canary runs late
+  or was stopped, you get one reminder, never one for each interval it missed.
+- A degraded monitor sends no reminders.
+- While the monitor is paused or in maintenance there are no reminders. If it is
+  still down afterwards and a reminder is overdue, one arrives after Canary has
+  checked it again. For a push monitor that is its next push or missed push.
+- Canary tries each reminder once. If it fails, the monitor shows the failed
+  alert and the next reminder comes at its usual time.
+- If the first alert could not be delivered, no reminder goes out while Canary
+  is still trying. After it gives up, the next reminder says that an earlier
+  change was not sent.
+- If you turn this on for a monitor that has been down longer than the time you
+  chose, the first reminder arrives within minutes.
+- [Your own agent](agents.md) is not asked again by a reminder.
 
 ## Send a test alert
 
@@ -229,6 +286,9 @@ In [Two Canaries](two-canaries.md), the backup holds some alerts while the main
 Canary is alive, and drops those the main one had the chance to report. Silence
 from the backup is then expected. Its messages begin with `Backup Canary:`.
 
+The same goes for reminders: the main Canary sends them while it is alive. When
+the backup takes over, its first reminder comes one full interval later.
+
 ### Delays and retries
 
 - An alert can arrive a minute or more after the change.
@@ -280,6 +340,9 @@ and sends them JSON.
 - If you change such a monitor's address in the older version, Canary still
   treats it as Discord or ntfy after you upgrade again, and sends that format
   to the new address. Choose its alert channel again after upgrading.
+
+A version from before reminders sends none and keeps the setting, so they start
+again after you upgrade.
 
 Before going back, move monitors whose alerts you cannot miss to Telegram or a
 webhook.
