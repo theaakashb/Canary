@@ -225,7 +225,6 @@ export async function requireAdmin(c: Context<ApiEnv>, next: Next): Promise<Resp
     if (bearer === null || !(await constantTimeEqual(bearer, configured.token))) {
       return unauthorized(c);
     }
-    c.set("authVia", "bearer");
     return next();
   }
   const cookie = readCookie(c.req.header("cookie"), SESSION_COOKIE_NAME);
@@ -239,7 +238,6 @@ export async function requireAdmin(c: Context<ApiEnv>, next: Next): Promise<Resp
         403,
       );
     }
-    c.set("authVia", "cookie");
     return next();
   }
   return unauthorized(c);
