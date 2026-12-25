@@ -103,8 +103,9 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `json_value` | `null` | The value `json_path` must have, at most 200 characters. |
 | `push_limit_per_hour` | `120` | 1 to 120 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. A supplied token must be random (the push endpoint has no other protection), not a guessable value such as `aaaaaaaaaa` or `1234567890`, which Canary does not detect and accepts. Refused on pull monitors. |
-| `notify_type` | `null` | `telegram`, `webhook` or `null`. |
-| `notify_webhook_url` | `null` | Write-only secret. Required when `notify_type` is `webhook`. |
+| `notify_type` | `null` | `telegram`, `webhook`, `discord`, `ntfy` or `null`. See [Alerts](alerts.md). |
+| `notify_webhook_url` | `null` | Write-only secret. The webhook address, the Discord webhook URL or the ntfy topic address. Required for those three types, and again when a monitor moves to or from `discord` or `ntfy`. A Discord address must be `https` on Discord's own site with the webhook path. |
+| `notify_ntfy_token` | `null` | Write-only secret. Optional ntfy access token; only for `ntfy`. Removed when the channel changes or the address moves to another server. |
 | `notify_telegram_bot_token` | `null` | Write-only secret. Required when `notify_type` is `telegram`. |
 | `notify_telegram_chat_id` | `null` | Required when `notify_type` is `telegram`. |
 | `notify_telegram_thread_id` | `null` | Optional. |
@@ -126,7 +127,7 @@ White space in a `group` is trimmed and each run of it becomes one space. At mos
 
 ### Secrets
 
-`notify_webhook_url` and `notify_telegram_bot_token` are write-only. Responses include `notify_webhook_url_set` and `notify_telegram_bot_token_set` instead of the values, and the admin token is never returned. On `PATCH`, omitting a secret keeps it, `null` clears it, and setting `notify_type` to `null` clears the notification settings and secrets.
+`notify_webhook_url`, `notify_telegram_bot_token` and `notify_ntfy_token` are write-only. Responses include `notify_webhook_url_set`, `notify_telegram_bot_token_set` and `notify_ntfy_token_set` instead of the values, and the admin token is never returned. On `PATCH`, omitting a secret keeps it, `null` clears it, and setting `notify_type` to `null` clears the notification settings and secrets.
 
 ### Limits
 
@@ -153,7 +154,7 @@ counts towards 4 keyword checks a minute, and at most 4 run in one tick.
 
 ## Test alerts
 
-`POST /api/v1/monitors/:id/test-alert` sends one test message through the monitor's stored channel: a Telegram message, or a webhook call with `"event": "test"`. Like every other admin route, it needs the admin token or a session cookie (with a matching `Origin`). No body.
+`POST /api/v1/monitors/:id/test-alert` sends one test message through the monitor's stored channel: a Telegram, Discord or ntfy message, or a webhook call with `"event": "test"`. Like every other admin route, it needs the admin token or a session cookie (with a matching `Origin`). No body.
 
 | Status | Body | When |
 |---|---|---|
@@ -163,7 +164,7 @@ counts towards 4 keyword checks a minute, and at most 4 run in one tick.
 | `409` | `{"error": "not_configured" \| "invalid_settings", ...}` | The monitor has no channel, or its settings cannot be used (for example a bot token that is not one). Nothing is sent. |
 | `404` | `{"error": "not_found", ...}` | No such monitor. |
 
-The message says what went wrong in Canary's own words with the HTTP status, and Telegram's description with the token removed; it never contains the bot token or the webhook URL. A test makes one request, never follows redirects, and on Cloudflare uses one subrequest of its own request. The rate limit is stored in the database (1 row written per test), so every Worker isolate shares it. A test alert changes nothing else.
+The message says what went wrong in Canary's own words with the HTTP status, and Telegram's description with the token removed; it never contains a token or an alert address. A test makes one request, never follows redirects, and on Cloudflare uses one subrequest of its own request. The rate limit is stored in the database (1 row written per test), so every Worker isolate shares it. A test alert changes nothing else.
 
 ### Last delivery failure
 

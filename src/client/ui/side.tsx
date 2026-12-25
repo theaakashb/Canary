@@ -52,7 +52,7 @@ type HistoryLoaded =
   | { state: "absent" }
   | { state: "failed" };
 
-const CHANNEL = { telegram: "Telegram", webhook: "Webhook" } as const;
+const CHANNEL = { telegram: "Telegram", webhook: "Webhook", discord: "Discord", ntfy: "ntfy" } as const;
 
 export function SidePage({ id, data, actions }: { id: string; data: Data; actions: Actions }) {
   const ref = useRef<HTMLDialogElement>(null);

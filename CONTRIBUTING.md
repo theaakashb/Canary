@@ -31,7 +31,7 @@ CI runs the same three commands. It also builds both targets, smoke tests the he
 
 A pull request that changes behaviour updates the guide that covers it. If the
 feature has no guide yet, add one under `docs/` and list it in
-`docs/README.md`, moving its row out of the planned guides table. Add every
+`docs/README.md`. Add every
 new setting to `docs/configuration.md`. If a design decision changes, update
 `docs/SPEC.md`.
 

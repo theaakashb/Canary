@@ -144,6 +144,9 @@ export interface MonitorRecord {
   sync_alerts: number;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
+  /** Which webhook-style service; null is a plain webhook (migration 0014). */
+  notify_service: "discord" | "ntfy" | null;
+  notify_ntfy_token: string | null;
   notify_webhook_url: string | null;
   notify_telegram_bot_token: string | null;
   notify_telegram_chat_id: string | null;

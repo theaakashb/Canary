@@ -17,13 +17,17 @@ const WORDS = {
   failed: (name: string, type: "pull" | "push") => (type === "push" ? `${name} missed its deadline.` : `${name} failed two checks in a row.`),
   downTelegram: (base: string) => `${base} Canary would send you this on Telegram:`,
   downWebhook: (base: string) => `${base} Canary would send this to your webhook:`,
+  downOther: (base: string, service: string) => `${base} Canary would send this to ${service}:`,
   downNone: (base: string) => `${base} It has no alert channel, so nobody is told.`,
   recoveredTelegram: (name: string) => `${name} is back up. You’d get this message, and a ring marks today in its history:`,
   recoveredWebhook: (name: string) => `${name} is back up. You’d get this on your webhook, and a ring marks today in its history:`,
+  recoveredOther: (name: string, service: string) => `${name} is back up. You’d get this on ${service}, and a ring marks today in its history:`,
   recoveredNone: (name: string) => `${name} is back up, and a ring marks today in its history. It has no alert channel, so nobody is told.`,
   done: "That’s the tour. The demo is yours to play with.",
   deletedDone: "Your monitor was deleted. That’s the tour. The demo is yours to play with.",
 } as const;
+
+const SERVICE = { discord: "Discord", ntfy: "ntfy" } as const;
 
 const PREFILL = {
   name: "My site",
@@ -161,7 +165,7 @@ export function guideView(tour: TourState, route: Route, monitor: ApiMonitor | u
         return { n: 4, text: WORDS.pausedDown(name), messageLabel: telegram, action: { label: "Bring it back", kind: "primary" }, skip: "skip" };
       }
       const base = WORDS.failed(name, monitor.type);
-      const text = monitor.notify_type === "telegram" ? WORDS.downTelegram(base) : monitor.notify_type === "webhook" ? WORDS.downWebhook(base) : WORDS.downNone(base);
+      const text = monitor.notify_type === "telegram" ? WORDS.downTelegram(base) : monitor.notify_type === "webhook" ? WORDS.downWebhook(base) : monitor.notify_type === null ? WORDS.downNone(base) : WORDS.downOther(base, SERVICE[monitor.notify_type]);
       const message = monitor.notify_type === null ? undefined : messageText(monitor, alertFor(alerts, "4"));
       return {
         n: 4,
@@ -180,7 +184,9 @@ export function guideView(tour: TourState, route: Route, monitor: ApiMonitor | u
           ? WORDS.recoveredTelegram(name)
           : monitor.notify_type === "webhook"
             ? WORDS.recoveredWebhook(name)
-            : WORDS.recoveredNone(name);
+            : monitor.notify_type === null
+              ? WORDS.recoveredNone(name)
+              : WORDS.recoveredOther(name, SERVICE[monitor.notify_type]);
       const message = monitor.notify_type === null ? undefined : messageText(monitor, alertFor(alerts, "5"));
       return {
         n: 5,

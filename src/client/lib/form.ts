@@ -7,6 +7,7 @@
 // longer allows (after moving to Cloudflare, say) blocks saving only when the
 // person changes that field.
 
+import { isDiscordWebhook } from "../../alerts/address.ts";
 import { shortBudgetRate } from "../../budget.ts";
 import { every } from "./format.ts";
 import type { ApiInstallation, ApiMonitor } from "./types.ts";
@@ -74,12 +75,14 @@ export interface FormValues {
   pushEvery: Amount;
   grace: Amount;
   token: string;
-  channel: "none" | "telegram" | "webhook";
+  channel: "none" | "telegram" | "webhook" | "discord" | "ntfy";
   bot: string;
   chat: string;
   thread: string;
   silent: boolean;
   hook: string;
+  ntfyToken: string;
+  dropToken: boolean;
 }
 
 export type Field = keyof FormValues;
@@ -111,6 +114,8 @@ export function emptyForm(kind: "pull" | "push" = "pull"): FormValues {
     thread: "",
     silent: false,
     hook: "",
+    ntfyToken: "",
+    dropToken: false,
   };
 }
 
@@ -162,6 +167,15 @@ export function isPrivateHost(hostname: string): boolean {
   }
   if (h.includes(":")) return h === "::1" || h === "::" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
   return !h.includes(".");
+}
+
+const NOT_DISCORD = "This is not a Discord webhook address. Copy the webhook URL from the channel's Integrations settings; it starts with https://discord.com/api/webhooks/.";
+
+/** What a Discord or ntfy address needs beyond being a web address. */
+function serviceProblem(channel: FormValues["channel"], address: string): string | undefined {
+  if (channel === "discord" && !isDiscordWebhook(address)) return NOT_DISCORD;
+  if (channel === "ntfy" && new URL(address).pathname === "/") return "Add the topic after the server name, as in https://ntfy.sh/your-topic.";
+  return undefined;
 }
 
 /** Problems with an address, or undefined when it is fine. */
@@ -228,6 +242,8 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     thread: v.thread.trim() !== initial.thread.trim(),
     silent: v.silent !== initial.silent,
     hook: v.hook.trim() !== initial.hook.trim(),
+    ntfyToken: v.ntfyToken.trim() !== initial.ntfyToken.trim(),
+    dropToken: v.dropToken !== initial.dropToken,
   };
 }
 
@@ -378,15 +394,20 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
     }
     if (channelTouched || !t || t.silent) body.notify_telegram_silent = v.silent;
   } else {
-    if (channelTouched) body.notify_type = "webhook";
-    const saved = ctx.existing?.notify_type === "webhook" && ctx.existing.notify_webhook_url_set;
+    if (channelTouched) body.notify_type = v.channel;
+    const saved = ctx.existing?.notify_type === v.channel && ctx.existing.notify_webhook_url_set;
     if (!t || t.hook) {
       if (v.hook.trim()) {
-        const problem = addressProblem(v.hook, inst?.platform);
+        const problem = addressProblem(v.hook, inst?.platform) ?? serviceProblem(v.channel, v.hook.trim());
         if (problem) p.hook = problem.replace("Type the address Canary should visit.", "Type the webhook address.");
         else body.notify_webhook_url = v.hook.trim();
       } else if (channelTouched && !saved) p.hook = "Type the address Canary should send alerts to.";
     } else if (channelTouched && !saved) p.hook = "Type the address Canary should send alerts to.";
+    if (v.channel === "ntfy" && v.dropToken) body.notify_ntfy_token = null;
+    else if (v.channel === "ntfy" && v.ntfyToken.trim()) {
+      if (/\s/.test(v.ntfyToken.trim())) p.ntfyToken = "An access token has no spaces. Copy it again from ntfy.";
+      else body.notify_ntfy_token = v.ntfyToken.trim();
+    }
   }
 
   if (Object.keys(p).length) return { problems: p };
@@ -439,6 +460,7 @@ const API_FIELD: Record<string, Field | "interval"> = {
   notify_telegram_chat_id: "chat",
   notify_telegram_thread_id: "thread",
   notify_webhook_url: "hook",
+  notify_ntfy_token: "ntfyToken",
 };
 
 /**
@@ -535,12 +557,16 @@ export function apiProblem(code: string, message: string, kind: "pull" | "push",
       text = "A topic ID is a number. Leave it empty for the main chat.";
       break;
     case "hook":
-      if (/http and https|http or https/.test(lower)) text = "Start the webhook address with http:// or https://.";
+      if (/discord webhook/.test(lower)) text = NOT_DISCORD;
+      else if (/http and https|http or https/.test(lower)) text = "Start the webhook address with http:// or https://.";
       else if (/credentials/.test(lower)) text = "Take the user name and password out of the webhook address.";
       else if (/private-network|private network|local hosts/.test(lower)) text = "Cloudflare cannot reach addresses on a private network. Use a public address, or run Canary on Docker.";
       else if (/invalid url/.test(lower)) text = "This is not a web address. Check it for typing mistakes.";
       else if (/at most/.test(lower)) text = "This webhook address is too long. Use 2,048 characters or fewer.";
       else text = "Type the address Canary should send alerts to.";
+      break;
+    case "ntfyToken":
+      text = "Check the access token. It has no spaces.";
       break;
     default:
       text = message;
@@ -580,7 +606,7 @@ export function pauseSeconds(choice: PauseChoice, now: number, custom: Amount): 
 }
 
 /** The first field with a problem, in the order the form shows them. */
-export const FIELD_ORDER: Field[] = ["name", "group", "url", "every", "slow", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook"];
+export const FIELD_ORDER: Field[] = ["name", "group", "url", "every", "slow", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken"];
 
 /** Whether text is valid Unicode: no lone surrogate code units (String.prototype.isWellFormed is newer than Safari 16.4). */
 export function wellFormed(text: string): boolean {

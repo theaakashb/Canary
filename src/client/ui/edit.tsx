@@ -27,6 +27,12 @@ import { HowToPush } from "./side.tsx";
 
 const SAVED = "Saved. Type a new one to replace it.";
 
+const HOOK = {
+  webhook: { label: "Webhook address", hint: "Canary sends a JSON message here each time the state changes. It never shows a saved address again." },
+  discord: { label: "Discord webhook address", hint: "In Discord, open the channel settings, then Integrations, then Webhooks, and copy the webhook URL. Canary never shows a saved address again." },
+  ntfy: { label: "Topic address", hint: "The server and your topic, as in https://ntfy.sh/your-topic. Anyone who knows the topic on a public server can read it, so pick one that is hard to guess. Canary never shows a saved address again." },
+} as const;
+
 export function EditPage({ data, actions, existing, kind }: { data: Data; actions: Actions; existing?: ApiMonitor; kind: "pull" | "push" }) {
   // The values the form opened with: an edit compares against these, so a
   // field nobody touched is never sent, even after a refresh changes the monitor.
@@ -81,7 +87,9 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
         : await api.create(built.body);
       actions.put(saved);
       actions.navigate(`/monitors/${encodeURIComponent(saved.id)}`);
-      actions.say(existing ? "Saved." : `Added ${saved.name}.`);
+      // The API drops a token when the address moves to another server, scheme or port.
+      const tokenDropped = existing?.notify_ntfy_token_set && saved.notify_type === "ntfy" && !saved.notify_ntfy_token_set && !("notify_ntfy_token" in built.body);
+      actions.say(tokenDropped ? "Saved. The access token was removed. Type it again if the topic needs one." : existing ? "Saved." : `Added ${saved.name}.`);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         // The session ended: keep the form as it is, sign in again in a dialog, then Save again.
@@ -160,7 +168,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
 
   const p = problems;
   const telegramSaved = existing?.notify_type === "telegram" && existing.notify_telegram_bot_token_set;
-  const hookSaved = existing?.notify_type === "webhook" && existing.notify_webhook_url_set;
+  const hookSaved = existing?.notify_type === v.channel && existing?.notify_webhook_url_set;
+  const tokenSaved = v.channel === "ntfy" && existing?.notify_type === "ntfy" && existing.notify_ntfy_token_set;
 
   return (
     <>
@@ -306,7 +315,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
           id="f-channel"
           label="Tell me through"
           value={v.channel}
-          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"]]}
+          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["ntfy", "ntfy"]]}
           onChange={(x) => set("channel", x)}
           hint={v.channel === "none" ? "Nobody is told when this monitor changes state." : undefined}
         />
@@ -320,18 +329,34 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
             <Switch label="Send silently" note="The message arrives without a sound." checked={v.silent} onChange={(x) => set("silent", x)} />
           </div>
         ) : null}
-        {v.channel === "webhook" ? (
-          <TextField
-            id="f-hook"
-            label="Webhook address"
-            type="password"
-            mono
-            placeholder={hookSaved ? SAVED : undefined}
-            value={v.hook}
-            onInput={(x) => set("hook", x)}
-            problem={p.hook}
-            hint="Canary sends a JSON message here each time the state changes. It never shows a saved address again."
-          />
+        {v.channel === "webhook" || v.channel === "discord" || v.channel === "ntfy" ? (
+          <div class="cn-stack">
+            <TextField
+              id="f-hook"
+              label={HOOK[v.channel].label}
+              type="password"
+              mono
+              placeholder={hookSaved ? SAVED : undefined}
+              value={v.hook}
+              onInput={(x) => set("hook", x)}
+              problem={p.hook}
+              hint={HOOK[v.channel].hint}
+            />
+            {tokenSaved ? <Switch label="Remove the saved token" note="Saving then deletes it." checked={v.dropToken} onChange={(x) => set("dropToken", x)} /> : null}
+            {v.channel === "ntfy" && !(tokenSaved && v.dropToken) ? (
+              <TextField
+                id="f-ntfyToken"
+                label="Access token"
+                type="password"
+                mono
+                placeholder={tokenSaved ? SAVED : "Optional"}
+                value={v.ntfyToken}
+                onInput={(x) => set("ntfyToken", x)}
+                problem={p.ntfyToken}
+                hint="Only if your topic needs one. If you move to another server, Canary drops the saved token."
+              />
+            ) : null}
+          </div>
         ) : null}
         {v.channel !== "none" ? (
           <div class="cn-row-actions">

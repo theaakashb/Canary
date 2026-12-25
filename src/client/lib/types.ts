@@ -56,8 +56,9 @@ export interface ApiMonitor {
   json_path?: string | null;
   json_value?: string | null;
   push_token: string | null;
-  notify_type: "telegram" | "webhook" | null;
+  notify_type: "telegram" | "webhook" | "discord" | "ntfy" | null;
   notify_webhook_url_set: boolean;
+  notify_ntfy_token_set?: boolean;
   notify_telegram_bot_token_set: boolean;
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;

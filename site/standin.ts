@@ -76,7 +76,7 @@ interface StoredMonitor {
   json_path?: string | null;
   json_value?: string | null;
   push_token: string | null;
-  notify_type: "telegram" | "webhook" | null;
+  notify_type: ApiMonitor["notify_type"];
   notify_webhook_url_set: boolean;
   notify_telegram_bot_token_set: boolean;
   notify_telegram_chat_id: string | null;
@@ -644,6 +644,11 @@ function isState(v: unknown): v is ApiState {
 function isStateOrNull(v: unknown): v is ApiState | null {
   return v === null || isState(v);
 }
+const isChannel = (v: unknown): v is "telegram" | "webhook" | "discord" | "ntfy" =>
+  v === "telegram" || v === "webhook" || v === "discord" || v === "ntfy";
+/** The channels whose address is `notify_webhook_url`. */
+const usesAddress = (v: unknown): boolean => v === "webhook" || v === "discord" || v === "ntfy";
+
 function isAlert(v: unknown): v is StoredAlert {
   if (!isObj(v)) return false;
   if (!isNum(v.id) || !isStateOrNull(v.from_state) || !isState(v.to_state) || !isNum(v.created_at)) return false;
@@ -676,7 +681,7 @@ function isStoredMonitor(v: unknown): v is StoredMonitor {
   if (!isNumOrNull(v.expected_status) || !isNum(v.timeout_ms) || !isNumOrNull(v.latency_threshold_ms)) return false;
   if (!isBool(v.follow_redirects) || !isBool(v.ignore_tls) || !isStrOrNull(v.keyword) || !isStrOrNull(v.push_token)) return false;
   if (v.keyword !== null && Array.from(v.keyword).length > KEYWORD_MAX_LENGTH) return false;
-  if (!(v.notify_type === null || v.notify_type === "telegram" || v.notify_type === "webhook")) return false;
+  if (!(v.notify_type === null || isChannel(v.notify_type))) return false;
   if (!isBool(v.notify_webhook_url_set) || !isBool(v.notify_telegram_bot_token_set)) return false;
   if (!isStrOrNull(v.notify_telegram_chat_id) || !isStrOrNull(v.notify_telegram_thread_id) || !isBool(v.notify_telegram_silent)) return false;
   if (!isNum(v.interval_seconds) || !isNum(v.grace_seconds) || !isNum(v.push_limit_per_hour) || !isNum(v.created_at)) return false;
@@ -1003,6 +1008,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
       notify_telegram_chat_id: m.notify_telegram_chat_id,
       notify_telegram_thread_id: m.notify_telegram_thread_id,
       notify_telegram_silent: m.notify_telegram_silent,
+      // The demo keeps no secrets, so no token is ever saved.
+      notify_ntfy_token_set: false,
       paused,
       paused_until: active ? active.ends_at : m.manual_paused ? m.manual_paused_until : null,
       push_limit_per_hour: m.push_limit_per_hour,
@@ -1192,7 +1199,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
     const id = `m${state.next_id++}`;
     const rawGroup = typeof body.group === "string" && body.group.trim() ? body.group.trim().slice(0, 64) : null;
     const group = canonicalGroup(rawGroup);
-    const notify = body.notify_type === "telegram" || body.notify_type === "webhook" ? body.notify_type : null;
+    const notify = isChannel(body.notify_type) ? body.notify_type : null;
     const monitor: StoredMonitor = {
       id,
       name,
@@ -1211,7 +1218,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       json_value: jsonValue,
       push_token: type === "push" ? (typeof body.push_token === "string" && body.push_token ? body.push_token : `demo-new-${id}-token`) : null,
       notify_type: notify,
-      notify_webhook_url_set: notify === "webhook" && typeof body.notify_webhook_url === "string" && body.notify_webhook_url !== "",
+      notify_webhook_url_set: usesAddress(notify) && typeof body.notify_webhook_url === "string" && body.notify_webhook_url !== "",
       notify_telegram_bot_token_set: notify === "telegram" && typeof body.notify_telegram_bot_token === "string" && body.notify_telegram_bot_token !== "",
       notify_telegram_chat_id: notify === "telegram" && typeof body.notify_telegram_chat_id === "string" ? body.notify_telegram_chat_id : null,
       notify_telegram_thread_id: notify === "telegram" && typeof body.notify_telegram_thread_id === "string" ? body.notify_telegram_thread_id : null,
@@ -1293,7 +1300,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
     if (typeof body.follow_redirects === "boolean") m.follow_redirects = body.follow_redirects;
     if (typeof body.ignore_tls === "boolean") m.ignore_tls = body.ignore_tls;
     if ("notify_type" in body) {
-      const next = body.notify_type === "telegram" || body.notify_type === "webhook" ? body.notify_type : null;
+      const next = isChannel(body.notify_type) ? body.notify_type : null;
       if (next !== m.notify_type) {
         m.notify_telegram_bot_token_set = false;
         m.notify_telegram_chat_id = null;
@@ -1308,7 +1315,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       if ("notify_telegram_thread_id" in body) m.notify_telegram_thread_id = typeof body.notify_telegram_thread_id === "string" ? body.notify_telegram_thread_id : null;
       if (typeof body.notify_telegram_silent === "boolean") m.notify_telegram_silent = body.notify_telegram_silent;
     }
-    if (m.notify_type === "webhook" && typeof body.notify_webhook_url === "string" && body.notify_webhook_url) {
+    if (usesAddress(m.notify_type) && typeof body.notify_webhook_url === "string" && body.notify_webhook_url) {
       m.notify_webhook_url_set = true;
     }
     void now;

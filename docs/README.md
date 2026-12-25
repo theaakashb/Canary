@@ -24,7 +24,7 @@ the dashboard or through the API, or import them from
 - [Docker](docker.md): build the image, run it with Compose, data folder and backup, update, HTTPS with a reverse proxy, next to Uptime Kuma.
 - [Cloudflare](cloudflare.md): from an empty account to a working site, and the secrets to set first.
 - [First steps with the API](first-steps.md): create a web monitor, a push monitor, a self-signed monitor, and an alert destination with a test alert.
-- [Alerts](alerts.md): Telegram and webhook setup, what sends an alert, testing, and what to check when nothing arrives.
+- [Alerts](alerts.md): Telegram, webhook, Discord and ntfy setup, what sends an alert, testing, and what to check when nothing arrives.
 - [Configuration](configuration.md): every setting.
 - [Access](access.md): restrict who can reach Canary by network, proxies, tunnels and Cloudflare Access.
 - [API and public status](api.md): admin token, session cookie, monitor endpoints, limits, pausing and public visibility.

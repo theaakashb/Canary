@@ -30,8 +30,8 @@ import { copiedAlertsEnabled } from "../sync/active.ts";
  *
  * `alerts` holds the alerts waiting to be sent (`sent_at` null). Each
  * monitor's waiting alerts form a queue in id order, and one request carries
- * the newest `MAX_WAITING_PER_MONITOR` of them: one Telegram message or one
- * webhook call. Older ones are trimmed: deleted and counted in
+ * the newest `MAX_WAITING_PER_MONITOR` of them: one message or one webhook
+ * call. Older ones are trimmed: deleted and counted in
  * `alert_status.skipped`, which the next message reports. Trimming changes
  * nothing else.
  *
@@ -135,6 +135,8 @@ type MonitorRow = StandbyMonitor &
     MonitorRecord,
     | "name"
     | "notify_type"
+    | "notify_service"
+    | "notify_ntfy_token"
     | "notify_webhook_url"
     | "notify_telegram_bot_token"
     | "notify_telegram_chat_id"
@@ -188,7 +190,7 @@ function destinationKey(destination: Destination | { error: string } | null): st
   if (destination === null || "error" in destination) return "";
   return destination.kind === "telegram"
     ? JSON.stringify(["telegram", destination.token, destination.chatId, destination.threadId])
-    : JSON.stringify(["webhook", destination.url]);
+    : JSON.stringify([destination.kind, destination.url, ...(destination.kind === "ntfy" && destination.token !== null ? [destination.token] : [])]);
 }
 
 /**
@@ -375,7 +377,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
 
   const [monitorRows, stateRows, standbyRows, syncRows] = await adapter.batch<Record<string, unknown>>([
     adapter.prepare(
-      `SELECT id, name, notify_type, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
+      `SELECT id, name, notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
               notify_telegram_thread_id, notify_telegram_silent,
               type, paused, state, own_state, own_message, own_at, interval_seconds, grace_seconds, up_since,
               copied_from, sync_alerts FROM monitors`,
@@ -412,6 +414,8 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     if (monitor.copied_from === null) continue;
     if (!copiedAlertsEnabled(monitor, copyOn)) {
       monitor.notify_type = null;
+      monitor.notify_service = null;
+      monitor.notify_ntfy_token = null;
       monitor.notify_webhook_url = null;
       monitor.notify_telegram_bot_token = null;
       monitor.notify_telegram_chat_id = null;
@@ -421,6 +425,8 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     }
     if (copyOn && mainMonitor !== undefined && mainMonitor.notify_type !== null) {
       monitor.notify_type = mainMonitor.notify_type;
+      monitor.notify_service = mainMonitor.notify_service;
+      monitor.notify_ntfy_token = mainMonitor.notify_ntfy_token;
       monitor.notify_webhook_url = mainMonitor.notify_webhook_url;
       monitor.notify_telegram_bot_token = mainMonitor.notify_telegram_bot_token;
       monitor.notify_telegram_chat_id = mainMonitor.notify_telegram_chat_id;

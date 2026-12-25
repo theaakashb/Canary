@@ -246,6 +246,8 @@ export async function insertMonitor(
     sync_alerts: 0,
     push_token: null,
     notify_type: null,
+    notify_service: null,
+    notify_ntfy_token: null,
     notify_webhook_url: null,
     notify_telegram_bot_token: null,
     notify_telegram_chat_id: null,

@@ -47,6 +47,20 @@ export function cutUnits(text: string, limit: number): string {
   return `${text.slice(0, end)}…`;
 }
 
+/** Cut text to at most `limit` UTF-8 bytes, never through a code point. */
+export function cutBytes(text: string, limit: number): string {
+  const encoder = new TextEncoder();
+  if (encoder.encode(text).length <= limit) return text;
+  let out = "";
+  let size = encoder.encode("…").length;
+  for (const point of text) {
+    size += encoder.encode(point).length;
+    if (size > limit) break;
+    out += point;
+  }
+  return `${out}…`;
+}
+
 /** A duration in words: "45 s", "12 min", "3 h 5 min", "2 d 4 h". */
 export function formatDuration(ms: number): string {
   const seconds = Math.max(0, Math.round(ms / 1000));

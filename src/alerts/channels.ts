@@ -1,8 +1,9 @@
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { checkTarget } from "../scheduler/target.ts";
+import { discordSendAddress, tokenFor } from "./address.ts";
 import type { MonitorRecord } from "../state/engine.ts";
 import type { AlertContent } from "./format.ts";
-import { safeLine } from "./format.ts";
+import { cutBytes, cutUnits, safeLine } from "./format.ts";
 import { MAX_RETRY_AFTER_MS } from "./limits.ts";
 
 export const TELEGRAM_API = "https://api.telegram.org";
@@ -10,13 +11,30 @@ export const USER_AGENT = "Canary uptime monitor";
 /** Bytes of a Telegram answer read, at most; its answers are small JSON. */
 const TELEGRAM_BODY_LIMIT = 16 * 1024;
 const ERROR_LIMIT = 200;
+/** Discord's limit for a message's content, in characters. */
+const DISCORD_CONTENT_LIMIT = 2000;
+/** Discord's message flag that stops links turning into previews. */
+const DISCORD_SUPPRESS_EMBEDS = 4;
+/** ntfy turns a longer message into an attachment. */
+const NTFY_BYTE_LIMIT = 4096;
+/** An ntfy access token goes in a header, so printable ASCII without spaces only. */
+const NTFY_TOKEN = /^[\x21-\x7e]{1,512}$/;
 /** A bot token: the bot's number, a colon and the secret part. Anything else could change the API path. */
 const BOT_TOKEN = /^\d{1,20}:[A-Za-z0-9_-]{20,100}$/;
 const THREAD_ID = /^\d{1,20}$/;
 
 export type Destination =
   | { kind: "telegram"; token: string; chatId: string; threadId: number | null; silent: boolean }
-  | { kind: "webhook"; url: string };
+  | { kind: "webhook"; url: string }
+  | { kind: "discord"; url: string }
+  | { kind: "ntfy"; url: string; token: string | null };
+
+export type Channel = Destination["kind"];
+
+/** The service a stored row alerts through, as the API names it. */
+export function channelOf(row: Pick<MonitorRecord, "notify_type" | "notify_service">): Channel | null {
+  return row.notify_type === "webhook" ? (row.notify_service ?? "webhook") : row.notify_type;
+}
 
 export type SendOutcome =
   | { ok: true; subrequests: number }
@@ -43,12 +61,16 @@ export interface SendOptions {
 type NotifySettings = Pick<
   MonitorRecord,
   | "notify_type"
+  | "notify_service"
+  | "notify_ntfy_token"
   | "notify_webhook_url"
   | "notify_telegram_bot_token"
   | "notify_telegram_chat_id"
   | "notify_telegram_thread_id"
   | "notify_telegram_silent"
 >;
+
+const LABEL = { webhook: "webhook", discord: "Discord webhook", ntfy: "ntfy" } as const;
 
 /**
  * Where a monitor's alerts go: null when alerts are off, or the reason its
@@ -72,8 +94,13 @@ export function destinationOf(row: NotifySettings): Destination | { error: strin
   }
   if (row.notify_type === "webhook") {
     const url = row.notify_webhook_url ?? "";
-    if (url === "") return { error: "the webhook URL is missing" };
-    return { kind: "webhook", url };
+    const kind = row.notify_service ?? "webhook";
+    if (url === "") return { error: `the ${LABEL[kind]} URL is missing` };
+    if (kind !== "ntfy") return { kind, url };
+    const token = tokenFor(url, row.notify_ntfy_token ?? null);
+    if (token !== null && !NTFY_TOKEN.test(token)) return { error: "the ntfy access token has spaces or unusual characters" };
+    if (URL.canParse(url) && new URL(url).pathname === "/") return { error: "the ntfy address needs a topic after the server name" };
+    return { kind, url, token };
   }
   return null;
 }
@@ -81,6 +108,7 @@ export function destinationOf(row: NotifySettings): Destination | { error: strin
 /** Remove every secret of the destination from text that may come back from it. */
 function scrub(text: string, destination: Destination): string {
   const secrets = destination.kind === "telegram" ? [destination.token] : [destination.url];
+  if (destination.kind === "ntfy" && destination.token !== null) secrets.push(destination.token);
   let clean = text;
   for (const secret of secrets) {
     if (secret.length > 0) clean = clean.split(secret).join("[secret]");
@@ -213,32 +241,77 @@ async function sendTelegram(
   return failure(1, status >= 400 && !retryable(status), error, retryAfterMs(parsed.parameters?.retry_after));
 }
 
+/** Marks anywhere, and the ones that only format at the start of a line (heading, quote, list). */
+function escapeMarkdown(text: string): string {
+  return text
+    .replace(/[\\*_~`|[\]]/g, "\\$&")
+    .replace(/^[#>+-]/gm, "\\$&")
+    .replace(/^(\d+)\. /gm, "$1\\. ");
+}
+
+/** What each webhook-style service is sent. */
+function requestFor(
+  destination: Exclude<Destination, { kind: "telegram" }>,
+  content: AlertContent,
+): { headers: Record<string, string>; body: string } {
+  if (destination.kind === "ntfy") {
+    const headers: Record<string, string> = { "content-type": "text/plain; charset=utf-8" };
+    if (destination.token !== null) headers.authorization = `Bearer ${destination.token}`;
+    return { headers, body: cutBytes(content.text, NTFY_BYTE_LIMIT) };
+  }
+  const body =
+    destination.kind === "discord"
+      ? {
+          // Discord reads Markdown, so names are escaped; no mention in them pings anyone.
+          content: cutUnits(escapeMarkdown(content.text), DISCORD_CONTENT_LIMIT),
+          allowed_mentions: { parse: [] },
+          flags: DISCORD_SUPPRESS_EMBEDS,
+        }
+      : content.payload;
+  return { headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+}
+
+/** Discord also names the wait in its 429 body, in seconds. */
+function bodyRetryAfter(text: string): unknown {
+  try {
+    return (JSON.parse(text) as { retry_after?: unknown }).retry_after;
+  } catch {
+    return undefined;
+  }
+}
+
 async function sendWebhook(
-  destination: Extract<Destination, { kind: "webhook" }>,
+  destination: Exclude<Destination, { kind: "telegram" }>,
   content: AlertContent,
   options: SendOptions,
 ): Promise<SendOutcome> {
+  const name = { webhook: "webhook", discord: "Discord", ntfy: "ntfy" }[destination.kind];
   const target = checkTarget(destination.url, options.allowPrivateTargets);
-  if (!target.ok) return failure(0, true, `webhook URL refused: ${target.reason}`);
+  if (!target.ok) return failure(0, true, `${LABEL[destination.kind]} URL refused: ${target.reason}`);
+  const request = requestFor(destination, content);
   const answer = await withTimeout(options, async (signal) => {
-    const response = await options.fetch(target.url.href, {
+    const address = destination.kind === "discord" ? discordSendAddress(target.url.href) : target.url.href;
+    const response = await options.fetch(address, {
       method: "POST",
       // Alerts never follow redirects: each hop would be another subrequest,
       // and the target could move the request somewhere it may not go.
       redirect: "manual",
       cache: "no-store",
       signal,
-      headers: { "content-type": "application/json", "user-agent": USER_AGENT },
-      body: JSON.stringify(content.payload),
+      headers: { ...request.headers, "user-agent": USER_AGENT },
+      body: request.body,
     });
-    await discard(response);
-    return { status: response.status, retryAfter: response.headers.get("retry-after") };
+    let retryAfter: unknown = response.headers.get("retry-after") ?? undefined;
+    if (destination.kind === "discord" && response.status === 429 && retryAfter === undefined) {
+      retryAfter = bodyRetryAfter(await readLimited(response, TELEGRAM_BODY_LIMIT));
+    } else await discard(response);
+    return { status: response.status, retryAfter };
   });
   if ("error" in answer) return failure(1, false, answer.error);
   const { status, retryAfter } = answer.value;
   if (status >= 200 && status <= 299) return { ok: true, subrequests: 1 };
-  if (status >= 300 && status <= 399) return failure(1, true, `webhook answered HTTP ${status}; redirects are not followed`);
-  return failure(1, !retryable(status), `webhook answered HTTP ${status}`, retryAfterMs(retryAfter ?? undefined));
+  if (status >= 300 && status <= 399) return failure(1, true, `${name} answered HTTP ${status}; redirects are not followed`);
+  return failure(1, !retryable(status), `${name} answered HTTP ${status}`, retryAfterMs(retryAfter));
 }
 
 /** Send one request with `content` to `destination`. Never throws. */
