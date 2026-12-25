@@ -71,7 +71,7 @@ const CREATE_FIELDS = new Set([
   "group",
 ]);
 // `push_token` is create-only: an update cannot change it.
-const UPDATE_FIELDS = new Set([...CREATE_FIELDS].filter((field) => field !== "push_token").concat("paused", "secrets_url"));
+const UPDATE_FIELDS = new Set([...CREATE_FIELDS].filter((field) => field !== "push_token").concat("paused", "secrets_url", "secrets_server_mark"));
 
 /** The configurable columns of a monitor, normalised for SQL. */
 export interface MonitorConfig {

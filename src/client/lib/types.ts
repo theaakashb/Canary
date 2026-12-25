@@ -65,6 +65,8 @@ export interface ApiMonitor {
   notify_webhook_url_set: boolean;
   notify_ntfy_token_set?: boolean;
   notify_gotify_token_set?: boolean;
+  /** Stands for the ntfy or Gotify server without naming it. */
+  notify_server_mark?: string | null;
   notify_telegram_bot_token_set: boolean;
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;

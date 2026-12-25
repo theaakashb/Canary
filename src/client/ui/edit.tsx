@@ -27,7 +27,7 @@ import { MAX_REQUEST_HEADERS } from "../../scheduler/request-headers.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { DeleteDialog } from "./dialogs.tsx";
-import { Seg, Switch, TextField, UnitField, personInput } from "./fields.tsx";
+import { Seg, Switch, TextField, UnitField, Undone, usePersonInput } from "./fields.tsx";
 import { Notice } from "./parts.tsx";
 import { HowToPush } from "./side.tsx";
 
@@ -40,11 +40,38 @@ const HOOK = {
   gotify: { label: "Server address", hint: "Your Gotify server, as in https://gotify.example.com. Canary never shows a saved address again." },
 } as const;
 
+function HeaderRow({ index, header, saved, onChange, onRemove }: {
+  index: number;
+  header: FormValues["headers"][number];
+  saved: boolean;
+  onChange(change: Partial<FormValues["headers"][number]>): void;
+  onRemove(): void;
+}) {
+  const name = usePersonInput();
+  const value = usePersonInput();
+  const id = `f-header-${index}`;
+  return (
+    <>
+      <div class="cn-header-row">
+        <input class="cn-input cn-mono" aria-label={`Header ${index + 1} name`} aria-describedby={name.undone ? `${id}-u` : undefined} placeholder="Name" autoComplete="off" spellcheck={false} value={header.name} onInput={(e) => onChange({ name: name.read(e.currentTarget, header.name) ?? header.name })} />
+        <input class="cn-input cn-mono" type="password" aria-label={`Header ${index + 1} value`} aria-describedby={value.undone ? `${id}-u` : undefined} placeholder={saved ? SAVED : "Value"} autoComplete="new-password" value={header.value} onInput={(e) => onChange({ value: value.read(e.currentTarget, header.value) ?? header.value })} />
+        <button type="button" class="cn-btn cn-btn-text" aria-label={`Remove header ${index + 1}`} onClick={onRemove}>
+          Remove
+        </button>
+      </div>
+      {name.undone || value.undone ? <Undone id={id} /> : null}
+    </>
+  );
+}
+
 export function EditPage({ data, actions, existing, kind }: { data: Data; actions: Actions; existing?: ApiMonitor; kind: FormKind }) {
   // The values the form opened with: an edit compares against these, so a
   // field nobody touched is never sent, even after a refresh changes the monitor.
   const [initial] = useState<FormValues>(() => (existing ? formFrom(existing) : emptyForm(kind)));
+  const [serverMark] = useState(existing?.notify_server_mark);
   const [v, setV] = useState<FormValues>(initial);
+  /** Header rows removed so far: part of each row's key, so a row does not take over the note of a removed one. */
+  const [removed, setRemoved] = useState(0);
   const [problems, setProblems] = useState<Problems>({});
   const [formProblem, setFormProblem] = useState<string>();
   const [formLead, setFormLead] = useState("Not saved.");
@@ -70,7 +97,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
 
   async function save(e: Event) {
     e.preventDefault();
-    const built = buildBody(v, { existing, initial: existing ? initial : undefined, installation: inst, groups });
+    const built = buildBody(v, { existing, initial: existing ? initial : undefined, serverMark, installation: inst, groups });
     const showField = (field: string) => {
       // The field may sit in the closed "More options".
       const el = document.getElementById(`f-${field}`);
@@ -99,11 +126,13 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
       const secretsDropped =
         (existing?.basic_auth_set && !saved.basic_auth_set && !("basic_auth" in built.body)) ||
         (existing?.request_header_names?.length && !saved.request_header_names?.length && !("request_headers" in built.body));
-      const dropped = [
+      const login = built.body.basic_auth as { password: string } | null | undefined;
+      const notes = [
+        ...(login?.password === "" ? ["The login has an empty password. If it needs one, type it under Edit."] : []),
         ...(secretsDropped ? ["The saved login and headers were removed, because the address is on another server. Type them again if it needs them."] : []),
         ...(tokenDropped ? ["The access token was removed. Type it again if the topic needs one."] : []),
       ];
-      actions.say(dropped.length ? ["Saved.", ...dropped].join(" ") : existing ? "Saved." : `Added ${saved.name}.`);
+      actions.say([existing ? "Saved." : `Added ${saved.name}.`, ...notes].join(" "));
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         // The session ended: keep the form as it is, sign in again in a dialog, then Save again.
@@ -323,16 +352,18 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                         Request headers
                       </span>
                       {v.headers.map((h, i) => (
-                        <div class="cn-header-row" key={i}>
-                          <input class="cn-input cn-mono" aria-label={`Header ${i + 1} name`} placeholder="Name" autoComplete="off" spellcheck={false} value={h.name} onInput={(e) => setHeader(i, { name: personInput(e.currentTarget, h.name) ?? h.name })} />
-                          <input class="cn-input cn-mono" type="password" aria-label={`Header ${i + 1} value`} placeholder={savedNames.includes(h.name.trim().toLowerCase()) ? SAVED : "Value"} autoComplete="new-password" value={h.value} onInput={(e) => setHeader(i, { value: personInput(e.currentTarget, h.value) ?? h.value })} />
-                          <button type="button" class="cn-btn cn-btn-text" aria-label={`Remove header ${i + 1}`} onClick={() => {
+                        <HeaderRow
+                          key={`${removed}-${i}`}
+                          index={i}
+                          header={h}
+                          saved={savedNames.includes(h.name.trim().toLowerCase())}
+                          onChange={(change) => setHeader(i, change)}
+                          onRemove={() => {
                             set("headers", v.headers.filter((_, other) => other !== i));
+                            setRemoved(removed + 1);
                             requestAnimationFrame(() => document.getElementById("f-headers")?.focus());
-                          }}>
-                            Remove
-                          </button>
-                        </div>
+                          }}
+                        />
                       ))}
                       <div>
                         <button type="button" id="f-headers" class="cn-btn cn-btn-outline" disabled={v.headers.length >= MAX_REQUEST_HEADERS} onClick={() => set("headers", [...v.headers, { name: "", value: "" }])}>

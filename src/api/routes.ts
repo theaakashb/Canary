@@ -13,6 +13,7 @@ import {
 import {
   SESSION_TTL_SECONDS,
   adminTokenProblemMessage,
+  alertServerMarker,
   checkAdminToken,
   clearSessionCookieHeader,
   constantTimeEqual,
@@ -132,19 +133,22 @@ function databaseUnavailable(c: Context<ApiEnv>): Response | null {
  * monitor's 30 days (see history.ts).
  */
 async function present(
-  db: NonNullable<ApiBindings["DB"]>,
+  c: Context<ApiEnv>,
   rows: readonly MonitorRecord[],
   days: ReadonlyMap<string, MonitorDays>,
-  readOnlyCopies: boolean,
 ): Promise<
   (ReturnType<typeof adminMonitor> &
     MonitorDays & {
+      notify_server_mark: string | null;
       alert_failure: AlertFailure | null;
       maintenance: { id: string; name: string; ends_at: number } | null;
     })[]
 > {
+  const db = c.env.DB!;
+  const readOnlyCopies = copyReadOnly(c);
   const now = Date.now();
-  const [failures, windows] = await Promise.all([
+  const [serverMark, failures, windows] = await Promise.all([
+    alertServerMarker(c.env.ADMIN_TOKEN!),
     readAlertFailures(db, rows.map((row) => row.id)),
     readMaintenanceWindows(db),
   ]);
@@ -153,7 +157,7 @@ async function present(
     rows.map((row) => row.id),
     now,
   );
-  return rows.map((row) => {
+  return Promise.all(rows.map(async (row) => {
     const window = active.get(row.id);
     const monitor = adminMonitor(row);
     // While the copy is on, a copied monitor with sync_alerts 0 has no channel,
@@ -170,25 +174,26 @@ async function present(
     }
     return {
       ...monitor,
+      notify_server_mark: monitor.notify_type === null ? null : await serverMark(row),
       read_only: row.copied_from !== null && readOnlyCopies,
       ...(days.get(row.id) ?? { days_start: 0, days: [], uptime_30d: null }),
       alert_failure: failures.get(row.id) ?? null,
       maintenance: window === undefined ? null : { id: window.windowId, name: window.name, ends_at: window.endsAt },
     };
-  });
+  }));
 }
 
 /** Every monitor as the admin API shows it. */
-async function presentAll(db: NonNullable<ApiBindings["DB"]>, readOnlyCopies: boolean) {
-  const { rows, days } = await listMonitorsWithDays(db, Date.now());
-  return present(db, rows, days, readOnlyCopies);
+async function presentAll(c: Context<ApiEnv>) {
+  const { rows, days } = await listMonitorsWithDays(c.env.DB!, Date.now());
+  return present(c, rows, days);
 }
 
 /** One monitor as the admin API shows it, read again; null when it is gone. */
-async function presentOne(db: NonNullable<ApiBindings["DB"]>, id: string, readOnlyCopies: boolean) {
-  const found = await getMonitorWithDays(db, id, Date.now());
+async function presentOne(c: Context<ApiEnv>, id: string) {
+  const found = await getMonitorWithDays(c.env.DB!, id, Date.now());
   if (found === null) return null;
-  return (await present(db, [found.row], new Map([[id, found.days]]), readOnlyCopies))[0];
+  return (await present(c, [found.row], new Map([[id, found.days]])))[0];
 }
 
 async function readJsonBody(c: Context<ApiEnv>): Promise<{ ok: true; value: unknown } | { ok: false }> {
@@ -542,13 +547,13 @@ async function sendAgentTest(c: Context<ApiEnv>): Promise<Response> {
 async function listMonitors(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
-  return c.json({ monitors: await presentAll(c.env.DB!, copyReadOnly(c)) }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await presentAll(c) }, 200, { "Cache-Control": "no-store" });
 }
 
 async function getMonitor(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
-  const monitor = await presentOne(c.env.DB!, c.req.param("id") ?? "", copyReadOnly(c));
+  const monitor = await presentOne(c, c.req.param("id") ?? "");
   if (monitor === null) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.json(monitor, 200, { "Cache-Control": "no-store" });
 }
@@ -640,7 +645,7 @@ async function createMonitor(c: Context<ApiEnv>): Promise<Response> {
     }
     throw error;
   }
-  const created = await presentOne(db, id, copyReadOnly(c));
+  const created = await presentOne(c, id);
   if (created === null) return errorResponse(c, 500, "internal_error", "monitor was not created");
   return c.json(created, 201, { "Cache-Control": "no-store" });
 }
@@ -660,10 +665,15 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
   if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
 
   const context = await engineContext(db);
+  const typedFor = (body.value as { secrets_server_mark?: unknown } | null)?.secrets_server_mark;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const row = await getMonitorRow(db, id);
     if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
     if (row.copied_from !== null && copyReadOnly(c)) return readOnly(c);
+    // The write below is guarded by this row's rev, so a later move is checked again.
+    if (typedFor !== undefined && typedFor !== (await (await alertServerMarker(c.env.ADMIN_TOKEN!))(row))) {
+      return errorResponse(c, 400, "invalid_request", "secrets_server_mark is not the mark of the monitor's alert server, so the token was not saved");
+    }
     const parsed = parseUpdateBody(body.value, row, limits);
     if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
     const { config, changed, paused } = parsed.value;
@@ -709,7 +719,7 @@ async function updateMonitor(c: Context<ApiEnv>): Promise<Response> {
         return errorResponse(c, change.status, change.code, change.message);
       }
     }
-    const final = await presentOne(db, id, copyReadOnly(c));
+    const final = await presentOne(c, id);
     if (final === null) return errorResponse(c, 404, "not_found", "monitor not found");
     return c.json(final, 200, { "Cache-Control": "no-store" });
   }
@@ -808,7 +818,7 @@ async function setPaused(c: Context<ApiEnv>, paused: boolean): Promise<Response>
   const limits = limitsFor(c.env.TARGET ?? "cloudflare");
   const change = await changePause(db, limits, row, paused, until, now, await engineContext(db));
   if (!change.ok) return errorResponse(c, change.status, change.code, change.message);
-  const updated = await presentOne(db, id, copyReadOnly(c));
+  const updated = await presentOne(c, id);
   if (updated === null) return errorResponse(c, 404, "not_found", "monitor not found");
   return c.json(updated, 200, { "Cache-Control": "no-store" });
 }
@@ -838,7 +848,7 @@ async function pauseAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
   }
-  return c.json({ monitors: await presentAll(db, copyReadOnly(c)) }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await presentAll(c) }, 200, { "Cache-Control": "no-store" });
 }
 
 async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
@@ -867,7 +877,7 @@ async function resumeAllMonitors(c: Context<ApiEnv>): Promise<Response> {
   if (outcomes.some((outcome) => !outcome.ok && outcome.reason === "conflict")) {
     return errorResponse(c, 503, "conflict", "a monitor was changed concurrently; try again");
   }
-  return c.json({ monitors: await presentAll(db, copyReadOnly(c)) }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await presentAll(c) }, 200, { "Cache-Control": "no-store" });
 }
 
 /** One action on the chosen monitors; see bulk.ts. */
@@ -888,7 +898,7 @@ async function bulkMonitors(c: Context<ApiEnv>): Promise<Response> {
     context: await engineContext(db),
     now: Date.now(),
   });
-  return c.json({ monitors: await presentAll(db, copyReadOnly(c)), refused }, 200, { "Cache-Control": "no-store" });
+  return c.json({ monitors: await presentAll(c), refused }, 200, { "Cache-Control": "no-store" });
 }
 
 // -------------------------------------------------------- maintenance windows
