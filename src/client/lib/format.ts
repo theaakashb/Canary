@@ -67,7 +67,7 @@ export function every(seconds: number): string {
   return `${seconds} seconds`;
 }
 
-function two(n: number): string {
+export function two(n: number): string {
   return String(n).padStart(2, "0");
 }
 

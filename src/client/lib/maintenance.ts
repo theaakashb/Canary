@@ -2,7 +2,7 @@
 // wording, and the form's checks and request body. Pure, so the time zone
 // arithmetic and the refusals are tested without a browser.
 
-import { MONTHS, NBSP, clock, duration, sameDay } from "./format.ts";
+import { MONTHS, NBSP, clock, duration, sameDay, two } from "./format.ts";
 import { type Amount, type Problems, type Unit, amountSeconds, toAmount } from "./form.ts";
 import type { ApiMaintenanceWindow, ApiMonitor } from "./types.ts";
 
@@ -159,9 +159,6 @@ export function nextOccurrence(w: ApiMaintenanceWindow, now: number): Occurrence
 // ------------------------------------------------------------ wording
 
 const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-function two(n: number): string {
-  return String(n).padStart(2, "0");
-}
 
 function dateLocal(t: number, now: number): string {
   const d = new Date(t);
