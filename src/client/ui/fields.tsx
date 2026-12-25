@@ -35,6 +35,7 @@ function Below({ id, hint, problem }: { id: string; hint?: ComponentChildren; pr
 /**
  * For a secret field: `read` gives the input's text, or null after undoing a
  * fill the person did not make; `undone` is true from then until they type.
+ * An event that leaves the text as it was undoes nothing, and keeps the note of an earlier fill.
  */
 export function usePersonInput(): { undone: boolean; read(input: HTMLInputElement, value: string): string | null } {
   const [undone, setUndone] = useState(false);
@@ -42,7 +43,8 @@ export function usePersonInput(): { undone: boolean; read(input: HTMLInputElemen
     undone,
     read(input, value) {
       const typed = typedByPerson(input, document.activeElement);
-      setUndone(!typed);
+      if (typed) setUndone(false);
+      else if (input.value !== value) setUndone(true);
       if (typed) return input.value;
       input.value = value;
       return null;

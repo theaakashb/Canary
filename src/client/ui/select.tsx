@@ -287,7 +287,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           <TextField id={`${id}-w`} label={HOOK_LABEL[channel]} type="password" mono value={hook} onInput={setHook} problem={missing.hook} />
         ) : null}
         {channel === "ntfy" || channel === "gotify" ? (
-          <TextField id={`${id}-n`} label={channel === "ntfy" ? "Access token" : "App token"} type="password" mono placeholder={channel === "ntfy" ? "Optional" : undefined} value={token} onInput={setToken} problem={missing.token} />
+          <TextField key={channel} id={`${id}-n`} label={channel === "ntfy" ? "Access token" : "App token"} type="password" mono placeholder={channel === "ntfy" ? "Optional" : undefined} value={token} onInput={setToken} problem={missing.token} />
         ) : null}
         {channel !== "none" ? (
           <Seg<Remind | "keep"> id={`${id}-m`} label="Remind me while they are down" value={remind} options={BULK_REMIND_OPTIONS} onChange={setRemind} hint="Canary repeats each alert this often until that monitor is up again." />
