@@ -56,6 +56,6 @@ cd site && npx cf deploy ../dist-site
 - State lives in `localStorage` under `canary.demo.v1` and survives a reload;
   "Start over" resets it. If storage is blocked or full, the demo keeps
   working in memory.
-- Fonts and the link picture are copied into `site/public/` with their
-  licences next to them. `public/third-party-notices.txt` covers the bundled
-  Preact code.
+- The build takes the fonts and their licences from `public/status/fonts/`,
+  the same files the status page uses. `public/third-party-notices.txt` covers
+  the bundled Preact code.
