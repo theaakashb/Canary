@@ -32,6 +32,8 @@ const ALLOWED_FIELDS = new Set([
   "timezone",
   "enabled",
 ]);
+/** The columns that together say when a window runs. They are checked against each other, so they are written together. */
+const SCHEDULE_COLUMNS = ["mode", "starts_at", "ends_at", "weekdays", "local_start", "duration_seconds", "timezone"] as const;
 const LOCAL_START_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
 function canonicalTimeZone(value: unknown): string | null {
@@ -58,8 +60,14 @@ export interface WindowInput {
   localStart: string | null;
   durationSeconds: number | null;
   timezone: string | null;
-  /** Absent in an edit that does not name it, so the edit leaves the stored switch alone. */
-  enabled?: boolean;
+  enabled: boolean;
+}
+
+/** A checked edit: the fields the request named, and the whole window before and after it. */
+export interface WindowEdit {
+  sent: string[];
+  before: WindowInput;
+  after: WindowInput;
 }
 
 function parseMonitorIds(value: unknown): ParseResult<string[] | null> {
@@ -245,17 +253,37 @@ function windowInputFrom(existing: MaintenanceWindow): WindowInput {
         : `${String(existing.localStart.hour).padStart(2, "0")}:${String(existing.localStart.minute).padStart(2, "0")}`,
     durationSeconds: existing.durationSeconds,
     timezone: existing.timezone,
+    enabled: existing.enabled,
+  };
+}
+
+/** The stored value of every field a request can name; the API names them as the columns. */
+function windowColumns(input: WindowInput): Record<string, string | number | null> {
+  return {
+    name: input.name,
+    monitor_ids: input.monitorIds === null ? null : JSON.stringify(input.monitorIds),
+    mode: input.mode,
+    starts_at: input.startsAt,
+    ends_at: input.endsAt,
+    weekdays: input.weekdays === null ? null : JSON.stringify(input.weekdays),
+    local_start: input.localStart,
+    duration_seconds: input.durationSeconds,
+    timezone: input.timezone,
+    enabled: input.enabled ? 1 : 0,
   };
 }
 
 /** Validate a PATCH body against the stored window. */
-export function parseUpdateWindowBody(existing: MaintenanceWindow, body: unknown): ParseResult<WindowInput> {
+export function parseUpdateWindowBody(existing: MaintenanceWindow, body: unknown): ParseResult<WindowEdit> {
   if (!isRecord(body)) return fail("request body must be a JSON object");
-  for (const key of Object.keys(body)) {
+  const sent = Object.keys(body);
+  for (const key of sent) {
     if (!ALLOWED_FIELDS.has(key)) return fail(`unknown field: ${key}`);
   }
-  if (Object.keys(body).length === 0) return fail("no fields to update");
-  return applyWindowFields(windowInputFrom(existing), body);
+  if (sent.length === 0) return fail("no fields to update");
+  const before = windowInputFrom(existing);
+  const after = applyWindowFields(before, body);
+  return after.ok ? { ok: true, value: { sent, before, after: after.value } } : after;
 }
 
 /** Whether every id in `monitorIds` names an existing monitor. */
@@ -300,7 +328,7 @@ export async function insertMaintenanceWindow(
       input.timezone,
       now,
       now,
-      input.enabled === false ? 0 : 1,
+      input.enabled ? 1 : 0,
       now,
       MAX_MAINTENANCE_WINDOWS,
       MAX_STORED_MAINTENANCE_WINDOWS,
@@ -314,42 +342,39 @@ export async function insertMaintenanceWindow(
   return { ok: true, window: parseMaintenanceWindow({ ...row! }) };
 }
 
-/**
- * Write a changed window. An early end stays in force: occurrences that
- * started before it stay ended, also when the schedule changes.
- */
 export type UpdateWindowResult =
   | { ok: true; window: MaintenanceWindow }
-  | { ok: false; reason: "not_found" | "limit" };
+  | { ok: false; reason: "not_found" | "limit" | "conflict" };
 
+/**
+ * Write the fields an edit named, so that another change saved at the same
+ * moment stays. A schedule is written only over the one it was checked
+ * against. An early end stays in force: occurrences that started before it
+ * stay ended, also when the schedule changes.
+ */
 export async function updateMaintenanceWindow(
   db: DbAdapter,
   id: string,
-  input: WindowInput,
+  edit: WindowEdit,
   now: number,
 ): Promise<UpdateWindowResult> {
+  const before = windowColumns(edit.before);
+  const after = windowColumns(edit.after);
+  const others = edit.sent.filter((field) => !SCHEDULE_COLUMNS.some((column) => column === field));
+  const schedule = others.length < edit.sent.length ? SCHEDULE_COLUMNS : [];
+  const columns = [...others, ...schedule];
   const result = await db
     .prepare(
-      `UPDATE maintenance_windows SET
-         name = ?, monitor_ids = ?, mode = ?, starts_at = ?, ends_at = ?, weekdays = ?,
-         local_start = ?, duration_seconds = ?, timezone = ?, enabled = COALESCE(?, enabled), updated_at = ?
-       WHERE id = ?
+      `UPDATE maintenance_windows SET ${columns.map((column) => `${column} = ?`).join(", ")}, updated_at = ?
+       WHERE id = ?${schedule.map((column) => ` AND ${column} IS ?`).join("")}
          AND (SELECT COUNT(*) FROM maintenance_windows
               WHERE id <> ? AND (mode = 'repeating' OR ends_at > ?)) < ?`,
     )
     .bind(
-      input.name,
-      input.monitorIds === null ? null : JSON.stringify(input.monitorIds),
-      input.mode,
-      input.startsAt,
-      input.endsAt,
-      input.weekdays === null ? null : JSON.stringify(input.weekdays),
-      input.localStart,
-      input.durationSeconds,
-      input.timezone,
-      input.enabled === undefined ? null : input.enabled ? 1 : 0,
+      ...columns.map((column) => after[column]),
       now,
       id,
+      ...schedule.map((column) => before[column]),
       id,
       now,
       MAX_MAINTENANCE_WINDOWS,
@@ -359,7 +384,10 @@ export async function updateMaintenanceWindow(
     .prepare("SELECT * FROM maintenance_windows WHERE id = ?")
     .bind(id)
     .first<MaintenanceWindowRecord>();
-  if ((result.meta.changes ?? 0) === 0) return { ok: false, reason: row === null ? "not_found" : "limit" };
+  if ((result.meta.changes ?? 0) === 0) {
+    if (row === null) return { ok: false, reason: "not_found" };
+    return { ok: false, reason: schedule.some((column) => row[column] !== before[column]) ? "conflict" : "limit" };
+  }
   return { ok: true, window: parseMaintenanceWindow({ ...row! }) };
 }
 

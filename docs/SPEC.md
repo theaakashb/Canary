@@ -829,6 +829,7 @@ A maintenance window is a planned pause. It is stored once in `maintenance_windo
 
 - At most 20 windows that have not ended are stored, on create and after an edit alike, and at most 40 rows in all. The hourly retention run deletes a once window a day after it ended.
 - Ids of monitors deleted later are ignored, and only ids sent in a request are checked.
+- An edit writes only the fields it names, so another change saved at the same moment stays. The fields that say when a window runs are checked together. If they changed after they were read, an edit of any of them answers 503 `conflict` and changes nothing.
 
 **Local times.** Repeating local times are resolved with the platform's `Intl`, with no dependency. A local start that exists twice on a daylight-saving change (fall back) uses the first, earlier instant; one that does not exist (spring forward) moves forward by the gap (02:30 becomes 03:30). `duration_seconds` is real elapsed time from that instant. A window can cross midnight and a daylight-saving change.
 
