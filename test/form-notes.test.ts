@@ -145,8 +145,11 @@ async function openPause(t: { after(fn: () => void): void }, n: number) {
   render(h(PauseDialog as never, { targets, onClose() {}, onChanged() {}, onRefresh: () => seen.refreshed++ }), root as never);
   t.after(() => render(null, root as never));
   await settle();
-  await drive(root).fire(root.all((el) => el.localName === "form")[0]!, "submit");
-  return { text: alertText(root), refreshed: seen.refreshed };
+  const press = async () => {
+    await drive(root).fire(root.all((el) => el.localName === "form")[0]!, "submit");
+    return { text: alertText(root), refreshed: seen.refreshed };
+  };
+  return { ...(await press()), press };
 }
 
 test("a pause that failed halfway reads the list again and says what may be paused", async (t) => {
@@ -183,4 +186,15 @@ test("a fill of the chat ID is undone, and a saved one still shows and can be ch
   await list.choose("telegram");
   await list.fill(list.field("Chat ID"), "admin");
   assert.deepEqual([list.field("Chat ID").value, list.notes().length], ["", 1]);
+});
+
+test("a second try that is refused still says that the first may have paused some", async (t) => {
+  const done = { status: 200, body: { monitors: [], refused: [] } };
+  const refusal = { status: 400, body: { error: "invalid_request", message: "no" } };
+  for (const first of [{ status: 500, body: {} }, { status: 401, body: {} }]) {
+    answers(t, done, first, refusal);
+    const again = await (await openPause(t, 510)).press();
+    assert.match(again.text, /^Some may be paused/, `after ${first.status}`);
+    assert.ok(again.refreshed >= 1);
+  }
 });
