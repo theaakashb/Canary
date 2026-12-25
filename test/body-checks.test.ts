@@ -354,6 +354,13 @@ test("JSON with too many objects or lists is not parsed; ordinary answers are", 
   assert.equal((await parsed(series)).message, "HTTP 200");
 });
 
+test("Docker/Node parses JSON with any number of objects and lists", async () => {
+  const body = `[${Array.from({ length: 70_000 }, () => "[]").join()},{"id":0}${",{}".repeat(20_000)}]`;
+  const row = await insertMonitor(main.adapter, { type: "pull", url: "https://example.com/", json_path: "70000.id", json_value: "0" });
+  const outcome = await runHttpCheck(row, NODE_LIMITS, { fetch: async () => new Response(body) });
+  assert.equal(outcome.result!.message, "HTTP 200");
+});
+
 test("an ISO-2022 switch split between two pieces is still seen", async () => {
   const stream = new Blob(["\x1b"]).stream();
   const body = new ReadableStream<Uint8Array>({

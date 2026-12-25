@@ -3,7 +3,7 @@ import type { TickLimits } from "./limits.ts";
 import { certificateWarning } from "./certificate.ts";
 import { FAILURE, failureMessage } from "./failure.ts";
 import type { HomeRoutes } from "../home-routes.ts";
-import { checkJsonBody, hasBodyCheck, keywordBodyLimitLabel, scanBodyForKeyword, type JsonCheckResult } from "./keyword.ts";
+import { BodyNotChecked, TOO_MANY_READS, checkJsonBody, hasBodyCheck, keywordBodyLimitLabel, scanBodyForKeyword, type JsonCheckResult } from "./keyword.ts";
 import { checkTarget, type TargetCheck } from "./target.ts";
 
 /** Extra choices a check makes of its request function. */
@@ -14,6 +14,12 @@ export interface FetchOptions {
    * returns no body, as it always has. True only for monitors with a keyword or JSON check.
    */
   readBody?: boolean;
+  /**
+   * Set with `readBody`: the decoded bytes the caller reads at most. A
+   * compressed body is limited to match (`maxCompressedBytes`) and fails with
+   * `BodyNotChecked` beyond that.
+   */
+  bodyLimitBytes?: number;
   /**
    * Told the end date (ms) of the verified certificate on the connection the
    * request uses. Only `nodeFetch` can: a Worker cannot read a certificate.
@@ -106,8 +112,6 @@ function isExpected(status: number, expected: number | null): boolean {
   return expected === null ? status >= 200 && status <= 299 : status === expected;
 }
 
-const TOO_MANY_READS = "not checked, the answer came in too many small pieces";
-
 const JSON_FAILURES: Record<Exclude<JsonCheckResult, "match" | "too_large">, string> = {
   mismatch: "JSON value does not match",
   missing: "JSON value not found",
@@ -117,10 +121,11 @@ const JSON_FAILURES: Record<Exclude<JsonCheckResult, "match" | "too_large">, str
 };
 
 /** Why the body fails the monitor's check, or null. Never quotes the body, the text, the path or a value. */
-async function bodyFailure(row: MonitorRecord, body: Response["body"], limitBytes: number): Promise<string | null> {
+async function bodyFailure(row: MonitorRecord, body: Response["body"], limits: TickLimits): Promise<string | null> {
+  const limitBytes = limits.keywordBodyLimitBytes;
   const within = `the first ${keywordBodyLimitLabel(limitBytes)}`;
   if (row.json_path) {
-    const result = await checkJsonBody(body, row.json_path, row.json_value ?? "", limitBytes);
+    const result = await checkJsonBody(body, row.json_path, row.json_value ?? "", limitBytes, limits.limitJsonParts);
     if (result === "match") return null;
     return result === "too_large" ? `JSON not checked, the answer is longer than ${within}` : JSON_FAILURES[result];
   }
@@ -250,7 +255,7 @@ export async function runHttpCheck(
     validTo = Math.min(validTo, end);
   };
   const sendOptions: FetchOptions = {
-    ...(bodyCheck ? { readBody: true } : {}),
+    ...(bodyCheck ? { readBody: true, bodyLimitBytes: limits.keywordBodyLimitBytes } : {}),
     ...(target.url.protocol === "https:" && !ignoreTls ? { onCertificate } : {}),
   };
   try {
@@ -298,7 +303,10 @@ export async function runHttpCheck(
       if (!bodyCheck) {
         await discardBody(response);
       } else {
-        const failure = await bodyFailure(row, response.body, limits.keywordBodyLimitBytes);
+        const failure = await bodyFailure(row, response.body, limits).catch((error: unknown) => {
+          if (error instanceof BodyNotChecked) return error.message;
+          throw error;
+        });
         if (timedOut) return timeout();
         if (options.signal?.aborted) return { result: null, subrequests };
         if (failure !== null) return fail(`HTTP ${response.status}, ${failure}`, latencyMs);

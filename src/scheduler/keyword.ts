@@ -30,6 +30,31 @@ export function maxBodyReads(limitBytes: number): number {
   return Math.floor(limitBytes / 800);
 }
 
+/**
+ * Compressed bytes of a body unpacked at most, for a byte limit: 68 KB for
+ * 64 KB, 1,088 KB for 1 MB. Compressed data can unpack to nothing, so the
+ * limit on decoded bytes does not bound it. Text never packs to more than its
+ * own size plus a little framing, so a page inside that limit always fits.
+ */
+export function maxCompressedBytes(limitBytes: number): number {
+  return limitBytes + limitBytes / 16;
+}
+
+export const TOO_MANY_READS = "not checked, the answer came in too many small pieces";
+export const COMPRESSED_TOO_LONG = "not checked, the compressed answer is too long";
+
+/** Reading the body stopped at a limit. The message is fixed text and becomes the result's. */
+export class BodyNotChecked extends Error {}
+
+/**
+ * Counts compressed bytes as they arrive (Docker/Node); true once there are
+ * too many. A piece counts as 64 bytes at least, so tiny ones run out too.
+ */
+export function compressedCounter(limitBytes: number): (chunk: Uint8Array) => boolean {
+  let left = maxCompressedBytes(limitBytes);
+  return (chunk) => (left -= Math.max(chunk.length, 64)) < 0;
+}
+
 /** Whether a monitor row reads the body: a keyword or a JSON check. */
 export function hasBodyCheck(row: { keyword?: string | null; json_path?: string | null }): boolean {
   return Boolean(row.keyword) || Boolean(row.json_path);
@@ -167,8 +192,8 @@ export function jsonValueMatches(found: unknown, expected: string): boolean {
 /**
  * Read the whole body, parse it as JSON and compare the value at `path`. A
  * body that reaches the limit is never parsed: a cut-off answer proves nothing.
- * Nor is one with more than 1,024 `{` or 4,096 `[` for 64 KB (16 times that for
- * 1 MB), brackets inside strings included: objects that all differ cost far
+ * On Cloudflare (`limitParts`) nor is one with more than 1,024 `{` or 4,096 `[`
+ * for 64 KB, brackets inside strings included: objects that all differ cost far
  * more to parse than the same bytes of text, and lists about a quarter of that.
  */
 export async function checkJsonBody(
@@ -176,6 +201,7 @@ export async function checkJsonBody(
   path: string,
   expected: string,
   limitBytes: number,
+  limitParts = true,
 ): Promise<JsonCheckResult> {
   const parts: string[] = [];
   const read = await readBody(body, limitBytes, (chunk) => {
@@ -185,7 +211,7 @@ export async function checkJsonBody(
   if (read.reachedLimit) return "too_large";
   if (read.tooManyReads) return "too_many_reads";
   const text = parts.join("");
-  if (holdsMoreThan(text, "{", limitBytes / 64) || holdsMoreThan(text, "[", limitBytes / 16)) return "too_many_parts";
+  if (limitParts && (holdsMoreThan(text, "{", limitBytes / 64) || holdsMoreThan(text, "[", limitBytes / 16))) return "too_many_parts";
   let document: unknown;
   try {
     document = JSON.parse(text);

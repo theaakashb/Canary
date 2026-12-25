@@ -3,33 +3,44 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { subscribe } from "node:diagnostics_channel";
 import { TLSSocket } from "node:tls";
-import type { FetchLike, FetchOptions } from "./http-check.ts";
+import type { FetchLike } from "./http-check.ts";
+import { BodyNotChecked, COMPRESSED_TOO_LONG, compressedCounter } from "./keyword.ts";
 
-type OnCertificate = NonNullable<FetchOptions["onCertificate"]>;
+/** What a request reports to the check that made it. */
+interface Watch {
+  onCertificate?: (validTo: number) => void;
+  onChunk?: (chunk: Uint8Array) => void;
+}
 
 // `fetch` does not show its connection. Its diagnostics channels do: a request
 // is created inside the call that made it, and its headers are then sent on a
-// known socket, new or kept open from an earlier check.
-const caller = new AsyncLocalStorage<OnCertificate>();
-const waiting = new WeakMap<object, OnCertificate>();
+// known socket, new or kept open from an earlier check. The body's chunks are
+// shown as they arrived, before `fetch` unpacks them.
+const caller = new AsyncLocalStorage<Watch>();
+const waiting = new WeakMap<object, Watch>();
 // Before 24.22.0 Node gives a socket's certificate only once, so its end date is kept.
 const endDates = new WeakMap<TLSSocket, number>();
 
 subscribe("undici:request:create", (message) => {
-  const onCertificate = caller.getStore();
+  const watch = caller.getStore();
   const { request } = message as { request: { method: string } };
   // CONNECT opens a tunnel through a proxy: that certificate is the proxy's own.
-  if (onCertificate && request.method !== "CONNECT") waiting.set(request, onCertificate);
+  if (watch && request.method !== "CONNECT") waiting.set(request, watch);
 });
 
 subscribe("undici:client:sendHeaders", (message) => {
   const { request, socket } = message as { request: object; socket: unknown };
-  const onCertificate = waiting.get(request);
+  const onCertificate = waiting.get(request)?.onCertificate;
   if (!onCertificate || !(socket instanceof TLSSocket)) return;
   const validTo = endDates.get(socket) ?? socket.getPeerX509Certificate()?.validToDate.getTime();
   if (validTo === undefined) return;
   endDates.set(socket, validTo);
   onCertificate(validTo);
+});
+
+subscribe("undici:request:bodyChunkReceived", (message) => {
+  const { request, chunk } = message as { request: object; chunk: Uint8Array };
+  waiting.get(request)?.onChunk?.(chunk);
 });
 
 new Headers(); // Node loads fetch, and creates the global dispatcher, on first use.
@@ -47,7 +58,25 @@ const globalDispatcher = (globalThis as unknown as Record<symbol, { constructor:
 ];
 const dispatcher = new globalDispatcher.constructor({ connect: noSessions, requestTls: noSessions });
 
-/** `fetch`, which also reports the end date of the certificate on the connection it uses. */
-export const nodeFetch: FetchLike = (input, init, options) =>
+/**
+ * `fetch`, which also reports the end date of the certificate on the connection
+ * it uses, and ends a compressed body that is too long (`bodyLimitBytes`).
+ */
+export const nodeFetch: FetchLike = async (input, init, options) => {
   // An http:// hop can go out on the connection to an https:// proxy, whose certificate does not count.
-  options?.onCertificate && input.startsWith("https:") ? caller.run(options.onCertificate, () => fetch(input, { ...init, dispatcher } as RequestInit)) : fetch(input, init);
+  const onCertificate = input.startsWith("https:") ? options?.onCertificate : undefined;
+  const request = onCertificate ? ({ ...init, dispatcher } as RequestInit) : init;
+  if (options?.bodyLimitBytes === undefined) {
+    return onCertificate ? caller.run({ onCertificate }, () => fetch(input, request)) : fetch(input, request);
+  }
+  const tooMuch = compressedCounter(options.bodyLimitBytes);
+  const controller = new AbortController();
+  let compressed = false;
+  const onChunk = (chunk: Uint8Array): void => {
+    if (tooMuch(chunk) && compressed) controller.abort(new BodyNotChecked(COMPRESSED_TOO_LONG));
+  };
+  const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+  const response = await caller.run({ onCertificate, onChunk }, () => fetch(input, { ...request, signal }));
+  compressed = response.headers.has("content-encoding");
+  return response;
+};

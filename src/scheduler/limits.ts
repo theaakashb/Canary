@@ -33,6 +33,8 @@ export interface TickLimits {
    * reads 64 KB; Docker/Node reads 1 MB.
    */
   keywordBodyLimitBytes: number;
+  /** Whether a JSON answer with too many objects or lists is refused unparsed. */
+  limitJsonParts: boolean;
   /**
    * Keyword checks one tick starts at most. Cloudflare starts 4, so the body
    * reads stay inside Workers Free's 10 ms CPU per scheduled run; Docker/Node
@@ -81,6 +83,7 @@ export const CLOUDFLARE_LIMITS: TickLimits = {
   maxTimeoutMs: 8_000,
   maxRedirects: 3,
   keywordBodyLimitBytes: CLOUDFLARE_KEYWORD_BODY_LIMIT_BYTES,
+  limitJsonParts: true,
   keywordChecksPerTick: CLOUDFLARE_KEYWORD_CHECKS_PER_TICK,
   deadlineMs: 58_000,
   leaseMs: 90_000,
@@ -98,6 +101,7 @@ export const NODE_LIMITS: TickLimits = {
   maxTimeoutMs: 30_000,
   maxRedirects: 3,
   keywordBodyLimitBytes: NODE_KEYWORD_BODY_LIMIT_BYTES,
+  limitJsonParts: false,
   keywordChecksPerTick: Number.POSITIVE_INFINITY,
   deadlineMs: 45_000,
   leaseMs: 75_000,

@@ -2,10 +2,11 @@
 
 import type { IncomingMessage } from "node:http";
 import { request } from "node:https";
-import { Readable, pipeline, type Transform } from "node:stream";
+import { Readable, Transform, pipeline } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { CONNECT_TIMEOUT_CODE } from "./failure.ts";
 import type { FetchLike } from "./http-check.ts";
+import { BodyNotChecked, COMPRESSED_TOO_LONG, compressedCounter } from "./keyword.ts";
 
 /** fetch's own limit for opening a connection, TLS handshake included. */
 export const CONNECT_TIMEOUT_MS = 10_000;
@@ -50,8 +51,20 @@ function decodersFor(header: string | null): Transform[] {
   return decoders;
 }
 
-function streamingBody(res: IncomingMessage, headers: Headers): ReadableStream<Uint8Array> {
+/** Passes compressed data on until there is too much of it. */
+function limitCompressed(limitBytes: number): Transform {
+  const tooMuch = compressedCounter(limitBytes);
+  return new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      if (tooMuch(chunk)) done(new BodyNotChecked(COMPRESSED_TOO_LONG));
+      else done(null, chunk);
+    },
+  });
+}
+
+function streamingBody(res: IncomingMessage, headers: Headers, limitBytes: number | undefined): ReadableStream<Uint8Array> {
   const decoders = decodersFor(headers.get("content-encoding"));
+  if (decoders.length > 0 && limitBytes !== undefined) decoders.unshift(limitCompressed(limitBytes));
   const stages: Readable[] = [res, ...decoders];
   if (decoders.length > 0) pipeline(stages, () => undefined);
   return Readable.toWeb(stages[stages.length - 1] as Readable) as unknown as ReadableStream<Uint8Array>;
@@ -110,7 +123,7 @@ export const insecureFetch: FetchLike = (input, init, options) =>
         // Response refuses statuses outside 200-599, which fetch still reports
         // (Node's parser allows 100-999); keep the real one for the message.
         const inRange = status >= 200 && status <= 599;
-        const body = wantsBody ? streamingBody(res, responseHeaders) : null;
+        const body = wantsBody ? streamingBody(res, responseHeaders, options.bodyLimitBytes) : null;
         const response = new Response(body, { status: inRange ? status : 200, headers: responseHeaders });
         if (!inRange) Object.defineProperty(response, "status", { value: status });
         resolve(response);

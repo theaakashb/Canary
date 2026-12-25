@@ -4,6 +4,7 @@
 // maps each origin to its binding. Without it, and on Docker, there are none.
 
 import type { FetchLike } from "./scheduler/http-check.ts";
+import { countingFetch } from "./scheduler/worker-fetch.ts";
 
 /** The binding of the tunnel check, named in src/home-routes-build.ts. */
 const CHECK_BINDING = "HOME_CHECK";
@@ -30,7 +31,7 @@ export function homeRoutes(env: object): HomeRoutes | undefined {
   if (bindings.length === 0) return undefined;
   const fetcher = (name: unknown): FetchLike | null => {
     const binding = (env as Record<string, unknown>)[String(name)] as { fetch?: FetchLike } | undefined;
-    return typeof binding?.fetch === "function" ? (input, init) => binding.fetch!(input, init) : null;
+    return typeof binding?.fetch === "function" ? countingFetch((input, init) => binding.fetch!(input, init)) : null;
   };
   return { routes: new Map(bindings.map(([origin, name]) => [origin, fetcher(name)])), check: fetcher(CHECK_BINDING) };
 }
