@@ -835,7 +835,7 @@ export async function applySync(
         changed,
       },
     };
-  } catch (error) {
+  } catch {
     const message = "The copy could not be saved. The backup kept its last copy.";
     try {
       const state = await readSyncIn(adapter);
@@ -846,7 +846,6 @@ export async function applySync(
     } catch {
       await releaseSyncLock(adapter, lockId);
     }
-    void error;
     return refusal(500, "apply_failed", message);
   }
 }

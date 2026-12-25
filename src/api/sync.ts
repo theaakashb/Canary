@@ -219,9 +219,8 @@ export async function confirmSyncHandler(c: Context<ApiEnv>, now = Date.now()): 
     };
     await c.env.DB.batch([syncInStatement(c.env.DB, next), releaseSyncLockStatement(c.env.DB, lockId)]);
     return c.json(await buildSyncStatus(c.env.DB, c.env, now), 200, NO_STORE);
-  } catch (error) {
+  } catch {
     await releaseSyncLock(c.env.DB, lockId);
-    void error;
     return errorResponse(c, 500, "internal_error", "The confirmation could not be saved.");
   }
 }
