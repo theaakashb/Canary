@@ -48,6 +48,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
+  let background: Promise<void> = Promise.resolve();
 
   const tick = (): void => {
     timer = undefined;
@@ -65,6 +66,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       fetch: options.fetch,
       insecureFetch: options.insecureFetch ?? insecureFetch,
       signal: controller.signal,
+      background: (work) => void (background = Promise.all([background, work]).then(() => undefined)),
     })
       .then((report) => options.onTick?.(report.tick, report), onError)
       .finally(() => {
@@ -81,6 +83,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
       await running;
+      await background;
     },
   };
 }

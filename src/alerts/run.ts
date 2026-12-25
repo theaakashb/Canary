@@ -1,6 +1,7 @@
 import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { runTick, type TickOptions, type TickReport } from "../scheduler/tick.ts";
+import { askAgent, type AgentOutcome } from "./agent.ts";
 import { deliverAlerts, type DeliveryReport } from "./deliver.ts";
 import {
   DEGRADED_MESSAGE,
@@ -34,6 +35,11 @@ export interface ScheduledTickOptions extends TickOptions {
   /** Resolves hostnames for deciding whether a pull check is at home (Node). */
   resolveHost?: ResolveHost;
   telegramApi?: string;
+  /**
+   * Takes the request to the owner's agent instead of the tick waiting for
+   * it, so the next tick is never late (Node). It never rejects.
+   */
+  background?: (work: Promise<unknown>) => void;
   log?: (message: string) => void;
 }
 
@@ -45,6 +51,8 @@ export interface ScheduledTickReport {
   heartbeat: HeartbeatOutcome | null;
   /** Whether the heartbeat said `degraded`: the alerts could not be delivered. */
   degraded?: boolean;
+  /** What came of asking the owner's agent; missing when it was not asked, or in the background. */
+  agent?: AgentOutcome;
   /** Subrequests of the whole invocation: checks, alerts and the heartbeat. */
   subrequests: number;
 }
@@ -58,6 +66,8 @@ export interface ScheduledTickReport {
  * goes last so it can say `degraded` when the alerts cannot be delivered;
  * the hour of `degraded` after a given-up batch starts at the first heartbeat
  * that gets through, and is kept in the database so a restart keeps it.
+ * After all of that, the owner's agent may be asked about a monitor whose
+ * `down` was just delivered, if a subrequest is left.
  */
 export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTickOptions): Promise<ScheduledTickReport> {
   const copyActive = copyIsOn(options.syncToken, options.syncUrl);
@@ -166,6 +176,25 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
         await writeDegradedState(adapter, next.state);
       } catch (error) {
         log(`degraded state could not be stored: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  const toldDown = report.alerts?.toldDown ?? [];
+  if (toldDown.length > 0 && report.subrequests < options.subrequestLimit && !options.signal?.aborted) {
+    const asking = askAgent(adapter, toldDown, {
+      fetch: doFetch,
+      now: options.now ?? Date.now(),
+      timeoutMs: options.alertLimits.timeoutMs,
+      allowPrivateTargets: options.alertLimits.allowPrivateTargets,
+      signal: options.signal,
+      log,
+    });
+    if (options.background) options.background(asking);
+    else {
+      const outcome = await asking;
+      if (outcome !== null) {
+        report.agent = outcome;
+        report.subrequests += outcome.subrequests;
       }
     }
   }

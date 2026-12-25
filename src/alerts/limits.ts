@@ -89,3 +89,14 @@ export const NODE_ALERT_LIMITS: AlertLimits = {
  * delivered or given up.
  */
 export const DEGRADED_WINDOW_MS = 3_600_000;
+
+/**
+ * Asking the owner's agent, on both targets. The daily limit is also the most
+ * the API accepts: a request writes at most 3 rows (`asked_at`, the claim and
+ * its answer), so 30 a day stay inside the reserve in docs/SPEC.md.
+ */
+export const AGENT_MAX_PER_DAY = 10;
+/** Between two requests about any monitors, and about the same one. */
+export const AGENT_INTERVAL_MS = 15 * 60_000;
+export const AGENT_MONITOR_INTERVAL_MS = 3_600_000;
+export const AGENT_TIMEOUT_MS = 5_000;

@@ -262,6 +262,7 @@ That leaves room for about 59 such monitors at the quota.
 - Sending costs at most 2 rows a tick per monitor on top, whatever the number of its waiting alerts, because one request carries all of them and the delivery state is one `alert_status` row per monitor. That is 1 to claim it before the send, and 1 for everything else that tick: ending the batch when delivered or given up, a longer wait asked by the destination, the count of trimmed alerts, or bringing the wait forward when the destination answered for another monitor. Add 1 the first time a monitor gets its row.
 - A monitor sends at most once a tick, so that is at most 120 rows an hour for one monitor, and about 2 rows per state change for a quiet one.
 - A test alert writes 1 row (2 the first time).
+- Asking the owner's agent writes 3 rows (1 more the first time): `asked_at` on the monitor's `alert_status` row, the claim and its answer in `settings`. That is at most 30 a day, and none per check or while it is off. The runaway worst case below then leaves 725 rows a day instead of 755, above the reserve of 700. With `HEARTBEAT_URL` set, that worst case is already over the quota, and this adds the same 30.
 
 **Supported budget: 50 results per minute in total, pull and push, of which at most 40 are pull.**
 
@@ -491,7 +492,7 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - When the token is unset, short or invalid, every `/api/v1` route refuses with 503 and the Node server logs why; the health route still answers.
 - No endpoint runs SQL or restarts anything. The admin token is never returned.
 
-**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause` and `/resume`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds` and `standby_for`), `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
+**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause` and `/resume`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds` and `standby_for`), `GET|PATCH /api/v1/agent`, `POST /api/v1/agent/secret`, `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
 
 - Every route other than sign-in and the copy endpoint rejects a missing or wrong credential with 401. An `Authorization` header is checked as a Bearer token only.
 - Admin responses carry `Cache-Control: no-store`.
@@ -850,6 +851,26 @@ Optional: `HEARTBEAT_URL` (a Worker secret on Cloudflare, an environment variabl
 - No row per heartbeat otherwise.
 - An attempt claimed as the fifth and left open by a stopped process is given up on the next tick that finds it due, with the same pending mark.
 - A give-up without a heartbeat URL stores nothing.
+
+### Asking your own agent
+
+Optional, off by default. When a monitor goes down, Canary can send one signed request to an AI agent the owner runs. The agent posts its finding itself; Canary reads nothing back but the status. The message and the API are in [API and public status](api.md#asking-your-own-agent).
+
+**The alert always comes first.** The request is made only for a monitor whose delivered message ended with `down`, after the alerts, the settings copy and the heartbeat. It waits at most 5 s and follows no redirects.
+
+- On Cloudflare a run that has used all its subrequests skips it. On Node it runs beside the timer, so the next tick is not late; stopping Canary aborts it.
+- An error in it is logged and never fails the run or changes the heartbeat.
+- A backup has its own setting, which the settings copy leaves alone, and asks only about alerts it delivered itself.
+
+**Limits.** One request per outage: not again until the monitor has been `up`. At most one an hour per monitor, one every 15 minutes overall, and 10 per UTC day (adjustable from 1 to 10). None for a paused monitor or during maintenance. When several monitors go down together, the request is about the first one and names up to 20 others.
+
+- The request is claimed in one `batch()` before it is sent, guarded on the values read, so two overlapping runs ask once. A failed or lost request counts and is not repeated.
+- `alert_status.asked_at` (migration 0012) holds when a monitor was last asked about. The last request, its answer and the day's count are one `settings` row (`agent_state`).
+- A stored time in the future means the clock went back, and does not block.
+
+**What is sent.** Name, type, state, since when, the last 10 results with the texts of those that failed, and the other names. Texts are cut to 512 characters, in a field named as untrusted. A web check's text also loses anything shaped like an address, because on Cloudflare it is the runtime's own wording. A pushed text is sent as written.
+
+**The secret** is 32 random bytes that Canary makes, in the `settings` row `agent`. The API returns it once, when it is made. It is never logged. The address may hold a token, so the API returns only its origin and errors never name it.
 
 ### Backup mode
 

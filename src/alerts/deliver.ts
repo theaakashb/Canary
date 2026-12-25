@@ -95,6 +95,8 @@ export interface DeliveryReport {
   /** Queues sent successfully, and the alerts they held. */
   sent: number;
   delivered: number;
+  /** Monitors whose delivered message ended with `down`, in the order sent. */
+  toldDown: string[];
   /** Sends that failed and will be retried. */
   retrying: number;
   /** Batches given up. */
@@ -341,6 +343,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     subrequests: 0,
     sent: 0,
     delivered: 0,
+    toldDown: [],
     retrying: 0,
     gaveUp: 0,
     disabled: 0,
@@ -732,6 +735,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       finishOf(queue).sentNote = notes.get(queue) ?? null;
       report.sent += 1;
       report.delivered += queue.rows.length;
+      if (queue.rows[queue.rows.length - 1].to_state === "down") report.toldDown.push(queue.monitor.id);
       answered.add(queue.key);
       continue;
     }
