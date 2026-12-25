@@ -657,7 +657,8 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
     headers: row.headers ?? null,
     basicAuthUser: row.basic_auth_user ?? null,
     basicAuthPass: row.basic_auth_pass ?? null,
-    authMethod: row.authMethod ?? row.auth_method ?? null,
+    // A backup from before login methods has only a user name, which Uptime Kuma's own update makes "basic".
+    authMethod: row.authMethod ?? row.auth_method ?? (!("authMethod" in row) && !("auth_method" in row) && row.basic_auth_user ? "basic" : null),
     proxyId: row.proxyId ?? row.proxy_id ?? null,
     expiryNotification: row.expiryNotification ?? row.expiry_notification ?? null,
     resendInterval: row.resendInterval ?? row.resend_interval ?? null,

@@ -22,7 +22,9 @@ import {
   GROUP_TITLE,
   certificateExpiryLine,
   monitorTypeLabel,
+  hasLoginChoice,
   pushTokenChoiceNote,
+  secretChoice,
   type DetailLine,
   type LeftOutMonitor,
   type MonitorView,
@@ -30,7 +32,7 @@ import {
 } from "../lib/import-view.ts";
 import { kindName } from "../lib/monitor.ts";
 import type { Actions, Data } from "./app.tsx";
-import { Switch } from "./fields.tsx";
+import { Switch, TextField } from "./fields.tsx";
 import { Chip, Notice } from "./parts.tsx";
 import { KumaImportError, readKumaSnapshot, type ImportTarget, type KumaPreview } from "../../import/kuma.ts";
 
@@ -267,7 +269,9 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
   const channelCount = createMonitors.filter((m) => m.secrets.alertChannel).length;
   const queryCount = createMonitors.filter((m) => m.secrets.urlQuery).length;
   const pushTokenCount = createMonitors.filter((m) => m.secrets.pushToken).length;
-  const hasAlertChoice = telegramCount + webhookCount + channelCount + queryCount > 0;
+  const hasLogins = createMonitors.some(hasLoginChoice);
+  const hasAlerts = telegramCount + webhookCount + channelCount + queryCount > 0;
+  const choice = hasAlerts || hasLogins ? secretChoice(hasAlerts, hasLogins, c.includeSecrets) : null;
   const hasPushChoice = pushTokenCount > 0;
   const currentOutcome = c.busy && c.run ? c.run.outcomes.find((o) => o.status === "pending") : undefined;
   const noAlerts = c.withoutAlerts();
@@ -335,16 +339,12 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
 
       {preview && plan ? (
         <>
-          {hasAlertChoice || hasPushChoice ? (
+          {choice || hasPushChoice ? (
             <section class="cn-import-options" aria-label="What to include">
-              {hasAlertChoice ? (
+              {choice ? (
                 <Switch
-                  label="Include alert channels"
-                  note={
-                    c.includeSecrets
-                      ? "Alert channels from the file are added to the monitors, with their addresses and tokens."
-                      : "Alert channels from the file are left out."
-                  }
+                  label={choice.label}
+                  note={choice.note}
                   checked={c.includeSecrets}
                   disabled={frozen}
                   onChange={(v) => c.setIncludeSecrets(v)}
@@ -922,17 +922,7 @@ function ImportResult({
                         </label>
                         {correction.keep_alert !== false && body.notify_type === "telegram" ? (
                           <div class="cn-field-row">
-                            <div class="cn-field">
-                              <label for={`fix-token-${i}`}>New Telegram bot token</label>
-                              <input
-                                class="cn-input cn-mono"
-                                id={`fix-token-${i}`}
-                                type="password"
-                                autoComplete="off"
-                                placeholder="Leave blank to keep the one from the file"
-                                onInput={(e) => onCorrection(i, { bot_token: e.currentTarget.value })}
-                              />
-                            </div>
+                            <TextField id={`fix-token-${i}`} label="New Telegram bot token" type="password" mono placeholder="Leave blank to keep the one from the file" value={correction.bot_token ?? ""} onInput={(x) => onCorrection(i, { bot_token: x })} />
                             <div class="cn-field">
                               <label for={`fix-chat-${i}`}>Chat ID</label>
                               <input
@@ -946,29 +936,9 @@ function ImportResult({
                         ) : null}
                         {correction.keep_alert !== false && body.notify_type !== "telegram" ? (
                           <div class="cn-field-row">
-                            <div class="cn-field">
-                              <label for={`fix-hook-${i}`}>{NEW_ADDRESS[body.notify_type]}</label>
-                              <input
-                                class="cn-input cn-mono"
-                                id={`fix-hook-${i}`}
-                                type="password"
-                                autoComplete="off"
-                                placeholder="Leave blank to keep the one from the file"
-                                onInput={(e) => onCorrection(i, { webhook_url: e.currentTarget.value })}
-                              />
-                            </div>
+                            <TextField id={`fix-hook-${i}`} label={NEW_ADDRESS[body.notify_type]} type="password" mono placeholder="Leave blank to keep the one from the file" value={correction.webhook_url ?? ""} onInput={(x) => onCorrection(i, { webhook_url: x })} />
                             {body.notify_type === "ntfy" || body.notify_type === "gotify" ? (
-                              <div class="cn-field">
-                                <label for={`fix-alert-token-${i}`}>New {body.notify_type === "ntfy" ? "access" : "app"} token</label>
-                                <input
-                                  class="cn-input cn-mono"
-                                  id={`fix-alert-token-${i}`}
-                                  type="password"
-                                  autoComplete="off"
-                                  placeholder="Kept only for the same server"
-                                  onInput={(e) => onCorrection(i, { alert_token: e.currentTarget.value })}
-                                />
-                              </div>
+                              <TextField id={`fix-alert-token-${i}`} label={`New ${body.notify_type === "ntfy" ? "access" : "app"} token`} type="password" mono placeholder="Kept only for the same server" value={correction.alert_token ?? ""} onInput={(x) => onCorrection(i, { alert_token: x })} />
                             ) : null}
                           </div>
                         ) : null}

@@ -10,7 +10,7 @@ import { REMIND_HOURS } from "../src/api/monitors.ts";
 import { ApiError } from "../src/client/lib/problem.ts";
 import { buildBody, emptyForm, type FormValues } from "../src/client/lib/form.ts";
 import { alertDestination, applyCorrection, createImportRun, defaultSelection, planImport, runImport, type ImportApi } from "../src/client/lib/import.ts";
-import { buildMonitorViews, monitorTypeLabel, shortSkipReason } from "../src/client/lib/import-view.ts";
+import { buildMonitorViews, hasLoginChoice, monitorTypeLabel, secretChoice, shortSkipReason } from "../src/client/lib/import-view.ts";
 import type { ApiInstallation, ApiMonitor } from "../src/client/lib/types.ts";
 import { buildPreview, parseKumaBackupJson, readKumaSnapshot, type KumaPreview, type SqlJsStatic } from "../src/import/kuma.ts";
 import { REMIND_CHOICES, plainJsonPath } from "../src/import/kuma-preview.ts";
@@ -47,6 +47,7 @@ const V1_COLUMNS =
 const V2_COLUMNS = `${V1_COLUMNS}, json_path_operator VARCHAR(255), smtp_security VARCHAR(255), expected_tls_alert VARCHAR(50)`;
 /** Column names a v1 backup spells differently (Monitor.toJSON at 1.23.16). */
 const BACKUP_NAMES: Readonly<Record<string, string>> = {
+  auth_method: "authMethod",
   invert_keyword: "invertKeyword",
   json_path: "jsonPath",
   expected_value: "expectedValue",
@@ -131,7 +132,9 @@ const ALERTS: Row[] = [
   { type: "ntfy", ntfyserverurl: "https://ntfy.example.test/", ntfytopic: "synthetic-topic", ntfyPriority: 5, ntfyAuthenticationMethod: "accessToken", ntfyaccesstoken: "tk_synthetic_ntfy" },
   { type: "gotify", gotifyserverurl: "https://gotify.example.test/base/", gotifyapplicationToken: "Synthetic.gotify", gotifyPriority: 8 },
 ];
-const SECRETS = [DISCORD, "synthetic-topic", "tk_synthetic_ntfy", "Synthetic.gotify"];
+const LOGIN = { auth_method: "basic", basic_auth_user: "synthetic-user", basic_auth_pass: "synthetic pässword" };
+const HEADERS = '{"X-Api-Key":" synthetic-header-key ","Accept-Language":"en"}';
+const SECRETS = ["synthetic-user", "synthetic pässword", "synthetic-header-key", DISCORD, "synthetic-topic", "tk_synthetic_ntfy", "Synthetic.gotify"];
 
 const MONITORS: Row[] = [
   { name: "Port", type: "port", hostname: "db.example.test", port: 5432, interval: 300, maxretries: 4, notify: [3], resend_interval: 36 },
@@ -139,6 +142,8 @@ const MONITORS: Row[] = [
   { name: "Inverted", type: "keyword", url: "https://page.example.test/", keyword: "Fatal error", invert_keyword: 1, interval: 300, notify: [1] },
   { name: "Json", type: "json-query", url: "https://api.example.test/health", json_path: "$.data.items[0].state", expected_value: "ready", interval: 300, notify: [2] },
   { name: "Heartbeat", type: "push", interval: 600, maxretries: 1, notify: [2], resend_interval: 6 },
+  { name: "Login", type: "http", url: "https://login.example.test/", interval: 300, ...LOGIN, headers: HEADERS },
+  { name: "Token", type: "http", url: "http://token.example.test/", interval: 300, auth_method: null, basic_auth_user: "synthetic-user", headers: '{"Authorization":"Bearer synthetic-header-key"}' },
 ];
 const minutes = (n: number): FormValues["every"] => ({ n: String(n), unit: "minutes" });
 const eight: FormValues["timeout"] = { n: "8", unit: "seconds" };
@@ -148,6 +153,8 @@ const FORMS: Partial<FormValues>[] = [
   { kind: "pull", name: "Inverted", url: "https://page.example.test/", keyword: "Fatal error", inverted: true, every: minutes(5), failures: "1", timeout: eight, channel: "discord", hook: DISCORD },
   { kind: "pull", name: "Json", url: "https://api.example.test/health", jsonPath: "data.items.0.state", jsonValue: "ready", every: minutes(5), failures: "1", timeout: eight, channel: "ntfy", hook: "https://ntfy.example.test/synthetic-topic", ntfyToken: "tk_synthetic_ntfy" },
   { kind: "push", name: "Heartbeat", pushEvery: minutes(10), grace: minutes(10), channel: "ntfy", hook: "https://ntfy.example.test/synthetic-topic", ntfyToken: "tk_synthetic_ntfy", remind: "1" },
+  { kind: "pull", name: "Login", url: "https://login.example.test/", every: minutes(5), failures: "1", timeout: eight, user: "synthetic-user", pass: "synthetic pässword", headers: [{ name: "X-Api-Key", value: "synthetic-header-key" }, { name: "Accept-Language", value: "en" }] },
+  { kind: "pull", name: "Token", url: "http://token.example.test/", every: minutes(5), failures: "1", timeout: eight, headers: [{ name: "Authorization", value: "Bearer synthetic-header-key" }] },
 ];
 
 for (const format of ["v1", "v2", "backup"] as const) {
@@ -203,6 +210,101 @@ test("the preview shows an address and token only as set, and holds none without
     assert.equal(off.monitors[0]!.draft?.remind_hours, undefined, "the API refuses reminders without a channel");
     assert.equal(viewsOf(off, false)[0]!.note, "Alert channel left out");
   }
+});
+
+test("a login or headers come over whole, by the form's rules, or are left out with the reason", async () => {
+  const many = JSON.stringify(Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`X-Secret-${i}`, "v"])));
+  const cases: [Row, login: string | null, headers: string | null][] = [
+    // null: imported or not there; else a part of the reason shown.
+    [{ ...LOGIN, headers: HEADERS }, null, null],
+    [{ ...LOGIN, basic_auth_pass: null }, null, null],
+    [{ headers: "{}" }, null, null],
+    [{ headers: "null" }, null, null],
+    [{ ...LOGIN, auth_method: "" }, null, null],
+    [{ ...LOGIN, basic_auth_user: null }, "It has no user name.", null],
+    [{ ...LOGIN, basic_auth_user: "secret:user" }, "cannot contain a colon", null],
+    [{ ...LOGIN, basic_auth_pass: "secret\nline" }, "Remove line breaks", null],
+    [{ ...LOGIN, basic_auth_pass: "secret".repeat(100) }, "512 characters", null],
+    [{ ...LOGIN, url: "https://secret:secret@site.example.test/" }, "the one in the address", null],
+    [{ ...LOGIN, headers: '{"authorization":"secret"}' }, "not both", "not both"],
+    [{ headers: '{"X-Ok":"secret","User-Agent":"secret"}' }, null, "Header 2: this header cannot be set"],
+    [{ headers: '{"CF-Access-Client-Secret":"secret"}' }, null, "Header 1: this header cannot be set"],
+    [{ headers: '{"X-A":"secret","x-a":"secret"}' }, null, "in the list twice"],
+    [{ headers: '{"secret value: x":"y"}' }, null, "a name has only letters"],
+    [{ headers: '{"X-A":"secr\u00e9t"}' }, null, "plain English letters"],
+    [{ headers: '{"X-A":""}' }, null, "type its value"],
+    [{ headers: '{"X-A":5}' }, null, "Header 1: its value is not text."],
+    [{ headers: '{"X-A":{"b":"secret"}}' }, null, "Header 1: its value is not text."],
+    [{ headers: many }, null, "10 headers or fewer"],
+    [{ headers: JSON.stringify({ "X-A": "secret".repeat(1000) }) }, null, "4096 characters"],
+  ];
+  const rows = cases.map(([row], i) => ({ name: `Site ${i}`, type: "http", interval: 60, url: `https://site-${i}.example.test/`, ...row }));
+  for (const format of ["v1", "v2", "backup"] as const) {
+    const file = await preview(format, "node", rows);
+    const views = viewsOf(file);
+    cases.forEach(([row, login, headers], i) => {
+      const { draft } = file.monitors[i]!;
+      const view = views.find((v) => v.monitor === file.monitors[i])!;
+      const text = view.details.map((d) => d.text).join("\n");
+      const wantsLogin = login === null && row.auth_method === "basic";
+      assert.equal(draft?.basic_auth !== undefined, wantsLogin, `login ${i}`);
+      assert.equal(draft?.request_headers !== undefined, headers === null && row.headers === HEADERS, `headers ${i}`);
+      assert.equal(text.includes("The login is not imported."), login !== null, `login reason ${i}`);
+      assert.equal(text.includes("The request headers are not imported."), headers !== null, `headers reason ${i}`);
+      for (const reason of [login, headers]) assert.ok(reason === null || text.includes(reason), `${i}: ${reason}`);
+      if (login !== null || headers !== null) assert.equal(view.group, "look");
+      assert.ok(!/secret|synthetic/i.test(JSON.stringify([view.what, view.note, view.details])), `no text from the file ${i}`);
+    });
+  }
+
+  for (const headers of ["{broken secret", '"secret"', '["secret"]']) {
+    const [m] = (await preview("v2", "node", [{ name: "Broken", type: "http", url: "https://a.example.test/", headers }])).monitors;
+    assert.equal(m!.action, "skip");
+    assert.equal(shortSkipReason(m!), "The headers could not be read");
+    assert.ok(!m!.skipReason!.includes("secret"));
+  }
+});
+
+test("another way to sign in is named and brings no login over", async () => {
+  for (const method of ["ntlm", "oauth2-cc", "mtls", "bearer", "Basic <b>"]) {
+    for (const user of [LOGIN.basic_auth_user, null]) {
+      const file = await preview("v2", "node", [{ name: "Other", type: "http", url: "https://a.example.test/", ...LOGIN, auth_method: method, basic_auth_user: user }]);
+      const [view] = viewsOf(file);
+      assert.equal(file.monitors[0]!.draft?.basic_auth, undefined, method);
+      assert.equal(view!.group, "look", method);
+      assert.equal(view!.note, "Login details not imported", method);
+      assert.ok(!JSON.stringify([view!.note, view!.details]).includes("<b>"));
+    }
+  }
+});
+
+test("a row with a login says what is set, and that a backup Canary gets no copy", async () => {
+  const site = { type: "http", ...LOGIN, headers: HEADERS };
+  const rows = [
+    { name: "Https", url: "https://a.example.test/", ...site },
+    { name: "Http", url: "http://b.example.test/", ...site },
+    { name: "Unverified", url: "https://c.example.test/", ...site, ignore_tls: 1 },
+  ];
+  const views = viewsOf(await preview("v1", "node", rows));
+  const text = (name: string) => views.find((v) => v.monitor.name === name)!.details.map((d) => `${d.label}: ${d.text}`).join("\n");
+  for (const { name } of rows) {
+    assert.ok(text(name).includes("Login: Set.") && text(name).includes("Headers: 2 set."));
+    assert.ok(text(name).includes("does not copy this monitor to a backup Canary"));
+    assert.equal(text(name).includes("starts with http://"), name === "Http");
+    assert.equal(text(name).includes("intercept the connection"), name === "Unverified");
+  }
+
+  const off = await preview("v1", "node", rows, [], false);
+  assert.ok(off.monitors.every((m) => m.draft!.basic_auth === undefined && m.draft!.request_headers === undefined && hasLoginChoice(m)));
+  const offText = JSON.stringify(viewsOf(off, false).map((v) => v.details));
+  assert.ok(offText.includes("turn on logins") && offText.includes("turn on headers") && !offText.includes("backup Canary"));
+  assert.equal(secretChoice(false, true, false).label, "Include logins and headers");
+  assert.equal(secretChoice(true, true, true).label, "Include alert channels, logins and headers");
+  assert.equal(secretChoice(true, false, true).label, "Include alert channels");
+
+  // A backup from before login methods has no authMethod: a user name meant basic.
+  const old = await preview("backup", "node", [{ name: "Old", type: "http", interval: 60, url: "https://a.example.test/", basic_auth_user: "u", basic_auth_pass: "p" }]);
+  assert.deepEqual(old.monitors[0]!.draft?.basic_auth, { username: "u", password: "p" });
 });
 
 test("JSON checks come over only when they mean the same", async () => {

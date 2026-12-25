@@ -21,6 +21,7 @@ Open **Import from Uptime Kuma** from Settings, or from the empty monitors page.
 | Push | Push monitor |
 | Retries | Failed checks in a row until down; the extra wait of a push monitor |
 | Resend notification if down | Reminder every 1, 3, 6, 12 or 24 hours |
+| Basic login and request headers | [Login and request headers](http-checks.md#pages-behind-a-login), if you include them |
 | Telegram, webhook, Discord, ntfy and Gotify notifications | The monitor's alert channel, one per monitor |
 
 Every other monitor type and alert service is left out and listed with the reason.
@@ -96,7 +97,17 @@ The page offers two choices, and only when the file has something for them.
 
 **Keep push tokens** keeps each push monitor's Uptime Kuma token, so senders only change the host to Canary. Without it, Canary issues new tokens and every sender must be updated.
 
-URL credentials are never imported. Query values count as secrets: they are left out unless alert channels are included, and they are never shown in the preview. Basic auth, custom request headers, OAuth secrets and client certificates are not imported either. You can add a [login or request headers](http-checks.md#pages-behind-a-login) to the monitor after the import.
+**Logins and headers** belong to the first choice, which is then called **Include alert channels, logins and headers**. The preview shows only that a login is set and how many headers are.
+
+- A basic login comes over with its user name and password. Uptime Kuma sends it only while **HTTP Basic Auth** is chosen, so a user name left over from another method is not a login. In a backup from before Uptime Kuma had login methods, a user name counts as basic.
+- NTLM, OAuth2, bearer tokens and client certificates (mTLS) are not imported. The monitor comes over without a login, sits under Needs a look and usually shows as down until you change it.
+- Headers come over all together or not at all, by the same [rules as in the form](http-checks.md#pages-behind-a-login). If Canary refuses one, such as `User-Agent`, or a value is not text, the row names its place in the list and why. A monitor whose headers are not valid JSON is left out.
+- With both a login and an `Authorization` header, neither is imported.
+- Canary sends them only to the address's own server. After a redirect to another it sends none, while Uptime Kuma can send custom headers on.
+- For an `http://` address, the row says that they are not encrypted.
+- A [backup Canary](two-canaries.md) does not get these monitors, and each row says so.
+
+URL credentials are never imported. Query values count as secrets: they are left out unless the first choice is on, and they are never shown in the preview. OAuth secrets and client certificates are not imported either.
 
 ### Watchdog pairs
 

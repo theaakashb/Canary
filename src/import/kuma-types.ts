@@ -31,6 +31,9 @@ export interface CreateMonitorRequest {
   json_value?: string;
   /** Sent only for the Docker/Node target; the API refuses it on Cloudflare. */
   ignore_tls?: boolean;
+  /** A login and headers, only with secret opt-in. */
+  basic_auth?: { username: string; password: string };
+  request_headers?: { name: string; value: string }[];
   notify_type?: "telegram" | "webhook" | "discord" | "ntfy" | "gotify";
   notify_webhook_url?: string;
   notify_telegram_bot_token?: string;

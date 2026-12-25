@@ -291,6 +291,7 @@ function createV1Database(): Uint8Array {
       timeout: 16,
       push_token: "leftover-token-must-be-ignored",
       headers: '{"Authorization":"Bearer secret-header-value"}',
+      auth_method: "basic",
       basic_auth_user: "alice",
       basic_auth_pass: "secret-pass",
     }));
@@ -1048,8 +1049,8 @@ test("v1 JSON backup parses, pairs and plans requests", async () => {
   assert.ok(siteRequest);
   assert.equal(siteRequest.body.notify_telegram_bot_token, "backup-telegram-token");
   assert.ok(!JSON.stringify(planWithSecrets.requests).includes("backup-leftover-token"));
-  assert.ok(!JSON.stringify(planWithSecrets.requests).includes("backup-header-secret"));
-  assert.ok(!JSON.stringify(planWithSecrets.requests).includes("backup-pass"));
+  assert.deepEqual(siteRequest.body.request_headers, [{ name: "X-Secret", value: "backup-header-secret" }]);
+  assert.deepEqual(siteRequest.body.basic_auth, { username: "bob", password: "backup-pass" });
 });
 
 test("auto-detect reads both SQLite bytes and JSON text", async () => {

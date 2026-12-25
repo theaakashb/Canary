@@ -1325,7 +1325,7 @@ test("the page says how many monitors will have no alerts, and keeps risky ones 
   assert.equal(headers.group, "look");
   assert.equal(headers.note, "Headers not imported");
   const authDetails = auth.details.map((d) => d.text).join("\n");
-  assert.equal(authDetails.split("Basic auth is not imported. Add the login to the monitor in Canary.").length - 1, 1, "basic auth is said once");
+  assert.equal(authDetails.split("Login left out; turn on logins to include it.").length - 1, 1, "the login is said once");
 });
 
 test("left-out monitors with the same name are both listed, and redirects off is a difference", async () => {

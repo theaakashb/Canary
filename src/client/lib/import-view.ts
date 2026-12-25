@@ -264,6 +264,10 @@ export function plainSkipReason(monitor: MonitorPreview): string {
 
 function translateGap(gap: string): string {
   if (gap.startsWith("This monitor is paused in Uptime Kuma.")) return "Starts paused, as it is in Uptime Kuma.";
+  if (gap.startsWith("HTTP basic auth was left out")) return "Login left out; turn on logins to include it.";
+  if (gap.startsWith("HTTP basic auth")) return gap.replace("HTTP basic auth was not imported.", "The login is not imported.");
+  if (gap.startsWith("Custom HTTP request headers were left out")) return "Request headers left out; turn on headers to include them.";
+  if (gap.startsWith("Custom HTTP request headers")) return gap.replace("Custom HTTP request headers were not imported.", "The request headers are not imported.");
   // Before the rest: a channel's own name may hold any of the words looked for below.
   if (gap.startsWith("Alert channel ")) {
     return gap.endsWith("secrets were not opted in.") ? "Alert channel left out; turn on alert channels to include it." : gap;
@@ -317,9 +321,7 @@ function translateGap(gap: string): string {
     const n = /^maxredirects (\d+)/.exec(gap)?.[1];
     return `Follows at most 3 redirects instead of ${n ?? "more"}.`;
   }
-  if (gap.startsWith("HTTP basic auth")) return "Basic auth is not imported. Add the login to the monitor in Canary.";
   if (gap.startsWith("Request body is not imported")) return "Request bodies are not imported.";
-  if (gap.startsWith("Request headers") || gap.includes("request headers")) return "Custom request headers are not imported. Add them to the monitor in Canary.";
   if (gap.startsWith("Certificate expiry alerts")) return "Certificate expiry alerts are not imported; Canary does not watch this certificate.";
   if (gap.startsWith("Maintenance windows are not imported")) return `${stripFields(gap)}`;
   if (gap.startsWith("Status-page groups are not imported")) return stripFields(gap);
@@ -399,23 +401,24 @@ function needsLook(monitor: MonitorPreview, duplicate: string | null, target: Im
   return false;
 }
 
+const HEADERS_GAP = "Custom HTTP request headers";
+
+function isLoginGap(gap: string): boolean {
+  return (
+    gap.startsWith("HTTP basic auth") ||
+    gap.startsWith("Basic-auth credentials") ||
+    gap.startsWith("NTLM authentication") ||
+    gap.startsWith("OAuth2 client-credentials") ||
+    gap.startsWith("Mutual TLS authentication") ||
+    gap.startsWith("Authentication method") ||
+    gap.startsWith("The OAuth2 client secret")
+  );
+}
+
 function riskyGapNote(monitor: MonitorPreview): string {
   const gaps = monitor.gaps;
-  if (
-    gaps.some(
-      (g) =>
-        g.startsWith("HTTP basic auth") ||
-        g.startsWith("Basic-auth credentials") ||
-        g.startsWith("NTLM authentication") ||
-        g.startsWith("OAuth2 client-credentials") ||
-        g.startsWith("Mutual TLS authentication") ||
-        g.startsWith("Authentication method") ||
-        g.startsWith("The OAuth2 client secret"),
-    )
-  ) {
-    return "Login details not imported";
-  }
-  if (gaps.some((g) => g.startsWith("Custom HTTP request headers"))) return "Headers not imported";
+  if (gaps.some(isLoginGap)) return "Login details not imported";
+  if (gaps.some((g) => g.startsWith(HEADERS_GAP))) return "Headers not imported";
   if (gaps.some((g) => g.startsWith("Proxy (proxy_id)"))) return "Proxy not imported";
   if (gaps.some((g) => g.startsWith("The port's certificate"))) return "Port's certificate not checked";
   if (gaps.some((g) => g.startsWith("Custom certificate authority"))) return "Custom certificate not imported";
@@ -495,7 +498,7 @@ function secretsLeftOut(monitor: MonitorPreview, includeSecrets: boolean, keepPu
     if (s.urlQuery) words.push("query values");
   }
   if (!keepPushTokens && s.pushToken) words.push("push token");
-  // Basic auth, headers, URL credentials and OAuth secrets already have their
+  // Logins, headers, URL credentials and OAuth secrets already have their
   // own left-out line from the parser; only a client certificate has none.
   const never: string[] = [];
   if (s.clientCertificate) never.push("client certificate");
@@ -565,6 +568,8 @@ function detailsFor(
     }
     if (ctx.target === "cloudflare") lines.push({ label: "Cloudflare limit", text: `This monitor counts as ${weight} of the ${limits.maxPullPerMinute ?? 40} ${port ? "checks" : "web checks"} a minute.` });
     if (d.method !== undefined && d.method !== "GET") lines.push({ label: "Method", text: d.method });
+    if (d.basic_auth !== undefined) lines.push({ label: "Login", text: "Set." });
+    if (d.request_headers !== undefined) lines.push({ label: "Headers", text: `${d.request_headers.length} set.` });
     if (d.expected_status !== undefined && d.expected_status !== null) lines.push({ label: "Expected answer", text: `HTTP ${d.expected_status}` });
     if (d.keyword !== undefined || d.json_path !== undefined) {
       const readLimit = limits.keywordBodyLimitBytes % (1024 * 1024) === 0 ? `${limits.keywordBodyLimitBytes / (1024 * 1024)} MB` : `${limits.keywordBodyLimitBytes / 1024} KB`;
@@ -640,7 +645,7 @@ function detailsFor(
     // Certificate expiry notices are on by default in Uptime Kuma: said once
     // in a visible line with the number of monitors, not on every row.
     if (gap.startsWith("Certificate expiry alerts")) continue;
-    lines.push({ label: "Left out", text: translateGap(gap), keep: isAlertGap(gap) });
+    lines.push({ label: "Left out", text: translateGap(gap), keep: isAlertGap(gap) || isLoginGap(gap) || gap.startsWith(HEADERS_GAP) });
   }
   for (const line of secretsLeftOut(monitor, ctx.includeSecrets, ctx.keepPushTokens)) {
     lines.push({ label: line.startsWith("Left out") ? "Secrets" : "Not imported", text: line });
@@ -648,6 +653,24 @@ function detailsFor(
   return lines;
 }
 
+
+/** Whether the file has a login or headers Canary can take, chosen or not. */
+export function hasLoginChoice(m: MonitorPreview): boolean {
+  return m.draft?.basic_auth !== undefined || m.draft?.request_headers !== undefined || m.gaps.some((g) => g.startsWith("HTTP basic auth was left out") || g.startsWith("Custom HTTP request headers were left out"));
+}
+
+/** The one choice for secrets, named after what the file has. */
+export function secretChoice(alerts: boolean, logins: boolean, on: boolean): { label: string; note: string } {
+  const [what, secrets] = !logins
+    ? ["alert channels", "addresses and tokens"]
+    : alerts
+      ? ["alert channels, logins and headers", "addresses, tokens and passwords"]
+      : ["logins and headers", "passwords and values"];
+  return {
+    label: `Include ${what}`,
+    note: `${what[0]!.toUpperCase()}${what.slice(1)} from the file are ${on ? `added to the monitors, with their ${secrets}` : "left out"}.`,
+  };
+}
 
 /** The tag on a row: Web, Push, or the source type for an unsupported monitor. */
 export function monitorTypeLabel(monitor: MonitorPreview): string {
@@ -1089,7 +1112,8 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   gapKind("auth-unreadable", "auth_method could not be read", "auth_method could not be read and was not imported.", "Details, What's different", "The login method could not be read and was not imported."),
   gapKind("basic-auth-unreadable", "Basic-auth credentials", "Basic-auth credentials (basic_auth_*) could not be read and were not imported.", "Details, What's different", "Login details could not be read and were not imported."),
   gapKind("ntlm", "NTLM authentication", 'NTLM authentication (auth_method "ntlm") is not supported by Canary and was not imported.', "Details, What's different", "NTLM login is not supported and was not imported."),
-  gapKind("basic-auth", "HTTP basic auth", "HTTP basic auth was not imported. Add the login to the monitor in Canary.", "Needs a look note, Details, What's different", "Basic auth is not imported. Add the login to the monitor in Canary."),
+  gapKind("basic-auth", "HTTP basic auth was not imported.", "HTTP basic auth was not imported. It has no user name.", "Needs a look note, Details, What's different", "The login is not imported. It has no user name."),
+  gapKind("basic-auth-not-opted", "HTTP basic auth was left out", "HTTP basic auth was left out because secrets were not opted in.", "Needs a look note, Details, What's different", "Login left out; turn on logins to include it."),
   gapKind("oauth2-cc", "OAuth2 client-credentials authentication", 'OAuth2 client-credentials authentication (auth_method "oauth2-cc") is not supported by Canary and was not imported.', "Details, What's different", "OAuth2 client-credentials login is not supported and was not imported."),
   gapKind("mtls", "Mutual TLS authentication", 'Mutual TLS authentication (auth_method "mtls") is not supported by Canary and was not imported.', "Details, What's different", "Client-certificate login is not supported and was not imported."),
   gapKind("auth-other", "Authentication method", 'Authentication method "digest" (auth_method) is not supported by Canary and was not imported.', "Details, What's different", "This login method is not supported and was not imported."),
@@ -1123,7 +1147,11 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   warningKind("ignore-tls-node", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); it is imported", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); it is imported with ignore_tls, so Canary does not verify its certificate either.", "Details, What's different", "Accepts unverified certificates, as it did in Uptime Kuma."),
   warningKind("ignore-tls-cloudflare", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary cannot skip", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary cannot skip certificate verification on Cloudflare, so a self-signed or invalid certificate will show as down. Only the Docker/Node target can import it with ignore_tls. The plan marks it with ignoreTls.", "Needs a look note, Details, What's different", "Cloudflare always checks certificates, so a self-signed certificate will show as down."),
   warningKind("private-host", 'Target host "', 'Target host "192.168.1.50" is a private or local address; Cloudflare cannot reach it.', "Needs a look note, Details, What's different", "a private or local address; Cloudflare cannot reach it."),
-  gapKind("headers", "Custom HTTP request headers", "Custom HTTP request headers were not imported. Add them to the monitor in Canary.", "Needs a look note, Details, What's different", "Custom request headers are not imported. Add them to the monitor in Canary."),
+  gapKind("headers", "Custom HTTP request headers were not imported.", "Custom HTTP request headers were not imported. Header 1: its value is not text.", "Needs a look note, Details, What's different", "The request headers are not imported. Header 1: its value is not text."),
+  gapKind("headers-not-opted", "Custom HTTP request headers were left out", "Custom HTTP request headers were left out because secrets were not opted in.", "Needs a look note, Details, What's different", "Request headers left out; turn on headers to include them."),
+  warningKind("login-server", "The login or headers go only to", "The login or headers go only to this address's own server, not on after a redirect to another. Canary does not copy this monitor to a backup Canary.", "Details, What's different", "Canary does not copy this monitor to a backup Canary."),
+  warningKind("login-http", "The login or headers are not encrypted", "The login or headers are not encrypted: the address starts with http://, so anyone on the way to it can read them. Use https:// if the server has it.", "Details, What's different", "anyone on the way to it can read them"),
+  warningKind("login-certificate", "The login or headers go over an unverified certificate", "The login or headers go over an unverified certificate: anyone who can intercept the connection can read them.", "Details, What's different", "anyone who can intercept the connection can read them"),
   gapKind("maxretries-unreadable", "maxretries could not be read and is not imported", "maxretries could not be read and is not imported; Canary marks a pull monitor down after 2 consecutive failures.", "Details, What's different", "The retries could not be read; Canary marks a web monitor down after two failed checks in a row.", "could not be read and is not imported"),
   warningKind("multiple-pairs", "Multiple push monitors match", 'Multiple push monitors match "watchdog - example" and its "Health" suffix; no pair was suggested. Confirm names before merging.', "What's different", "no pair was suggested"),
   warningKind("url-paths", "URL paths are imported as written", "URL paths are imported as written; if a path contains a token, it is sent with the monitor.", "What's different", "URL paths are imported as written; a token in a path is sent with the monitor."),

@@ -34,6 +34,7 @@ import { HEADER_TOKEN, isDiscordWebhook } from "../alerts/address.ts";
 import { budgetRate, shortBudgetRate } from "../budget.ts";
 import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
+import { parseLogin, parseRequestHeaders } from "../scheduler/request-headers.ts";
 import { checkPortTarget, checkTarget, portUrl } from "../scheduler/target.ts";
 
 /** Copy a draft's notification settings onto another draft (pair joining). */
@@ -738,6 +739,61 @@ function readPort(raw: RawMonitor, limits: TargetImportLimits): { url: string } 
   return target.ok ? { url: target.url } : { problem: `Port cannot be checked: ${target.reason}.` };
 }
 
+/**
+ * Take over the basic login and the request headers by the form's rules, each
+ * whole or not at all. Uptime Kuma sends the login only while `auth_method` is
+ * "basic", so a user name left from another method is no login. No message
+ * here holds text from the file.
+ */
+function applyLoginAndHeaders(
+  raw: RawMonitor,
+  headers: Record<string, unknown>,
+  loginInUrl: boolean,
+  includeSecrets: boolean,
+  draft: CreateMonitorRequest,
+  gaps: string[],
+  warnings: string[],
+): void {
+  const readable = (value: unknown): boolean => value === null || value === undefined || typeof value === "string";
+  let login: CreateMonitorRequest["basic_auth"];
+  let loginProblem = "";
+  if (raw.authMethod === "basic" && readable(raw.basicAuthUser) && readable(raw.basicAuthPass)) {
+    login = { username: (raw.basicAuthUser as string | null) ?? "", password: (raw.basicAuthPass as string | null) ?? "" };
+    const parsed = parseLogin(login);
+    if (loginInUrl) loginProblem = "Uptime Kuma sends the one in the address instead.";
+    else if (login.username === "") loginProblem = "It has no user name.";
+    else if (!parsed.ok) loginProblem = parsed.message;
+  }
+
+  const entries = Object.entries(headers);
+  const notText = entries.findIndex(([, value]) => typeof value !== "string");
+  const list = entries.map(([name, value]) => ({ name: name.trim(), value: String(value).trim() }));
+  let headersProblem = "";
+  if (notText >= 0) headersProblem = `Header ${notText + 1}: its value is not text.`;
+  else {
+    const parsed = parseRequestHeaders(list, []);
+    if (!parsed.ok) headersProblem = parsed.message;
+  }
+  if (login !== undefined && loginProblem === "" && headersProblem === "" && list.some(({ name }) => name.toLowerCase() === "authorization")) {
+    loginProblem = headersProblem = "Use a login or an Authorization header, not both.";
+  }
+
+  if (loginProblem !== "") gaps.push(`HTTP basic auth was not imported. ${loginProblem}`);
+  else if (login !== undefined && !includeSecrets) gaps.push("HTTP basic auth was left out because secrets were not opted in.");
+  else if (login !== undefined) draft.basic_auth = login;
+  if (headersProblem !== "") gaps.push(`Custom HTTP request headers were not imported. ${headersProblem}`);
+  else if (list.length > 0 && !includeSecrets) gaps.push("Custom HTTP request headers were left out because secrets were not opted in.");
+  else if (list.length > 0) draft.request_headers = list;
+
+  if (draft.basic_auth === undefined && draft.request_headers === undefined) return;
+  warnings.push("The login or headers go only to this address's own server, not on after a redirect to another. Canary does not copy this monitor to a backup Canary.");
+  if (draft.url?.startsWith("http:")) {
+    warnings.push("The login or headers are not encrypted: the address starts with http://, so anyone on the way to it can read them. Use https:// if the server has it.");
+  } else if (draft.ignore_tls === true) {
+    warnings.push("The login or headers go over an unverified certificate: anyone who can intercept the connection can read them.");
+  }
+}
+
 function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[], certificateWatched: boolean): void {
   const authMethod =
     typeof raw.authMethod === "string"
@@ -748,20 +804,14 @@ function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[], certificateW
   if (authMethod === null) {
     gaps.push("auth_method could not be read and was not imported.");
   }
-  const basicUser = typeof raw.basicAuthUser === "string" ? raw.basicAuthUser : null;
-  const basicPass = typeof raw.basicAuthPass === "string" ? raw.basicAuthPass : null;
   const basicUnreadable =
     (raw.basicAuthUser !== null && raw.basicAuthUser !== undefined && typeof raw.basicAuthUser !== "string") ||
     (raw.basicAuthPass !== null && raw.basicAuthPass !== undefined && typeof raw.basicAuthPass !== "string");
-  const basicPresent = (basicUser !== null && basicUser.length > 0) || (basicPass !== null && basicPass.length > 0);
   if (basicUnreadable) {
     gaps.push("Basic-auth credentials (basic_auth_*) could not be read and were not imported.");
-  } else if (basicPresent) {
-    if (authMethod === "ntlm") {
-      gaps.push('NTLM authentication (auth_method "ntlm") is not supported by Canary and was not imported.');
-    } else if (authMethod === "" || authMethod === "none" || authMethod === "basic" || authMethod === null) {
-      gaps.push("HTTP basic auth was not imported. Add the login to the monitor in Canary.");
-    }
+  }
+  if (authMethod === "ntlm") {
+    gaps.push('NTLM authentication (auth_method "ntlm") is not supported by Canary and was not imported.');
   }
   if (authMethod === "oauth2-cc") {
     gaps.push('OAuth2 client-credentials authentication (auth_method "oauth2-cc") is not supported by Canary and was not imported.');
@@ -1200,6 +1250,7 @@ function buildMonitorPreview(
     secrets.clientCertificate = true;
     if (includeSecrets) secretValues(secrets).clientCertificate = { cert: tlsCert, key: tlsKey };
   }
+  let requestHeaders: Record<string, unknown> = {};
   if (raw.headers !== null && raw.headers !== undefined) {
     if (typeof raw.headers !== "string") {
       return skip("Request headers could not be read.", name);
@@ -1212,10 +1263,14 @@ function buildMonitorPreview(
       } catch {
         return skip("Request headers are not valid JSON.", name);
       }
+      // Uptime Kuma sends nothing for null, a number or an empty list.
+      if (typeof parsedHeaders === "string" || (Array.isArray(parsedHeaders) && parsedHeaders.length > 0)) {
+        return skip("Request headers are not a list of names and values.", name);
+      }
       if (isRecord(parsedHeaders) && Object.keys(parsedHeaders).length > 0) {
         secrets.headers = true;
         if (includeSecrets) secretValues(secrets).headers = raw.headers;
-        gaps.push("Custom HTTP request headers were not imported. Add them to the monitor in Canary.");
+        requestHeaders = parsedHeaders;
       }
     }
   }
@@ -1241,6 +1296,7 @@ function buildMonitorPreview(
     warnings.push("JSON path: Uptime Kuma also looks inside lists by itself; Canary needs the item's number, as in items.0.name, and shows down without it.");
   }
   if (ignoreTls === true && limits.target === "node") draft.ignore_tls = true;
+  applyLoginAndHeaders(raw, requestHeaders, hasCredentials, includeSecrets, draft, gaps, warnings);
   applyNotifications(raw, snapshot, includeSecrets, limits.allowPrivateTargets, draft, changes, gaps, secrets, warnings);
   return finish("create", name, sourceType, null, draft);
 }
