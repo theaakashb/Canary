@@ -3,10 +3,17 @@
 const DISCORD_HOSTS = new Set(["discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"]);
 const DISCORD_PATH = /^\/api\/(v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]+\/?$/;
 
+/** An ntfy or Gotify token goes in a header, so printable ASCII without spaces only. */
+export const HEADER_TOKEN = /^[\x21-\x7e]{1,512}$/;
+
 /** Checked when a monitor is saved: any 2xx counts as delivered, so a wrong address would lose alerts unnoticed. */
 export function isDiscordWebhook(address: string): boolean {
-  if (!URL.canParse(address)) return false;
-  const url = new URL(address);
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return false;
+  }
   return url.protocol === "https:" && url.port === "" && DISCORD_HOSTS.has(url.hostname) && DISCORD_PATH.test(url.pathname);
 }
 

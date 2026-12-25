@@ -1,6 +1,6 @@
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { checkTarget } from "../scheduler/target.ts";
-import { discordSendAddress, gotifySendAddress, tokenFor } from "./address.ts";
+import { HEADER_TOKEN, discordSendAddress, gotifySendAddress, tokenFor } from "./address.ts";
 import type { MonitorRecord } from "../state/engine.ts";
 import type { AlertContent } from "./format.ts";
 import { cutBytes, cutUnits, safeLine } from "./format.ts";
@@ -20,8 +20,6 @@ const NTFY_BYTE_LIMIT = 4096;
 /** Gotify's Android app: 8 to 10 sound and vibrate, 4 to 7 only sound. */
 const GOTIFY_DOWN_PRIORITY = 8;
 const GOTIFY_PRIORITY = 5;
-/** An ntfy or Gotify token goes in a header, so printable ASCII without spaces only. */
-const HEADER_TOKEN = /^[\x21-\x7e]{1,512}$/;
 /** A bot token: the bot's number, a colon and the secret part. Anything else could change the API path. */
 const BOT_TOKEN = /^\d{1,20}:[A-Za-z0-9_-]{20,100}$/;
 const THREAD_ID = /^\d{1,20}$/;

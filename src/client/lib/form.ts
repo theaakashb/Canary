@@ -11,7 +11,7 @@ import { isDiscordWebhook } from "../../alerts/address.ts";
 import { shortBudgetRate } from "../../budget.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../../scheduler/limits.ts";
 import { parseLogin, parseRequestHeaders, type HeaderPair } from "../../scheduler/request-headers.ts";
-import { checkPortTarget, isPortUrl } from "../../scheduler/target.ts";
+import { checkPortTarget, isPortUrl, portUrl } from "../../scheduler/target.ts";
 import { every } from "./format.ts";
 import type { ApiInstallation, ApiMonitor } from "./types.ts";
 
@@ -239,16 +239,13 @@ export function addressProblem(text: string, platform?: ApiInstallation["platfor
 
 /** The host and port as `tcp://host:port`, or the problem with one of them. */
 function portAddress(v: Pick<FormValues, "host" | "port">, platform?: ApiInstallation["platform"]): { url: string } | { problems: Problems } {
-  // An IPv6 address may be typed without its brackets.
-  const typed = v.host.trim();
-  const host = /^[0-9a-f:.]*:[0-9a-f:.]*:[0-9a-f:.]*$/i.test(typed) ? `[${typed}]` : typed;
   const port = whole(v.port);
   const p: Problems = {};
-  if (!host) p.host = "Type the host Canary should connect to.";
-  else if (!checkPortTarget(`tcp://${host}:1`, true).ok) p.host = "Type only a host name or an IP address, without http:// or a port.";
+  if (!v.host.trim()) p.host = "Type the host Canary should connect to.";
+  else if (!checkPortTarget(portUrl(v.host, 1), true).ok) p.host = "Type only a host name or an IP address, without http:// or a port.";
   if (port === null || port < 1 || port > 65_535) p.port = "Use a port from 1 to 65535.";
   if (Object.keys(p).length) return { problems: p };
-  const target = checkPortTarget(`tcp://${host}:${port}`, platform !== "cloudflare");
+  const target = checkPortTarget(portUrl(v.host, port!), platform !== "cloudflare");
   if (target.ok) return { url: target.url };
   if (/port 25/.test(target.reason)) return { problems: { port: PORT_25 } };
   return { problems: { host: /its own addresses/.test(target.reason) ? CLOUDFLARE_HOST : PRIVATE_HOST } };

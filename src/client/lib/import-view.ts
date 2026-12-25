@@ -16,6 +16,7 @@ import {
 } from "./import.ts";
 import type { ApiMonitor } from "./types.ts";
 import { DEFAULT_FAILURES_FOR_DOWN } from "../../scheduler/limits.ts";
+import { isPortUrl } from "../../scheduler/target.ts";
 import {
   importLimitsFor,
   type ImportTarget,
@@ -136,6 +137,10 @@ function translateChange(change: MonitorChange, target: ImportTarget): string {
       return "The address was changed.";
     case "failures_for_down":
       return `Down after ${String(change.to)} failed checks in a row instead of ${String(change.from)}, the most Canary counts.`;
+    case "remind_hours": {
+      const { checks, seconds } = change.from as { checks: number; seconds: number };
+      return `While it is down, Canary repeats the alert every ${String(change.to)} h. Uptime Kuma did after ${checks} failed ${checks === 1 ? "check" : "checks"} in a row, about every ${every(seconds)}.`;
+    }
     case "grace_seconds":
       if (Number(change.to) === 0) return "No grace period after a missed push.";
       return `Waits ${String(change.to)} s longer before a missed push counts as down.`;
@@ -183,6 +188,7 @@ function translateWarning(warning: string, monitor: MonitorPreview, target: Impo
 export function isAlertGap(gap: string): boolean {
   return (
     gap.startsWith("Notification ") ||
+    gap.startsWith("Alert channel ") ||
     gap.startsWith("Telegram ") ||
     gap.startsWith("Webhook ") ||
     gap.startsWith("Custom Telegram server URL") ||
@@ -258,6 +264,10 @@ export function plainSkipReason(monitor: MonitorPreview): string {
 
 function translateGap(gap: string): string {
   if (gap.startsWith("This monitor is paused in Uptime Kuma.")) return "Starts paused, as it is in Uptime Kuma.";
+  // Before the rest: a channel's own name may hold any of the words looked for below.
+  if (gap.startsWith("Alert channel ")) {
+    return gap.endsWith("secrets were not opted in.") ? "Alert channel left out; turn on alert channels to include it." : gap;
+  }
   const channel = /^(?:Notification|Additional notification) "([^"]+)"/.exec(gap)?.[1] ?? null;
   const named = channel === null ? "An alert channel" : `Alert channel "${channel}"`;
   if (gap.startsWith("Notification ") && gap.includes("was not found in the import source")) return "An alert channel linked to a monitor was not found in the file.";
@@ -315,7 +325,9 @@ function translateGap(gap: string): string {
   if (gap.startsWith("Status-page groups are not imported")) return stripFields(gap);
   if (gap.startsWith("Status-page groups not imported")) return stripFields(gap);
   if (gap.startsWith("Monitor group membership is not imported")) return "Monitor group is not imported; set a group on the monitor's edit page in Canary.";
-  if (gap.startsWith("Repeat alerts after every")) return "Repeated alerts while down are not imported.";
+  if (gap.startsWith("Repeat alerts after every")) return "Repeated alerts while down are not imported, because this monitor has no alert channel.";
+  if (gap.startsWith("The reminders of the Health monitor")) return "The Health monitor's reminders are not used on the combined monitor.";
+  if (gap.startsWith("The port's certificate")) return "Only the port is checked, not its certificate.";
   if (gap.startsWith("Telegram protected content")) return "Protected Telegram messages are not imported.";
   if (gap.startsWith("Telegram custom template")) return "A custom Telegram message template is not imported; Canary sends its default message.";
   if (gap.startsWith("Custom Telegram server URL")) return "A custom Telegram server is not imported.";
@@ -346,8 +358,7 @@ function translateGap(gap: string): string {
 
 function skipReasonText(monitor: MonitorPreview): string {
   const reason = monitor.skipReason ?? "Not supported.";
-  if (reason.startsWith("Monitor type")) return `${(monitor.sourceType || "This").toUpperCase()} checks aren't supported by the import. It brings over web and push monitors.`;
-  if (reason.startsWith("This monitor is inverted (invert_keyword)")) return "The import does not bring inverted keyword monitors across. Add this one by hand and turn on Down when the text appears.";
+  if (reason.startsWith("Monitor type")) return `${(monitor.sourceType || "This").toUpperCase()} checks aren't supported by the import. It brings over web, port and push monitors.`;
   if (reason.startsWith("This monitor is inverted")) return "Inverted monitors are not supported; Uptime Kuma swaps up and down for them.";
   if (reason.startsWith("Monitor has no readable name")) return "The monitor has no readable name.";
   if (reason.startsWith("Interval is not")) return "The check interval could not be read.";
@@ -406,6 +417,7 @@ function riskyGapNote(monitor: MonitorPreview): string {
   }
   if (gaps.some((g) => g.startsWith("Custom HTTP request headers"))) return "Headers not imported";
   if (gaps.some((g) => g.startsWith("Proxy (proxy_id)"))) return "Proxy not imported";
+  if (gaps.some((g) => g.startsWith("The port's certificate"))) return "Port's certificate not checked";
   if (gaps.some((g) => g.startsWith("Custom certificate authority"))) return "Custom certificate not imported";
   if (gaps.some((g) => g.startsWith("URL credentials are not imported"))) return "Address login not sent";
   return "";
@@ -439,6 +451,8 @@ function shortNote(
   if (timeoutChange !== undefined) return `Gives up after ${secondsText(Number(timeoutChange.to))} instead of ${secondsText(Number(timeoutChange.from))}`;
   const failuresChange = monitor.changes.find((c) => c.field === "failures_for_down");
   if (failuresChange !== undefined) return `Down after ${String(failuresChange.to)} failed checks instead of ${String(failuresChange.from)}`;
+  const remindChange = monitor.changes.find((c) => c.field === "remind_hours");
+  if (remindChange !== undefined && (remindChange.from as { seconds: number }).seconds !== Number(remindChange.to) * 3600) return `Reminds every ${String(remindChange.to)} h, not every ${every((remindChange.from as { seconds: number }).seconds)}`;
   if (monitor.changes.some((c) => c.field === "method")) return "Checks with GET";
   if (monitor.changes.some((c) => c.field === "url")) return "Query values left out";
   if (monitor.changes.some((c) => c.field === "name")) return "Name shortened";
@@ -447,6 +461,7 @@ function shortNote(
 
 /** A URL for display: query values are secrets, so they are never shown. */
 function displayUrl(url: string): string {
+  if (isPortUrl(url)) return url.slice("tcp://".length);
   try {
     const parsed = new URL(url);
     return `${parsed.origin}${parsed.pathname}${parsed.search !== "" ? "?…" : ""}`;
@@ -476,6 +491,7 @@ function secretsLeftOut(monitor: MonitorPreview, includeSecrets: boolean, keepPu
   if (!includeSecrets) {
     if (s.telegramBotToken) words.push("Telegram bot token");
     if (s.webhookUrl) words.push("webhook address");
+    if (s.alertChannel) words.push("alert channel address and token");
     if (s.urlQuery) words.push("query values");
   }
   if (!keepPushTokens && s.pushToken) words.push("push token");
@@ -525,9 +541,12 @@ function detailsFor(
     });
     const failures = d.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN;
     lines.push({ label: "Down after", text: failures === 1 ? "1 failed check." : `${failures} failed checks in a row.` });
+    const port = isPortUrl(d.url ?? null);
     const redirects = d.follow_redirects === true && !ctx.noRedirect.has(monitor.sourceId);
     const weight = monitorBudgetWeight({ ...d, follow_redirects: redirects });
-    if (redirects) {
+    if (port) {
+      lines.push({ label: "Port", text: `Connects to ${displayUrl(d.url ?? "")} and sends nothing.` });
+    } else if (redirects) {
       lines.push({
         label: "Redirects",
         text:
@@ -544,14 +563,20 @@ function detailsFor(
             : "Does not follow redirects.",
       });
     }
-    if (ctx.target === "cloudflare") lines.push({ label: "Cloudflare limit", text: `This monitor counts as ${weight} of the ${limits.maxPullPerMinute ?? 40} web checks a minute.` });
+    if (ctx.target === "cloudflare") lines.push({ label: "Cloudflare limit", text: `This monitor counts as ${weight} of the ${limits.maxPullPerMinute ?? 40} ${port ? "checks" : "web checks"} a minute.` });
     if (d.method !== undefined && d.method !== "GET") lines.push({ label: "Method", text: d.method });
     if (d.expected_status !== undefined && d.expected_status !== null) lines.push({ label: "Expected answer", text: `HTTP ${d.expected_status}` });
-    if (d.keyword !== undefined) {
+    if (d.keyword !== undefined || d.json_path !== undefined) {
       const readLimit = limits.keywordBodyLimitBytes % (1024 * 1024) === 0 ? `${limits.keywordBodyLimitBytes / (1024 * 1024)} MB` : `${limits.keywordBodyLimitBytes / 1024} KB`;
+      const what =
+        d.json_path !== undefined
+          ? `Checks that “${d.json_path}” in the JSON answer is “${d.json_value}”. An answer longer than ${readLimit} shows as down.`
+          : d.keyword_inverted === true
+            ? `Down when the text “${d.keyword}” appears in the response body. A page longer than ${readLimit} also shows as down, because Canary cannot read all of it.`
+            : `Checks for the text “${d.keyword}” in the response body, reading the first ${readLimit}.`;
       lines.push({
-        label: "Keyword",
-        text: `Checks for the text “${d.keyword}” in the response body, reading the first ${readLimit}.${ctx.target === "cloudflare" ? ` Counts toward the ${limits.maxKeywordPerMinute ?? 4} keyword checks a minute on Cloudflare.` : ""}`,
+        label: d.json_path !== undefined ? "JSON" : "Keyword",
+        text: `${what}${ctx.target === "cloudflare" ? ` Counts toward the ${limits.maxKeywordPerMinute ?? 4} keyword checks a minute on Cloudflare.` : ""}`,
       });
     }
     if (d.ignore_tls === true) lines.push({ label: "Certificate", text: "Accepts unverified certificates." });
@@ -581,7 +606,7 @@ function detailsFor(
           : ` The Health monitor's alert channel (${alertInfo.alertDropped}) is not used on the combined monitor.`;
     }
     lines.push({ label: "Alerts", text });
-  } else if (d.notify_type === undefined && (monitor.secrets.telegramBotToken || monitor.secrets.webhookUrl) && !ctx.includeSecrets) {
+  } else if (d.notify_type === undefined && (monitor.secrets.telegramBotToken || monitor.secrets.webhookUrl || monitor.secrets.alertChannel) && !ctx.includeSecrets) {
     lines.push({ label: "Alerts", text: "Alert channel left out; turn on alert channels to include it." });
   } else {
     lines.push({ label: "Alerts", text: "No alert channel." });
@@ -627,7 +652,8 @@ function detailsFor(
 /** The tag on a row: Web, Push, or the source type for an unsupported monitor. */
 export function monitorTypeLabel(monitor: MonitorPreview): string {
   const kind = monitor.sourceType.trim().toLowerCase();
-  if (kind === "http" || kind === "keyword") return "Web";
+  if (kind === "http" || kind === "keyword" || kind === "json-query") return "Web";
+  if (kind === "port") return "Port";
   if (kind === "push") return "Push";
   return monitor.sourceType.trim() ? monitor.sourceType.trim().toUpperCase() : "Other";
 }
@@ -641,7 +667,6 @@ export function pushTokenChoiceNote(on: boolean): string {
 export function shortSkipReason(monitor: MonitorPreview): string {
   const reason = monitor.skipReason ?? "Not supported.";
   if (reason.startsWith("Monitor type")) return `${(monitor.sourceType || "This").toUpperCase()} checks aren't supported`;
-  if (reason.startsWith("This monitor is inverted (invert_keyword)")) return "Inverted keyword checks aren't imported";
   if (reason.startsWith("This monitor is inverted")) return "Inverted checks aren't supported";
   if (reason.startsWith("Monitor has no readable name")) return "No readable name";
   if (reason.startsWith("Interval is not")) return "The check interval could not be read";
@@ -659,6 +684,10 @@ export function shortSkipReason(monitor: MonitorPreview): string {
   if (reason.startsWith("Keyword is not valid Unicode")) return "Keyword is not valid text";
   if (reason.startsWith("Keyword could not be read")) return "Keyword could not be read";
   if (reason.startsWith("Keyword checks cannot use HEAD")) return "Keyword needs GET";
+  if (reason.startsWith("JSON checks cannot use HEAD")) return "JSON check needs GET";
+  if (reason.startsWith("JSON")) return "Canary can't make the same JSON check";
+  if (reason.startsWith("Port cannot be checked")) return "Cloudflare can't reach this host or port";
+  if (reason.startsWith("Port")) return "Canary can't make the same port check";
   return "Not supported";
 }
 
@@ -1019,11 +1048,18 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   changeKind("expected_status", { field: "expected_status", from: '["200-299","401"]', to: null, reason: "" }, "Needs a look row note, Details, What's different", "Uptime Kuma accepted 200-299 and 401; Canary will accept any 2xx response and show other answers as down."),
   changeKind("grace_seconds", { field: "grace_seconds", from: { maxretries: 1, retry_interval: 10 }, to: 10, reason: "" }, "rhythm line, Details, What's different", "Waits 10 s longer before a missed push counts as down."),
   changeKind("failures_for_down", { field: "failures_for_down", from: 16, to: 10, reason: "" }, "row note, Details, What's different", "Down after 10 failed checks in a row instead of 16, the most Canary counts."),
+  changeKind("remind_hours", { field: "remind_hours", from: { checks: 10, seconds: 600 }, to: 1, reason: "" }, "row note, Details, What's different", "Canary repeats the alert every 1 h. Uptime Kuma did after 10 failed checks in a row, about every 10"),
+  gapKind("channel-refused", 'Alert channel "', 'Alert channel "Example" was not imported: its access token is missing.', "Details, What's different", 'Alert channel "Example" was not imported: its access token is missing.', '" was not imported: '),
+  gapKind("channel-not-opted", 'Alert channel "', 'Alert channel "Example" was left out because its address or token is a secret and secrets were not opted in.', "Details, What's different", "Alert channel left out; turn on alert channels to include it.", '" was left out because '),
+  gapKind("channel-options", 'Alert channel "', 'Alert channel "Example" is imported without the icon.', "Details, What's different", 'Alert channel "Example" is imported without the icon.', '" is imported without '),
+  gapKind("port-certificate", "The port's certificate", "The port's certificate (smtp_security) is not checked; Canary only checks that the port is open.", "Needs a look note, Details, What's different", "Only the port is checked, not its certificate."),
+  gapKind("joined-reminders", "The reminders of the Health monitor", "The reminders of the Health monitor are not used on the joined monitor; they go with its alert channel.", "What's different", "The Health monitor's reminders are not used on the combined monitor."),
+  warningKind("json-lists", "JSON path: Uptime Kuma also looks inside lists", "JSON path: Uptime Kuma also looks inside lists by itself; Canary needs the item's number, as in items.0.name, and shows down without it.", "Details, What's different", "Canary needs the item's number"),
   gapKind("notification-missing", "Notification", "Notification 9 linked to this monitor was not found in the import source.", "Details, What's different", "An alert channel linked to a monitor was not found in the file.", "was not found in the import source"),
   gapKind("notification-unreadable", 'Notification "', 'Notification "Example" could not be read (config is not valid JSON) and was not imported.', "Details, What's different", 'Alert channel "Example" could not be read and was not imported.', "could not be read"),
   gapKind("notification-inactive", 'Notification "', 'Notification "Example" is inactive and was not imported.', "Details, What's different", 'Alert channel "Example" is inactive and was not imported.', "is inactive"),
   gapKind("notification-active-flag", 'Notification "', 'Notification "Example" has an unreadable active flag and was treated as active.', "Details, What's different", 'Alert channel "Example" has an unreadable active setting; it was treated as active.', "unreadable active flag"),
-  gapKind("notification-unsupported", 'Notification "', 'Notification "Example" uses provider "discord", which Canary does not support.', "Details, What's different", 'Alert channel "Example" uses a service Canary does not support and was not imported.', "which Canary does not support"),
+  gapKind("notification-unsupported", 'Notification "', 'Notification "Example" uses provider "slack", which Canary does not support.', "Details, What's different", 'Alert channel "Example" uses a service Canary does not support and was not imported.', "which Canary does not support"),
   gapKind("telegram-protected", "Telegram protected content (telegramProtectContent) not imported for notification", 'Telegram protected content (telegramProtectContent) not imported for notification "Example"; Canary\'s messages can be forwarded and saved.', "Details, What's different", "Protected Telegram messages are not imported."),
   gapKind("telegram-template", "Telegram custom template not imported for notification", 'Telegram custom template not imported for notification "Example"; Canary sends its default message.', "Details, What's different", "A custom Telegram message template is not imported; Canary sends its default message."),
   gapKind("telegram-server", "Custom Telegram server URL not imported for notification", 'Custom Telegram server URL not imported for notification "Example".', "Details, What's different", "A custom Telegram server is not imported."),
@@ -1048,7 +1084,7 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   gapKind("status-page-groups", "Status-page groups not imported:", "Status-page groups not imported: Example; Canary monitor groups are set on each monitor's edit page.", "Details, What's different", "Status-page groups not imported: Example"),
   gapKind("status-page-groups-global", "Status-page groups are not imported:", "Status-page groups are not imported: Example; Canary monitor groups are set on each monitor's edit page.", "What's different", "Status-page groups are not imported: Example"),
   gapKind("monitor-group", "Monitor group membership is not imported", "Monitor group membership is not imported; set a group on the monitor's edit page in Canary.", "Details, What's different", "Monitor group is not imported"),
-  gapKind("repeat-alerts", "Repeat alerts after every", "Repeat alerts after every 3 consecutive down checks (resend_interval) are not imported.", "Details, What's different", "Repeated alerts while down are not imported."),
+  gapKind("repeat-alerts", "Repeat alerts after every", "Repeat alerts after every 3 consecutive down checks (resend_interval) are not imported, because no alert channel is.", "Details, What's different", "Repeated alerts while down are not imported, because this monitor has no alert channel."),
   gapKind("resend-unreadable", "resend_interval could not be read", "resend_interval could not be read and was not imported.", "Details, What's different", "The repeat-alert setting could not be read and was not imported."),
   gapKind("auth-unreadable", "auth_method could not be read", "auth_method could not be read and was not imported.", "Details, What's different", "The login method could not be read and was not imported."),
   gapKind("basic-auth-unreadable", "Basic-auth credentials", "Basic-auth credentials (basic_auth_*) could not be read and were not imported.", "Details, What's different", "Login details could not be read and were not imported."),
@@ -1108,6 +1144,9 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
 
 const ALERTING_NOTES: Readonly<Record<string, string>> = {
   "change-expected_status": "",
+  "gap-channel-refused": "Alert channel not imported",
+  "gap-channel-not-opted": "Alert channel left out",
+  "gap-channel-options": "Alert options not imported",
   "gap-notification-missing": "Alert channel missing from file",
   "gap-notification-unreadable": "Alert channel could not be read",
   "gap-notification-inactive": "Alert channel is inactive",

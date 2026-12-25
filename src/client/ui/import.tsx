@@ -28,6 +28,7 @@ import {
   type MonitorView,
   type SenderRow,
 } from "../lib/import-view.ts";
+import { kindName } from "../lib/monitor.ts";
 import type { Actions, Data } from "./app.tsx";
 import { Switch } from "./fields.tsx";
 import { Chip, Notice } from "./parts.tsx";
@@ -67,6 +68,8 @@ function countText(n: number, one: string, many = `${one}s`): string {
 function usageText(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1);
 }
+
+const NEW_ADDRESS = { webhook: "New webhook address", discord: "New Discord webhook address", ntfy: "New topic address", gotify: "New server address" };
 
 function refusalText(outcome: ImportOutcome): string {
   const message = outcome.error ?? "Canary refused it.";
@@ -261,9 +264,10 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
   const createMonitors = preview?.monitors.filter((m) => m.action === "create") ?? [];
   const telegramCount = createMonitors.filter((m) => m.secrets.telegramBotToken).length;
   const webhookCount = createMonitors.filter((m) => m.secrets.webhookUrl).length;
+  const channelCount = createMonitors.filter((m) => m.secrets.alertChannel).length;
   const queryCount = createMonitors.filter((m) => m.secrets.urlQuery).length;
   const pushTokenCount = createMonitors.filter((m) => m.secrets.pushToken).length;
-  const hasAlertChoice = telegramCount + webhookCount + queryCount > 0;
+  const hasAlertChoice = telegramCount + webhookCount + channelCount + queryCount > 0;
   const hasPushChoice = pushTokenCount > 0;
   const currentOutcome = c.busy && c.run ? c.run.outcomes.find((o) => o.status === "pending") : undefined;
   const noAlerts = c.withoutAlerts();
@@ -338,8 +342,8 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
                   label="Include alert channels"
                   note={
                     c.includeSecrets
-                      ? "Telegram and webhook alerts from the file are added to the monitors."
-                      : "Telegram and webhook alerts from the file are left out."
+                      ? "Alert channels from the file are added to the monitors, with their addresses and tokens."
+                      : "Alert channels from the file are left out."
                   }
                   checked={c.includeSecrets}
                   disabled={frozen}
@@ -368,7 +372,7 @@ export function ImportPage({ data, actions }: { data: Data; actions: Actions }) 
             >
               <span>
                 {plan.budget.over === "keyword"
-                  ? `Canary allows ${plan.budget.keywordLimit} keyword checks a minute. ${usageText(plan.budget.keywordUsed)} are in use now and this import would take it to ${plan.budget.overRateText} a minute. Untick some keyword monitors below.`
+                  ? `Canary allows ${plan.budget.keywordLimit} keyword checks a minute. ${usageText(plan.budget.keywordUsed)} are in use now and this import would take it to ${plan.budget.overRateText} a minute. Untick some keyword or JSON monitors below.`
                   : `Cloudflare allows ${plan.budget.over === "pull" ? plan.budget.pullLimit : plan.budget.totalLimit} ${
                       plan.budget.over === "pull" ? "web checks" : "results"
                     } a minute. ${usageText(plan.budget.over === "pull" ? plan.budget.pullUsed : plan.budget.totalUsed)} are in use now and this import would take it to ${plan.budget.overRateText} a minute. Untick some monitors below${
@@ -876,7 +880,7 @@ function ImportResult({
                           onInput={(e) => onCorrection(i, { interval_seconds: Number(e.currentTarget.value) })}
                         />
                       </div>
-                      {body.type === "pull" ? (
+                      {body.type === "pull" && body.follow_redirects !== undefined ? (
                         <label class="cn-choice cn-import-check">
                           <input
                             type="checkbox"
@@ -940,17 +944,32 @@ function ImportResult({
                             </div>
                           </div>
                         ) : null}
-                        {correction.keep_alert !== false && body.notify_type === "webhook" ? (
-                          <div class="cn-field">
-                            <label for={`fix-hook-${i}`}>New webhook address</label>
-                            <input
-                              class="cn-input cn-mono"
-                              id={`fix-hook-${i}`}
-                              type="password"
-                              autoComplete="off"
-                              placeholder="Leave blank to keep the one from the file"
-                              onInput={(e) => onCorrection(i, { webhook_url: e.currentTarget.value })}
-                            />
+                        {correction.keep_alert !== false && body.notify_type !== "telegram" ? (
+                          <div class="cn-field-row">
+                            <div class="cn-field">
+                              <label for={`fix-hook-${i}`}>{NEW_ADDRESS[body.notify_type]}</label>
+                              <input
+                                class="cn-input cn-mono"
+                                id={`fix-hook-${i}`}
+                                type="password"
+                                autoComplete="off"
+                                placeholder="Leave blank to keep the one from the file"
+                                onInput={(e) => onCorrection(i, { webhook_url: e.currentTarget.value })}
+                              />
+                            </div>
+                            {body.notify_type === "ntfy" || body.notify_type === "gotify" ? (
+                              <div class="cn-field">
+                                <label for={`fix-alert-token-${i}`}>New {body.notify_type === "ntfy" ? "access" : "app"} token</label>
+                                <input
+                                  class="cn-input cn-mono"
+                                  id={`fix-alert-token-${i}`}
+                                  type="password"
+                                  autoComplete="off"
+                                  placeholder="Kept only for the same server"
+                                  onInput={(e) => onCorrection(i, { alert_token: e.currentTarget.value })}
+                                />
+                              </div>
+                            ) : null}
                           </div>
                         ) : null}
                       </div>
@@ -979,7 +998,7 @@ function ImportResult({
                 <a href={`/monitors/${encodeURIComponent(outcome.monitor!.id)}`}>{outcome.name}</a>
               </span>
               <span class="cn-data">
-                {outcome.monitor!.type === "push" ? "Push" : "Web"}
+                {kindName(outcome.monitor!)}
                 {outcome.pausedRequired ? (outcome.paused ? " · paused" : " · not paused") : ""}
               </span>
             </li>

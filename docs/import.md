@@ -10,13 +10,38 @@ Open **Import from Uptime Kuma** from Settings, or from the empty monitors page.
 - A v1 JSON backup (`monitorList` and `notificationList`). Uptime Kuma 2 removed this export.
 - A database up to 192 MiB, or a JSON backup up to 32 MiB. A larger file is refused before it is read. To shrink a database copy, see below.
 
-Uptime Kuma keyword monitors (type `keyword`) import as web monitors with the same exact, case-sensitive keyword.
+## What is taken over
+
+| In Uptime Kuma | In Canary |
+|---|---|
+| HTTP(s) monitor | Web monitor |
+| HTTP(s) keyword, inverted too | Web monitor with a [keyword](http-checks.md#keyword-checks); inverted becomes **Down when the text appears** |
+| HTTP(s) JSON query that checks for an equal value | Web monitor with a [JSON check](http-checks.md#json-checks), if the path is plain |
+| TCP port | [Port monitor](port-checks.md) |
+| Push | Push monitor |
+| Retries | Failed checks in a row until down; the extra wait of a push monitor |
+| Resend notification if down | Reminder every 1, 3, 6, 12 or 24 hours |
+| Telegram, webhook, Discord, ntfy and Gotify notifications | The monitor's alert channel, one per monitor |
+
+Every other monitor type and alert service is left out and listed with the reason.
+
+### Keyword and JSON monitors
 
 - A plain web monitor's leftover keyword column is ignored, as Uptime Kuma ignores it.
-- Inverted keyword monitors are left out. Add them by hand and turn on **Down when the text appears**.
+- An inverted keyword monitor is also down when the page is longer than Canary reads, because Canary cannot tell that the text is not further down.
 - A keyword over Canary's 200-character limit, with control characters, or used with HEAD is left out with the reason.
 - Canary reads the first 64 KB of the response on Cloudflare and the first 1 MB on Docker/Node, so a keyword further down the page shows as down.
-- On Cloudflare, keyword checks share Canary's limit of 4 a minute, counted in the preview like the web-check limit.
+- A JSON query comes over when it checks for an equal value (version 1 always does; `==` in version 2). The operators `!=`, `>`, `>=`, `<`, `<=` and `contains` are left out.
+- Its path may hold only names and list numbers: `$.data.items[0].state` becomes `data.items.0.state`. Functions, filters and wildcards are left out.
+- Uptime Kuma looks inside lists by itself, so `items.state` can work there. In Canary that is down until you add the item's number. The row says so.
+- An expected value of `null`, a number beyond 9007199254740991 or one written like `1.0` is left out, because Canary compares those differently.
+- On Cloudflare, keyword checks (JSON checks included) share Canary's limit of 4 a minute, counted in the preview like the web-check limit.
+
+### Port monitors
+
+- The host and port come over. Uptime Kuma waits 5 seconds for a port, and so does the imported monitor.
+- On Cloudflare, private and local hosts, port 25 and Cloudflare's own addresses are left out, because a Worker cannot connect to them.
+- If Uptime Kuma also checked the port's certificate, only the port is checked in Canary and the row says so. A monitor that expects a certain TLS error is left out.
 
 ## Copying `kuma.db` safely
 
@@ -50,16 +75,23 @@ The list has three groups: **Needs a look**, **Ready**, and **Can't be imported*
 - Unsupported monitors are listed with the reason and left out.
 - Open **Details** on a row for every difference, including changed intervals or timeouts, redirects, the alert destination, and what was left out.
 - A web monitor's retries are taken over: 2 retries in Uptime Kuma become 3 failed checks in a row. Canary counts at most 10, and the row says when a number was cut. Canary has no separate retry interval. It checks again at the monitor's normal interval, so an alert can come later than in Uptime Kuma.
+- **Resend notification if down** counts checks in Uptime Kuma and hours in Canary. Canary multiplies the checks by the monitor's Uptime Kuma interval and takes the nearest of 1, 3, 6, 12 and 24 hours, the longer one if two are as near. The row shows both. It needs an imported alert channel.
 - Each row shows the address or push rhythm, and at most one short note about a change. Notes that apply to several monitors (such as a push monitor showing no data until its first push) are shown once below the list.
 
 ### Alert channels and push tokens
 
 The page offers two choices, and only when the file has something for them.
 
-**Include alert channels** copies Telegram and webhook alerts from the file. The preview shows each destination that will be imported: the Telegram chat ID (and topic, if set), or the webhook host. It never shows the bot token or the webhook address itself.
+**Include alert channels** copies Telegram, webhook, Discord, ntfy and Gotify alerts from the file. The preview shows each destination that will be imported: the Telegram chat ID (and topic, if set), or the server's name and whether a token is set. It never shows a token, a webhook address or an ntfy topic.
 
 - Canary has one alert channel per monitor. When Uptime Kuma has several on one monitor, the first supported one is imported and the row sits under Needs a look with a short note such as "1 of 2 alert channels imported"; Details name the channel that was left out.
-- An unsupported service (for Discord, ntfy and Gotify too: add them on the monitor after the import), an inactive channel, an incomplete channel, a Telegram template, a changed webhook format, a repeat-alert setting or a domain-expiry alert also puts the row under Needs a look with its own short sentence, and stays in Details and in What's different.
+- Only channels linked to a monitor count. A notification that is only marked **Default enabled** in Uptime Kuma is for monitors added later, so it adds nothing.
+- **Discord:** a channel that posts to a thread or starts forum posts is left out. The bot name, the text before each message, the message format and silent messages are not imported.
+- **ntfy:** an access token comes over; a channel with a user name and password is left out. Canary sends with ntfy's normal priority, where Uptime Kuma sends a high one, so a phone may stay quieter. The icon, phone calls and templates are not imported.
+- **Gotify:** Canary sends priority 8 for down and 5 for the rest. Another priority in Uptime Kuma is not imported.
+- On Cloudflare, an ntfy or Gotify server on a private address is left out. Canary always checks an alert server's certificate, so a self-signed server refuses alerts; the file cannot show this, so send a test alert after the import.
+- An ntfy or Gotify token is saved for its own server only, as when you type it in the form.
+- An unsupported service, an inactive channel, an incomplete channel, a Telegram template, a changed webhook format, a repeat setting without a channel or a domain-expiry alert also puts the row under Needs a look with its own short sentence, and stays in Details and in What's different.
 - Certificate expiry alerts are on by default in Uptime Kuma and the setting is not imported. On Docker, Canary itself warns 14 days before the certificate of an `https` monitor expires, unless the monitor accepts unverified certificates. For the other monitors, and for all of them on Cloudflare, there is no warning. That is said once in a visible line above the list with the number of monitors, and those rows stay Ready.
 
 **Keep push tokens** keeps each push monitor's Uptime Kuma token, so senders only change the host to Canary. Without it, Canary issues new tokens and every sender must be updated.
@@ -109,7 +141,7 @@ Monitors are created one at a time through the normal API. Paused monitors are c
 
 The preview and budget line stay frozen from the first press of Import until you choose another file or press Change my choice. A retry, signing in again, a stop or a lost connection does not change them. While the run goes on, each row shows only its own progress.
 
-**Refusals.** If Canary refuses a monitor (for example because a push token is already in use, a Telegram token is invalid, a webhook is on a private address, or the budget is full), the refusal is recorded and the other monitors still run. At the end, a refused monitor stays in the list with three choices: **Change** and try again (for example, use a new push token, turn off redirects, or drop the alert channel), **Retry** it unchanged, or **Skip** it. Already created monitors are never created again.
+**Refusals.** If Canary refuses a monitor (for example because a push token is already in use, a Telegram token is invalid, a webhook is on a private address, or the budget is full), the refusal is recorded and the other monitors still run. At the end, a refused monitor stays in the list with three choices: **Change** and try again (for example, use a new push token, turn off redirects, type another alert address or token, or drop the alert channel), **Retry** it unchanged, or **Skip** it. Already created monitors are never created again.
 
 **Stops.** A lost connection, an ended session or a server error stops the run. If the answer for a monitor was lost, or the server answered with an error, the page says **Unknown** until it has read the monitor list again. Retrying reads the list first: a monitor that exists is marked created, and one that does not is tried again.
 
@@ -119,8 +151,8 @@ The result starts with what to do next: any refused monitors, then the sender ch
 
 - monitor history;
 - status-page groups (`monitor_group`); Canary's monitor groups are set on each monitor's edit page;
-- Telegram custom templates and other alert settings Canary cannot store;
-- maintenance windows, retries, unsupported notifications and other settings listed on the monitor's row;
+- message templates, ntfy priorities and other alert settings Canary cannot store;
+- maintenance windows, unsupported notifications and other settings listed on the monitor's row;
 - monitors you unticked, monitors already in Canary, and unsupported monitor types.
 
 ## Privacy and the browser

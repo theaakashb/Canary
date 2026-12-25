@@ -276,7 +276,7 @@ function createV1Database(): Uint8Array {
     insertRow(db, "notification", {
       id: 3,
       name: "Chat",
-      config: JSON.stringify({ type: "discord", discordWebhookURL: "https://discord.example.test/secret" }),
+      config: JSON.stringify({ type: "slack", slackwebhookURL: "https://slack.example.test/secret" }),
       active: 1,
     });
     insertRow(db, "group", { id: 1, name: "Home Lab" });
@@ -510,7 +510,7 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
   assert.equal(router.draft?.failures_for_down, 3);
   assert.ok(router.gaps.some((gap) => gap.includes("Retry interval 30")));
   assert.ok(router.gaps.some((gap) => gap.includes("Home Lab")));
-  assert.ok(router.gaps.some((gap) => gap.includes("discord") && gap.includes("not support")));
+  assert.ok(router.gaps.some((gap) => gap.includes("slack") && gap.includes("not support")));
   assertAllowedCreateFields(router.draft!);
 
   const tcp = monitorByName(preview, "TCP Example");
