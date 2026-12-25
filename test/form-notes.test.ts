@@ -49,9 +49,9 @@ function drive(root: El) {
   };
 }
 
-async function openForm(t: { after(fn: () => void): void }) {
+async function openForm(t: { after(fn: () => void): void }, existing?: object) {
   const root = new El("div");
-  render(h(EditPage as never, { kind: "pull", data: { monitors: [], installation: null, now: 0 }, actions: {} }), root as never);
+  render(h(EditPage as never, { kind: "pull", existing, data: { monitors: [], installation: null, now: 0 }, actions: {} }), root as never);
   t.after(() => render(null, root as never));
   await settle();
   return drive(root);
@@ -166,4 +166,21 @@ test("a pause that failed halfway reads the list again and says what may be paus
   assert.equal(refused.refreshed, 0);
   answers(t);
   assert.match((await openPause(t, 1)).text, /^It may be paused\./);
+});
+
+test("a fill of the chat ID is undone, and a saved one still shows and can be changed", async (t) => {
+  const saved = { id: "m", name: "m", type: "pull", url: "https://example.com/", method: "GET", interval_seconds: 60, grace_seconds: 0, timeout_ms: 8000, latency_threshold_ms: null, notify_type: "telegram", notify_telegram_chat_id: "-100123", notify_telegram_bot_token_set: true, results: [] };
+  const form = await openForm(t, saved);
+  const chat = form.field("Chat ID");
+  assert.deepEqual([chat.value, chat.attr("type")], ["-100123", "text"]);
+  await form.fill(chat, "admin");
+  assert.deepEqual([chat.value, form.notes()], ["-100123", ["f-chat-u"]]);
+  await form.type(chat, "-100456");
+  assert.deepEqual([chat.value, form.notes()], ["-100456", []]);
+
+  const list = await openList(t);
+  await list.press("Set alerts");
+  await list.choose("telegram");
+  await list.fill(list.field("Chat ID"), "admin");
+  assert.deepEqual([list.field("Chat ID").value, list.notes().length], ["", 1]);
 });
