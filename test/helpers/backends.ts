@@ -54,16 +54,32 @@ export async function createSqliteBackend(): Promise<TestBackend> {
 export let d1: TestBackend;
 export let sqlite: TestBackend;
 
+// A file's own servers would keep the process alive after a database failed, so end it.
+async function orExit(step: () => Promise<void>): Promise<void> {
+  try {
+    await step();
+  } catch (error) {
+    console.error(error);
+    // Unref'd: it fires only if something else still holds the process open.
+    setTimeout(() => process.exit(1), 2000).unref();
+    throw error;
+  }
+}
+
 /** Open `d1` and `sqlite` before the file's tests and close them after. */
 export function useBackends(): void {
-  before(async () => {
-    d1 = await createD1Backend();
-    sqlite = await createSqliteBackend();
-  });
-  after(async () => {
-    await d1?.close();
-    await sqlite?.close();
-  });
+  before(() =>
+    orExit(async () => {
+      d1 = await createD1Backend();
+      sqlite = await createSqliteBackend();
+    }),
+  );
+  after(() =>
+    orExit(async () => {
+      await d1?.close();
+      await sqlite?.close();
+    }),
+  );
 }
 
 /** Register one test for D1 and one for SQLite, handing each its backend. */
