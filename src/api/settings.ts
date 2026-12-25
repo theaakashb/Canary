@@ -6,6 +6,7 @@ import {
   isPublicRefreshSeconds,
   type PublicRefreshSeconds,
 } from "../public-refresh.ts";
+import { historyDaysOf, type PublicHistoryDays } from "../public-history.ts";
 
 export const VISIBILITY_VALUES = ["off", "status", "details"] as const;
 export type Visibility = (typeof VISIBILITY_VALUES)[number];
@@ -55,6 +56,21 @@ export function setPublicRefreshSecondsStatement(db: DbAdapter, value: PublicRef
         "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
     )
     .bind(PUBLIC_REFRESH_KEY, String(value));
+}
+
+/** How many days the public status page shows; an absent row means every stored day. */
+export const PUBLIC_HISTORY_KEY = "public_history_days";
+
+export async function getPublicHistoryDays(db: DbAdapter): Promise<PublicHistoryDays | null> {
+  const row = await db.prepare("SELECT value FROM settings WHERE key = ?").bind(PUBLIC_HISTORY_KEY).first<{ value: string }>();
+  return historyDaysOf(Number(row?.value));
+}
+
+export function setPublicHistoryDaysStatement(db: DbAdapter, value: PublicHistoryDays | null): DbStatement {
+  if (value === null) return db.prepare("DELETE FROM settings WHERE key = ?").bind(PUBLIC_HISTORY_KEY);
+  return db
+    .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+    .bind(PUBLIC_HISTORY_KEY, String(value));
 }
 
 /**

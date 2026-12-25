@@ -157,6 +157,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-split-down { height: 6px; background: var(--down); }
 .cn-split-wide { width: 100%; max-width: 240px; }
 .cn-uptime { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+.cn-uptime:has(.cn-uptime-gap) { padding: 8px 0; }
+.cn-uptime-gap { font-size: 13px; color: var(--soft); white-space: nowrap; }
 
 /* Monitor table */
 .cn-table-card { padding: 8px 28px 12px; border-radius: var(--radius-card); background: var(--card); }

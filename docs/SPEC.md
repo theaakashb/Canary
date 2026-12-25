@@ -309,6 +309,7 @@ That leaves room for about 59 such monitors at the quota.
 - A change of interval or grace writes 2 (the monitor row twice in one batch), plus the rollups, event and alert of a deadline that had already passed.
 - Deleting cascades.
 - The first visibility change writes 2 rows (the `settings` row and its index entry), later changes 1, plus 1 for the public snapshot's copy of the visibility. A change of `public_refresh_seconds` writes the same: 2 rows the first time, later 1, plus 1 for the snapshot's copy. Both in one request write 1 snapshot row.
+- Choosing a `public_history_days` writes 2 rows the first time and later 1, and going back to every stored day deletes the row (1); each also marks the public snapshot (1 row).
 - A monitor change through the API also marks the public snapshot for a rebuild (1 row), which may bring its next claim and write forward.
 - A list of monitors may write the stored copy of the settled days (1 row, see Admin page reads).
 - Setting `standby_for` the first time writes 2 rows, later changes 1, and unsetting it 1.
@@ -344,6 +345,8 @@ At 60 everything is as before this setting existed, headers included; a snapshot
 - Badges follow the same rule.
 - Each process or isolate still keeps the row it read in memory for 5 s, so another instance can send its copy, with the full R, for up to 5 s after a change.
 
+**History length.** `public_history_days` (in `settings`, through `PATCH /api/v1/settings`; no migration) is `null` **(default)**, 7, 30 or 90, and never comes from a public request. `null` shows every stored day, at most a year (daily rollups are kept that long), and the answer is as it was before the setting existed. A chosen length is today and the days before it, in UTC: the shares are of the time with data in those days, the open hour's counters count only if the hour is inside them, and `no_data_days` counts the days with no data at all, so they are never read as up. A day with any data counts as a day with data. The page says the length, and under each service how many days have no data ("No data: 78 days"). It shows no figure per day. A change marks the snapshot like any other admin change.
+
 **Reads and rebuilds.** The numbers below are at R = 60 unless a figure names R.
 
 - A request reads that row (1 row) and serves it while it is under R / 2 old.
@@ -368,6 +371,8 @@ At 60 everything is as before this setting existed, headers included; a snapshot
 Measured on local D1 in `test/public-cache.test.ts`: one simulated hour across midnight at that rate over 200 isolates read 58,165 rows, two history scans included, so about 537,000 a day. A burst of 300 concurrent cold requests read 20,449 rows (one rebuild with the history scan), and the same burst on a stale snapshot 702.
 
 **Rows written a day:** claims at least 15 s apart and successful writes at least 30 s apart give at most 5,760 (a successful rebuild is a claim and a write per 30 s, a failed one a claim per 15 s). Add the history's own write at most 5 times a day (it is written only when the stored history is due): at most 5,765. Measured: 241 in the simulated hour. These rows are in the push limit below.
+
+**With a history length chosen**, each rebuild reads one more row (the setting: at most 2,880 a day), and the totals read only the chosen days: about 50 rows a day of history at 50 monitors, so at most 5 × 4,500 = 22,500 a day for 90 days where every stored day takes 100,000, and the recent totals read about 150 rows where they read about 500. The bound above holds for every length. Measured on local D1 for one cold rebuild at 50 monitors and 400 days of rollups: 20,452 rows with every stored day, 605 for 7 days, 1,755 for 30 and 4,755 for 90 (`test/public-cache.test.ts`). The default reads what it did before.
 
 **Per refresh setting**, at 50 monitors, 400 days of rollups and 100,000 requests a day. Bounds are worked out as above. Measured is one simulated hour across midnight on local D1 at that rate over 200 isolates, the two history scans taken out and counted at 5 a day (`test/public-cache.test.ts`, run on 2026-12-24). Recent totals are re-read at the first rebuild 10 minutes after the last read, so every 4th rebuild at 300 and every 2nd at 900. Writes at 300 and 900 assume rebuilds succeed; a database failing every rebuild can still claim every 15 s, so the 5,765 worst case holds for every setting.
 
@@ -516,7 +521,7 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - When the token is unset, short or invalid, every `/api/v1` route refuses with 503 and the Node server logs why; the health route still answers.
 - No endpoint runs SQL or restarts anything. The admin token is never returned.
 
-**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause` and `/resume`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `POST /api/v1/monitors/bulk` (chosen monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds` and `standby_for`), `GET|PATCH /api/v1/agent`, `POST /api/v1/agent/secret`, `GET /api/v1/agent/preview`, `POST /api/v1/agent/test`, `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
+**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause` and `/resume`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `POST /api/v1/monitors/bulk` (chosen monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds`, `public_history_days` and `standby_for`), `GET|PATCH /api/v1/agent`, `POST /api/v1/agent/secret`, `GET /api/v1/agent/preview`, `POST /api/v1/agent/test`, `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
 
 - Every route other than sign-in and the copy endpoint rejects a missing or wrong credential with 401. An `Authorization` header is checked as a Bearer token only.
 - Admin responses carry `Cache-Control: no-store`.
@@ -593,6 +598,7 @@ Changing interval or grace credits the elapsed time under the old deadline, then
 - `state` is `up`, `degraded`, `down` or `null` for no data or paused. `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters (all zero when there is no data).
 - `refresh_seconds` is 60, 300 or 900 (see Refresh setting), and `updated_at` the time in epoch ms when the snapshot was built.
 - The answer comes from the public status snapshot (see Public status snapshot), whatever the query string.
+- When `public_history_days` is set, the answer adds `history_days` (7, 30 or 90) and each monitor `no_data_days` (see History length).
 - Its `Cache-Control: public, max-age=N` gives what is left of R after the snapshot was built. So the stored copy and the browser's together are never more than R + 5 s old (65, 305 or 905 s: R, plus the 5 s a stored date may be ahead of a request's clock), for states and for the visibility alike. A visibility change through the API is written into the snapshot at once, and any other change reaches it at the next rebuild.
 - Each process or isolate keeps the row in memory for 5 s, and an admin change through the API forgets that copy. On Node, concurrent requests share one read; on Workers a pending read belongs to the request that started it and is never shared.
 - A failed read or rebuild is not cached: the endpoint returns 503 `no-store` with `Retry-After`, and that isolate refuses without reading for 5 s.

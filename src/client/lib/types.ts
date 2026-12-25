@@ -192,4 +192,6 @@ export interface PublicMonitor {
   uptime: ApiShares;
   message?: string | null;
   checks?: { name: string; state: ApiState; message: string }[];
+  /** Sent only when a history length is chosen. */
+  no_data_days?: number;
 }

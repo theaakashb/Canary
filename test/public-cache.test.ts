@@ -19,7 +19,7 @@ import {
   type PublicAnswer,
   type StoredSnapshot,
 } from "../src/api/public-cache.ts";
-import { setPublicRefreshSecondsStatement, setVisibility } from "../src/api/settings.ts";
+import { setPublicHistoryDaysStatement, setPublicRefreshSecondsStatement, setVisibility } from "../src/api/settings.ts";
 import type { PublicRefreshSeconds } from "../src/public-refresh.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
@@ -900,8 +900,8 @@ both("a changed refresh setting applies at once, and turning the page off takes 
   );
 
   // Changing the setting back to 60 applies at once in this isolate and in another.
-  const changed = await admin(env, "PATCH", "/api/v1/settings", { public_refresh_seconds: 60 });
-  assert.deepEqual(await changed.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60 });
+  const changed = await admin(env, "PATCH", "/api/v1/settings", { public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual(await changed.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null });
   const after = await getStatus(env);
   assert.match(after.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
   assert.equal(((await after.json()) as { refresh_seconds: number }).refresh_seconds, 60);
@@ -1169,3 +1169,65 @@ for (const refresh of [60, 300, 900] as const) {
     assert.equal(settled?.change_seq, settled?.built_seq);
   });
 }
+
+// ------------------------------------------------------- history length
+
+interface Shown {
+  uptime: { up: number; down: number };
+  no_data_days?: number;
+}
+
+both("a chosen history length limits the shares and counts days without data", async (backend) => {
+  const env = envFor(backend);
+  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  // Data on 3 days: today's open hour, 2 days ago (up) and 40 days ago (down). A second monitor has none.
+  const seen = await insertMonitor(backend.adapter, { name: "A - Example", state: "up", open_hour: today, up_ms: 1000 });
+  // Stopped 100 days ago: its old open hour is outside every chosen length.
+  await insertMonitor(backend.adapter, { name: "B - Example", created_at: MIDNIGHT + 1, open_hour: today - 100 * DAY_MS, up_ms: 1000 });
+  for (const [ago, up, down] of [[2, 1000, 0], [40, 0, 6000]]) {
+    await backend.adapter
+      .prepare("INSERT INTO rollup_daily (monitor_id, day, up_ms, degraded_ms, down_ms) VALUES (?, ?, ?, 0, ?)")
+      .bind(seen.id, today - ago * DAY_MS, up, down)
+      .run();
+  }
+  await setVisibility(backend.adapter, "status");
+  const read = async (): Promise<{ history_days?: number; monitors: Shown[] }> =>
+    (await getStatus(env)).json() as Promise<{ history_days?: number; monitors: Shown[] }>;
+
+  const all = await read();
+  assert.equal("history_days" in all, false);
+  assert.equal("no_data_days" in all.monitors[0], false);
+  assert.equal(all.monitors[0].uptime.down, 0.75);
+  assert.equal(all.monitors[1].uptime.up, 1, "with every day shown, the open hour counts as before");
+
+  for (const [days, down, noData] of [[7, 0, 5], [30, 0, 28], [90, 0.75, 87]] as const) {
+    await admin(env, "PATCH", "/api/v1/settings", { public_history_days: days });
+    const shown = await read();
+    assert.equal(shown.history_days, days);
+    assert.equal(shown.monitors[0].uptime.down, down, `${days}: shares`);
+    assert.equal(shown.monitors[0].no_data_days, noData, `${days}: days without data`);
+    assert.deepEqual(shown.monitors[1].uptime, { up: 0, degraded: 0, down: 0 });
+    assert.equal(shown.monitors[1].no_data_days, days);
+  }
+
+  // A request parameter does not choose the length.
+  const asked = (await (await getStatus(env, "?public_history_days=7&history_days=7")).json()) as { history_days?: number };
+  assert.equal(asked.history_days, 90);
+
+  await admin(env, "PATCH", "/api/v1/settings", { public_history_days: null });
+  assert.deepEqual((await read()).monitors, all.monitors);
+});
+
+test("a chosen history length reads only its own days of rollups, measured on local D1", async (t) => {
+  await seedLarge(d1, 50, 400);
+  await setVisibility(d1.adapter, "details");
+  for (const days of [null, 7, 30, 90] as const) {
+    await d1.adapter.prepare("DELETE FROM settings WHERE key = ?").bind(SNAPSHOT_KEY).run();
+    await setPublicHistoryDaysStatement(d1.adapter, days).run();
+    const meter = meteredAdapter(d1.adapter);
+    await new PublicStatusCache({ now: () => MIDNIGHT + 3_600_000 }).get(meter.adapter, { sharePending: false });
+    t.diagnostic(`${days ?? "all"}: ${meter.rowsRead()} rows for a cold rebuild`);
+    // Every stored day is 20,000 rows; a chosen length is about 50 rows a day.
+    if (days !== null) assert.ok(meter.rowsRead() < 60 * days + 500, `${days}: ${meter.rowsRead()} rows`);
+  }
+});

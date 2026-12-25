@@ -15,7 +15,7 @@ import type { Plugin, UserConfig } from "vite";
 export const PUBLIC_PAGE_FILES = ["status.html", "status/app.js", "status/shared.js", "status/app.css"];
 
 // The refresh choices are shared with the server; both pages use them, so they go in shared.js too.
-const SHARED = /\/src\/(client\/(lib\/(bird|format|prefs)\.ts|styles\/canary\.css)|public-refresh\.ts)$/;
+const SHARED = /\/src\/(client\/(lib\/(bird|format|prefs)\.ts|styles\/canary\.css)|public-(refresh|history)\.ts)$/;
 
 function publicPageCheck(): Plugin {
   return {

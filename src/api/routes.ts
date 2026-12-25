@@ -1,6 +1,7 @@
 // HTTP routes: the admin API under /api/v1 and the public status endpoint.
 
 import { Hono, type Context } from "hono";
+import type { DbAdapter } from "../db/types.ts";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
 import {
   commitOperations,
@@ -47,6 +48,8 @@ import {
 } from "./public-cache.ts";
 import {
   getPublicRefreshSeconds,
+  getPublicHistoryDays,
+  setPublicHistoryDaysStatement,
   getStandbyFor,
   getVisibility,
   isVisibility,
@@ -55,6 +58,7 @@ import {
   setVisibilityStatement,
 } from "./settings.ts";
 import { isPublicRefreshSeconds, type PublicRefreshSeconds } from "../public-refresh.ts";
+import { historyDaysOf, isPublicHistoryDays } from "../public-history.ts";
 import { resetVisibilityCache } from "./visibility.ts";
 import {
   deleteMaintenanceWindow,
@@ -319,12 +323,7 @@ function signOut(c: Context<ApiEnv>): Response {
 async function getSettings(c: Context<ApiEnv>): Promise<Response> {
   const unavailable = databaseUnavailable(c);
   if (unavailable) return unavailable;
-  const [visibility, standbyFor, refreshSeconds] = await Promise.all([
-    getVisibility(c.env.DB!),
-    getStandbyFor(c.env.DB!),
-    getPublicRefreshSeconds(c.env.DB!),
-  ]);
-  return c.json({ visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds }, 200, { "Cache-Control": "no-store" });
+  return settingsAnswer(c, c.env.DB!);
 }
 
 async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
@@ -337,18 +336,21 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   }
   const fields = body.value as Record<string, unknown>;
   for (const key of Object.keys(fields)) {
-    if (key !== "visibility" && key !== "standby_for" && key !== "public_refresh_seconds") {
+    if (key !== "visibility" && key !== "standby_for" && key !== "public_refresh_seconds" && key !== "public_history_days") {
       return errorResponse(c, 400, "invalid_request", `unknown field: ${key}`);
     }
   }
-  if (!("visibility" in fields) && !("standby_for" in fields) && !("public_refresh_seconds" in fields)) {
-    return errorResponse(c, 400, "invalid_request", "give visibility, standby_for or public_refresh_seconds");
+  if (Object.keys(fields).length === 0) {
+    return errorResponse(c, 400, "invalid_request", "give visibility, standby_for, public_refresh_seconds or public_history_days");
   }
   if ("visibility" in fields && !isVisibility(fields.visibility)) {
     return errorResponse(c, 400, "invalid_request", "visibility must be 'off', 'status' or 'details'");
   }
   if ("public_refresh_seconds" in fields && !isPublicRefreshSeconds(fields.public_refresh_seconds)) {
     return errorResponse(c, 400, "invalid_request", "public_refresh_seconds must be 60, 300 or 900");
+  }
+  if ("public_history_days" in fields && fields.public_history_days !== null && !isPublicHistoryDays(fields.public_history_days)) {
+    return errorResponse(c, 400, "invalid_request", "public_history_days must be 7, 30, 90 or null");
   }
   const db = c.env.DB!;
   const statements = [];
@@ -374,20 +376,31 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   if (nextRefresh !== undefined) {
     statements.push(setPublicRefreshSecondsStatement(db, nextRefresh));
   }
-  if (nextVisibility !== undefined || nextRefresh !== undefined) {
+  const historyGiven = "public_history_days" in fields;
+  if (historyGiven) statements.push(setPublicHistoryDaysStatement(db, historyDaysOf(fields.public_history_days)));
+  if (nextVisibility !== undefined || nextRefresh !== undefined || historyGiven) {
     // The visibility and refresh setting and the stored public snapshot's copies
     // change together, so a new level or timing applies to the next public request.
     statements.push(markPublicSnapshotDirty(db, nextVisibility, nextRefresh));
   }
   await db.batch(statements);
   if (nextVisibility !== undefined) resetVisibilityCache();
-  if (nextVisibility !== undefined || nextRefresh !== undefined) resetPublicStatusCache();
-  const [visibility, standbyFor, refreshSeconds] = await Promise.all([
+  if (nextVisibility !== undefined || nextRefresh !== undefined || historyGiven) resetPublicStatusCache();
+  return settingsAnswer(c, db);
+}
+
+async function settingsAnswer(c: Context<ApiEnv>, db: DbAdapter): Promise<Response> {
+  const [visibility, standbyFor, refreshSeconds, historyDays] = await Promise.all([
     getVisibility(db),
     getStandbyFor(db),
     getPublicRefreshSeconds(db),
+    getPublicHistoryDays(db),
   ]);
-  return c.json({ visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds }, 200, { "Cache-Control": "no-store" });
+  return c.json(
+    { visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds, public_history_days: historyDays },
+    200,
+    { "Cache-Control": "no-store" },
+  );
 }
 
 // -------------------------------------------------------------------- agent

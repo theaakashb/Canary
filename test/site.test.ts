@@ -285,9 +285,9 @@ test("maintenance windows run, cover their monitors, end and repeat", async () =
 
 test("settings, installation, session and test alerts answer locally", async () => {
   const env = setup();
-  assert.deepEqual((await env.call("GET", "/settings")).data, { visibility: "off", public_refresh_seconds: 60 });
-  assert.deepEqual((await env.call("PATCH", "/settings", { visibility: "details" })).data, { visibility: "details", public_refresh_seconds: 60 });
-  assert.deepEqual((await env.call("PATCH", "/settings", { public_refresh_seconds: 300 })).data, { visibility: "details", public_refresh_seconds: 300 });
+  assert.deepEqual((await env.call("GET", "/settings")).data, { visibility: "off", public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual((await env.call("PATCH", "/settings", { visibility: "details" })).data, { visibility: "details", public_refresh_seconds: 60, public_history_days: null });
+  assert.deepEqual((await env.call("PATCH", "/settings", { public_refresh_seconds: 300 })).data, { visibility: "details", public_refresh_seconds: 300, public_history_days: null });
   assert.equal((await env.call("PATCH", "/settings", { visibility: "bogus" })).status, 400);
   assert.equal((await env.call("PATCH", "/settings", { public_refresh_seconds: 120 })).status, 400);
   assert.equal((await env.call("PATCH", "/settings", { public_refresh_seconds: "60" })).status, 400);
@@ -317,12 +317,12 @@ test("state survives a reload in this browser; Start over resets it; blocked sto
   const monitors = (await second.call("GET", "/monitors")).data.monitors as ApiMonitor[];
   assert.equal(monitors.length, 19);
   assert.equal(monitors.at(-1)!.name, "Kept");
-  assert.deepEqual((await second.call("GET", "/settings")).data, { visibility: "status", public_refresh_seconds: 900 });
+  assert.deepEqual((await second.call("GET", "/settings")).data, { visibility: "status", public_refresh_seconds: 900, public_history_days: null });
   assert.deepEqual(second.standin.getTour(), { step: "3", monitorId: "m19" });
 
   second.standin.reset();
   assert.equal(((await second.call("GET", "/monitors")).data.monitors as ApiMonitor[]).length, 18);
-  assert.deepEqual((await second.call("GET", "/settings")).data, { visibility: "off", public_refresh_seconds: 60 });
+  assert.deepEqual((await second.call("GET", "/settings")).data, { visibility: "off", public_refresh_seconds: 60, public_history_days: null });
   assert.deepEqual(second.standin.getTour(), { step: "1" });
 
   // Storage that throws on every call: the page keeps working in memory.

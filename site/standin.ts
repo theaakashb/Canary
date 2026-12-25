@@ -18,6 +18,7 @@ import type {
 } from "../src/client/lib/types.ts";
 import { KEYWORD_MAX_LENGTH } from "../src/scheduler/keyword.ts";
 import { isPublicRefreshSeconds, type PublicRefreshSeconds } from "../src/public-refresh.ts";
+import { historyDaysOf, isPublicHistoryDays, type PublicHistoryDays } from "../src/public-history.ts";
 
 const STORAGE_KEY = "canary.demo.v1";
 const STATE_VERSION = 5;
@@ -118,6 +119,8 @@ interface DemoState {
   windows: MaintenanceWindow[];
   visibility: Visibility;
   public_refresh_seconds: PublicRefreshSeconds;
+  /** Absent in state saved before the setting existed. */
+  public_history_days?: PublicHistoryDays | null;
   tour: TourState;
   last_created_id: string | null;
 }
@@ -1424,14 +1427,15 @@ export function createStandin(options: StandinOptions = {}): Standin {
     }
     if (path === "/settings") {
       if (method === "GET") {
-        return json({ visibility: state.visibility, public_refresh_seconds: state.public_refresh_seconds });
+        return json({ visibility: state.visibility, public_refresh_seconds: state.public_refresh_seconds, public_history_days: state.public_history_days ?? null });
       }
       if (method === "PATCH") {
         const body = parseBody(init);
         const hasVisibility = body !== null && "visibility" in body;
         const hasRefresh = body !== null && "public_refresh_seconds" in body;
-        if (!hasVisibility && !hasRefresh) {
-          return fail(400, "invalid_request", "give visibility or public_refresh_seconds");
+        const hasHistory = body !== null && "public_history_days" in body;
+        if (!hasVisibility && !hasRefresh && !hasHistory) {
+          return fail(400, "invalid_request", "give visibility, public_refresh_seconds or public_history_days");
         }
         const v = body?.visibility;
         if (hasVisibility && v !== "off" && v !== "status" && v !== "details") {
@@ -1441,11 +1445,16 @@ export function createStandin(options: StandinOptions = {}): Standin {
         if (hasRefresh && !isPublicRefreshSeconds(r)) {
           return fail(400, "invalid_request", "public_refresh_seconds must be 60, 300 or 900");
         }
+        const h = body?.public_history_days;
+        if (hasHistory && h !== null && !isPublicHistoryDays(h)) {
+          return fail(400, "invalid_request", "public_history_days must be 7, 30, 90 or null");
+        }
+        if (hasHistory) state.public_history_days = historyDaysOf(h);
         if (hasVisibility) state.visibility = v as Visibility;
         if (hasRefresh) state.public_refresh_seconds = r as PublicRefreshSeconds;
         save();
         emit();
-        return json({ visibility: state.visibility, public_refresh_seconds: state.public_refresh_seconds });
+        return json({ visibility: state.visibility, public_refresh_seconds: state.public_refresh_seconds, public_history_days: state.public_history_days ?? null });
       }
     }
     if (path === "/installation" && method === "GET") return json(installation());

@@ -47,8 +47,13 @@ export function publicShares(u: ApiShares | undefined): Shares | null {
   return total > 0 ? [(u.up / total) * 100, (u.degraded / total) * 100, (u.down / total) * 100] : null;
 }
 
-function uptime(s: Shares | null): HTMLElement {
-  if (!s) return el("span", { class: "cn-is-quiet", "aria-label": "No uptime yet" }, "–");
+/** With a chosen history length, the days without data are said in words: the shares cover only the days with data. */
+function uptime(s: Shares | null, noData: number | undefined, days: number | null): HTMLElement {
+  const gap = days && noData ? el("span", { class: "cn-uptime-gap" }, `No data: ${noData} ${noData === 1 ? "day" : "days"}`) : null;
+  if (!s) {
+    const dash = el("span", { class: "cn-is-quiet", "aria-label": days ? "No uptime figure" : "No uptime yet" }, "–");
+    return gap ? el("span", { class: "cn-uptime" }, dash, gap) : dash;
+  }
   const split = el("span", { class: "cn-split", role: "img", "aria-label": sharesLabel(s), title: sharesLabel(s) });
   (["up", "degraded", "down"] as const).forEach((k, i) => {
     if (s[i] > 0) {
@@ -57,7 +62,7 @@ function uptime(s: Shares | null): HTMLElement {
       split.append(part);
     }
   });
-  return el("span", { class: "cn-uptime" }, pct(s[0]), split);
+  return el("span", { class: "cn-uptime" }, pct(s[0]), split, gap);
 }
 
 const WORD = { up: "Up", degraded: "Degraded", down: "Down" } as const;
@@ -89,7 +94,7 @@ function hero(mood: Mood, title: string, lead: string, side: HTMLElement[], labe
   );
 }
 
-function table(list: PublicMonitor[], stale: boolean): HTMLElement {
+function table(list: PublicMonitor[], stale: boolean, days: number | null): HTMLElement {
   const body = el("tbody");
   for (const m of [...list].sort((a, b) => rank(a) - rank(b))) {
     const bad = m.state === "down" || m.state === "degraded";
@@ -100,7 +105,7 @@ function table(list: PublicMonitor[], stale: boolean): HTMLElement {
         "tr",
         { class: "cn-row cn-row-monitor" },
         el("th", { scope: "row" }, el("span", { class: "cn-monitor" }, bad ? bird(m.state === "down" ? "down" : "degraded", true, false) : null, name)),
-        el("td", { class: "cn-num cn-col-uptime" }, uptime(publicShares(m.uptime))),
+        el("td", { class: "cn-num cn-col-uptime" }, uptime(publicShares(m.uptime), m.no_data_days, days)),
         el("td", { class: `cn-num cn-col-now${bad ? ` cn-is-${m.state}` : m.state === null ? " cn-is-quiet" : ""}` }, m.state ? WORD[m.state] : "No data"),
       ),
     );
@@ -112,6 +117,8 @@ function table(list: PublicMonitor[], stale: boolean): HTMLElement {
   );
   return el("section", { class: `cn-table-card cn-table-card-top${stale ? " cn-is-stale" : ""}`, "aria-label": "Services" }, el("table", { class: "cn-table cn-table-rows" }, head, body));
 }
+
+const period = (days: number | null) => (days ? [sideLine(`Uptime over the last ${days} days`)] : []);
 
 function show(nodes: HTMLElement[]): void {
   // The small bird in the header stays green on the public page; the large bird carries the state.
@@ -128,8 +135,8 @@ function render(view: PublicPageView): void {
   if (view.kind === "failed") {
     const last = view.last;
     show([
-      hero("nodata", "No status", "The status could not be loaded. This page tries again every minute.", last ? [sideLine(`Last update ${clock(last.updatedAt)}`)] : [], "Grey outline of a canary: no status"),
-      ...(last?.monitors.length ? [table(last.monitors, true)] : []),
+      hero("nodata", "No status", "The status could not be loaded. This page tries again every minute.", last ? [sideLine(`Last update ${clock(last.updatedAt)}`), ...period(last.historyDays)] : [], "Grey outline of a canary: no status"),
+      ...(last?.monitors.length ? [table(last.monitors, true, last.historyDays)] : []),
     ]);
     return;
   }
@@ -140,8 +147,9 @@ function render(view: PublicPageView): void {
     outOfDate
       ? sideLine(`Out of date: it should refresh every ${every(answer.refreshSeconds)}`, true)
       : sideLine(`Refreshes every ${every(answer.refreshSeconds)}`),
+    ...period(answer.historyDays),
   ];
-  show([hero(h.mood, h.title, h.lead, side), ...(answer.monitors.length ? [table(answer.monitors, outOfDate)] : [])]);
+  show([hero(h.mood, h.title, h.lead, side), ...(answer.monitors.length ? [table(answer.monitors, outOfDate, answer.historyDays)] : [])]);
 }
 
 applyTheme();
