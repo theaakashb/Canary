@@ -3,6 +3,7 @@
 // browser's storage and survives a reload. The monitors, history, checks and
 // maintenance windows are invented.
 
+import { budgetUsage, checkCheckBudget, type BudgetMonitor } from "../src/budget.ts";
 import { resolveLocal, zoneParts } from "../src/client/lib/maintenance.ts";
 import { isPortUrl } from "../src/scheduler/target.ts";
 import type {
@@ -25,6 +26,7 @@ import { historyDaysOf, isPublicHistoryDays, type PublicHistoryDays } from "../s
 
 const STORAGE_KEY = "canary.demo.v1";
 const STATE_VERSION = 5;
+const BUDGET_LIMITS = { maxPullPerMinute: 40, maxTotalPerMinute: 50, maxKeywordPerMinute: 4 };
 const FAILURES_REFUSED = `failures_for_down must be an integer between 1 and ${MAX_FAILURES_FOR_DOWN}`;
 
 /** A response shape with every optional field present, as this stand-in always answers. */
@@ -1000,68 +1002,36 @@ export function createStandin(options: StandinOptions = {}): Standin {
     return existing?.group ?? name;
   }
 
-  function budgetRates(monitors: readonly StoredMonitor[], now: number): { pull: number; total: number; keyword: number } {
-    const round6 = (value: number): number => Math.round(value * 1e6) / 1e6;
-    let pull = 0;
-    let total = 0;
-    let keyword = 0;
-    for (const m of monitors) {
+  function budgetMonitors(monitors: readonly StoredMonitor[], now: number): BudgetMonitor[] {
+    return monitors.map((m) => {
       const win = activeWindow(m.id, state.windows, now);
-      const paused = m.manual_paused || win !== null;
-      const pausedUntil = win ? win.ends_at : m.manual_paused ? m.manual_paused_until : null;
-      // Open-ended pauses free their place; timed pauses still count.
-      if (paused && pausedUntil === null) continue;
-      const weight = m.type === "pull" && m.follow_redirects ? 4 : 1;
-      const rate = (60 * weight) / m.interval_seconds;
-      total += rate;
-      if (m.type === "pull") {
-        pull += rate;
-        if (m.keyword || m.json_path) keyword += 60 / m.interval_seconds;
-      }
-    }
-    return { pull: round6(pull), total: round6(total), keyword: round6(keyword) };
+      return {
+        type: m.type,
+        interval_seconds: m.interval_seconds,
+        paused: m.manual_paused || win !== null,
+        paused_until: win ? win.ends_at : m.manual_paused_until,
+        follow_redirects: m.follow_redirects,
+        keyword: m.keyword || m.json_path || null,
+      };
+    });
   }
 
-  function budgetProblem(monitors: readonly StoredMonitor[], previous?: readonly StoredMonitor[] | null): Failure | null {
+  function budgetProblem(monitors: readonly StoredMonitor[], previous?: readonly StoredMonitor[]): Failure | null {
     const now = nowFn();
-    const rates = budgetRates(monitors, now);
-    const before = previous === undefined || previous === null ? null : budgetRates(previous, now);
-    const rateText = (n: number) => (Number.isInteger(n) ? String(n) : String(Number(n.toFixed(6))));
-    const raises = (used: number, limit: number, was: number | null) => used > limit && (was === null || used > was);
-    if (raises(rates.pull, 40, before?.pull ?? null)) {
-      return apiFailure(
-        400,
-        "over_budget",
-        `Pull configuration is over the Cloudflare budget: at most 40 pull checks per minute are allowed, but this configuration would run ${rateText(rates.pull)} per minute.`,
-      );
-    }
-    if (raises(rates.total, 50, before?.total ?? null)) {
-      return apiFailure(
-        400,
-        "over_budget",
-        `Configuration is over the Cloudflare budget: at most 50 results per minute (pull and push) are allowed, but this configuration would need ${rateText(rates.total)} per minute.`,
-      );
-    }
-    if (raises(rates.keyword, 4, before?.keyword ?? null)) {
-      return apiFailure(
-        400,
-        "over_budget",
-        `Keyword checks are over Canary's limit on Cloudflare: at most 4 keyword checks per minute are allowed, but this configuration would run ${rateText(rates.keyword)} per minute.`,
-      );
-    }
-    return null;
+    const result = checkCheckBudget(budgetMonitors(monitors, now), BUDGET_LIMITS, previous && budgetMonitors(previous, now));
+    return result.ok ? null : apiFailure(400, result.code, result.message);
   }
 
   function installation(): Complete<ApiInstallation> {
-    const used = budgetRates(state.monitors, nowFn());
+    const used = budgetUsage(budgetMonitors(state.monitors, nowFn()));
     return {
       platform: "cloudflare",
       min_interval_seconds: 60,
       max_timeout_ms: 8000,
       max_push_limit_per_hour: 120,
-      web_checks_per_minute: { used: used.pull, allowed: 40 },
-      results_per_minute: { used: used.total, allowed: 50 },
-      keyword_checks_per_minute: { used: used.keyword, allowed: 4 },
+      web_checks_per_minute: { used: used.pull, allowed: BUDGET_LIMITS.maxPullPerMinute },
+      results_per_minute: { used: used.total, allowed: BUDGET_LIMITS.maxTotalPerMinute },
+      keyword_checks_per_minute: { used: used.keyword, allowed: BUDGET_LIMITS.maxKeywordPerMinute },
       keyword_body_limit_bytes: 64 * 1024,
       unverified_certificates: false,
       heartbeat_configured: false,
@@ -1210,7 +1180,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       last_credit_at: null,
       down_since: null,
     };
-    const over = budgetProblem([...state.monitors, monitor], null);
+    const over = budgetProblem([...state.monitors, monitor]);
     if (over) return over;
     state.monitors.push(monitor);
     state.last_created_id = id;
