@@ -16,6 +16,7 @@ interface Settings {
   visibility: string;
   public_refresh_seconds: number;
   standby_for?: string | null;
+  public_notice?: { text: string; level: string; ends_at: number | null } | null;
 }
 type Outcome = "ok" | "refused" | "lost" | "signed-out" | "held";
 
@@ -414,4 +415,51 @@ test("the agent: while an action is out the switch refuses clicks, and text type
   } finally {
     page.close();
   }
+});
+
+test("the announcement: a change to its text or level keeps the saved end time, and clearing the text takes it down", async (t) => {
+  const zone = process.env.TZ;
+  process.env.TZ = "America/Los_Angeles";
+  t.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  // 01:30:15.500 on the night the clocks go back, the second time round: the field shows neither.
+  const ends_at = Date.UTC(2027, 10, 7, 9, 30, 15, 500);
+  await onPage(async (page) => {
+    const type = async (id: string, value: string) => {
+      const el = page.byId(id)!;
+      el.value = value;
+      page.fire(el, "input");
+      await settle();
+    };
+    const sent = () => page.server.sent.at(-1)!.public_notice;
+    assert.equal(page.byId("notice-ends")!.value, "2027-11-07T01:30");
+
+    await type("notice", "Second words");
+    await page.save();
+    assert.deepEqual(sent(), { text: "Second words", level: "info", ends_at });
+
+    await page.pick("notice-level", "problem");
+    page.server.next = "held";
+    await page.save();
+    assert.deepEqual(sent(), { text: "Second words", level: "problem", ends_at });
+    const locks = () => [page.byId("notice")!, page.byId("notice-ends")!].map((el) => el.disabled);
+    assert.deepEqual(locks(), [true, true]);
+    page.server.release();
+    await settle();
+    assert.deepEqual(locks(), [false, false]);
+    page.server.next = "ok";
+
+    await type("notice-ends", "2027-12-01T10:00");
+    await page.save();
+    assert.deepEqual(sent(), { text: "Second words", level: "problem", ends_at: Date.UTC(2027, 11, 1, 18) });
+    await type("notice-ends", "");
+    await page.save();
+    assert.deepEqual(sent(), { text: "Second words", level: "problem", ends_at: null });
+
+    await type("notice", "");
+    await page.save();
+    assert.deepEqual(page.server.sent.at(-1), { public_notice: null });
+  }, { public_notice: { text: "First words", level: "info", ends_at } });
 });

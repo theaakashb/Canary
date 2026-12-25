@@ -175,7 +175,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [refresh, setRefresh] = useState<PublicRefreshSeconds>();
   const [history, setHistory] = useState<PublicHistoryDays | null>(null);
   // The announcement as typed; `ends` is a datetime-local value in this device's time zone. undefined: not offered.
-  const [notice, setNotice] = useState<{ text: string; level: PublicNotice["level"]; ends: string }>();
+  const [notice, setNotice] = useState<{ text: string; level: PublicNotice["level"]; ends: string; saved: number | null }>();
   // undefined: not loaded; null: off.
   const [backup, setBackup] = useState<string | null>();
   const [loadProblem, setLoadProblem] = useState<string>();
@@ -214,7 +214,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     if (!marked.current.has("public_history_days")) setHistory(historyDaysOf(s.public_history_days));
     if (!marked.current.has("public_notice") && s.public_notice !== undefined) {
       const n = s.public_notice;
-      setNotice({ text: n?.text ?? "", level: n?.level ?? "info", ends: n?.ends_at ? localInput(n.ends_at) : "" });
+      setNotice({ text: n?.text ?? "", level: n?.level ?? "info", ends: n?.ends_at ? localInput(n.ends_at) : "", saved: n?.ends_at ?? null });
     }
     if (!marked.current.has("standby_for")) setBackup(s.standby_for);
   }
@@ -275,9 +275,16 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     }
   }
 
+  // The field shows a local minute. Until it is edited, the saved time is kept: it may have
+  // seconds, or be the second pass through an hour that clocks repeat.
+  function noticeEndsAt(): number | null {
+    if (!notice?.ends) return null;
+    return notice.saved !== null && notice.ends === localInput(notice.saved) ? notice.saved : new Date(notice.ends).getTime();
+  }
+
   function noticeValue(): PublicNotice | null {
     if (!notice?.text.trim()) return null;
-    return { text: notice.text, level: notice.level, ends_at: notice.ends ? new Date(notice.ends).getTime() : null };
+    return { text: notice.text, level: notice.level, ends_at: noticeEndsAt() };
   }
 
   function editNotice(change: Partial<NonNullable<typeof notice>>) {
@@ -385,7 +392,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                       <p class="cn-hint" id="notice-h">Shown above the services while the status page is on, at either level. Plain text, up to {NOTICE_MAX_LENGTH} characters. Clear it and save to take it down.</p>
                     </div>
                     <Seg<PublicNotice["level"]> id="notice-level" label="Announcement level" value={notice.level} options={[["info", "Notice"], ["problem", "Problem"]]} disabled={busy} onChange={(level) => editNotice({ level })} />
-                    <TextField id="notice-ends" label="Announcement ends (optional)" type="datetime-local" value={notice.ends} onInput={(ends) => editNotice({ ends })} hint={notice.ends && new Date(notice.ends).getTime() <= Date.now() ? "This time has passed, so the announcement is not shown." : "In your own time zone. Leave empty to keep it up until you clear it."} />
+                    <TextField id="notice-ends" label="Announcement ends (optional)" type="datetime-local" value={notice.ends} disabled={busy} onInput={(ends) => editNotice({ ends })} hint={notice.ends && noticeEndsAt()! <= Date.now() ? "This time has passed, so the announcement is not shown." : "In your own time zone. Leave empty to keep it up until you clear it."} />
                   </>
                 ) : null}
               </div>
