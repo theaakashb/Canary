@@ -1,5 +1,7 @@
 // Numbers, shares, durations and times in Canary's own wording.
 
+import type { ApiAlertFailure } from "./types.ts";
+
 /** Thousands with a comma: 1840 -> "1,840". */
 export function thousands(n: number): string {
   const [whole, part] = String(Math.round(Math.abs(n) * 100) / 100).split(".");
@@ -131,6 +133,14 @@ export function names(list: readonly string[]): string {
 export function meter(used: number, allowed: number): { text: string; share: number; over: boolean } {
   const share = allowed > 0 ? Math.min(1, Math.max(0, used / allowed)) : 1;
   return { text: `${thousands(used)} of ${thousands(allowed)}`, share, over: used > allowed };
+}
+
+/** What a monitor's `alert_failure` says. With 0 alerts it was a reminder, so no change went untold. */
+export function failureText(f: ApiAlertFailure, now: number): { lead: string; text: string } {
+  const at = when(f.at, now);
+  return f.alerts === 0
+    ? { lead: "Reminder failed.", text: `${sentence(f.error)} Canary tried once, ${at}. The next reminder comes at its usual time.` }
+    : { lead: "Alert failed.", text: `${sentence(f.error)} Canary stopped trying ${at}. ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} not sent.` };
 }
 
 /** Text from the server as a sentence: a full stop is added when it has none. */

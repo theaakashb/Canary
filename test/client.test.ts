@@ -71,7 +71,7 @@ import {
 } from "../src/client/lib/session.ts";
 import { shortBudgetRate } from "../src/budget.ts";
 import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, toMsAmount, addressProblem, PUSH_UNITS, TIMEOUT_UNITS } from "../src/client/lib/form.ts";
-import { ago, duration, every, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
+import { ago, duration, every, failureText, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, certificateNote, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
 import { href, onUnauthorized, parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
@@ -175,6 +175,11 @@ test("numbers, durations and times in Canary's words", () => {
   assert.equal(names(["A", "B", "C", "D", "E"]), "A, B and 3 others");
   assert.equal(sentence("HTTP 400"), "HTTP 400.");
   assert.equal(sentence("Done."), "Done.");
+  const failed = (alerts: number) => failureText({ at: 0, alerts, error: "webhook answered HTTP 500" }, 60_000);
+  assert.equal(failed(0).lead, "Reminder failed.");
+  assert.ok(!/not sent/.test(failed(0).text));
+  assert.equal(failed(2).lead, "Alert failed.");
+  assert.match(failed(2).text, /2 alerts were not sent\.$/);
 });
 
 test("limits: a meter says how much is used and never fills past its end", () => {

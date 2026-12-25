@@ -140,10 +140,12 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
   // never takes a new alert's place.
   if (tick.remind && report.alerts !== null && !options.signal?.aborted) {
     const used = report.alerts.subrequests;
+    // The agent is asked about a new outage once, in this tick; a reminder can wait for the next.
+    const forAgent = report.alerts.toldDown.length > 0 ? 1 : 0;
     try {
       report.reminders = await sendReminders(adapter, {
         limits: options.alertLimits,
-        maxSends: Math.min(options.alertLimits.maxSends, left) - used,
+        maxSends: Math.min(options.alertLimits.maxSends, left - forAgent) - used,
         now: tick.startedAt,
         fetch: doFetch,
         signal: options.signal,

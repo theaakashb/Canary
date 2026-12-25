@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText } from "../lib/api.ts";
 import { saveFailure, saveSettingsForm, type SavedSettings } from "../lib/settings-save.ts";
 import { backupChoices, backupWarnings } from "../lib/backup-mode.ts";
-import { every, meter, sentence, when } from "../lib/format.ts";
+import { every, failureText, meter, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
 import type { ApiMeter, ApiMonitor, ApiSyncStatus, Visibility } from "../lib/types.ts";
@@ -91,10 +91,10 @@ export function AlertsPage({ data, actions }: { data: Data; actions: Actions }) 
                 return (
                   <tr key={m.id}>
                     <th scope="row">{m.name}</th>
-                    <td>{f ? <Chip down>{`${channel} · failed`}</Chip> : <Chip>{channel}</Chip>}</td>
+                    <td>{f ? <Chip down>{`${channel} · ${f.alerts === 0 ? "reminder failed" : "failed"}`}</Chip> : <Chip>{channel}</Chip>}</td>
                     <td>
                       {f ? (
-                        <span class="cn-is-down">{`Failed ${when(f.at, data.now)}. ${sentence(f.error)} ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} not sent.`}</span>
+                        <span class="cn-is-down">{`${failureText(f, data.now).lead} ${failureText(f, data.now).text}`}</span>
                       ) : m.notify_type === null ? (
                         <span class="cn-is-quiet">Nobody is told when this changes state.</span>
                       ) : (

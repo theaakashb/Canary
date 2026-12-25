@@ -7,7 +7,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hook
 import { api, ApiError, problemText } from "../lib/api.ts";
 import { copyContainerFor, copyText } from "../lib/copy.ts";
 import { routeNotice } from "../lib/router.ts";
-import { clock, duration, every, ms, pct, sentence, thousands, when } from "../lib/format.ts";
+import { clock, duration, every, failureText, ms, pct, sentence, thousands, when } from "../lib/format.ts";
 import {
   kindName,
   certificateNote,
@@ -272,10 +272,10 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     notices.push(<Notice key="nd" lead={`${m.own_message}.`}>{last ? `Last result: ${when(last.at, now)}.` : "No check has worked yet."}</Notice>);
   } else if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : "Waiting for the first check."}</Notice>);
   if (m.alert_failure) {
-    const f = m.alert_failure;
+    const f = failureText(m.alert_failure, now);
     notices.push(
-      <Notice key="af" lead="Alert failed." problem action={<a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>Fix alerts</a>}>
-        {`${sentence(f.error)} Canary stopped trying ${when(f.at, now)}. ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} not sent.`}
+      <Notice key="af" lead={f.lead} problem action={<a class="cn-btn cn-btn-outline" href={`/monitors/${encodeURIComponent(m.id)}/edit`}>Fix alerts</a>}>
+        {f.text}
       </Notice>,
     );
   }

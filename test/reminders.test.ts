@@ -210,7 +210,8 @@ both("a failed reminder is recorded and not tried again before the next one", as
   assert.deepEqual(minutes("a"), [60]);
   const row = await status(adapter, "a");
   assert.equal(row?.failed_at, T0 + HOUR);
-  assert.equal(row?.failed_alerts, 1);
+  // 0 alerts: every change was told, only a reminder was lost.
+  assert.equal(row?.failed_alerts, 0);
   broken.clear();
   await run(adapter, T0 + 101 * MIN, T0 + 130 * MIN);
   assert.deepEqual(minutes("a"), [60, 120]);
@@ -230,6 +231,26 @@ both("a first alert that never arrived is told by the reminder, which does not p
   const row = await status(adapter, "a");
   assert.deepEqual([row?.skipped, row?.sent_state], [0, "down"]);
   assert.equal(row?.failed_alerts, 1, "the failure stays on show");
+});
+
+both("a failed reminder never replaces an alert that was given up, and is replaced by one", async (adapter) => {
+  await silent(adapter, "a", 1);
+  await silent(adapter, "b", 1);
+  broken.add("a");
+  await tick(adapter, T0);
+  await run(adapter, T0 + MIN, T0 + 15 * MIN);
+  const lost = await status(adapter, "a");
+  assert.equal(lost?.failed_alerts, 1);
+  broken.add("b");
+  await run(adapter, T0 + 60 * MIN, T0 + 76 * MIN);
+  assert.deepEqual([minutes("a"), minutes("b")], [[75], [60]], "both reminders were tried");
+  assert.deepEqual(await status(adapter, "a"), { ...lost, claimed_at: T0 + 75 * MIN });
+  assert.equal((await status(adapter, "b"))?.failed_alerts, 0);
+  // The recovery of b is lost too: a change nobody was told.
+  await push(adapter, "b", T0 + 77 * MIN);
+  await run(adapter, T0 + 77 * MIN, T0 + 77 * MIN + 15 * MIN);
+  const row = await status(adapter, "b");
+  assert.ok(Number(row?.failed_alerts) >= 1 && Number(row?.failed_at) > T0 + 77 * MIN, JSON.stringify(row));
 });
 
 both("nothing is sent while an alert still waits", async (adapter) => {

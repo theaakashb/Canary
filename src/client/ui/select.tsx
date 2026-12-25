@@ -229,7 +229,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
   const [thread, setThread] = useState("");
   const [silent, setSilent] = useState(false);
   const [hook, setHook] = useState("");
-  const [remind, setRemind] = useState<Remind>("off");
+  const [remind, setRemind] = useState<Remind | "keep">("keep");
   const [missing, setMissing] = useState<{ bot?: string; chat?: string; hook?: string; token?: string }>({});
   const submit = (e: Event) => {
     e.preventDefault();
@@ -241,11 +241,11 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           : { hook: hookProblem(channel, hook.trim()), token: channel === "gotify" && !token.trim() ? "Enter the app token." : undefined };
     setMissing(empty);
     if (Object.values(empty).some(Boolean)) return;
-    const remind_hours = remindHours(remind);
+    const reminders = remind === "keep" ? {} : { remind_hours: remindHours(remind) };
     if (channel === "none") onSave({ notify_type: null });
-    else if (channel === "webhook" || channel === "discord") onSave({ notify_type: channel, notify_webhook_url: hook.trim(), remind_hours });
-    else if (channel === "ntfy") onSave({ notify_type: "ntfy", notify_webhook_url: hook.trim(), notify_ntfy_token: token.trim() || null, remind_hours });
-    else if (channel === "gotify") onSave({ notify_type: "gotify", notify_webhook_url: hook.trim(), notify_gotify_token: token.trim(), remind_hours });
+    else if (channel === "webhook" || channel === "discord") onSave({ notify_type: channel, notify_webhook_url: hook.trim(), ...reminders });
+    else if (channel === "ntfy") onSave({ notify_type: "ntfy", notify_webhook_url: hook.trim(), notify_ntfy_token: token.trim() || null, ...reminders });
+    else if (channel === "gotify") onSave({ notify_type: "gotify", notify_webhook_url: hook.trim(), notify_gotify_token: token.trim(), ...reminders });
     else {
       onSave({
         notify_type: "telegram",
@@ -253,7 +253,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
         notify_telegram_chat_id: chat.trim(),
         notify_telegram_thread_id: thread.trim() || null,
         notify_telegram_silent: silent,
-        remind_hours,
+        ...reminders,
       });
     }
   };
@@ -290,7 +290,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           <TextField id={`${id}-n`} label={channel === "ntfy" ? "Access token" : "App token"} type="password" mono placeholder={channel === "ntfy" ? "Optional" : undefined} value={token} onInput={setToken} problem={missing.token} />
         ) : null}
         {channel !== "none" ? (
-          <Seg<Remind> id={`${id}-m`} label="Remind me while they are down" value={remind} options={REMIND_OPTIONS} onChange={setRemind} hint="Canary repeats each alert this often until that monitor is up again." />
+          <Seg<Remind | "keep"> id={`${id}-m`} label="Remind me while they are down" value={remind} options={[["keep", "Leave as it is"], ...REMIND_OPTIONS]} onChange={setRemind} hint="Canary repeats each alert this often until that monitor is up again." />
         ) : null}
         <Buttons busy={busy} onClose={onClose} />
       </form>

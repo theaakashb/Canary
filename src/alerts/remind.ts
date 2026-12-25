@@ -16,7 +16,8 @@ import { backupHold, darkAnnounced, holdDecision, standbyView, type StandbyMonit
  * to store. A reminder is claimed before it is sent, guarded on the value
  * read, and it is sent once: after a lost answer a second try could be a
  * second message, and the next reminder says the same. A failed one is
- * recorded as the monitor's last failure.
+ * recorded as the monitor's last failure with 0 alerts, unless an alert that
+ * was given up is on show there.
  *
  * Nothing is sent while an alert of the monitor still waits, so a reminder
  * never overtakes the first alert. A paused monitor, by hand or by a
@@ -227,7 +228,10 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
       options.log(`reminder for monitor ${row.id} failed: ${error}`);
       finish.push(
         adapter
-          .prepare("UPDATE alert_status SET failed_at = ?, failed_alerts = skipped + 1, error = ? WHERE monitor_id = ? AND claimed_at = ?")
+          .prepare(
+            `UPDATE alert_status SET failed_at = ?, failed_alerts = 0, error = ?
+             WHERE monitor_id = ? AND claimed_at = ? AND (failed_at IS NULL OR failed_alerts = 0)`,
+          )
           .bind(now, error, row.id, now),
       );
       return;

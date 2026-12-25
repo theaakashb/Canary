@@ -72,11 +72,11 @@ export async function sendTestAlert(
   return outcome.ok ? { ok: true } : { ok: false, reason: "failed", error: outcome.error };
 }
 
-/** A monitor's last given-up delivery, as the admin API shows it. Never holds a secret. */
+/** A monitor's last given-up delivery or failed reminder, as the admin API shows it. Never holds a secret. */
 export interface AlertFailure {
   /** When the alerts were given up (epoch ms). */
   at: number;
-  /** How many alerts were given up. */
+  /** How many alerts were given up; 0 when it was a reminder that failed. */
   alerts: number;
   error: string;
 }

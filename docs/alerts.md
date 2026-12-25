@@ -229,7 +229,8 @@ as for one monitor. The ntfy or Gotify token you type is saved on each monitor.
 For ntfy you can leave it empty to have none.
 
 The dialog also sets the [reminder](#get-a-reminder-while-a-monitor-is-down) for
-all of them. It starts at **Off**, so choose it again if they had one.
+all of them. It starts at **Leave as it is**, which keeps what each monitor has.
+Choosing **Nothing** as the channel turns reminders off too.
 
 ## Get a reminder while a monitor is down
 
@@ -248,8 +249,9 @@ still down, 3 h after it went down, 2026-12-25 21:00 UTC
 - While the monitor is paused or in maintenance there are no reminders. If it is
   still down afterwards and a reminder is overdue, one arrives after Canary has
   checked it again. For a push monitor that is its next push or missed push.
-- Canary tries each reminder once. If it fails, the monitor shows the failed
-  alert and the next reminder comes at its usual time.
+- Canary tries each reminder once. If it fails, the monitor shows **Reminder
+  failed** and the next reminder comes at its usual time. If the monitor already
+  shows an alert that was not sent, that note stays instead.
 - If the first alert could not be delivered, no reminder goes out while Canary
   is still trying. After it gives up, the next reminder says that an earlier
   change was not sent.
@@ -338,8 +340,9 @@ To hear about it when Canary itself stops or cannot deliver alerts, set
 
 1. Open the **Alerts** page. **None** means the monitor has no channel.
    **failed** shows when Canary gave up, why, and how many alerts were not
-   sent. The note stays after you fix the cause, until a later failure replaces
-   it, so check its time.
+   sent. **reminder failed** means only a reminder was lost, not a change. The
+   note stays after you fix the cause, until a later failed alert replaces it,
+   so check its time.
 2. [Send a test alert](#send-a-test-alert) and read the answer.
 
 | The test says | Check |

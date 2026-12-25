@@ -3,7 +3,7 @@
 import { useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText, saveFailure } from "../lib/api.ts";
 import { routeNotice } from "../lib/router.ts";
-import { every as everyText, sentence, when } from "../lib/format.ts";
+import { every as everyText, failureText, when } from "../lib/format.ts";
 import {
   EVERY_UNITS,
   FIELD_ORDER,
@@ -337,8 +337,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
       <fieldset class="cn-fieldset">
         <legend>Alerts</legend>
         {existing?.alert_failure ? (
-          <Notice lead="Alert failed." problem>
-            {`${sentence(existing.alert_failure.error)} Canary stopped trying ${when(existing.alert_failure.at, data.now)}. ${existing.alert_failure.alerts} alert${existing.alert_failure.alerts === 1 ? " was" : "s were"} not sent.`}
+          <Notice lead={failureText(existing.alert_failure, data.now).lead} problem>
+            {failureText(existing.alert_failure, data.now).text}
           </Notice>
         ) : null}
         <Seg
