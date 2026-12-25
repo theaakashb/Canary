@@ -468,7 +468,7 @@ backup by hand is never changed or deleted by a copy.
 
 A window switched off on the main is copied as off. A backup on an older
 version does not know the switch, so while any window is off it refuses the
-whole copy, and the main shows that it did. Update the backup first.
+whole copy, and the main shows why. Update the backup first.
 
 ## What it does not cover
 
