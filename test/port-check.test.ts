@@ -14,7 +14,7 @@ import { HOME_UNREACHABLE, type FetchLike } from "../src/scheduler/http-check.ts
 import { CLOUDFLARE_LIMITS, NODE_LIMITS, type TickLimits } from "../src/scheduler/limits.ts";
 import { nodeConnect } from "../src/scheduler/node-connect.ts";
 import { runPortCheck, type ConnectLike } from "../src/scheduler/port-check.ts";
-import { checkPortTarget, checkTarget } from "../src/scheduler/target.ts";
+import { checkPortTarget, checkTarget, isPortUrl } from "../src/scheduler/target.ts";
 import { HOME_FIRST_EVERY, HOME_FIRST_MINUTES, planChecks, runTick } from "../src/scheduler/tick.ts";
 import { prepareSync, runPreparedSync } from "../src/sync/client.ts";
 import { readSyncOut } from "../src/sync/state.ts";
@@ -389,11 +389,12 @@ test("Cloudflare: web monitors that fall due together do not keep a home device 
 });
 
 test("Cloudflare: a home device that can wait 8 minutes without ports may wait longer than 29 with them, but recovers", async () => {
+  // The home check's own turn, once in its 2 hours, comes after the end.
   // 36 web monitors every minute and 8 every 9 minutes leave the 4 places it needs in one minute of nine.
   const setup = async () => {
     await many(36, "web", web, {});
     for (const i of [0, 1, 2, 3, 4, 5, 6, 8]) await many(1, `nine${i}-`, web, { interval_seconds: 540, own_at: H + (i - 9) * MIN, own_state: "up" });
-    await many(1, "home", home, { interval_seconds: 3600, follow_redirects: 1, own_at: H - 47 * MIN, own_state: "up" });
+    await many(1, "home", home, { interval_seconds: 7200, follow_redirects: 1, own_at: H - 107 * MIN, own_state: "up" });
   };
   const up = (minute: number): boolean => minute < 12 || minute >= 26;
   await setup();
@@ -503,6 +504,107 @@ test("Cloudflare: in random mixes near the limit, a home check that waits 5 minu
   // The mixes must reach the case this is about.
   assert.ok(seen.met > 100 && seen.late > 20 && seen.longest > 20, JSON.stringify(seen));
 });
+
+test("Cloudflare: a home device that follows redirects is checked within its interval while web checks nearly fill the minute", async () => {
+  // 38.8 of the 40 a minute. The web checks leave 2 places, the home check needs 4.
+  await many(38, "web", web, {});
+  await many(1, "home", home, { interval_seconds: 300, follow_redirects: 1 });
+  const ran = await simulate(60, () => false, outage);
+  assert.ok(nextCheck(ran.get("home0"), 20) <= 25, `${ran.get("home0")}`);
+  assert.equal((await getMonitor(sqlite.adapter, "home0")).state, "up");
+  // Two web checks wait a minute for each home check.
+  for (let i = 0; i < 38; i += 1) assert.ok(longestGap(ran.get(`web${i}`), 60) <= 2, `web${i}: ${ran.get(`web${i}`)}`);
+});
+
+test("Cloudflare: a home device that never comes back does not keep the ones behind it waiting", async () => {
+  const add = (id: string, more: object) =>
+    insertMonitor(sqlite.adapter, pull(id, `${home("home0")}/${id}`, { interval_seconds: 300, own_message: HOME_UNREACHABLE, own_at: H - 60 * MIN, ...more }));
+  const rows = [await add("dead", { follow_redirects: 1, own_at: H - 90 * MIN }), await add("other", {})];
+  for (let i = 0; i < 38; i += 1) rows.push(await insertMonitor(sqlite.adapter, pull(`web${i}`, web(`web${i}`), { own_state: "up", own_at: H - MIN })));
+  const homes = (minute: number) => planChecks(rows, H + minute * MIN, CLOUDFLARE_LIMITS).checks.map((row) => row.id).filter((id) => !id.startsWith("web"));
+  const turn = [0, 1, 2, 3, 4].find((minute) => (H / MIN + minute) % 5 === 0)!;
+  assert.deepEqual(homes(turn), ["dead"]);
+  assert.deepEqual(homes(turn + 1), ["other"]);
+});
+
+for (const seedStart of [71, 72, 73]) {
+  test(`Cloudflare: in random mixes up to the limit, a home check that follows redirects is tried once an interval, also for a day without the tunnel (seed ${seedStart})`, () => {
+    let seed = seedStart;
+    const below = (n: number): number => {
+      seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+      return Math.floor((seed / 2 ** 32) * n);
+    };
+    const minutesOf = (row: MonitorRecord): number => Math.ceil(row.interval_seconds / 60);
+    let waited = 0;
+    for (let mix = 0; mix < 24; mix += 1) {
+      const rows: MonitorRecord[] = [];
+      const load = { all: 0, body: 0, home: 0 };
+      const add = (id: string, url: string, seconds: number, more: Partial<MonitorRecord> = {}): void => {
+        const row = { id, url, type: "pull", paused: 0, interval_seconds: seconds, own_at: H - below(seconds) * 1000, own_state: "up", own_message: "ok", fail_count: 0, follow_redirects: 0, keyword: null, json_path: null, ...more } as MonitorRecord;
+        const rate = 60 / seconds;
+        const cost = (row.follow_redirects ? 4 : 1) * rate;
+        const redirectingHome = id.startsWith("home") && row.follow_redirects ? cost : 0;
+        // Home checks that follow redirects take half of the budget at most, as the bound in the spec says.
+        if (load.all + cost > 40 || (row.keyword !== null && load.body + rate > 4) || load.home + redirectingHome > 20) return;
+        load.all += cost;
+        load.home += redirectingHome;
+        if (row.keyword !== null) load.body += rate;
+        rows.push(row);
+      };
+      const body = (oneIn: number) => ({ keyword: below(oneIn) === 0 ? "ok" : null });
+      for (let i = 1 + below(mix % 4 === 0 ? 40 : 5); i > 0; i -= 1) {
+        const never = below(3) === 0 ? { own_at: null, own_state: null, own_message: HOME_UNREACHABLE } : {};
+        add(`home${i}`, home(`home${i}`), [60, 90, 120, 300, 300, 600, 900, 3600][below(8)], { follow_redirects: below(4) === 0 ? 0 : 1, ...body(4), ...never });
+      }
+      for (let i = 28 + below(12); i > 0; i -= 1) add(`web${i}`, web(`web${i}`), 60, body(12));
+      for (let i = mix % 2 === 0 ? 0 : 20; i > 0; i -= 1) add(`${below(2) === 0 ? "quiet" : "work"}${i}`, port(`p${i}`), [60, 300, 600][below(3)]);
+      for (let i = below(200); i > 0; i -= 1) add(`web-${i}`, web(`s${i}`), [120, 180, 300, 420, 600, 900, 3600][below(7)], { follow_redirects: below(10) === 0 ? 1 : 0, ...body(10) });
+
+      // Every third mix has no tunnel for a day. In the others each device comes and goes by itself, and some never come back.
+      const day = mix % 3 === 0;
+      const minutes = day ? 1440 : 300;
+      const awake = new Map(rows.map((row) => [row.id, below(4) > 0]));
+      const tried = new Map<string, number>();
+      const checkGap = (row: MonitorRecord, minute: number): void => {
+        if (row.own_state !== null || !row.follow_redirects) return;
+        const gap = minute - (tried.get(row.id) ?? -1);
+        waited += gap > 1 ? 1 : 0;
+        assert.ok(gap <= minutesOf(row), `mix ${mix}, minute ${minute}, ${row.id}: ${gap} minutes, interval ${minutesOf(row)}`);
+      };
+      const checkLate = (row: MonitorRecord, now: number, minute: number): void => {
+        if (row.id.startsWith("home") || minute < 60) return;
+        const late = (now - row.own_at!) / MIN - row.interval_seconds / 60;
+        assert.ok(late <= (isPortUrl(row.url) ? 30 : 10), `mix ${mix}, minute ${minute}: ${row.id} is ${late} minutes late`);
+      };
+      for (let minute = 0; minute < minutes; minute += 1) {
+        const now = H + minute * MIN;
+        if (!day && minute % 40 === 0) for (const id of awake.keys()) if (id !== "home1") awake.set(id, below(4) > 0);
+        const plan = planChecks(rows, now, CLOUDFLARE_LIMITS);
+        assert.ok(plan.checks.length <= 40 && plan.reserved <= 40);
+        let silent = 0;
+        for (const row of plan.checks) {
+          if (isPortUrl(row.url) && silent >= CLOUDFLARE_LIMITS.maxSilentPorts) continue;
+          checkGap(row, minute);
+          checkLate(row, now, minute);
+          tried.set(row.id, minute);
+          if (row.id.startsWith("home") && (day || !awake.get(row.id))) {
+            if (row.own_at !== null && now - row.own_at >= row.interval_seconds * 1000 + 30_000) Object.assign(row, { own_state: null, own_message: HOME_UNREACHABLE });
+            continue;
+          }
+          const down = row.id.startsWith("quiet");
+          if (down) silent += 1;
+          Object.assign(row, { own_at: now, own_state: "up", own_message: "ok", fail_count: down ? row.fail_count + 1 : 0 });
+        }
+      }
+      for (const row of rows) {
+        checkGap(row, minutes - 1);
+        checkLate(row, H + (minutes - 1) * MIN, minutes);
+      }
+    }
+    // The mixes must reach the case this is about.
+    assert.ok(waited > 1000, `${waited}`);
+  });
+}
 
 test("the order of a tick on Cloudflare, as in the spec's table", async () => {
   const add = (id: string, url: string, age: number, more: object = {}) =>

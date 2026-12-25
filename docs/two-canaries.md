@@ -359,6 +359,13 @@ What it cannot do:
   message about `Home Canary` still comes, as in step 2. It counts the devices
   that already show no data at that moment. A device that is checked less often
   may not have missed a check yet, and is then not counted.
+- Near the limit of 40 checks a minute, a device can stay on no data for a while
+  after home is back, until a minute has room for its check. If its monitor
+  follows redirects, which counts as 4 checks, Canary tries it at least once
+  every interval. A 5-minute monitor is then tried within 5 minutes. For each
+  try, up to 4 other checks may run later, usually by one minute. This holds
+  while home monitors that follow redirects take no more than half of the 40
+  checks.
 - A monitor uses a route only when its scheme, host and port are exactly those
   of an `origin`. The backup refuses every other home address, also when a
   device redirects to it.

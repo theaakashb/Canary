@@ -65,6 +65,8 @@ that worked and three failing ones, but for 10 of every 29 minutes it goes befor
 all ports. So once home is back, ports hold up its next check by 29 minutes at
 most, and usually not at all. That holds if the device would get a place within
 5 minutes without the ports. Very close to the monitor limit it can take longer.
+A device whose monitor follows redirects is
+[also tried once every interval](two-canaries.md#let-the-backup-see-your-home).
 While home stays unreachable and its devices fill
 every place left, ports can wait those 10 minutes too.
 
