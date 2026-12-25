@@ -26,7 +26,7 @@ import type { FetchLike } from "../src/scheduler/http-check.ts";
 import { readSchedulerContext } from "../src/scheduler/last-run.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS, NODE_LIMITS, type TickLimits } from "../src/scheduler/limits.ts";
 import { applyPush, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
-import { createD1Backend, createSqliteBackend, insertMonitor, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { insertMonitor, recordingAdapter, resetBackend, d1, sqlite, useBackends, bothAdapters as both } from "./helpers/backends.ts";
 import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
 import { startTargets, type FakeTargets } from "./helpers/targets.ts";
 
@@ -60,21 +60,16 @@ const NODE_ALERTS: AlertLimits = { ...NODE_ALERT_LIMITS, timeoutMs: SHORT };
 const CF_TICK: TickLimits = { ...CLOUDFLARE_LIMITS, maxTimeoutMs: SHORT, deadlineMs: 7 * SHORT + 1000, allowPrivateTargets: true };
 const NODE_TICK: TickLimits = { ...NODE_LIMITS, maxTimeoutMs: SHORT };
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let fake: FakeAlerts;
 let targets: FakeTargets;
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   fake = await startFakeAlerts();
   targets = await startTargets();
 });
 
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   await fake.close();
   await targets.close();
 });
@@ -94,11 +89,6 @@ beforeEach(async () => {
   fake.reset();
   targets.reset();
 });
-
-function both(name: string, fn: (adapter: DbAdapter) => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1.adapter));
-  test(`${name} [sqlite]`, async () => fn(sqlite.adapter));
-}
 
 function webhook(name: string): Partial<MonitorRecord> {
   return { notify_type: "webhook", notify_webhook_url: fake.url(`/hook/${name}`) };

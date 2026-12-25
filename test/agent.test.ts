@@ -12,7 +12,7 @@ import type { DbAdapter } from "../src/db/types.ts";
 import { CLOUDFLARE_LIMITS, NODE_LIMITS } from "../src/scheduler/limits.ts";
 import { startNodeScheduler } from "../src/scheduler/node-timer.ts";
 import { applyPush, evaluateMonitor, setMonitorPaused, type MonitorState } from "../src/state/engine.ts";
-import { createD1Backend, createSqliteBackend, insertMonitor, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { insertMonitor, recordingAdapter, resetBackend, type TestBackend, d1, sqlite, useBackends, resetScheduler } from "./helpers/backends.ts";
 import { startFakeAlerts, type FakeAlerts, type FakeRequest } from "./helpers/fake-alerts.ts";
 
 const SEC = 1000;
@@ -24,19 +24,14 @@ const SHORT = 300;
 const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const ALERTS: AlertLimits = { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs: SHORT, allowPrivateTargets: true };
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let fake: FakeAlerts;
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   fake = await startFakeAlerts();
 });
 
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   await fake.close();
 });
 
@@ -44,7 +39,7 @@ beforeEach(async () => {
   for (const { adapter } of [d1, sqlite]) {
     await resetBackend(adapter);
     await adapter.prepare("DELETE FROM settings").run();
-    await adapter.prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL").run();
+    await resetScheduler(adapter);
   }
   fake.reset();
 });

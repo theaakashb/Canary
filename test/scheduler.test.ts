@@ -11,8 +11,6 @@ import { startNodeScheduler } from "../src/scheduler/node-timer.ts";
 import { checkTarget, isPrivateHostname } from "../src/scheduler/target.ts";
 import { planChecks, retentionBatch, runTick, type TickReport } from "../src/scheduler/tick.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getAlerts,
   getDailyRollups,
   getEvents,
@@ -21,7 +19,11 @@ import {
   insertMonitor,
   recordingAdapter,
   resetBackend,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  bothAdapters as both,
+  resetScheduler,
 } from "./helpers/backends.ts";
 import { startTargets, type FakeTargets } from "./helpers/targets.ts";
 
@@ -43,38 +45,24 @@ const CF: TickLimits = {
 };
 const NODE: TickLimits = { ...NODE_LIMITS, maxTimeoutMs: TIMEOUT, deadlineMs: 10 * TIMEOUT };
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let targets: FakeTargets;
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   targets = await startTargets();
 });
 
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   await targets.close();
 });
 
 beforeEach(async () => {
   for (const backend of [d1, sqlite]) {
     await resetBackend(backend.adapter);
-    await backend.adapter
-      .prepare(
-        "UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1",
-      )
-      .run();
+    await resetScheduler(backend.adapter);
   }
   targets.reset();
 });
-
-function both(name: string, fn: (adapter: DbAdapter, backend: "d1" | "sqlite") => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1.adapter, "d1"));
-  test(`${name} [sqlite]`, async () => fn(sqlite.adapter, "sqlite"));
-}
 
 async function setLastRun(adapter: DbAdapter, at: number | null): Promise<void> {
   await adapter.prepare("UPDATE scheduler_state SET last_run_at = ? WHERE id = 1").bind(at).run();

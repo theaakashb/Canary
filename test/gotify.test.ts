@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, test } from "node:test";
 import { bindToken, gotifySendAddress } from "../src/alerts/address.ts";
 import { sendToDestination } from "../src/alerts/channels.ts";
@@ -17,7 +16,8 @@ import type { ApiMonitor } from "../src/client/lib/types.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { applyPush, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
 import { syncCopiedChannels } from "../src/sync/channel.ts";
-import { createD1Backend, createSqliteBackend, getMonitor, insertMonitor, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { getMonitor, insertMonitor, resetBackend, d1, sqlite, useBackends, bothAdapters as both } from "./helpers/backends.ts";
+import { listen } from "./helpers/targets.ts";
 
 const H = 1_700_006_400_000;
 const MIN = 60_000;
@@ -30,17 +30,14 @@ interface Received {
   body: { title?: unknown; message?: unknown; priority?: unknown; extras?: unknown };
 }
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let server: Server;
 let base: string;
 const received: Received[] = [];
 /** Answers every request with this status instead, when set. */
 let forced: number | null = null;
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   // Answers like Gotify's POST /message: 401 without a known token, 400 without a message.
   server = createServer((request, response) => {
     let text = "";
@@ -59,12 +56,9 @@ before(async () => {
       answer(200, { id: received.length, appid: 1, ...body });
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  base = `http://127.0.0.1:${await listen(server)}`;
 });
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   server.closeAllConnections();
   server.close();
 });
@@ -73,11 +67,6 @@ beforeEach(async () => {
   received.length = 0;
   forced = null;
 });
-
-function both(name: string, fn: (adapter: DbAdapter) => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1.adapter));
-  test(`${name} [sqlite]`, async () => fn(sqlite.adapter));
-}
 
 const gotify = (token = TOKEN, address = base): Partial<MonitorRecord> => ({
   notify_type: "webhook",

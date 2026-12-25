@@ -21,14 +21,15 @@ import { startNodeScheduler } from "../src/scheduler/node-timer.ts";
 import { runTick } from "../src/scheduler/tick.ts";
 import { DAY_MS, type MonitorRecord } from "../src/state/engine.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getAlerts,
   getMonitor,
   insertMonitor,
   recordingAdapter,
   resetBackend,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  resetScheduler,
 } from "./helpers/backends.ts";
 import { makeCertificate } from "./helpers/tls.ts";
 
@@ -53,8 +54,6 @@ interface Target {
 }
 
 const targets: Target[] = [];
-let sqlite: TestBackend;
-let d1: TestBackend;
 
 async function startTarget(name: Name): Promise<Target> {
   const server = createServer(certificates[name], (request, response) => {
@@ -81,10 +80,9 @@ async function startTarget(name: Name): Promise<Target> {
   return target;
 }
 
+useBackends();
 before(async () => {
   tls.setDefaultCACertificates([...tls.getCACertificates("default"), ...Object.values(certificates).map((c) => c.cert)]);
-  sqlite = await createSqliteBackend();
-  d1 = await createD1Backend();
 });
 
 after(async () => {
@@ -92,16 +90,12 @@ after(async () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-  await sqlite.close();
-  await d1.close();
 });
 
 beforeEach(async () => {
   for (const { adapter } of [sqlite, d1]) {
     await resetBackend(adapter);
-    await adapter
-      .prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1")
-      .run();
+    await resetScheduler(adapter);
   }
 });
 
