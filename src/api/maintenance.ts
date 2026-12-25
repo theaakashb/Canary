@@ -342,6 +342,11 @@ export async function insertMaintenanceWindow(
   return { ok: true, window: parseMaintenanceWindow({ ...row! }) };
 }
 
+/** SQL that keeps a write from landing when one of these columns changed since the window was read. */
+function unchangedSql(columns: readonly string[]): string {
+  return columns.map((column) => ` AND ${column} IS ?`).join("");
+}
+
 export type UpdateWindowResult =
   | { ok: true; window: MaintenanceWindow }
   | { ok: false; reason: "not_found" | "limit" | "conflict" };
@@ -366,7 +371,7 @@ export async function updateMaintenanceWindow(
   const result = await db
     .prepare(
       `UPDATE maintenance_windows SET ${columns.map((column) => `${column} = ?`).join(", ")}, updated_at = ?
-       WHERE id = ?${schedule.map((column) => ` AND ${column} IS ?`).join("")}
+       WHERE id = ?${unchangedSql(schedule)}
          AND (SELECT COUNT(*) FROM maintenance_windows
               WHERE id <> ? AND (mode = 'repeating' OR ends_at > ?)) < ?`,
     )
@@ -384,11 +389,11 @@ export async function updateMaintenanceWindow(
     .prepare("SELECT * FROM maintenance_windows WHERE id = ?")
     .bind(id)
     .first<MaintenanceWindowRecord>();
+  if (row === null) return { ok: false, reason: "not_found" };
   if ((result.meta.changes ?? 0) === 0) {
-    if (row === null) return { ok: false, reason: "not_found" };
     return { ok: false, reason: schedule.some((column) => row[column] !== before[column]) ? "conflict" : "limit" };
   }
-  return { ok: true, window: parseMaintenanceWindow({ ...row! }) };
+  return { ok: true, window: parseMaintenanceWindow({ ...row }) };
 }
 
 export async function deleteMaintenanceWindow(db: DbAdapter, id: string): Promise<boolean> {
@@ -398,12 +403,13 @@ export async function deleteMaintenanceWindow(db: DbAdapter, id: string): Promis
 
 export type EndWindowResult =
   | { ok: true; window: MaintenanceWindow }
-  | { ok: false; reason: "not_found" | "not_active" };
+  | { ok: false; reason: "not_found" | "not_active" | "conflict" };
 
 /**
  * End the occurrence active at `now` early. A once window's `ends_at` moves
  * to `now`; a repeating window gets `early_end_at`, which ends every
  * occurrence that started before then and leaves future occurrences unchanged.
+ * Nothing is written if the schedule or the switch changed after they were read.
  */
 export async function endMaintenanceWindowEarly(
   db: DbAdapter,
@@ -418,23 +424,22 @@ export async function endMaintenanceWindowEarly(
   const window = parseMaintenanceWindow({ ...row });
   const occurrence = activeOccurrence(window, now);
   if (occurrence === null) return { ok: false, reason: "not_active" };
-  if (window.mode === "once") {
-    await db
-      .prepare("UPDATE maintenance_windows SET ends_at = ?, updated_at = ? WHERE id = ?")
-      // Never at its start, so the window stays valid for a later edit.
-      .bind(Math.max(now, occurrence.start + 1), now, id)
-      .run();
-  } else {
-    await db
-      .prepare("UPDATE maintenance_windows SET early_end_at = ?, updated_at = ? WHERE id = ?")
-      .bind(now, now, id)
-      .run();
-  }
+  const [column, endsAt] =
+    // Never at its start, so the window stays valid for a later edit.
+    window.mode === "once" ? ["ends_at", Math.max(now, occurrence.start + 1)] : ["early_end_at", now];
+  const before = windowColumns(windowInputFrom(window));
+  const read = [...SCHEDULE_COLUMNS, "enabled"];
+  const result = await db
+    .prepare(`UPDATE maintenance_windows SET ${column} = ?, updated_at = ? WHERE id = ?${unchangedSql(read)}`)
+    .bind(endsAt, now, id, ...read.map((name) => before[name]))
+    .run();
   const updated = await db
     .prepare("SELECT * FROM maintenance_windows WHERE id = ?")
     .bind(id)
     .first<MaintenanceWindowRecord>();
-  return { ok: true, window: parseMaintenanceWindow({ ...updated! }) };
+  if (updated === null) return { ok: false, reason: "not_found" };
+  if ((result.meta.changes ?? 0) === 0) return { ok: false, reason: "conflict" };
+  return { ok: true, window: parseMaintenanceWindow({ ...updated }) };
 }
 
 /**

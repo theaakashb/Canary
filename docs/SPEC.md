@@ -880,6 +880,7 @@ A maintenance window is a planned pause. It is stored once in `maintenance_windo
 - A repeating window records `early_end_at`, which ends every occurrence that had started before then, leaving future occurrences unchanged.
 - The early end stays in force after any edit. After a change of schedule it still ends the occurrences that started before it; an occurrence of the new schedule that starts after it is active.
 - Ending when no occurrence is active answers 409 `not_active`.
+- If the schedule or the switch changed after the window was read, ending answers 503 `conflict` and changes nothing.
 
 **Answers.** Admin monitor answers include `pause_reason` (`manual`, `maintenance` or null) and `maintenance`: null, or `{"id","name","ends_at"}` of the active window covering the monitor. Window answers include `current`: the active occurrence's `{"starts_at","ends_at"}`, or null.
 
