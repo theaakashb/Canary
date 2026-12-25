@@ -11,7 +11,7 @@ import { app } from "../src/app.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { CLOUDFLARE_LIMITS, NODE_LIMITS } from "../src/scheduler/limits.ts";
 import { startNodeScheduler } from "../src/scheduler/node-timer.ts";
-import { applyPush, setMonitorPaused, type MonitorState } from "../src/state/engine.ts";
+import { applyPush, evaluateMonitor, setMonitorPaused, type MonitorState } from "../src/state/engine.ts";
 import { createD1Backend, createSqliteBackend, insertMonitor, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
 import { startFakeAlerts, type FakeAlerts, type FakeRequest } from "./helpers/fake-alerts.ts";
 
@@ -177,6 +177,42 @@ both("when the results all say up, the reason of a missed push or a failed sub-c
   assert.deepEqual(sent()[1].results.map((result) => result.status), ["up"]);
 });
 
+both("a sub-check that failed before the monitor's own successful push is the reason, never that push's text", async (adapter) => {
+  await switchOn(adapter);
+  const failDisk = async (id: string, at: number) =>
+    assert.equal((await applyPush(adapter, id, { status: "down", at, message: "raid degraded", check: "disk" }, { lastRunAt: null })).ok, true);
+  const check = (index: number) => {
+    const { json, body } = asked()[index];
+    const data = json!.data as { monitor: { untrusted_down_reason: string }; results: { status: string }[] };
+    assert.equal(data.monitor.untrusted_down_reason, "raid degraded");
+    assert.equal(data.results.at(-1)!.status, "up");
+    assert.doesNotMatch(body, /PRIVATE SUCCESS TEXT/);
+  };
+
+  // The monitor's first own push.
+  await monitor(adapter, "first");
+  await failDisk("first", H);
+  await push(adapter, "first", H + SEC, "up", "PRIVATE SUCCESS TEXT");
+  await tick(adapter, H + 2 * SEC);
+  assert.equal(asked().length, 1);
+  check(0);
+
+  // An established monitor, with an older outage, at "no data" after Canary itself was stopped.
+  const start = H + 2 * HOUR;
+  await monitor(adapter, "known");
+  await adapter.prepare("UPDATE monitors SET interval_seconds = 60 WHERE id = 'known'").run();
+  await push(adapter, "known", start - MIN, "down", "older fault");
+  await push(adapter, "known", start, "up", "PRIVATE SUCCESS TEXT");
+  const back = start + HOUR;
+  await evaluateMonitor(adapter, "known", back, { lastRunAt: start + SEC });
+  assert.equal((await adapter.prepare("SELECT state FROM monitors WHERE id = 'known'").first<{ state: string | null }>())!.state, null);
+  await failDisk("known", back + SEC);
+  await push(adapter, "known", back + 2 * SEC, "up", "PRIVATE SUCCESS TEXT");
+  await tick(adapter, back + 3 * SEC);
+  assert.equal(asked().length, 2);
+  check(1);
+});
+
 test("the payload: last 10 results, error texts only for failures, cut to 512, 20 other names", () => {
   const results = Array.from({ length: 12 }, (_, index) => ({
     at: H + index * MIN,
@@ -196,6 +232,8 @@ test("the payload: last 10 results, error texts only for failures, cut to 512, 2
   const { untrusted_down_reason: reason, ...rest } = pushed.monitor as Record<string, string>;
   assert.deepEqual(rest, { name: "Web - Example", type: "push", state: "down", since: new Date(H).toISOString() });
   assert.equal(reason.length, 512);
+  const gone = agentPayload({ ...subject, type: "push", reason: null }, H).data as { monitor: object };
+  assert.equal("untrusted_down_reason" in gone.monitor, false);
   assert.match(reason, /^at nas\.lan r/);
   assert.match((data("pull").monitor as Record<string, string>).untrusted_down_reason, /^at \[address\] r/);
   assert.equal(pushed.results.length, 10);
