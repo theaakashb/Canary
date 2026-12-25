@@ -20,6 +20,7 @@ import {
   BODY_CHECKS_SCHEMA_SQL,
   DOWN_REMINDERS_SCHEMA_SQL,
   MAINTENANCE_SWITCH_SCHEMA_SQL,
+  REQUEST_HEADERS_SCHEMA_SQL,
   FAILURES_FOR_DOWN_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
@@ -48,6 +49,7 @@ const ALL_IDS = [
   "0015_body_checks",
   "0016_down_reminders",
   "0018_maintenance_switch",
+  "0019_request_headers",
   "0021_failures_for_down",
 ];
 
@@ -85,6 +87,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(reminders.trim(), DOWN_REMINDERS_SCHEMA_SQL.trim());
   const maintenanceSwitch = await readFile(join(dir, "0018_maintenance_switch.sql"), "utf8");
   assert.equal(maintenanceSwitch.trim(), MAINTENANCE_SWITCH_SCHEMA_SQL.trim());
+  const requestHeaders = await readFile(join(dir, "0019_request_headers.sql"), "utf8");
+  assert.equal(requestHeaders.trim(), REQUEST_HEADERS_SCHEMA_SQL.trim());
   const failuresForDown = await readFile(join(dir, "0021_failures_for_down.sql"), "utf8");
   assert.equal(failuresForDown.trim(), FAILURES_FOR_DOWN_SCHEMA_SQL.trim());
   assert.deepEqual(
@@ -297,6 +301,7 @@ for (const backend of ["sqlite", "d1"] as const) {
         "0015_body_checks",
         "0016_down_reminders",
         "0018_maintenance_switch",
+        "0019_request_headers",
         "0021_failures_for_down",
       ]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
@@ -355,6 +360,29 @@ for (const backend of ["sqlite", "d1"] as const) {
       await adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES ('m', 'Example', 'push', 60, 'r', 0, 0)").run();
       assert.ok((await applyMigrations(adapter)).includes("0016_down_reminders"));
       assert.equal((await adapter.prepare("SELECT remind_hours FROM monitors").first<{ remind_hours: number | null }>())?.remind_hours, null);
+    } finally {
+      sqlite?.close();
+      await d1?.close();
+    }
+  });
+}
+
+for (const backend of ["sqlite", "d1"] as const) {
+  test(`0019 applies before or after later migrations, and the previous version's writes keep working [${backend}]`, async () => {
+    const d1 = backend === "d1" ? await createD1Backend({ migrate: false }) : null;
+    const sqlite = backend === "sqlite" ? createSqliteAdapter(":memory:") : null;
+    const adapter: DbAdapter = d1?.adapter ?? sqlite!;
+    const insert = (id: string) =>
+      adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES (?, 'Example', 'pull', 60, 'r', 0, 0)").bind(id).run();
+    try {
+      const later = { id: "0022_example", sql: "ALTER TABLE monitors ADD COLUMN example INTEGER;" };
+      await applyMigrations(adapter, MIGRATIONS.filter((m) => m.id !== "0019_request_headers"));
+      await insert("before");
+      assert.deepEqual(await applyMigrations(adapter), ["0019_request_headers"]);
+      assert.deepEqual(await applyMigrations(adapter, [...MIGRATIONS, later]), ["0022_example"]);
+      await insert("after");
+      const rows = await adapter.prepare("SELECT basic_auth, request_headers FROM monitors").all<Record<string, unknown>>();
+      assert.deepEqual(rows.results.map((row) => ({ ...row })), Array(2).fill({ basic_auth: null, request_headers: null }));
     } finally {
       sqlite?.close();
       await d1?.close();

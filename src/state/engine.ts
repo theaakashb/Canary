@@ -137,6 +137,9 @@ export interface MonitorRecord {
   failures_for_down: number;
   /** 1 when the check skips TLS certificate verification for its own host (Docker/Node only). */
   ignore_tls: number;
+  /** The login and the request headers, each stored with its origin (migration 0019). Secrets. */
+  basic_auth: string | null;
+  request_headers: string | null;
   /** The admin list's group, or null for none (migration 0009). Never public. */
   group_name: string | null;
   /** The main Canary's monitor id this row is a copy of; null for a monitor made here (migration 0011). */
@@ -476,6 +479,8 @@ export function pullCheckKey(row: MonitorRecord): string {
     row.keyword_inverted ?? 0,
     row.json_path ?? null,
     row.json_value ?? null,
+    row.basic_auth ?? null,
+    row.request_headers ?? null,
   ]);
 }
 

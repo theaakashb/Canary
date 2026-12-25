@@ -87,6 +87,11 @@ Before rolling back, check what the older version would read wrongly:
   the text appears** or a JSON check. That version reads the first as an
   ordinary keyword, so a healthy page shows as down and a page with the text
   shows as up. It ignores the second, so a wrong value shows as up.
+- **Without migration `0019`:** pause the monitors that send a login or request
+  headers. That version checks them without, so a page behind a login shows as
+  down. If it also copies settings to a backup, the backup gets them too, and
+  shows them as down as well. If you change such a monitor's address there,
+  Canary does not send the old values to the new server when you return.
 - **Without migration `0018`:** delete the maintenance windows you switched
   off. That version ignores the switch and treats every window as on, so it
   pauses their monitors without any error: no checks and no alerts while those

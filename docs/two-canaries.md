@@ -243,7 +243,12 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
      not counted among the checks at home;
    - [port checks](port-checks.md) that Cloudflare does not allow, and all port
      checks while the backup runs a version without them. Only the main one
-     lists these.
+     lists these;
+   - web checks with a [login or request
+     headers](http-checks.md#pages-behind-a-login). These are secrets, so they
+     are never sent, and without them the backup would report the page as down.
+     This holds for devices with a home route too. Only the main one lists them.
+     A copy the backup already has is removed when you add a login.
 
    A backup on Cloudflare also does not warn
    [before a certificate expires](http-checks.md#certificate-expiry-docker--node-only).
@@ -359,16 +364,18 @@ What it cannot do:
   message about `Home Canary` still comes, as in step 2. It counts the devices
   that already show no data at that moment. A device that is checked less often
   may not have missed a check yet, and is then not counted.
-- Near the limit of 40 checks a minute, a device can stay on no data for a while
-  after home is back, until a minute has room for its check. If its monitor
-  follows redirects, which counts as 4 checks, Canary tries it at least once
-  every interval. A 5-minute monitor is then tried within 5 minutes, or a
+- Near the limit of 40 checks a minute, a device can stay on no data for a
+  while after home is back, until a minute has room for its check. If its
+  monitor follows redirects, which counts as 4 checks, Canary tries it at least
+  once every interval. A 5-minute monitor is then tried within 5 minutes, or a
   minute later if Cloudflare skips a run. This holds while home monitors that
   follow redirects take no more than half of the 40 checks, and at most 4 of
   them have a keyword or JSON check. For each try, up to 4 other checks may run
-  later, usually by one minute. With 38 web monitors checked every minute and
-  one 5-minute device that stays away, the same two web monitors skip one
-  minute in five until it is back.
+  later, usually by one minute. If home monitors take more than half of the 40,
+  other checks can wait much longer while home is away: 39 minutes in one
+  plausible setup, and almost two hours in the worst one tried. With 38 web
+  monitors checked every minute and one 5-minute device that stays away, the
+  same two web monitors skip one minute in five until it is back.
 - A monitor uses a route only when its scheme, host and port are exactly those
   of an `origin`. The backup refuses every other home address, also when a
   device redirects to it.

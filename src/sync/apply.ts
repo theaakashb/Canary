@@ -130,6 +130,8 @@ function monitorMatches(row: MonitorRecord | undefined, target: MonitorTarget): 
     row.sync_alerts === (m.alerts ? 1 : 0) &&
     (row.remind_hours ?? null) === (m.remind_hours ?? null) &&
     row.push_token === m.push_token &&
+    (row.basic_auth ?? null) === null &&
+    (row.request_headers ?? null) === null &&
     row.push_limit_per_hour === m.push_limit_per_hour &&
     row.notify_type === c.notify_type &&
     row.notify_service === c.notify_service &&
@@ -307,6 +309,8 @@ function checkConfigChanged(existing: MonitorRecord, payload: SyncMonitorPayload
     existing.timeout_ms !== payload.timeout_ms ||
     existing.latency_threshold_ms !== payload.latency_threshold_ms ||
     existing.follow_redirects !== (payload.follow_redirects ? 1 : 0) ||
+    (existing.basic_auth ?? null) !== null ||
+    (existing.request_headers ?? null) !== null ||
     (existing.keyword ?? null) !== payload.keyword ||
     (existing.keyword_inverted ?? 0) !== (payload.keyword_inverted ? 1 : 0) ||
     (existing.json_path ?? null) !== (payload.json_path ?? null) ||
@@ -389,7 +393,7 @@ function configUpdateStatement(
       `UPDATE monitors SET
          name = ?, type = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?, latency_threshold_ms = ?,
-         follow_redirects = ?, keyword = ?, keyword_inverted = ?, json_path = ?, json_value = ?, failures_for_down = ?, group_name = ?, copied_from = ?, sync_alerts = ?, remind_hours = ?, push_token = ?,
+         follow_redirects = ?, basic_auth = NULL, request_headers = NULL, keyword = ?, keyword_inverted = ?, json_path = ?, json_value = ?, failures_for_down = ?, group_name = ?, copied_from = ?, sync_alerts = ?, remind_hours = ?, push_token = ?,
          notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -647,6 +651,9 @@ export async function applySync(
         current.failures_for_down !== (m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN) ||
         (current.group_name ?? null) !== m.group ||
         current.push_token !== m.push_token ||
+        // Typed here while the copy was off: the main never sends a monitor that has them.
+        (current.basic_auth ?? null) !== null ||
+        (current.request_headers ?? null) !== null ||
         current.push_limit_per_hour !== m.push_limit_per_hour ||
         current.sync_alerts !== (m.alerts ? 1 : 0) ||
         (current.remind_hours ?? null) !== (m.remind_hours ?? null) ||
@@ -683,6 +690,8 @@ export async function applySync(
           timeout_ms: m.timeout_ms,
           latency_threshold_ms: m.latency_threshold_ms,
           follow_redirects: m.follow_redirects ? 1 : 0,
+          basic_auth: null,
+          request_headers: null,
           keyword: m.keyword,
           keyword_inverted: m.keyword_inverted ? 1 : 0,
           json_path: m.json_path ?? null,

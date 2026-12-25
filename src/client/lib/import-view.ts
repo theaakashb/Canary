@@ -307,9 +307,9 @@ function translateGap(gap: string): string {
     const n = /^maxredirects (\d+)/.exec(gap)?.[1];
     return `Follows at most 3 redirects instead of ${n ?? "more"}.`;
   }
-  if (gap.startsWith("HTTP basic auth is not supported")) return "Basic auth is not imported.";
+  if (gap.startsWith("HTTP basic auth")) return "Basic auth is not imported. Add the login to the monitor in Canary.";
   if (gap.startsWith("Request body is not imported")) return "Request bodies are not imported.";
-  if (gap.startsWith("Request headers") || gap.includes("request headers")) return "Custom request headers are not imported.";
+  if (gap.startsWith("Request headers") || gap.includes("request headers")) return "Custom request headers are not imported. Add them to the monitor in Canary.";
   if (gap.startsWith("Certificate expiry alerts")) return "Certificate expiry alerts are not imported; Canary does not watch this certificate.";
   if (gap.startsWith("Maintenance windows are not imported")) return `${stripFields(gap)}`;
   if (gap.startsWith("Status-page groups are not imported")) return stripFields(gap);
@@ -1053,7 +1053,7 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   gapKind("auth-unreadable", "auth_method could not be read", "auth_method could not be read and was not imported.", "Details, What's different", "The login method could not be read and was not imported."),
   gapKind("basic-auth-unreadable", "Basic-auth credentials", "Basic-auth credentials (basic_auth_*) could not be read and were not imported.", "Details, What's different", "Login details could not be read and were not imported."),
   gapKind("ntlm", "NTLM authentication", 'NTLM authentication (auth_method "ntlm") is not supported by Canary and was not imported.', "Details, What's different", "NTLM login is not supported and was not imported."),
-  gapKind("basic-auth", "HTTP basic auth is not supported", "HTTP basic auth is not supported by Canary and was not imported.", "Needs a look note, Details, What's different", "Basic auth is not imported."),
+  gapKind("basic-auth", "HTTP basic auth", "HTTP basic auth was not imported. Add the login to the monitor in Canary.", "Needs a look note, Details, What's different", "Basic auth is not imported. Add the login to the monitor in Canary."),
   gapKind("oauth2-cc", "OAuth2 client-credentials authentication", 'OAuth2 client-credentials authentication (auth_method "oauth2-cc") is not supported by Canary and was not imported.', "Details, What's different", "OAuth2 client-credentials login is not supported and was not imported."),
   gapKind("mtls", "Mutual TLS authentication", 'Mutual TLS authentication (auth_method "mtls") is not supported by Canary and was not imported.', "Details, What's different", "Client-certificate login is not supported and was not imported."),
   gapKind("auth-other", "Authentication method", 'Authentication method "digest" (auth_method) is not supported by Canary and was not imported.', "Details, What's different", "This login method is not supported and was not imported."),
@@ -1087,7 +1087,7 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   warningKind("ignore-tls-node", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); it is imported", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); it is imported with ignore_tls, so Canary does not verify its certificate either.", "Details, What's different", "Accepts unverified certificates, as it did in Uptime Kuma."),
   warningKind("ignore-tls-cloudflare", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary cannot skip", "This monitor ignores TLS certificate errors in Uptime Kuma (ignore_tls); Canary cannot skip certificate verification on Cloudflare, so a self-signed or invalid certificate will show as down. Only the Docker/Node target can import it with ignore_tls. The plan marks it with ignoreTls.", "Needs a look note, Details, What's different", "Cloudflare always checks certificates, so a self-signed certificate will show as down."),
   warningKind("private-host", 'Target host "', 'Target host "192.168.1.50" is a private or local address; Cloudflare cannot reach it.', "Needs a look note, Details, What's different", "a private or local address; Cloudflare cannot reach it."),
-  gapKind("headers", "Custom HTTP request headers are not supported", "Custom HTTP request headers are not supported by Canary and were not imported.", "Needs a look note, Details, What's different", "Custom request headers are not imported."),
+  gapKind("headers", "Custom HTTP request headers", "Custom HTTP request headers were not imported. Add them to the monitor in Canary.", "Needs a look note, Details, What's different", "Custom request headers are not imported. Add them to the monitor in Canary."),
   gapKind("maxretries-unreadable", "maxretries could not be read and is not imported", "maxretries could not be read and is not imported; Canary marks a pull monitor down after 2 consecutive failures.", "Details, What's different", "The retries could not be read; Canary marks a web monitor down after two failed checks in a row.", "could not be read and is not imported"),
   warningKind("multiple-pairs", "Multiple push monitors match", 'Multiple push monitors match "watchdog - example" and its "Health" suffix; no pair was suggested. Confirm names before merging.', "What's different", "no pair was suggested"),
   warningKind("url-paths", "URL paths are imported as written", "URL paths are imported as written; if a path contains a token, it is sent with the monitor.", "What's different", "URL paths are imported as written; a token in a path is sent with the monitor."),

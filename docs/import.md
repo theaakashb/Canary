@@ -64,7 +64,7 @@ The page offers two choices, and only when the file has something for them.
 
 **Keep push tokens** keeps each push monitor's Uptime Kuma token, so senders only change the host to Canary. Without it, Canary issues new tokens and every sender must be updated.
 
-URL credentials are never imported. Query values count as secrets: they are left out unless alert channels are included, and they are never shown in the preview. Basic auth, custom request headers, OAuth secrets and client certificates are not imported either.
+URL credentials are never imported. Query values count as secrets: they are left out unless alert channels are included, and they are never shown in the preview. Basic auth, custom request headers, OAuth secrets and client certificates are not imported either. You can add a [login or request headers](http-checks.md#pages-behind-a-login) to the monitor after the import.
 
 ### Watchdog pairs
 

@@ -17,9 +17,13 @@ curl -X POST https://canary.example.com/api/v1/monitors \
   -d '{"name": "Database - Example", "type": "pull", "url": "tcp://db.example.com:5432", "interval_seconds": 60}'
 ```
 
+The form cannot turn a saved web monitor into a port monitor, or the other way
+round. Add a new monitor, or change `url` through the API.
+
 An IPv6 address goes in brackets: `tcp://[2001:db8::1]:22`. The settings that
 only make sense for a web address (`method`, `expected_status`,
-`follow_redirects`, `ignore_tls`, `keyword` and `json_path`) are refused.
+`follow_redirects`, `ignore_tls`, `basic_auth`, `request_headers`, `keyword` and
+`json_path`) are refused.
 
 ## Results
 

@@ -81,6 +81,64 @@ takes to show with the number and interval you typed.
 
 A push monitor has no such number. It has its interval and extra wait.
 
+## Pages behind a login
+
+A web check can send a basic login (the kind where the browser itself asks for a
+user name and password), other request headers such as an API key, or both. In
+the form they are under **More options**. Through the API:
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/monitors/<id> \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"basic_auth": {"username": "canary", "password": "<password>"},
+       "request_headers": [{"name": "X-Api-Key", "value": "<key>"}]}'
+```
+
+Make an account for Canary that can only read, or an API key with the fewest
+rights the service offers. Canary has to store the value in a form it can send,
+so anyone who can read its database or a backup file can read it.
+
+- **Never shown again.** Canary shows that a login is set and the names of the
+  headers. The user name, the password and the values appear in no answer,
+  message, alert or log.
+- **One server only.** They go to the scheme, host and port of the monitor's
+  address. After a redirect to any other, Canary sends none of them for the rest
+  of that check, even if a later redirect leads back. A login page on another
+  host therefore does not work with this.
+- **A new address.** If you change the monitor's address to another scheme, host
+  or port, Canary deletes them, and the dashboard says so. Type them again if
+  the new address needs them.
+- **`http://` addresses.** Canary sends them there too, and the form warns you.
+  Many devices at home have no `https`, and their own login page would send the
+  password the same way. Anyone on the network path can read it, so use `https`
+  for anything outside your own network.
+- **`ignore_tls`.** Anyone who can intercept the connection can pose as the host
+  and read them. The form warns about that too.
+- A wrong or missing login usually shows as `HTTP 401, expected 2xx`. Some
+  services block an account after several failed logins, and Canary tries again
+  at every check.
+- A page with its own login form is not supported. A session cookie in a `Cookie`
+  header works until the session ends.
+
+What can be sent:
+
+| | Limit |
+|---|---|
+| User name and password | 512 characters each, no control characters, no colon in the user name. Other letters are sent as UTF-8; a very old server may expect another encoding and refuse them. |
+| Headers | 10, with 4,096 characters in all, names included. |
+| Values | Plain ASCII characters, without line breaks or spaces around them. |
+| Names | Each name once, in any case. Not together: a login and an `Authorization` header. |
+
+Canary refuses headers that belong to the connection (`Connection`,
+`Transfer-Encoding`, `Upgrade`, `Proxy-*` and similar), frame the request
+(`Host`, `Content-Length`), change its method (`X-HTTP-Method-Override`), or are
+set by Canary or Cloudflare (`Accept`, `Accept-Encoding`, `Cache-Control`,
+`Pragma`, `Range`, `User-Agent`, `CF-*`, `Sec-*`, `X-Forwarded-*` and similar).
+Cloudflare Access service tokens are `CF-*` headers, so they cannot be used.
+
+A [backup](two-canaries.md) does not check these monitors, because the settings
+copy never carries a login or header.
+
 ## Keyword checks
 
 A pull monitor may set an optional `keyword`: a text that must appear in the
@@ -288,8 +346,9 @@ switched off. Run the Docker / Node target to check such hosts.
 
 ## Which URLs are checked
 
-URLs are `http://` or `https://` only, without a user name or password in the
-URL.
+URLs are `http://` or `https://` only. A check whose URL holds a user name or
+password is refused without a request; use a
+[login](#pages-behind-a-login) instead.
 
 On **Cloudflare**, Canary refuses private-network and local targets and makes no
 request to them: private, loopback, link-local and CGNAT addresses (such as

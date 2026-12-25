@@ -13,6 +13,7 @@ import {
   REMIND_OPTIONS,
   SLOW_UNITS,
   TIMEOUT_UNITS,
+  addressMoved,
   apiProblem,
   buildBody,
   emptyForm,
@@ -22,10 +23,11 @@ import {
   type FormValues,
   type Problems,
 } from "../lib/form.ts";
+import { MAX_REQUEST_HEADERS } from "../../scheduler/request-headers.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { DeleteDialog } from "./dialogs.tsx";
-import { Seg, Switch, TextField, UnitField } from "./fields.tsx";
+import { Seg, Switch, TextField, UnitField, personInput } from "./fields.tsx";
 import { Notice } from "./parts.tsx";
 import { HowToPush } from "./side.tsx";
 
@@ -94,7 +96,14 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
       actions.navigate(`/monitors/${encodeURIComponent(saved.id)}`);
       // The API drops a token when the address moves to another server, scheme or port.
       const tokenDropped = existing?.notify_ntfy_token_set && saved.notify_type === "ntfy" && !saved.notify_ntfy_token_set && !("notify_ntfy_token" in built.body);
-      actions.say(tokenDropped ? "Saved. The access token was removed. Type it again if the topic needs one." : existing ? "Saved." : `Added ${saved.name}.`);
+      const secretsDropped =
+        (existing?.basic_auth_set && !saved.basic_auth_set && !("basic_auth" in built.body)) ||
+        (existing?.request_header_names?.length && !saved.request_header_names?.length && !("request_headers" in built.body));
+      const dropped = [
+        ...(secretsDropped ? ["The saved login and headers were removed, because the address is on another server. Type them again if it needs them."] : []),
+        ...(tokenDropped ? ["The access token was removed. Type it again if the topic needs one."] : []),
+      ];
+      actions.say(dropped.length ? ["Saved.", ...dropped].join(" ") : existing ? "Saved." : `Added ${saved.name}.`);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         // The session ended: keep the form as it is, sign in again in a dialog, then Save again.
@@ -172,6 +181,11 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   }
 
   const p = problems;
+  const moved = addressMoved(v.url, existing?.url);
+  const loginSaved = !!existing?.basic_auth_set && !moved;
+  const savedNames = moved ? [] : (existing?.request_header_names ?? []).map((name) => name.toLowerCase());
+  const setHeader = (index: number, change: Partial<FormValues["headers"][number]>) => set("headers", v.headers.map((h, i) => (i === index ? { ...h, ...change } : h)));
+  const sendsSecrets = (loginSaved && !v.dropLogin) || v.user !== "" || v.pass !== "" || v.headers.some((h) => h.value !== "" || savedNames.includes(h.name.trim().toLowerCase()));
   const telegramSaved = existing?.notify_type === "telegram" && existing.notify_telegram_bot_token_set;
   const hookSaved = existing?.notify_type === v.channel && existing?.notify_webhook_url_set;
   const tokenSaved = v.channel === "ntfy" && existing?.notify_type === "ntfy" && existing.notify_ntfy_token_set;
@@ -261,7 +275,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
               <UnitField id="f-slow" label="Slow after" value={v.slow} units={SLOW_UNITS} onInput={(x) => set("slow", x)} problem={p.slow} hint="A slower answer counts as degraded. Leave it empty to turn this off." />
             </div>
             <TextField id="f-failures" label="Failed checks in a row until down" inputMode="numeric" value={v.failures} onInput={(x) => set("failures", x)} problem={p.failures} hint={failuresHint(v, inst?.platform)} />
-            <details class="cn-more" open={!!(p.expected || p.timeout || p.keyword || p.jsonPath || p.jsonValue || existing?.keyword || existing?.json_path)}>
+            <details class="cn-more" open={!!(p.expected || p.timeout || p.keyword || p.jsonPath || p.jsonValue || p.user || p.pass || p.headers || existing?.keyword || existing?.json_path || existing?.basic_auth_set || existing?.request_header_names?.length)}>
               <summary class="cn-btn cn-btn-text">More options</summary>
               <div class="cn-stack cn-more-body">
                 <div class="cn-field-row">
@@ -297,6 +311,55 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                       <TextField id="f-jsonPath" label="JSON path" mono placeholder="Optional" value={v.jsonPath} onInput={(x) => set("jsonPath", x)} problem={p.jsonPath} hint="For an address that answers with JSON. Dots go between keys and list numbers: data.items.0.state" />
                       <TextField id="f-jsonValue" label="Expected value" mono value={v.jsonValue} onInput={(x) => set("jsonValue", x)} problem={p.jsonValue} hint="The monitor is down unless the value is this. Write text without quotes." />
                     </div>
+                    {loginSaved ? <Switch label="Remove the saved login" note="Saving then deletes it." checked={v.dropLogin} onChange={(x) => set("dropLogin", x)} /> : null}
+                    {loginSaved && v.dropLogin ? null : (
+                      <div class="cn-field-row">
+                        <TextField id="f-user" label="User name" secret placeholder={loginSaved ? SAVED : "Optional"} value={v.user} onInput={(x) => set("user", x)} problem={p.user} hint="For a page behind basic login, where the browser itself asks for the password. Use an account that can only read." />
+                        <TextField id="f-pass" label="Password" type="password" placeholder={loginSaved ? SAVED : undefined} value={v.pass} onInput={(x) => set("pass", x)} problem={p.pass} hint="Canary never shows a saved login again, not even the user name." />
+                      </div>
+                    )}
+                    <div class="cn-field" role="group" aria-labelledby="f-headers-name" aria-describedby={p.headers ? "f-headers-e f-headers-h" : "f-headers-h"}>
+                      <span class="cn-field-name" id="f-headers-name">
+                        Request headers
+                      </span>
+                      {v.headers.map((h, i) => (
+                        <div class="cn-header-row" key={i}>
+                          <input class="cn-input cn-mono" aria-label={`Header ${i + 1} name`} placeholder="Name" autoComplete="off" spellcheck={false} value={h.name} onInput={(e) => setHeader(i, { name: personInput(e.currentTarget, h.name) ?? h.name })} />
+                          <input class="cn-input cn-mono" type="password" aria-label={`Header ${i + 1} value`} placeholder={savedNames.includes(h.name.trim().toLowerCase()) ? SAVED : "Value"} autoComplete="new-password" value={h.value} onInput={(e) => setHeader(i, { value: personInput(e.currentTarget, h.value) ?? h.value })} />
+                          <button type="button" class="cn-btn cn-btn-text" aria-label={`Remove header ${i + 1}`} onClick={() => {
+                            set("headers", v.headers.filter((_, other) => other !== i));
+                            requestAnimationFrame(() => document.getElementById("f-headers")?.focus());
+                          }}>
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                      <div>
+                        <button type="button" id="f-headers" class="cn-btn cn-btn-outline" disabled={v.headers.length >= MAX_REQUEST_HEADERS} onClick={() => set("headers", [...v.headers, { name: "", value: "" }])}>
+                          Add header
+                        </button>
+                      </div>
+                      {p.headers ? (
+                        <p class="cn-error" id="f-headers-e">
+                          {p.headers}
+                        </p>
+                      ) : null}
+                      <p class="cn-hint" id="f-headers-h">
+                        Optional, for example an API key. Canary shows the names again, never the values.
+                      </p>
+                    </div>
+                    {sendsSecrets ? (
+                      <p class="cn-hint">If this Canary copies its settings to a backup, this monitor is left out. A copy the backup already has is deleted with its history.</p>
+                    ) : null}
+                    {moved && (existing?.basic_auth_set || existing?.request_header_names?.length) ? (
+                      <Notice lead="New server.">The saved login and header values belong to the old address. Saving deletes them, so type them again if the new address needs them.</Notice>
+                    ) : null}
+                    {sendsSecrets && /^http:/i.test(v.url.trim()) ? (
+                      <Notice lead="Not encrypted.">The address starts with http://, so anyone on the way to it can read the login and headers. Use https:// if the server has it.</Notice>
+                    ) : null}
+                    {sendsSecrets && v.ignoreTls && /^https:/i.test(v.url.trim()) ? (
+                      <Notice lead="Unverified certificate.">Anyone who can intercept the connection can read the login and headers.</Notice>
+                    ) : null}
                     <Switch label="Follow redirects" note={cloudflare ? "Up to 3 redirects. Counts as 4 checks toward the limit." : "Up to 3 redirects."} checked={v.follow} onChange={(x) => set("follow", x)} />
                     <Switch
                       label="Accept unverified certificates"

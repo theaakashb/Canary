@@ -10,6 +10,7 @@
 import { isDiscordWebhook } from "../../alerts/address.ts";
 import { shortBudgetRate } from "../../budget.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../../scheduler/limits.ts";
+import { parseLogin, parseRequestHeaders, type HeaderPair } from "../../scheduler/request-headers.ts";
 import { checkPortTarget, isPortUrl } from "../../scheduler/target.ts";
 import { every } from "./format.ts";
 import type { ApiInstallation, ApiMonitor } from "./types.ts";
@@ -76,6 +77,10 @@ export interface FormValues {
   timeout: Amount;
   follow: boolean;
   ignoreTls: boolean;
+  user: string;
+  pass: string;
+  dropLogin: boolean;
+  headers: { name: string; value: string }[];
   keyword: string;
   inverted: boolean;
   jsonPath: string;
@@ -122,6 +127,10 @@ export function emptyForm(kind: FormKind = "pull"): FormValues {
     timeout: { n: "8", unit: "seconds" },
     follow: false,
     ignoreTls: false,
+    user: "",
+    pass: "",
+    dropLogin: false,
+    headers: [],
     keyword: "",
     inverted: false,
     jsonPath: "",
@@ -167,6 +176,7 @@ export function formFrom(m: ApiMonitor): FormValues {
     timeout: toMsAmount(m.timeout_ms),
     follow: m.follow_redirects,
     ignoreTls: m.ignore_tls,
+    headers: (m.request_header_names ?? []).map((name) => ({ name, value: "" })),
     keyword: m.keyword ?? "",
     inverted: m.keyword_inverted ?? false,
     jsonPath: m.json_path ?? "",
@@ -261,6 +271,24 @@ export interface Context {
   groups: boolean;
 }
 
+/** Whether the typed address is on another server than the saved one, so the API drops a saved login and headers. */
+export function addressMoved(typed: string, saved: string | null | undefined): boolean {
+  try {
+    return !!saved && new URL(typed.trim()).origin !== new URL(saved).origin;
+  } catch {
+    return false; // Not an address yet.
+  }
+}
+
+/**
+ * Whether a change in a secret field came from the person: they are in the
+ * field, and the browser did not fill it. What a browser or extension puts in
+ * a field nobody touched could be Canary's own sign-in.
+ */
+export function typedByPerson(input: { matches(selector: string): boolean }, focused: unknown): boolean {
+  return input === focused && !input.matches(":autofill");
+}
+
 const tidy = (s: string) => s.trim().replace(/\s+/g, " ");
 
 /** Which fields differ from the values the form opened with. */
@@ -284,6 +312,10 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     timeout: amount(v.timeout) !== amount(initial.timeout),
     follow: v.follow !== initial.follow,
     ignoreTls: v.ignoreTls !== initial.ignoreTls,
+    user: v.user !== initial.user,
+    pass: v.pass !== initial.pass,
+    dropLogin: v.dropLogin !== initial.dropLogin,
+    headers: JSON.stringify(v.headers) !== JSON.stringify(initial.headers),
     keyword: v.keyword !== initial.keyword,
     inverted: v.inverted !== initial.inverted,
     jsonPath: v.jsonPath.trim() !== initial.jsonPath.trim(),
@@ -400,6 +432,31 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
         p.ignoreTls = "Only on Docker. Cloudflare always verifies certificates.";
       } else body.ignore_tls = v.ignoreTls;
     }
+    const moved = addressMoved(v.url, ctx.existing?.url);
+    if (v.dropLogin) body.basic_auth = null;
+    else if (v.user !== "" || v.pass !== "") {
+      const login = parseLogin({ username: v.user, password: v.pass });
+      if (v.user === "") p.user = "Type the user name too.";
+      else if (v.pass === "" && ctx.existing?.basic_auth_set) p.pass = "Type the password too.";
+      else if (!login.ok) p.user = login.message;
+      else body.basic_auth = { username: v.user, password: v.pass };
+    }
+    if (edit ? t!.headers : v.headers.length > 0) {
+      const rows = v.headers
+        .map((h, i) => ({ name: h.name.trim(), value: h.value.trim(), row: i + 1 }))
+        .filter((h) => h.name !== "" || h.value !== "");
+      const headers = rows.map(({ name, value }) => (value === "" ? { name } : { name, value }));
+      // The saved values are not known here; any text stands for one.
+      const saved = moved ? [] : (ctx.existing?.request_header_names ?? []).map((name): HeaderPair => [name, "saved"]);
+      const parsed = parseRequestHeaders(headers, saved);
+      const authorization = headers.some((h) => h.name.toLowerCase() === "authorization");
+      if (!parsed.ok) p.headers = parsed.message.replace(/^Header (\d+)/, (_, n: string) => `Header ${rows[Number(n) - 1].row}`);
+      else if (authorization && (body.basic_auth || (ctx.existing?.basic_auth_set && !v.dropLogin && !moved))) {
+        p.headers = "Use a login or an Authorization header, not both.";
+      } else body.request_headers = headers;
+    }
+    // The server refuses them if the address was changed elsewhere since this form opened.
+    if (edit && ("basic_auth" in body || "request_headers" in body)) body.secrets_url = v.url.trim();
     if (send("keyword")) {
       if (v.keyword === "") body.keyword = null;
       else if (!wellFormed(v.keyword)) p.keyword = "This text is not valid Unicode. Type the keyword again.";
@@ -535,6 +592,8 @@ const API_FIELD: Record<string, Field | "interval"> = {
   json_value: "jsonValue",
   grace_seconds: "grace",
   push_token: "token",
+  basic_auth: "user",
+  request_headers: "headers",
   notify_telegram_bot_token: "bot",
   notify_telegram_chat_id: "chat",
   notify_telegram_thread_id: "thread",
@@ -554,6 +613,7 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
     if (/keyword checks per minute/.test(message)) return { field: "keyword", text: saveProblem(code, message) };
     return { text: saveProblem(code, message) };
   }
+  if (message.startsWith("secrets_url")) return { text: "The address was changed to another server since you opened this page. Reload the page, check the address, then type the login and headers again." };
   const named = message.match(/^([a-z_]+)\b/);
   let field: Field | undefined;
   if (named) {
@@ -619,7 +679,7 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
       else if (/at most/.test(lower)) text = "Use 200 characters or fewer.";
       else if (/control/.test(lower)) text = "Remove control characters from the keyword.";
       else if (/valid unicode/.test(lower)) text = "This text is not valid Unicode. Type the keyword again.";
-      else if (/only allowed for pull/.test(lower)) text = "Keywords are only for web monitors.";
+      else if (/only allowed for pull|only for web checks/.test(lower)) text = "Keywords are only for web monitors.";
       else text = "Check the keyword.";
       break;
     case "jsonPath":
@@ -628,6 +688,7 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
       else if (/together with a keyword/.test(lower)) text = "Use a keyword or a JSON check, not both.";
       else if (/go together/.test(lower)) text = "A JSON check needs both the path and the expected value.";
       else if (/at most/.test(lower)) text = "Use 200 characters or fewer.";
+      else if (/only for web checks/.test(lower)) text = "JSON checks are only for web monitors.";
       else if (/bracket|dot/.test(lower)) text = "Put dots between keys and list numbers, such as items.0.name.";
       else text = "Check the JSON check.";
       break;
@@ -659,6 +720,10 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
       break;
     case "ntfyToken":
       text = "Check the access token. It has no spaces.";
+      break;
+    case "user":
+    case "headers":
+      text = /only for web checks/.test(lower) ? "A login and headers are only for web monitors." : message.replace(/^[a-z_]+: /, "");
       break;
     default:
       text = message;
@@ -730,7 +795,7 @@ export function failuresHint(v: Pick<FormValues, "kind" | "every" | "timeout" | 
 }
 
 /** The first field with a problem, in the order the form shows them. */
-export const FIELD_ORDER: Field[] = ["name", "group", "url", "host", "port", "every", "slow", "failures", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken", "gotifyToken"];
+export const FIELD_ORDER: Field[] = ["name", "group", "url", "host", "port", "every", "slow", "failures", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "user", "pass", "headers", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken", "gotifyToken"];
 
 /** Whether text is valid Unicode: no lone surrogate code units (String.prototype.isWellFormed is newer than Safari 16.4). */
 export function wellFormed(text: string): boolean {
