@@ -27,7 +27,7 @@ import { MAX_REQUEST_HEADERS } from "../../scheduler/request-headers.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { DeleteDialog } from "./dialogs.tsx";
-import { Seg, Switch, TextField, UnitField } from "./fields.tsx";
+import { Seg, Switch, TextField, UnitField, personInput } from "./fields.tsx";
 import { Notice } from "./parts.tsx";
 import { HowToPush } from "./side.tsx";
 
@@ -314,7 +314,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                     {loginSaved ? <Switch label="Remove the saved login" note="Saving then deletes it." checked={v.dropLogin} onChange={(x) => set("dropLogin", x)} /> : null}
                     {loginSaved && v.dropLogin ? null : (
                       <div class="cn-field-row">
-                        <TextField id="f-user" label="User name" placeholder={loginSaved ? SAVED : "Optional"} value={v.user} onInput={(x) => set("user", x)} problem={p.user} hint="For a page behind basic login, where the browser itself asks for the password. Use an account that can only read." />
+                        <TextField id="f-user" label="User name" secret placeholder={loginSaved ? SAVED : "Optional"} value={v.user} onInput={(x) => set("user", x)} problem={p.user} hint="For a page behind basic login, where the browser itself asks for the password. Use an account that can only read." />
                         <TextField id="f-pass" label="Password" type="password" placeholder={loginSaved ? SAVED : undefined} value={v.pass} onInput={(x) => set("pass", x)} problem={p.pass} hint="Canary never shows a saved login again, not even the user name." />
                       </div>
                     )}
@@ -324,9 +324,12 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                       </span>
                       {v.headers.map((h, i) => (
                         <div class="cn-header-row" key={i}>
-                          <input class="cn-input cn-mono" aria-label={`Header ${i + 1} name`} placeholder="Name" autoComplete="off" spellcheck={false} value={h.name} onInput={(e) => setHeader(i, { name: e.currentTarget.value })} />
-                          <input class="cn-input cn-mono" type="password" aria-label={`Header ${i + 1} value`} placeholder={savedNames.includes(h.name.trim().toLowerCase()) ? SAVED : "Value"} autoComplete="off" value={h.value} onInput={(e) => setHeader(i, { value: e.currentTarget.value })} />
-                          <button type="button" class="cn-btn cn-btn-text" aria-label={`Remove header ${i + 1}`} onClick={() => set("headers", v.headers.filter((_, other) => other !== i))}>
+                          <input class="cn-input cn-mono" aria-label={`Header ${i + 1} name`} placeholder="Name" autoComplete="off" spellcheck={false} value={h.name} onInput={(e) => setHeader(i, { name: personInput(e.currentTarget, h.name) ?? h.name })} />
+                          <input class="cn-input cn-mono" type="password" aria-label={`Header ${i + 1} value`} placeholder={savedNames.includes(h.name.trim().toLowerCase()) ? SAVED : "Value"} autoComplete="new-password" value={h.value} onInput={(e) => setHeader(i, { value: personInput(e.currentTarget, h.value) ?? h.value })} />
+                          <button type="button" class="cn-btn cn-btn-text" aria-label={`Remove header ${i + 1}`} onClick={() => {
+                            set("headers", v.headers.filter((_, other) => other !== i));
+                            requestAnimationFrame(() => document.getElementById("f-headers")?.focus());
+                          }}>
                             Remove
                           </button>
                         </div>
@@ -345,6 +348,9 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                         Optional, for example an API key. Canary shows the names again, never the values.
                       </p>
                     </div>
+                    {sendsSecrets ? (
+                      <p class="cn-hint">If this Canary copies its settings to a backup, this monitor is left out. A copy the backup already has is deleted with its history.</p>
+                    ) : null}
                     {moved && (existing?.basic_auth_set || existing?.request_header_names?.length) ? (
                       <Notice lead="New server.">The saved login and header values belong to the old address. Saving deletes them, so type them again if the new address needs them.</Notice>
                     ) : null}

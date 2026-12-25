@@ -1,7 +1,7 @@
 // Form parts: fields with a visible label, a hint and a problem line.
 
 import type { ComponentChildren } from "preact";
-import type { Amount, Unit } from "../lib/form.ts";
+import { typedByPerson, type Amount, type Unit } from "../lib/form.ts";
 
 export interface FieldProps {
   id: string;
@@ -31,11 +31,20 @@ function Below({ id, hint, problem }: { id: string; hint?: ComponentChildren; pr
   );
 }
 
-export function TextField({ id, label, hint, problem, value, onInput, mono, type = "text", placeholder, list, inputMode, disabled }: FieldProps & {
+/** The input's text, or null after undoing a fill the person did not make. */
+export function personInput(input: HTMLInputElement, value: string): string | null {
+  if (typedByPerson(input, document.activeElement)) return input.value;
+  input.value = value;
+  return null;
+}
+
+export function TextField({ id, label, hint, problem, value, onInput, mono, type = "text", secret = type === "password", placeholder, list, inputMode, disabled }: FieldProps & {
   value: string;
   onInput(v: string): void;
   mono?: boolean;
   type?: "text" | "url" | "password" | "datetime-local" | "time";
+  /** Takes only what the person types: always so for a password field. */
+  secret?: boolean;
   placeholder?: string;
   list?: string;
   inputMode?: "numeric" | "url" | "text";
@@ -54,11 +63,15 @@ export function TextField({ id, label, hint, problem, value, onInput, mono, type
         disabled={disabled}
         placeholder={placeholder}
         inputMode={inputMode}
-        autoComplete="off"
+        // Browsers ignore "off" on a password field and may fill in Canary's own sign-in.
+        autoComplete={type === "password" ? "new-password" : "off"}
         spellcheck={false}
         aria-invalid={problem ? true : undefined}
         aria-describedby={described(id, hint, problem)}
-        onInput={(e) => onInput(e.currentTarget.value)}
+        onInput={(e) => {
+          const text = secret ? personInput(e.currentTarget, value) : e.currentTarget.value;
+          if (text !== null) onInput(text);
+        }}
       />
       <Below id={id} hint={hint} problem={problem} />
     </div>

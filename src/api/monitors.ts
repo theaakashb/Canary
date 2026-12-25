@@ -71,7 +71,7 @@ const CREATE_FIELDS = new Set([
   "group",
 ]);
 // `push_token` is create-only: an update cannot change it.
-const UPDATE_FIELDS = new Set([...CREATE_FIELDS].filter((field) => field !== "push_token").concat("paused"));
+const UPDATE_FIELDS = new Set([...CREATE_FIELDS].filter((field) => field !== "push_token").concat("paused", "secrets_url"));
 
 /** The configurable columns of a monitor, normalised for SQL. */
 export interface MonitorConfig {
@@ -538,12 +538,19 @@ function applyFields(
   return { ok: true, value: config };
 }
 
+function sameOrigin(typed: unknown, url: string | null): boolean {
+  return typeof typed === "string" && url !== null && URL.canParse(typed) && new URL(typed).origin === new URL(url).origin;
+}
+
 /**
  * The login and headers of a web check, stored like an ntfy token: with the
  * origin they were typed for. One the address no longer belongs to is dropped.
  */
 function applyRequestSecrets(config: MonitorConfig, body: Record<string, unknown>): string | null {
   const url = isPortUrl(config.url) ? null : config.url;
+  if (body.secrets_url !== undefined && !sameOrigin(body.secrets_url, url)) {
+    return "secrets_url is not on the same server as the monitor's address, so the login and headers were not saved";
+  }
   if (body.basic_auth !== undefined) {
     const login = parseLogin(body.basic_auth);
     if (!login.ok) return `basic_auth: ${login.message}`;

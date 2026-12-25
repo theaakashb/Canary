@@ -15,7 +15,7 @@ import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetVisibilityCache } from "../src/api/visibility.ts";
 import { app } from "../src/app.ts";
-import { buildBody, emptyForm, formFrom, type FormValues } from "../src/client/lib/form.ts";
+import { apiProblem, buildBody, emptyForm, formFrom, typedByPerson, type FormValues } from "../src/client/lib/form.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { runHttpCheck, type FetchLike } from "../src/scheduler/http-check.ts";
@@ -431,12 +431,12 @@ test("the form sends only what was typed and never needs a saved value", () => {
   const build = (change: Partial<FormValues>) => buildBody({ ...initial, ...change }, { existing, initial, groups: true });
   assert.deepEqual(initial.headers, [{ name: "X-Key", value: "" }, { name: "X-Two", value: "" }]);
   assert.deepEqual(build({}), { body: {} });
-  assert.deepEqual(build({ user: "u", pass: "p" }), { body: { basic_auth: { username: "u", password: "p" } } });
-  assert.deepEqual(build({ dropLogin: true }), { body: { basic_auth: null } });
+  assert.deepEqual(build({ user: "u", pass: "p" }), { body: { basic_auth: { username: "u", password: "p" }, secrets_url: "https://a.example/" } });
+  assert.deepEqual(build({ dropLogin: true }), { body: { basic_auth: null, secrets_url: "https://a.example/" } });
   assert.deepEqual(build({ headers: [{ name: "X-Key", value: "" }, { name: " X-New ", value: " v " }, { name: "", value: "" }] }), {
-    body: { request_headers: [{ name: "X-Key" }, { name: "X-New", value: "v" }] },
+    body: { request_headers: [{ name: "X-Key" }, { name: "X-New", value: "v" }], secrets_url: "https://a.example/" },
   });
-  assert.deepEqual(build({ headers: [] }), { body: { request_headers: [] } });
+  assert.deepEqual(build({ headers: [] }), { body: { request_headers: [], secrets_url: "https://a.example/" } });
   assert.deepEqual(build({ url: "https://b.example/" }), { body: { url: "https://b.example/" } });
   assert.deepEqual(build({ user: "u" }), { problems: { pass: "Type the password too." } });
   assert.deepEqual(build({ pass: "p" }), { problems: { user: "Type the user name too." } });
@@ -445,8 +445,39 @@ test("the form sends only what was typed and never needs a saved value", () => {
   });
   assert.deepEqual(build({ headers: [{ name: "Authorization", value: "x" }] }), { problems: { headers: "Use a login or an Authorization header, not both." } });
   assert.deepEqual(build({ url: "https://b.example/", headers: [{ name: "X-Key", value: "" }] }), { problems: { headers: "Header 1: type its value." } });
+  const blank = { name: "", value: "" };
+  assert.deepEqual(build({ headers: [{ name: "X-Key", value: "" }, blank, { name: "Host", value: "x" }] }), {
+    problems: { headers: "Header 3: this header cannot be set. Canary, Cloudflare or the connection decides it." },
+  }, "the row as the form shows it, empty rows counted");
   const added = buildBody({ ...emptyForm(), name: "N", url: "https://a.example/" }, { groups: true });
   assert.ok("body" in added && !("basic_auth" in added.body) && !("request_headers" in added.body));
+});
+
+test("a login typed for an address that changed in the meantime is refused", () => {
+  const stored = { ...formless, follow_redirects: 0, ignore_tls: 0, notify_telegram_silent: 0, failures_for_down: 2, url: "https://b.example/x", basic_auth: null, request_headers: null } as unknown as MonitorRecord;
+  const update = (body: Record<string, unknown>) => parseUpdateBody(body, stored, NODE);
+  const basic_auth = { username: USER, password: PASS };
+  const request_headers = [{ name: "X-Key", value: KEY }];
+  for (const secrets of [{ basic_auth }, { request_headers }]) {
+    for (const secrets_url of ["https://a.example/x", "http://b.example/x", "https://b.example:444/x", "marker-x", null, 1]) {
+      const refused = update({ ...secrets, secrets_url });
+      assert.ok(!refused.ok && refused.message.startsWith("secrets_url"), String(secrets_url));
+      assertNoMarker(refused.message);
+      assert.match(apiProblem("invalid", refused.message, "pull").text, /^The address was changed/);
+    }
+    assert.ok(update({ ...secrets, secrets_url: "https://b.example/other" }).ok);
+    assert.ok(update({ ...secrets, url: "https://a.example/", secrets_url: "https://a.example/" }).ok, "a new address with a new login");
+    assert.ok(update(secrets).ok, "optional for scripts");
+  }
+});
+
+test("a secret field takes only what the person puts in", () => {
+  const field = (autofilled: boolean) => ({ matches: (selector: string) => selector === ":autofill" && autofilled });
+  const typed = field(false);
+  assert.equal(typedByPerson(typed, typed), true);
+  assert.equal(typedByPerson(typed, field(false)), false, "filled while the person is elsewhere");
+  const filled = field(true);
+  assert.equal(typedByPerson(filled, filled), false, "filled by the browser");
 });
 
 const formless = {

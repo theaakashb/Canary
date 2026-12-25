@@ -280,6 +280,15 @@ export function addressMoved(typed: string, saved: string | null | undefined): b
   }
 }
 
+/**
+ * Whether a change in a secret field came from the person: they are in the
+ * field, and the browser did not fill it. What a browser or extension puts in
+ * a field nobody touched could be Canary's own sign-in.
+ */
+export function typedByPerson(input: { matches(selector: string): boolean }, focused: unknown): boolean {
+  return input === focused && !input.matches(":autofill");
+}
+
 const tidy = (s: string) => s.trim().replace(/\s+/g, " ");
 
 /** Which fields differ from the values the form opened with. */
@@ -433,19 +442,21 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
       else body.basic_auth = { username: v.user, password: v.pass };
     }
     if (edit ? t!.headers : v.headers.length > 0) {
-      const headers = v.headers
-        .map((h) => ({ name: h.name.trim(), value: h.value.trim() }))
-        .filter((h) => h.name !== "" || h.value !== "")
-        .map((h) => (h.value === "" ? { name: h.name } : h));
+      const rows = v.headers
+        .map((h, i) => ({ name: h.name.trim(), value: h.value.trim(), row: i + 1 }))
+        .filter((h) => h.name !== "" || h.value !== "");
+      const headers = rows.map(({ name, value }) => (value === "" ? { name } : { name, value }));
       // The saved values are not known here; any text stands for one.
       const saved = moved ? [] : (ctx.existing?.request_header_names ?? []).map((name): HeaderPair => [name, "saved"]);
       const parsed = parseRequestHeaders(headers, saved);
       const authorization = headers.some((h) => h.name.toLowerCase() === "authorization");
-      if (!parsed.ok) p.headers = parsed.message;
+      if (!parsed.ok) p.headers = parsed.message.replace(/^Header (\d+)/, (_, n: string) => `Header ${rows[Number(n) - 1].row}`);
       else if (authorization && (body.basic_auth || (ctx.existing?.basic_auth_set && !v.dropLogin && !moved))) {
         p.headers = "Use a login or an Authorization header, not both.";
       } else body.request_headers = headers;
     }
+    // The server refuses them if the address was changed elsewhere since this form opened.
+    if (edit && ("basic_auth" in body || "request_headers" in body)) body.secrets_url = v.url.trim();
     if (send("keyword")) {
       if (v.keyword === "") body.keyword = null;
       else if (!wellFormed(v.keyword)) p.keyword = "This text is not valid Unicode. Type the keyword again.";
@@ -602,6 +613,7 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
     if (/keyword checks per minute/.test(message)) return { field: "keyword", text: saveProblem(code, message) };
     return { text: saveProblem(code, message) };
   }
+  if (message.startsWith("secrets_url")) return { text: "The address was changed to another server since you opened this page. Reload the page, check the address, then type the login and headers again." };
   const named = message.match(/^([a-z_]+)\b/);
   let field: Field | undefined;
   if (named) {
