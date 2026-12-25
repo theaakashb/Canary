@@ -263,7 +263,10 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           label="Tell me through"
           value={channel}
           options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["ntfy", "ntfy"]]}
-          onChange={setChannel}
+          onChange={(next) => {
+            setChannel(next);
+            setMissing({});
+          }}
           hint={channel === "none" ? "Nobody is told when these monitors change state." : undefined}
         />
         {channel === "telegram" ? (
