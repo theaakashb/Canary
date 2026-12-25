@@ -9,7 +9,6 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
-import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, test } from "node:test";
 import tls from "node:tls";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
@@ -17,8 +16,6 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import * as ts from "typescript";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
-import { resetPublicStatusCache } from "../src/api/public-cache.ts";
-import { resetVisibilityCache } from "../src/api/visibility.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { scanBodyForKeyword } from "../src/scheduler/keyword.ts";
 import { runHttpCheck, type FetchLike } from "../src/scheduler/http-check.ts";
@@ -35,18 +32,20 @@ import {
 import { planChecks, runTick } from "../src/scheduler/tick.ts";
 import type { MonitorRecord, ResultEntry } from "../src/state/engine.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getEvents,
   getMonitor,
   insertMonitor,
   recordingAdapter,
   resetBackend,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  resetScheduler,
 } from "./helpers/backends.ts";
 import { makeCertificate } from "./helpers/tls.ts";
+import { envFor, adminRequest as call, resetBothAndCaches, ADMIN_TOKEN } from "./helpers/api.ts";
+import { listen } from "./helpers/targets.ts";
 
-const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const H = 1_700_006_400_000;
 const MIN = 60_000;
 const TIMEOUT = 300;
@@ -264,8 +263,7 @@ async function startKeywordTarget(credentials: { key: string; cert: string }): P
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
+  const port = await listen(server);
   return {
     base: `https://127.0.0.1:${port}`,
     hits,
@@ -287,35 +285,23 @@ async function startKeywordTarget(credentials: { key: string; cert: string }): P
   };
 }
 
-let sqlite: TestBackend;
-let d1: TestBackend;
 let target: KeywordTarget;
 
+useBackends();
 before(async () => {
   const credentials = makeCertificate();
   tls.setDefaultCACertificates([...tls.getCACertificates("default"), credentials.cert]);
-  sqlite = await createSqliteBackend();
-  d1 = await createD1Backend();
   target = await startKeywordTarget(credentials);
 });
 
 after(async () => {
   await target.close();
-  await sqlite.close();
-  await d1.close();
 });
 
 beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
+  await resetBothAndCaches();
   target.reset();
-  for (const backend of [sqlite, d1]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-    await backend.adapter
-      .prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1")
-      .run();
-  }
+  for (const backend of [sqlite, d1]) await resetScheduler(backend.adapter);
 });
 
 function results(row: MonitorRecord): ResultEntry[] {
@@ -745,9 +731,7 @@ async function simulateKeywordSchedule(
   options: { sameStart: boolean; gapStart: number | null },
 ): Promise<Map<string, number[]>> {
   await resetBackend(adapter);
-  await adapter
-    .prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1")
-    .run();
+  await resetScheduler(adapter);
   const totalMinutes = 240;
   const gapStart = options.gapStart;
   const gapEnd = gapStart === null ? -1 : gapStart + 9;
@@ -838,19 +822,6 @@ for (const setup of MIXED_SETUPS) {
 }
 
 // -------------------------------------------------------------- API and UI
-
-function envFor(backend: TestBackend): ApiBindings {
-  return { DB: backend.adapter, ADMIN_TOKEN, TARGET: backend.name === "d1" ? "cloudflare" : "node" };
-}
-
-async function call(env: ApiBindings, method: string, path: string, body?: unknown): Promise<Response> {
-  const headers: Record<string, string> = { authorization: `Bearer ${ADMIN_TOKEN}` };
-  if (body !== undefined) headers["content-type"] = "application/json";
-  return app.fetch(
-    new Request(`https://canary.example${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }),
-    env,
-  );
-}
 
 for (const [backend, get] of BACKENDS) {
   test(`the API stores, validates and clears keyword [${backend}]`, async () => {

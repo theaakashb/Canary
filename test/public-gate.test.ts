@@ -6,8 +6,6 @@ import { after, before, beforeEach, test } from "node:test";
 import { cloudflareGate } from "../src/access/cloudflare.ts";
 import { nodeGatePolicy, withNodeGate } from "../src/access/node.ts";
 import { app } from "../src/app.ts";
-import type { ApiBindings } from "../src/api/types.ts";
-import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import {
   VISIBILITY_CACHE_TTL_MS,
   VISIBILITY_ERROR_CACHE_TTL_MS,
@@ -19,24 +17,20 @@ import worker from "../src/cloudflare.ts";
 import type { DbAdapter, DbStatement } from "../src/db/types.ts";
 import { createNodeApp } from "../src/node.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   insertMonitor,
-  resetBackend,
   type TestBackend,
+  useBackends,
+  bothBackends as both,
 } from "./helpers/backends.ts";
+import { envFor, resetBothAndCaches, ADMIN_TOKEN } from "./helpers/api.ts";
 
-const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const ALLOWED_CLIENT = "203.0.113.5";
 const OUTSIDER = "198.51.100.7";
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let staticRoot: string;
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   staticRoot = await mkdtemp(join(tmpdir(), "canary-public-"));
   await writeFile(join(staticRoot, "index.html"), "<h1>Canary</h1>");
   // The public page's own files, except its stylesheet, to show that a missing
@@ -63,41 +57,14 @@ const PUBLIC_ASSETS: Record<string, [string, string, string]> = {
 };
 
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   await rm(staticRoot, { recursive: true, force: true });
 });
 
-beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
-  for (const backend of [d1, sqlite]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-  }
-});
-
-function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
-  test(`${name} [d1]`, async () => {
-    await fn(d1);
-  });
-  test(`${name} [sqlite]`, async () => {
-    await fn(sqlite);
-  });
-}
+beforeEach(resetBothAndCaches);
 
 /** Server cache age plus browser max-age stays within 60 s. */
 function assertPublicCacheControl(response: Response): void {
   assert.match(response.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
-}
-
-function envFor(backend: TestBackend, overrides: Partial<ApiBindings> = {}): ApiBindings {
-  return {
-    DB: backend.adapter,
-    ADMIN_TOKEN,
-    TARGET: backend.name === "d1" ? "cloudflare" : "node",
-    ...overrides,
-  };
 }
 
 async function setVisibilityThroughApi(backend: TestBackend, visibility: string): Promise<void> {

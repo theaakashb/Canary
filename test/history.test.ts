@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import {
   DAYS_SNAPSHOT_KEY,
@@ -10,10 +10,8 @@ import {
   type MonitorDays,
 } from "../src/api/history.ts";
 import { listMonitorRows } from "../src/api/monitors.ts";
-import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { readAlertFailures } from "../src/alerts/test-alert.ts";
 import type { ApiBindings } from "../src/api/types.ts";
-import { resetVisibilityCache } from "../src/api/visibility.ts";
 import type { DbAdapter, DbResult, DbStatement } from "../src/db/types.ts";
 import {
   DAY_MS,
@@ -24,47 +22,16 @@ import {
   hourStart,
   setMonitorPaused,
 } from "../src/state/engine.ts";
-import { createD1Backend, createSqliteBackend, insertMonitor, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { insertMonitor, d1, useBackends, bothBackends as both } from "./helpers/backends.ts";
+import { envFor, resetBothAndCaches, ADMIN_TOKEN } from "./helpers/api.ts";
 
-const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const ORIGIN = "https://canary.example";
 /** 12:30 UTC, away from the hour after midnight. */
 const NOON = Date.UTC(2026, 11, 20, 12, 30);
 
-let d1: TestBackend;
-let sqlite: TestBackend;
+useBackends();
 
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
-
-beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
-  for (const backend of [d1, sqlite]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-  }
-});
-
-function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
-  test(`${name} [d1]`, async () => {
-    await fn(d1);
-  });
-  test(`${name} [sqlite]`, async () => {
-    await fn(sqlite);
-  });
-}
-
-function envFor(backend: TestBackend, overrides: Partial<ApiBindings> = {}): ApiBindings {
-  return { DB: backend.adapter, ADMIN_TOKEN, TARGET: backend.name === "d1" ? "cloudflare" : "node", ...overrides };
-}
+beforeEach(resetBothAndCaches);
 
 async function call(env: ApiBindings, method: string, path: string, body?: unknown, token: string | null = ADMIN_TOKEN) {
   const headers: Record<string, string> = {};

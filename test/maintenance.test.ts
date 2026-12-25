@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { Hono } from "hono";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
-import { resetPublicStatusCache } from "../src/api/public-cache.ts";
-import { resetVisibilityCache } from "../src/api/visibility.ts";
 import {
   endMaintenanceWindowEarly,
   insertMaintenanceWindow,
@@ -30,16 +28,20 @@ import {
   resolveLocalTime,
 } from "../src/state/maintenance.ts";
 import {
-  createD1Backend,
   createSqliteBackend,
   getAlerts,
   getEvents,
   getMonitor,
   insertMonitor,
   recordingAdapter,
-  resetBackend,
   type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  bothBackends as both,
+  resetScheduler,
 } from "./helpers/backends.ts";
+import { envFor, resetBothAndCaches, ADMIN_TOKEN } from "./helpers/api.ts";
 
 const SEC = 1000;
 const MIN = 60_000;
@@ -48,56 +50,18 @@ const DAY = 86_400_000;
 /** 2023-11-15T00:00:00Z, a Wednesday. */
 const H = 1_700_006_400_000;
 const RUNNING: EngineContext = { lastRunAt: null };
-const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const ORIGIN = "https://canary.example";
 const WEBHOOK = {
   notify_type: "webhook",
   notify_webhook_url: "https://hooks.example.invalid/hook",
 } as const;
 
-let d1: TestBackend;
-let sqlite: TestBackend;
-
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
+useBackends();
 
 beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
-  for (const backend of [d1, sqlite]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-    await backend.adapter
-      .prepare(
-        "UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1",
-      )
-      .run();
-  }
+  await resetBothAndCaches();
+  for (const backend of [d1, sqlite]) await resetScheduler(backend.adapter);
 });
-
-function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
-  test(`${name} [d1]`, async () => {
-    await fn(d1);
-  });
-  test(`${name} [sqlite]`, async () => {
-    await fn(sqlite);
-  });
-}
-
-function envFor(backend: TestBackend): ApiBindings {
-  return {
-    DB: backend.adapter,
-    ADMIN_TOKEN,
-    TARGET: backend.name === "d1" ? "cloudflare" : "node",
-  };
-}
 
 async function call(
   env: ApiBindings,

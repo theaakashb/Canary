@@ -5,12 +5,9 @@
 
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:https";
-import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { createServer as createNetServer } from "node:net";
 import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
-import type { ApiBindings } from "../src/api/types.ts";
-import { resetPublicStatusCache } from "../src/api/public-cache.ts";
-import { resetVisibilityCache } from "../src/api/visibility.ts";
 import { runHttpCheck } from "../src/scheduler/http-check.ts";
 import { insecureFetch } from "../src/scheduler/insecure-fetch.ts";
 import { CLOUDFLARE_LIMITS, NODE_LIMITS, type TickLimits } from "../src/scheduler/limits.ts";
@@ -18,16 +15,17 @@ import { startNodeScheduler } from "../src/scheduler/node-timer.ts";
 import { runTick, type TickReport } from "../src/scheduler/tick.ts";
 import type { MonitorRecord, ResultEntry } from "../src/state/engine.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getMonitor,
   insertMonitor,
-  resetBackend,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  resetScheduler,
 } from "./helpers/backends.ts";
 import { makeCertificate } from "./helpers/tls.ts";
+import { envFor, adminRequest as call, resetBothAndCaches } from "./helpers/api.ts";
+import { listen } from "./helpers/targets.ts";
 
-const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const H = 1_700_006_400_000;
 const NODE: TickLimits = { ...NODE_LIMITS, maxTimeoutMs: 3000, deadlineMs: 10_000 };
 
@@ -83,8 +81,7 @@ async function startTlsTarget(credentials: { key: string; cert: string; ciphers?
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
   });
-  await new Promise<void>((resolve) => server.listen(0, host, resolve));
-  const { port } = server.address() as AddressInfo;
+  const port = await listen(server, host);
   return {
     base: `https://${host}:${port}`,
     handshakes: () => handshakes,
@@ -98,15 +95,12 @@ async function startTlsTarget(credentials: { key: string; cert: string; ciphers?
   };
 }
 
-let sqlite: TestBackend;
-let d1: TestBackend;
 let target: TlsTarget;
 let other: TlsTarget;
 
+useBackends();
 before(async () => {
   const credentials = makeCertificate();
-  sqlite = await createSqliteBackend();
-  d1 = await createD1Backend();
   target = await startTlsTarget(credentials, "127.0.0.1");
   // The same certificate on another loopback address: another host to Canary.
   other = await startTlsTarget(credentials, "127.0.0.2");
@@ -115,20 +109,11 @@ before(async () => {
 after(async () => {
   await target.close();
   await other.close();
-  await sqlite.close();
-  await d1.close();
 });
 
 beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
-  for (const backend of [sqlite, d1]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-    await backend.adapter
-      .prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1")
-      .run();
-  }
+  await resetBothAndCaches();
+  for (const backend of [sqlite, d1]) await resetScheduler(backend.adapter);
 });
 
 function lastResult(row: MonitorRecord): ResultEntry | undefined {
@@ -265,8 +250,7 @@ test("unusual statuses and connection errors read as they do on the verified pat
   }
   // A closed port: the same message from either path.
   const probe = createNetServer();
-  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
-  const freePort = (probe.address() as AddressInfo).port;
+  const freePort = await listen(probe);
   await new Promise<void>((resolve) => probe.close(() => resolve()));
   const refused = `https://127.0.0.1:${freePort}/`;
   const verified = await runHttpCheck({ ...row, url: refused, ignore_tls: 0 }, NODE, { fetch, insecureFetch });
@@ -344,19 +328,6 @@ test("on Cloudflare (no insecure fetcher) a failure keeps the runtime's own text
 });
 
 // ---------------------------------------------------------------------- API
-
-function envFor(backend: TestBackend): ApiBindings {
-  return { DB: backend.adapter, ADMIN_TOKEN, TARGET: backend === d1 ? "cloudflare" : "node" };
-}
-
-async function call(env: ApiBindings, method: string, path: string, body?: unknown): Promise<Response> {
-  const headers: Record<string, string> = { authorization: `Bearer ${ADMIN_TOKEN}` };
-  if (body !== undefined) headers["content-type"] = "application/json";
-  return app.fetch(
-    new Request(`https://canary.example${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }),
-    env,
-  );
-}
 
 const PULL = { name: "Router - Example", type: "pull", interval_seconds: 60, url: "https://192.168.1.1/" };
 
