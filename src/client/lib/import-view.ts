@@ -274,6 +274,7 @@ export function translateGap(gap: string): string {
   if (gap.startsWith("This monitor is paused in Uptime Kuma.")) return "Starts paused, as it is in Uptime Kuma.";
   if (gap.startsWith("HTTP basic auth was left out")) return "Login left out, so this monitor will usually show as down; turn on logins to include it.";
   if (gap.startsWith("HTTP basic auth")) return gap.replace("HTTP basic auth was not imported.", "The login is not imported.");
+  if (gap.startsWith(AUTHORIZATION_GAP)) return gap.replace(AUTHORIZATION_GAP, "The Authorization header is not imported.");
   if (gap.startsWith("Custom HTTP request headers were left out")) return "Request headers left out; turn on headers to include them.";
   if (gap.startsWith("Custom HTTP request headers")) return gap.replace("Custom HTTP request headers were not imported.", "The request headers are not imported.");
   // Before the rest: a channel's own name may hold any of the words looked for below.
@@ -412,6 +413,7 @@ function needsLook(monitor: MonitorPreview, duplicate: string | null, target: Im
 }
 
 const HEADERS_GAP = "Custom HTTP request headers";
+const AUTHORIZATION_GAP = "Custom HTTP request headers: Authorization was not imported.";
 
 function isLoginGap(gap: string): boolean {
   return (
@@ -428,7 +430,8 @@ function isLoginGap(gap: string): boolean {
 function riskyGapNote(monitor: MonitorPreview): string {
   const gaps = monitor.gaps;
   if (gaps.some(isLoginGap)) return "Login details not imported";
-  if (gaps.some((g) => g.startsWith(HEADERS_GAP))) return "Headers not imported";
+  if (gaps.some((g) => g.startsWith(HEADERS_GAP) && !g.startsWith(AUTHORIZATION_GAP))) return "Headers not imported";
+  if (gaps.some((g) => g.startsWith(AUTHORIZATION_GAP))) return "Authorization header not imported";
   if (gaps.some((g) => g.startsWith("Proxy (proxy_id)"))) return "Proxy not imported";
   if (gaps.some((g) => g.startsWith("The port's certificate"))) return "Port's certificate not checked";
   if (gaps.some((g) => g.startsWith("Custom certificate authority"))) return "Custom certificate not imported";

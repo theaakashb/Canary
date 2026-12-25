@@ -750,21 +750,24 @@ function applyLoginAndHeaders(
   }
 
   const entries = Object.entries(headers);
-  const notText = entries.findIndex(([, value]) => typeof value !== "string");
-  const list = entries.map(([name, value]) => ({ name: name.trim(), value: String(value).trim() }));
+  // A login in the address takes the place of an Authorization header in what Uptime Kuma sends; the other headers still go.
+  const isAuthorization = ([name]: [string, unknown]): boolean => name.trim().toLowerCase() === "authorization";
+  const dropped = entries.map((entry) => loginInUrl && isAuthorization(entry));
+  const notText = entries.findIndex(([, value], i) => !dropped[i] && typeof value !== "string");
+  // A stand-in keeps each later header's place in the messages.
+  const checked = entries.map(([name, value], i) =>
+    dropped[i] ? { name: `dropped-${i}`, value: "x" } : { name: name.trim(), value: String(value).trim() },
+  );
+  const list = checked.filter((_, i) => !dropped[i]);
   let headersProblem = "";
   if (notText >= 0) headersProblem = `Header ${notText + 1}: its value is not text.`;
   else {
-    const parsed = parseRequestHeaders(list, []);
+    const parsed = parseRequestHeaders(checked, []);
     if (!parsed.ok) headersProblem = parsed.message;
   }
-  // Uptime Kuma sends a login in the address in place of an Authorization header, and that header in place of its own login.
-  const authorization = list.some(({ name }) => name.toLowerCase() === "authorization");
-  if (authorization && loginInUrl && headersProblem === "") headersProblem = "Uptime Kuma sends the login in the address instead of the Authorization header.";
-  if (authorization && login !== undefined && loginProblem === "") {
-    if (headersProblem === "") loginProblem = headersProblem = "Use a login or an Authorization header, not both.";
-    else loginProblem = "Uptime Kuma sends the Authorization header instead.";
-  }
+  // Uptime Kuma sends an Authorization header in place of its own login.
+  if (login !== undefined && !loginInUrl && entries.some(isAuthorization)) loginProblem = "Uptime Kuma sends the Authorization header instead.";
+  if (dropped.includes(true)) gaps.push("Custom HTTP request headers: Authorization was not imported. Uptime Kuma sends the login in the address instead.");
 
   if (loginProblem !== "") gaps.push(`HTTP basic auth was not imported. ${loginProblem}`);
   else if (login !== undefined && !includeSecrets) gaps.push("HTTP basic auth was left out because secrets were not opted in.");
