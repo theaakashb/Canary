@@ -233,6 +233,7 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
           targets={pausing}
           onClose={() => setPausing(undefined)}
           onChanged={(changed) => changed.forEach(actions.put)}
+          onRefresh={() => void actions.refresh()}
           maintenance={monitors.some((m) => m.pause_reason !== undefined)}
           onExpired={actions.sessionExpired}
         />

@@ -542,7 +542,8 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
   }
 
   // A token without its address is for the server the form opened with; the API refuses it for any other.
-  if (edit && ("notify_ntfy_token" in body || "notify_gotify_token" in body) && !("notify_webhook_url" in body)) {
+  // Removing one (null) sends nothing anywhere, so it needs no mark.
+  if (edit && (body.notify_ntfy_token || body.notify_gotify_token) && !("notify_webhook_url" in body)) {
     body.secrets_server_mark = ctx.serverMark ?? null;
   }
 
@@ -774,11 +775,19 @@ function failureCount(text: string): number | null {
   return n === null || n < 1 || n > MAX_FAILURES_FOR_DOWN ? null : n;
 }
 
-/** Seconds from one check to the next: Cloudflare looks for due checks every minute, Docker every 10 seconds. */
-function checkSpacing(interval: number, timeout: number, platform?: ApiInstallation["platform"]): number {
-  if (platform === "cloudflare") return Math.max(60, Math.ceil((interval - 10) / 60) * 60);
-  if (platform === undefined) return interval;
-  return Math.max(10, Math.ceil((interval - 2) / 10) * 10, timeout);
+/**
+ * The least and the most seconds from one check to the next. Cloudflare looks for due checks every minute, and
+ * one is due 10 seconds early: at 70 seconds the next look comes just in time or just too soon, so it takes 1
+ * or 2 minutes. Docker looks every 10 seconds, but not while a check still waits for its answer.
+ */
+function checkSpacing(interval: number, timeout: number, platform?: ApiInstallation["platform"]): [number, number] {
+  if (platform === undefined) return [interval, interval];
+  if (platform === "cloudflare") {
+    const looks = (interval - 10) / 60;
+    return [Math.max(1, Math.ceil(looks)) * 60, Math.max(1, Math.floor(looks) + 1) * 60];
+  }
+  const least = Math.max(10, Math.ceil((interval - 2) / 10) * 10);
+  return [least, Math.max(least, timeout)];
 }
 
 /** "50 to 60 seconds", "1 to 2 minutes", "1.8 to 2 hours"; with one figure, "1 minute". */
@@ -793,10 +802,10 @@ export function failuresHint(v: Pick<FormValues, "kind" | "every" | "timeout" | 
   const n = failureCount(v.failures);
   const every = amountSeconds(v.every);
   if (n === null || !every) return `From 1 to ${MAX_FAILURES_FOR_DOWN}.`;
-  const gap = checkSpacing(every, amountSeconds(v.timeout) ?? 0, platform);
+  const [least, most] = checkSpacing(every, amountSeconds(v.timeout) ?? 0, platform);
   const late = v.kind === "port" && platform === "cloudflare" ? " It can take longer while more than three ports are failing." : "";
-  if (n === 1) return `An outage shows within about ${span(null, gap)}, and any alert goes out then. A single failed check is enough, so a short hiccup counts too.${late}`;
-  return `An outage shows about ${span((n - 1) * gap, n * gap)} after it starts, and any alert goes out then.${late}`;
+  if (n === 1) return `An outage shows within about ${span(null, most)}, and any alert goes out then. A single failed check is enough, so a short hiccup counts too.${late}`;
+  return `An outage shows about ${span((n - 1) * least, n * most)} after it starts, and any alert goes out then.${late}`;
 }
 
 /** The first field with a problem, in the order the form shows them. */

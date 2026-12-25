@@ -70,8 +70,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   const [initial] = useState<FormValues>(() => (existing ? formFrom(existing) : emptyForm(kind)));
   const [serverMark] = useState(existing?.notify_server_mark);
   const [v, setV] = useState<FormValues>(initial);
-  /** Header rows removed so far: part of each row's key, so a row does not take over the note of a removed one. */
-  const [removed, setRemoved] = useState(0);
+  /** The header rows removed so far, by the number each was added with. */
+  const [removed, setRemoved] = useState<number[]>([]);
   const [problems, setProblems] = useState<Problems>({});
   const [formProblem, setFormProblem] = useState<string>();
   const [formLead, setFormLead] = useState("Not saved.");
@@ -214,6 +214,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   const loginSaved = !!existing?.basic_auth_set && !moved;
   const savedNames = moved ? [] : (existing?.request_header_names ?? []).map((name) => name.toLowerCase());
   const setHeader = (index: number, change: Partial<FormValues["headers"][number]>) => set("headers", v.headers.map((h, i) => (i === index ? { ...h, ...change } : h)));
+  /** The numbers of the rows still there: their keys, so each keeps its own note when another goes. */
+  const rowKeys = Array.from({ length: v.headers.length + removed.length }, (_, n) => n).filter((n) => !removed.includes(n));
   const sendsSecrets = (loginSaved && !v.dropLogin) || v.user !== "" || v.pass !== "" || v.headers.some((h) => h.value !== "" || savedNames.includes(h.name.trim().toLowerCase()));
   const telegramSaved = existing?.notify_type === "telegram" && existing.notify_telegram_bot_token_set;
   const hookSaved = existing?.notify_type === v.channel && existing?.notify_webhook_url_set;
@@ -353,14 +355,14 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                       </span>
                       {v.headers.map((h, i) => (
                         <HeaderRow
-                          key={`${removed}-${i}`}
+                          key={rowKeys[i]}
                           index={i}
                           header={h}
                           saved={savedNames.includes(h.name.trim().toLowerCase())}
                           onChange={(change) => setHeader(i, change)}
                           onRemove={() => {
                             set("headers", v.headers.filter((_, other) => other !== i));
-                            setRemoved(removed + 1);
+                            setRemoved([...removed, rowKeys[i]]);
                             requestAnimationFrame(() => document.getElementById("f-headers")?.focus());
                           }}
                         />

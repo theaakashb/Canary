@@ -222,7 +222,9 @@ priority decides how the Android app tells you:
 
 In the list, press **Select**, tick the monitors and press **Set alerts**. What
 you enter replaces their alert settings. Choosing **Nothing** turns alerts off
-and removes the saved tokens and addresses.
+and removes the saved tokens and addresses. Choosing another channel instead of
+Telegram leaves the old bot token stored but unused. To remove it, save
+**Nothing** first, then set the new channel.
 
 For Discord, ntfy and Gotify the dialog asks for the address, with the same rules
 as for one monitor. The ntfy or Gotify token you type is saved on each monitor.

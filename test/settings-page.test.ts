@@ -3,29 +3,13 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { El, page as dom } from "./helpers/dom.ts";
+import { count, El, page as dom, settle } from "./helpers/dom.ts";
 
 const { h, render } = await import(String("preact"));
 // Computed paths: the server type check must not pull in browser code or its DOM types.
 const { SettingsPage } = await import(new URL("../src/client/ui/pages.tsx", import.meta.url).href);
 
-// Requests out, and how often that has changed. A held answer counts as neither.
-let pending = 0;
-let moved = 0;
-function count(by: 1 | -1) {
-  pending += by;
-  moved++;
-}
-
-/** Until every answer has arrived and 60 ms have passed for Preact to render and run its effects. */
-async function settle() {
-  let before: number;
-  do {
-    before = moved;
-    await new Promise((resolve) => setTimeout(resolve, 60));
-  } while (pending > 0 || moved !== before);
-}
-
+/** A held answer does not count: `settle` ends while it is out. */
 async function held<T>(answer: Promise<T>): Promise<T> {
   count(-1);
   try {

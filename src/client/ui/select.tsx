@@ -88,9 +88,15 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
   };
   const tooMany = chosen.length > MAX_BULK_IDS;
   const tooManyToDelete = cloudflare && chosen.length > CLOUDFLARE_MAX_BULK_DELETE;
+  // A new action starts without the last one's error.
+  const start = (onClick: () => void) => {
+    if (busy) return;
+    setProblem(undefined);
+    onClick();
+  };
   // While a request runs the click is refused without `disabled`, which would drop keyboard focus.
   const button = (label: string, onClick: () => void, extra = "cn-btn-outline", blocked = false) => (
-    <button type="button" class={`cn-btn ${extra}`} disabled={chosen.length === 0 || tooMany || blocked} aria-disabled={busy || undefined} onClick={() => !busy && onClick()}>
+    <button type="button" class={`cn-btn ${extra}`} disabled={chosen.length === 0 || tooMany || blocked} aria-disabled={busy || undefined} onClick={() => start(onClick)}>
       {label}
     </button>
   );
@@ -155,6 +161,7 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
           onClose={close}
           onChanged={(changed) => changed.forEach(actions.put)}
           onBulk={(refused) => show("paused", chosen.length, refused)}
+          onRefresh={() => void actions.refresh()}
           maintenance={maintenance}
           onExpired={actions.sessionExpired}
         />
@@ -287,7 +294,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           <TextField id={`${id}-w`} label={HOOK_LABEL[channel]} type="password" mono value={hook} onInput={setHook} problem={missing.hook} />
         ) : null}
         {channel === "ntfy" || channel === "gotify" ? (
-          <TextField id={`${id}-n`} label={channel === "ntfy" ? "Access token" : "App token"} type="password" mono placeholder={channel === "ntfy" ? "Optional" : undefined} value={token} onInput={setToken} problem={missing.token} />
+          <TextField key={channel} id={`${id}-n`} label={channel === "ntfy" ? "Access token" : "App token"} type="password" mono placeholder={channel === "ntfy" ? "Optional" : undefined} value={token} onInput={setToken} problem={missing.token} />
         ) : null}
         {channel !== "none" ? (
           <Seg<Remind | "keep"> id={`${id}-m`} label="Remind me while they are down" value={remind} options={BULK_REMIND_OPTIONS} onChange={setRemind} hint="Canary repeats each alert this often until that monitor is up again." />
