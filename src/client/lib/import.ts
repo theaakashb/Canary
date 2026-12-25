@@ -13,6 +13,7 @@ import {
   shortBudgetRate,
   type BudgetMonitor,
 } from "../../budget.ts";
+import { isPortUrl } from "../../scheduler/target.ts";
 import {
   buildCreateRequests,
   importLimitsFor,
@@ -305,7 +306,7 @@ export function planImport(
       interval_seconds: request.body.interval_seconds,
       paused: false,
       follow_redirects: request.body.follow_redirects,
-      keyword: request.body.keyword ?? null,
+      keyword: request.body.keyword ?? request.body.json_path ?? null,
     }));
   const combined = [...existingBudget, ...candidateBudget];
   const check = checkCheckBudget(combined, limits);
@@ -743,7 +744,18 @@ export interface Correction {
   bot_token?: string;
   chat_id?: string;
   webhook_url?: string;
+  /** An ntfy or Gotify token. */
+  alert_token?: string;
   new_push_token?: boolean;
+}
+
+/** Scheme, host and port: what an alert token is bound to. */
+function serverOf(address: string | undefined): string | null {
+  try {
+    return new URL(address ?? "").origin;
+  } catch {
+    return null;
+  }
 }
 
 /** Change a refused request before trying it again. */
@@ -752,7 +764,7 @@ export function applyCorrection(body: CreateMonitorRequest, correction: Correcti
   if (correction.interval_seconds !== undefined && Number.isInteger(correction.interval_seconds) && correction.interval_seconds > 0) {
     next.interval_seconds = correction.interval_seconds;
   }
-  if (correction.follow_redirects !== undefined && next.type === "pull") next.follow_redirects = correction.follow_redirects;
+  if (correction.follow_redirects !== undefined && next.type === "pull" && !isPortUrl(next.url ?? null)) next.follow_redirects = correction.follow_redirects;
   if (correction.keep_alert === false) {
     delete next.notify_type;
     delete next.notify_webhook_url;
@@ -760,11 +772,22 @@ export function applyCorrection(body: CreateMonitorRequest, correction: Correcti
     delete next.notify_telegram_chat_id;
     delete next.notify_telegram_thread_id;
     delete next.notify_telegram_silent;
+    delete next.notify_ntfy_token;
+    delete next.notify_gotify_token;
+    delete next.remind_hours;
   } else if (next.notify_type === "telegram") {
     if (correction.bot_token !== undefined && correction.bot_token.trim() !== "") next.notify_telegram_bot_token = correction.bot_token.trim();
     if (correction.chat_id !== undefined && correction.chat_id.trim() !== "") next.notify_telegram_chat_id = correction.chat_id.trim();
-  } else if (next.notify_type === "webhook") {
+  } else if (next.notify_type !== undefined) {
+    const old = next.notify_webhook_url ?? "";
     if (correction.webhook_url !== undefined && correction.webhook_url.trim() !== "") next.notify_webhook_url = correction.webhook_url.trim();
+    if (next.notify_type === "ntfy" || next.notify_type === "gotify") {
+      const field = next.notify_type === "ntfy" ? "notify_ntfy_token" : "notify_gotify_token";
+      const typed = correction.alert_token?.trim() ?? "";
+      if (typed !== "") next[field] = typed;
+      // As in the form: a token never follows the address to another server.
+      else if (next[field] !== undefined && serverOf(next.notify_webhook_url) !== serverOf(old)) delete next[field];
+    }
   }
   if (correction.new_push_token === true) delete next.push_token;
   return next;
@@ -797,12 +820,14 @@ export function alertDestination(body: CreateMonitorRequest): string | null {
     if (body.notify_telegram_silent === true) parts.push("silent");
     return parts.join(" · ");
   }
-  if (body.notify_type === "webhook" && body.notify_webhook_url !== undefined) {
+  if (body.notify_type === "discord") return "Discord";
+  if (body.notify_type !== undefined && body.notify_webhook_url !== undefined) {
+    const service = { webhook: "Webhook", ntfy: "ntfy", gotify: "Gotify" }[body.notify_type];
+    const token = body.notify_ntfy_token !== undefined || body.notify_gotify_token !== undefined ? " · token set" : "";
     try {
-      const url = new URL(body.notify_webhook_url);
-      return `Webhook · ${url.host}`;
+      return `${service} · ${new URL(body.notify_webhook_url).host}${token}`;
     } catch {
-      return "Webhook";
+      return `${service}${token}`;
     }
   }
   return null;

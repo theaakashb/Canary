@@ -30,9 +30,12 @@ import {
 } from "./kuma-types.ts";
 import type { RawMonitor, RawNotification, RawSnapshot } from "./kuma-parse.ts";
 import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
+import { HEADER_TOKEN, isDiscordWebhook } from "../alerts/address.ts";
 import { budgetRate, shortBudgetRate } from "../budget.ts";
 import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
+import { parseLogin, parseRequestHeaders } from "../scheduler/request-headers.ts";
+import { checkPortTarget, checkTarget, portUrl } from "../scheduler/target.ts";
 
 /** Copy a draft's notification settings onto another draft (pair joining). */
 function copyNotificationFields(target: CreateMonitorRequest, source: CreateMonitorRequest): void {
@@ -42,10 +45,18 @@ function copyNotificationFields(target: CreateMonitorRequest, source: CreateMoni
   if (source.notify_telegram_chat_id !== undefined) target.notify_telegram_chat_id = source.notify_telegram_chat_id;
   if (source.notify_telegram_thread_id !== undefined) target.notify_telegram_thread_id = source.notify_telegram_thread_id;
   if (source.notify_telegram_silent !== undefined) target.notify_telegram_silent = source.notify_telegram_silent;
+  if (source.notify_ntfy_token !== undefined) target.notify_ntfy_token = source.notify_ntfy_token;
+  if (source.notify_gotify_token !== undefined) target.notify_gotify_token = source.notify_gotify_token;
+  if (source.remind_hours !== undefined) target.remind_hours = source.remind_hours;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A longer text is no address Canary takes, and the search would freeze the page on thousands of slashes. */
+function withoutEndSlashes(address: string): string {
+  return address.length > MAX_URL_LENGTH ? address : address.replace(/\/+$/, "");
 }
 
 function emptySecrets(): SecretReport {
@@ -286,15 +297,117 @@ function mapExpectedStatus(list: string[], rawText: string, changes: MonitorChan
 
 function notificationLabel(notification: RawNotification): string {
   return typeof notification.name === "string" && notification.name.trim().length > 0
-    ? notification.name.trim()
+    ? notification.name.trim().slice(0, 100)
     : `id ${notification.id}`;
+}
+
+type AlertService = "discord" | "ntfy" | "gotify";
+
+/**
+ * A Discord, ntfy or Gotify channel as Canary's form takes it, or the reason
+ * it cannot be used, which never quotes the address or the token. `lost` names
+ * the settings Canary has no equivalent for. Field names: Uptime Kuma's
+ * server/notification-providers/{discord,ntfy,gotify}.js at 1.23.16 and 2.5.13.
+ */
+function readAlertService(
+  service: AlertService,
+  config: Record<string, unknown>,
+  allowPrivate: boolean,
+): { url: string; token: string | null; lost: string[] } | { problem: string } {
+  let unreadable = false;
+  const text = (key: string): string => {
+    const field = configIdLike(config, key);
+    if (!field.ok) unreadable = true;
+    return field.ok ? (field.value ?? "") : "";
+  };
+  const on = (key: string): boolean => lenientBoolean(config[key]) === true;
+  const lost: string[] = [];
+  let url: string;
+  let token = "";
+  if (service === "discord") {
+    url = text("discordWebhookUrl");
+    const place = text("discordChannelType");
+    if (place === "postToThread") return { problem: "it posts to a thread, and Canary posts only to the webhook's own channel" };
+    if (place === "createNewForumPost") return { problem: "it starts a forum post for each alert, which Canary does not do" };
+    const format = text("discordMessageFormat");
+    if (text("discordUsername") !== "") lost.push("the bot name");
+    if (text("discordPrefixMessage") !== "") lost.push("the text before each message");
+    if ((format !== "" && format !== "normal") || on("discordUseMessageTemplate")) lost.push("the message format");
+    if (on("discordSuppressNotifications")) lost.push("silent messages");
+  } else if (service === "ntfy") {
+    const server = withoutEndSlashes(text("ntfyserverurl"));
+    const topic = text("ntfytopic");
+    const login = text("ntfyAuthenticationMethod");
+    if (server === "" || topic === "") return { problem: "its server or topic is missing" };
+    if (!/^[-_A-Za-z0-9]{1,64}$/.test(topic) || /[?#]/.test(server)) return { problem: "its server or topic is not valid" };
+    url = `${server}/${topic}`;
+    if (login === "usernamePassword") return { problem: "it logs in with a user name and password, and Canary sends only an access token" };
+    if (login === "accessToken") {
+      token = text("ntfyaccesstoken");
+      if (token === "") return { problem: "its access token is missing" };
+    } else if (login !== "" && login !== "none") return { problem: "its login method is unknown" };
+    // Unset, Uptime Kuma sends 4 and 5 for down; Canary names no priority, which ntfy takes as 3.
+    if (text("ntfyPriority") !== "3" || text("ntfyPriorityDown") !== "3") lost.push("its priority (Canary sends with ntfy's normal one)");
+    if (text("ntfyIcon") !== "") lost.push("the icon");
+    if (text("ntfyCall") !== "") lost.push("phone calls");
+    if (on("ntfyUseTemplate")) lost.push("the message template");
+  } else {
+    url = text("gotifyserverurl");
+    token = text("gotifyapplicationToken");
+    // Uptime Kuma's default is 8, which Canary also sends for down.
+    if (!["", "0", "8"].includes(text("gotifyPriority"))) lost.push("its priority (Canary sends 8 for down and 5 for the rest)");
+  }
+  if (unreadable) return { problem: "a setting could not be read" };
+  if (url === "") return { problem: "its address is missing" };
+  if (url.length > MAX_URL_LENGTH || parseHttpUrl(url) === null) return { problem: "its address is not valid" };
+  const target = checkTarget(url, true);
+  if (!target.ok) return { problem: "its address holds a user name and password" };
+  if (!checkTarget(url, allowPrivate).ok) return { problem: "Cloudflare cannot reach its private or local address" };
+  if (service === "discord" && !isDiscordWebhook(url)) return { problem: "its address is not a Discord webhook address" };
+  // What the API refuses too, so a channel offered here is not refused later.
+  if (service === "gotify" && token === "") return { problem: "its app token is missing" };
+  if (service === "gotify" && /[?#]/.test(url)) return { problem: "its address is not valid" };
+  if (token !== "" && !HEADER_TOKEN.test(token)) return { problem: "its token is too long or has unusual characters" };
+  return { url, token: token === "" ? null : token, lost };
+}
+
+/** The reminder intervals Canary offers, in hours: REMIND_HOURS in src/api/monitors.ts. */
+export const REMIND_CHOICES = [1, 3, 6, 12, 24] as const;
+
+/**
+ * Uptime Kuma repeats an alert after `resend_interval` failed checks in a row
+ * while down, checking every `interval`; Canary counts hours. The nearest
+ * choice is taken, the longer one on a tie.
+ */
+function applyReminder(raw: RawMonitor, draft: CreateMonitorRequest, changes: MonitorChange[], gaps: string[]): void {
+  const checks = raw.resendInterval;
+  if (checks === null || checks === undefined || checks === 0) return;
+  if (typeof checks !== "number" || !Number.isInteger(checks) || checks < 0) {
+    gaps.push("resend_interval could not be read and was not imported.");
+    return;
+  }
+  if (draft.notify_type === undefined) {
+    gaps.push(`Repeat alerts after every ${checks} consecutive down checks (resend_interval) are not imported, because no alert channel is.`);
+    return;
+  }
+  const seconds = checks * (raw.interval as number);
+  const hours = REMIND_CHOICES.reduce<number>((best, hour) => (Math.abs(hour - seconds / 3600) <= Math.abs(best - seconds / 3600) ? hour : best), 1);
+  draft.remind_hours = hours;
+  changes.push({
+    field: "remind_hours",
+    from: { checks, seconds },
+    to: hours,
+    reason: `Uptime Kuma repeats the alert after every ${checks} failed checks (${seconds} s); Canary repeats it every ${hours} h.`,
+  });
 }
 
 function applyNotifications(
   raw: RawMonitor,
   snapshot: RawSnapshot,
   includeSecrets: boolean,
+  allowPrivate: boolean,
   draft: CreateMonitorRequest,
+  changes: MonitorChange[],
   gaps: string[],
   secrets: SecretReport,
   warnings: string[],
@@ -329,6 +442,23 @@ function applyNotifications(
       continue;
     }
     const provider = (typeField.value ?? "").trim().toLowerCase();
+    if (provider === "discord" || provider === "ntfy" || provider === "gotify") {
+      secrets.alertChannel = true;
+      const read = readAlertService(provider, config, allowPrivate);
+      if ("problem" in read) {
+        gaps.push(`Alert channel "${label}" was not imported: ${read.problem}.`);
+      } else if (!includeSecrets) {
+        gaps.push(`Alert channel "${label}" was left out because its address or token is a secret and secrets were not opted in.`);
+      } else if (draft.notify_type !== undefined) {
+        gaps.push(`Additional notification "${label}" was not imported; Canary supports one notification per monitor.`);
+      } else {
+        draft.notify_type = provider;
+        draft.notify_webhook_url = read.url;
+        if (read.token !== null) draft[provider === "ntfy" ? "notify_ntfy_token" : "notify_gotify_token"] = read.token;
+        if (read.lost.length > 0) gaps.push(`Alert channel "${label}" is imported without ${read.lost.join(", ")}.`);
+      }
+      continue;
+    }
     if (provider !== "telegram" && provider !== "webhook") {
       const shown = provider.length > 0 ? `provider "${provider}"` : "an unknown provider";
       gaps.push(`Notification "${label}" uses ${shown}, which Canary does not support.`);
@@ -377,7 +507,7 @@ function applyNotifications(
       if (
         serverUrl !== null &&
         serverUrl.trim().length > 0 &&
-        serverUrl.trim().replace(/\/+$/, "") !== "https://api.telegram.org"
+        withoutEndSlashes(serverUrl.trim()) !== "https://api.telegram.org"
       ) {
         gaps.push(`Custom Telegram server URL not imported for notification "${label}".`);
       }
@@ -488,6 +618,7 @@ function applyNotifications(
     draft.notify_type = "webhook";
     draft.notify_webhook_url = webhookUrl;
   }
+  applyReminder(raw, draft, changes, gaps);
 }
 
 function reportCommonDroppedSettings(raw: RawMonitor, gaps: string[]): void {
@@ -504,11 +635,167 @@ function reportCommonDroppedSettings(raw: RawMonitor, gaps: string[]): void {
   if (raw.parent !== null && raw.parent !== undefined) {
     gaps.push("Monitor group membership is not imported; set a group on the monitor's edit page in Canary.");
   }
-  const resend = raw.resendInterval;
-  if (typeof resend === "number" && Number.isFinite(resend) && resend > 0) {
-    gaps.push(`Repeat alerts after every ${resend} consecutive down checks (resend_interval) are not imported.`);
-  } else if (resend !== null && resend !== undefined && typeof resend !== "number") {
-    gaps.push("resend_interval could not be read and was not imported.");
+}
+
+function reportRetryInterval(raw: RawMonitor, gaps: string[]): void {
+  const retry = raw.retryInterval;
+  if (typeof retry === "number" && Number.isFinite(retry) && retry > 0) {
+    gaps.push(`Retry interval ${retry} s (retry_interval) is not imported.`);
+  } else if (retry !== null && retry !== undefined && typeof retry !== "number") {
+    gaps.push("retry_interval could not be read and was not imported.");
+  }
+}
+
+function reportDomainExpiry(raw: RawMonitor, gaps: string[]): void {
+  if (lenientBoolean(raw.optional.domain_expiry_notification) === true) {
+    gaps.push("Domain expiry alerts (domain_expiry_notification) are not imported.");
+  }
+}
+
+/** Uptime Kuma counts the retries after the first failure, so 0 is 1 failed check. */
+function applyFailedChecks(raw: RawMonitor, draft: CreateMonitorRequest, changes: MonitorChange[], gaps: string[]): void {
+  if (typeof raw.maxretries !== "number" || !Number.isInteger(raw.maxretries) || raw.maxretries < 0) {
+    gaps.push("maxretries could not be read and is not imported; Canary marks a pull monitor down after 2 consecutive failures.");
+    return;
+  }
+  const failures = Math.min(raw.maxretries + 1, MAX_FAILURES_FOR_DOWN);
+  if (failures <= raw.maxretries) {
+    changes.push({ field: "failures_for_down", from: raw.maxretries + 1, to: failures, reason: `Canary counts at most ${MAX_FAILURES_FOR_DOWN} failed checks in a row.` });
+  }
+  if (failures !== DEFAULT_FAILURES_FOR_DOWN) draft.failures_for_down = failures;
+}
+
+/** What Canary refuses in a keyword, JSON path or expected value, or null. */
+function textProblem(value: string): string | null {
+  if (!value.isWellFormed()) return "is not valid Unicode text.";
+  if (/\p{Cc}/u.test(value)) return "contains control characters.";
+  if (Array.from(value).length > KEYWORD_MAX_LENGTH) return `is longer than Canary's ${KEYWORD_MAX_LENGTH}-character limit.`;
+  return null;
+}
+
+/** Words that are operators or values in JSONata, not names. */
+const JSONATA_WORDS = new Set(["and", "or", "in", "true", "false", "null", "function"]);
+
+/**
+ * Uptime Kuma's JSONata path as Canary's dotted path, or null when it is more
+ * than names and list numbers: `$.data.items[0].state` is `data.items.0.state`.
+ */
+export function plainJsonPath(raw: string): string | null {
+  const root = /^\$(?:\[(0|[1-9]\d*)\])?(?:\.|$)/.exec(raw);
+  const keys: string[] = root?.[1] === undefined ? [] : [root[1]];
+  const rest = root === null ? raw : raw.slice(root[0].length);
+  if (rest !== "" || root === null) {
+    for (const step of rest.split(".")) {
+      const match = /^(?:([A-Za-z_]\w*)|`([^`[\]]+)`)(?:\[(0|[1-9]\d*)\])?$/.exec(step);
+      if (match === null) return null;
+      const name = match[1] ?? match[2]!;
+      // Canary would read a key of digits as a place in a list.
+      if (match[1] === undefined ? /^\d+$/.test(name) : JSONATA_WORDS.has(name)) return null;
+      keys.push(name);
+      if (match[3] !== undefined) keys.push(match[3]);
+    }
+  }
+  return keys.length === 0 || raw.endsWith(".") ? null : keys.join(".");
+}
+
+/**
+ * A json-query monitor's check, only when it means the same in Canary. Both
+ * versions compare the value as text (server/model/monitor.js at 1.23.16,
+ * evaluateJsonQuery in src/util.js at 2.x); v2 adds operators beside equal.
+ */
+function readJsonCheck(raw: RawMonitor): { path: string; value: string } | { problem: string } {
+  const { json_path: path, expected_value: value, json_path_operator: operator } = raw.optional;
+  if (typeof path !== "string" || path.trim() === "" || typeof value !== "string" || value === "") {
+    return { problem: "JSON check has no readable path or expected value." };
+  }
+  // v1 has no operator column and always compares for equal.
+  if (operator !== undefined && operator !== "==") {
+    const shown = ["!=", ">", ">=", "<", "<=", "contains"].includes(operator as string) ? ` with "${operator as string}"` : " in a way Canary does not know";
+    return { problem: `JSON check compares${shown}; Canary only checks for an equal value.` };
+  }
+  const plain = plainJsonPath(path.trim());
+  if (plain === null) return { problem: "JSON path is more than plain keys and list numbers, which is all Canary reads." };
+  const problem = textProblem(plain);
+  if (problem !== null) return { problem: `JSON path ${problem}` };
+  const valueProblem = textProblem(value);
+  if (valueProblem !== null) return { problem: `JSON expected value ${valueProblem}` };
+  // Uptime Kuma compares a number as JavaScript writes it and never matches null; Canary compares by value.
+  const number = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(value);
+  if (value === "null" || (number && (String(Number(value)) !== value || Math.abs(Number(value)) > Number.MAX_SAFE_INTEGER))) {
+    return { problem: "JSON expected value is null, a very large number or a number written in an unusual way, which Canary compares differently." };
+  }
+  return { path: plain, value };
+}
+
+/** A port monitor's `tcp://` address, or why Canary cannot check it. */
+function readPort(raw: RawMonitor, limits: TargetImportLimits): { url: string } | { problem: string } {
+  const { hostname, port: rawPort, expected_tls_alert: alert } = raw.optional;
+  if (typeof hostname !== "string" || hostname.trim() === "") return { problem: "Port monitor has no readable host." };
+  const port = typeof rawPort === "string" && /^\d{1,5}$/.test(rawPort) ? Number(rawPort) : rawPort;
+  if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    return { problem: "Port is not a number from 1 to 65535." };
+  }
+  if (alert !== null && alert !== undefined && alert !== "" && alert !== "none") {
+    return { problem: "Port monitor expects a certain TLS error, which Canary cannot check." };
+  }
+  const url = portUrl(hostname, port);
+  if (url.length > MAX_URL_LENGTH || !checkPortTarget(url, true).ok) return { problem: "Port monitor's host is not a host name or an IP address." };
+  const target = checkPortTarget(url, limits.allowPrivateTargets);
+  return target.ok ? { url: target.url } : { problem: `Port cannot be checked: ${target.reason}.` };
+}
+
+/**
+ * Take over the basic login and the request headers by the form's rules, each
+ * whole or not at all. Uptime Kuma sends the login only while `auth_method` is
+ * "basic", so a user name left from another method is no login. No message
+ * here holds text from the file.
+ */
+function applyLoginAndHeaders(
+  raw: RawMonitor,
+  headers: Record<string, unknown>,
+  loginInUrl: boolean,
+  includeSecrets: boolean,
+  draft: CreateMonitorRequest,
+  gaps: string[],
+  warnings: string[],
+): void {
+  const readable = (value: unknown): boolean => value === null || value === undefined || typeof value === "string";
+  let login: CreateMonitorRequest["basic_auth"];
+  let loginProblem = "";
+  if (raw.authMethod === "basic" && readable(raw.basicAuthUser) && readable(raw.basicAuthPass)) {
+    login = { username: (raw.basicAuthUser as string | null) ?? "", password: (raw.basicAuthPass as string | null) ?? "" };
+    const parsed = parseLogin(login);
+    if (loginInUrl) loginProblem = "Uptime Kuma sends the one in the address instead.";
+    else if (login.username === "") loginProblem = "It has no user name.";
+    else if (!parsed.ok) loginProblem = parsed.message;
+  }
+
+  const entries = Object.entries(headers);
+  const notText = entries.findIndex(([, value]) => typeof value !== "string");
+  const list = entries.map(([name, value]) => ({ name: name.trim(), value: String(value).trim() }));
+  let headersProblem = "";
+  if (notText >= 0) headersProblem = `Header ${notText + 1}: its value is not text.`;
+  else {
+    const parsed = parseRequestHeaders(list, []);
+    if (!parsed.ok) headersProblem = parsed.message;
+  }
+  if (login !== undefined && loginProblem === "" && headersProblem === "" && list.some(({ name }) => name.toLowerCase() === "authorization")) {
+    loginProblem = headersProblem = "Use a login or an Authorization header, not both.";
+  }
+
+  if (loginProblem !== "") gaps.push(`HTTP basic auth was not imported. ${loginProblem}`);
+  else if (login !== undefined && !includeSecrets) gaps.push("HTTP basic auth was left out because secrets were not opted in.");
+  else if (login !== undefined) draft.basic_auth = login;
+  if (headersProblem !== "") gaps.push(`Custom HTTP request headers were not imported. ${headersProblem}`);
+  else if (list.length > 0 && !includeSecrets) gaps.push("Custom HTTP request headers were left out because secrets were not opted in.");
+  else if (list.length > 0) draft.request_headers = list;
+
+  if (draft.basic_auth === undefined && draft.request_headers === undefined) return;
+  warnings.push("The login or headers go only to this address's own server, not on after a redirect to another. Canary does not copy this monitor to a backup Canary.");
+  if (draft.url?.startsWith("http:")) {
+    warnings.push("The login or headers are not encrypted: the address starts with http://, so anyone on the way to it can read them. Use https:// if the server has it.");
+  } else if (draft.ignore_tls === true) {
+    warnings.push("The login or headers go over an unverified certificate: anyone who can intercept the connection can read them.");
   }
 }
 
@@ -522,20 +809,14 @@ function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[], certificateW
   if (authMethod === null) {
     gaps.push("auth_method could not be read and was not imported.");
   }
-  const basicUser = typeof raw.basicAuthUser === "string" ? raw.basicAuthUser : null;
-  const basicPass = typeof raw.basicAuthPass === "string" ? raw.basicAuthPass : null;
   const basicUnreadable =
     (raw.basicAuthUser !== null && raw.basicAuthUser !== undefined && typeof raw.basicAuthUser !== "string") ||
     (raw.basicAuthPass !== null && raw.basicAuthPass !== undefined && typeof raw.basicAuthPass !== "string");
-  const basicPresent = (basicUser !== null && basicUser.length > 0) || (basicPass !== null && basicPass.length > 0);
   if (basicUnreadable) {
     gaps.push("Basic-auth credentials (basic_auth_*) could not be read and were not imported.");
-  } else if (basicPresent) {
-    if (authMethod === "ntlm") {
-      gaps.push('NTLM authentication (auth_method "ntlm") is not supported by Canary and was not imported.');
-    } else if (authMethod === "" || authMethod === "none" || authMethod === "basic" || authMethod === null) {
-      gaps.push("HTTP basic auth was not imported. Add the login to the monitor in Canary.");
-    }
+  }
+  if (authMethod === "ntlm") {
+    gaps.push('NTLM authentication (auth_method "ntlm") is not supported by Canary and was not imported.');
   }
   if (authMethod === "oauth2-cc") {
     gaps.push('OAuth2 client-credentials authentication (auth_method "oauth2-cc") is not supported by Canary and was not imported.');
@@ -562,12 +843,7 @@ function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[], certificateW
   if (!certificateWatched && (lenientBoolean(raw.expiryNotification) ?? true)) {
     gaps.push("Certificate expiry alerts (expiry_notification) are not imported; Canary does not watch this certificate.");
   }
-  const retry = raw.retryInterval;
-  if (typeof retry === "number" && Number.isFinite(retry) && retry > 0) {
-    gaps.push(`Retry interval ${retry} s (retry_interval) is not imported.`);
-  } else if (retry !== null && retry !== undefined && typeof retry !== "number") {
-    gaps.push("retry_interval could not be read and was not imported.");
-  }
+  reportRetryInterval(raw, gaps);
   if (raw.body !== null && raw.body !== undefined) {
     if (typeof raw.body === "string" && raw.body.trim().length > 0) {
       gaps.push("Request body is not imported; Canary does not send request bodies.");
@@ -595,14 +871,12 @@ function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[], certificateW
   if (typeof raw.optional.oauth_audience === "string" && raw.optional.oauth_audience.trim().length > 0) {
     gaps.push("OAuth2 audience (oauth_audience) is not imported.");
   }
-  if (lenientBoolean(raw.optional.domain_expiry_notification) === true) {
-    gaps.push("Domain expiry alerts (domain_expiry_notification) are not imported.");
-  }
+  reportDomainExpiry(raw, gaps);
 }
 
 function sourceTypeIsHttp(sourceType: string): boolean {
   const type = sourceType.trim().toLowerCase();
-  return type === "http" || type === "keyword";
+  return type === "http" || type === "keyword" || type === "json-query";
 }
 
 /**
@@ -673,6 +947,9 @@ function pushGraceSeconds(
 
 const MAX_GRACE_SECONDS = 31_536_000;
 
+/** Uptime Kuma passes its port check no timeout, and tcp-ping 0.1.1 then waits 5 s. */
+const KUMA_PORT_TIMEOUT_MS = 5000;
+
 function buildMonitorPreview(
   raw: RawMonitor,
   snapshot: RawSnapshot,
@@ -721,14 +998,11 @@ function buildMonitorPreview(
   }
   const sourceType = raw.type.trim();
   const type = sourceType.toLowerCase();
-  if (type !== "http" && type !== "keyword" && type !== "push") {
-    return skip(`Monitor type "${sourceType}" is not supported; the import reads only HTTP(S), keyword and push monitors.`);
+  if (!sourceTypeIsHttp(type) && type !== "port" && type !== "push") {
+    return skip(`Monitor type "${sourceType}" is not supported; the import reads only HTTP(S), keyword, JSON query, port and push monitors.`);
   }
   if (lenientBoolean(raw.upsideDown) === true) {
     return skip("This monitor is inverted (upside_down): up and down are swapped in Uptime Kuma, and Canary cannot express that.");
-  }
-  if (type === "keyword" && lenientBoolean(raw.invertKeyword) === true) {
-    return skip("This monitor is inverted (invert_keyword): it goes down when the keyword appears. Canary does not import these; add it by hand.");
   }
   if (typeof raw.name !== "string" || raw.name.trim().length === 0) {
     return skip("Monitor has no readable name.");
@@ -765,16 +1039,18 @@ function buildMonitorPreview(
     if (raw.keyword !== null && raw.keyword !== undefined) {
       if (typeof raw.keyword !== "string") return skip("Keyword could not be read.", name);
       if (raw.keyword.length > 0) {
-        if (!raw.keyword.isWellFormed()) return skip("Keyword is not valid Unicode text.", name);
-        if (/\p{Cc}/u.test(raw.keyword)) return skip("Keyword contains control characters.", name);
-        if (Array.from(raw.keyword).length > KEYWORD_MAX_LENGTH) {
-          return skip(`Keyword is longer than Canary's ${KEYWORD_MAX_LENGTH}-character limit.`, name);
-        }
+        const problem = textProblem(raw.keyword);
+        if (problem !== null) return skip(`Keyword ${problem}`, name);
         keyword = raw.keyword;
       }
     }
     if (keyword === null) return skip("Keyword monitor has no keyword text.", name);
+    if (raw.invertKeyword !== null && raw.invertKeyword !== undefined && lenientBoolean(raw.invertKeyword) === null) {
+      return skip("Keyword could not be read.", name);
+    }
   }
+  const json = type === "json-query" ? readJsonCheck(raw) : null;
+  if (json !== null && "problem" in json) return skip(json.problem, name);
 
   if (type === "push") {
     let keptPushToken: string | null = null;
@@ -806,11 +1082,33 @@ function buildMonitorPreview(
     const retriesInfo = pushGraceSeconds(raw, interval, changes, gaps, warnings);
     draft.grace_seconds = retriesInfo.grace;
     kumaAlertAfterSeconds = retriesInfo.kumaAlertAfter;
-    applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);
+    applyNotifications(raw, snapshot, includeSecrets, limits.allowPrivateTargets, draft, changes, gaps, secrets, warnings);
     // A push monitor without a first push has no deadline (docs/push.md).
     warnings.push(
       "Until its sender pushes to Canary for the first time, this monitor shows no data and raises no alert, even if the sender has stopped. Point the sender at Canary and check that the monitor shows a state.",
     );
+    return finish("create", name, sourceType, null, draft);
+  }
+
+  if (type === "port") {
+    const target = readPort(raw, limits);
+    if ("problem" in target) return skip(target.problem, name);
+    const draft: CreateMonitorRequest = {
+      name,
+      type: "pull",
+      interval_seconds: interval,
+      grace_seconds: 0,
+      url: target.url,
+      timeout_ms: KUMA_PORT_TIMEOUT_MS,
+    };
+    applyFailedChecks(raw, draft, changes, gaps);
+    reportRetryInterval(raw, gaps);
+    reportDomainExpiry(raw, gaps);
+    const security = raw.optional.smtp_security;
+    if ((security === "secure" || security === "starttls") && (lenientBoolean(raw.expiryNotification) ?? true)) {
+      gaps.push("The port's certificate (smtp_security) is not checked; Canary only checks that the port is open.");
+    }
+    applyNotifications(raw, snapshot, includeSecrets, limits.allowPrivateTargets, draft, changes, gaps, secrets, warnings);
     return finish("create", name, sourceType, null, draft);
   }
 
@@ -894,6 +1192,7 @@ function buildMonitorPreview(
   if (keyword !== null && method === "HEAD") {
     return skip("Keyword checks cannot use HEAD; use GET in Uptime Kuma.", name);
   }
+  if (json !== null && method === "HEAD") return skip("JSON checks cannot use HEAD; use GET in Uptime Kuma.", name);
 
   const statusCodes = readAcceptedStatusCodes(raw.acceptedStatusCodesRaw);
   if (!statusCodes.ok) {
@@ -956,6 +1255,7 @@ function buildMonitorPreview(
     secrets.clientCertificate = true;
     if (includeSecrets) secretValues(secrets).clientCertificate = { cert: tlsCert, key: tlsKey };
   }
+  let requestHeaders: Record<string, unknown> = {};
   if (raw.headers !== null && raw.headers !== undefined) {
     if (typeof raw.headers !== "string") {
       return skip("Request headers could not be read.", name);
@@ -968,26 +1268,19 @@ function buildMonitorPreview(
       } catch {
         return skip("Request headers are not valid JSON.", name);
       }
+      // Uptime Kuma sends nothing for null, a number or an empty list.
+      if (typeof parsedHeaders === "string" || (Array.isArray(parsedHeaders) && parsedHeaders.length > 0)) {
+        return skip("Request headers are not a list of names and values.", name);
+      }
       if (isRecord(parsedHeaders) && Object.keys(parsedHeaders).length > 0) {
         secrets.headers = true;
         if (includeSecrets) secretValues(secrets).headers = raw.headers;
-        gaps.push("Custom HTTP request headers were not imported. Add them to the monitor in Canary.");
+        requestHeaders = parsedHeaders;
       }
     }
   }
   // Docker/Node warns by itself for every https monitor that verifies certificates.
   reportHttpDroppedSettings(raw, gaps, limits.target === "node" && parsedUrl.protocol === "https:" && ignoreTls !== true);
-  let failures = DEFAULT_FAILURES_FOR_DOWN;
-  if (typeof raw.maxretries === "number" && Number.isInteger(raw.maxretries) && raw.maxretries >= 0) {
-    // Uptime Kuma counts the retries after the first failure.
-    failures = Math.min(raw.maxretries + 1, MAX_FAILURES_FOR_DOWN);
-    if (failures <= raw.maxretries) {
-      changes.push({ field: "failures_for_down", from: raw.maxretries + 1, to: failures, reason: `Canary counts at most ${MAX_FAILURES_FOR_DOWN} failed checks in a row.` });
-    }
-  } else {
-    gaps.push("maxretries could not be read and is not imported; Canary marks a pull monitor down after 2 consecutive failures.");
-  }
-
   const draft: CreateMonitorRequest = {
     name,
     type: "pull",
@@ -999,10 +1292,21 @@ function buildMonitorPreview(
     timeout_ms: effectiveTimeoutMs(timeout, raw.interval, limits, changes),
     follow_redirects: followRedirects,
   };
-  if (failures !== DEFAULT_FAILURES_FOR_DOWN) draft.failures_for_down = failures;
+  applyFailedChecks(raw, draft, changes, gaps);
   if (keyword !== null) draft.keyword = keyword;
+  if (keyword !== null && lenientBoolean(raw.invertKeyword) === true) draft.keyword_inverted = true;
+  // Plain words are the same in both; anything else can be written another way in JSON.
+  if (keyword !== null && !/^[\w.-]+( [\w.-]+)*$/.test(keyword)) {
+    warnings.push("Keyword: Uptime Kuma searches a JSON answer without the spaces between its parts and with \\ codes such as \\u00e9 read; Canary searches it as sent. Check that this text appears that way in the answer.");
+  }
+  if (json !== null) {
+    draft.json_path = json.path;
+    draft.json_value = json.value;
+    warnings.push("JSON path: Uptime Kuma also looks inside lists by itself; Canary needs the item's number, as in items.0.name, and shows down without it. A number where the answer has no list shows as down too.");
+  }
   if (ignoreTls === true && limits.target === "node") draft.ignore_tls = true;
-  applyNotifications(raw, snapshot, includeSecrets, draft, gaps, secrets, warnings);
+  applyLoginAndHeaders(raw, requestHeaders, hasCredentials, includeSecrets, draft, gaps, warnings);
+  applyNotifications(raw, snapshot, includeSecrets, limits.allowPrivateTargets, draft, changes, gaps, secrets, warnings);
   return finish("create", name, sourceType, null, draft);
 }
 
@@ -1107,7 +1411,7 @@ function budgetWarnings(
     interval_seconds: body.interval_seconds,
     paused: false,
     follow_redirects: body.follow_redirects,
-    keyword: body.keyword ?? null,
+    keyword: body.keyword ?? body.json_path ?? null,
   }));
   const pull = budgetRate(budgets, "pull");
   const total = budgetRate(budgets, "total");
@@ -1216,6 +1520,9 @@ export function buildCreateRequests(preview: KumaPreview, options: BuildRequestO
       droppedFromHealth.push(
         `The push token cannot be kept on the joined monitor: "${health.name}"'s sender must push to "${main.name}"'s token with check=${pair.subCheckName} (see the sender change).`,
       );
+    }
+    if (health.draft.remind_hours !== undefined && main.draft.notify_type !== undefined) {
+      droppedFromHealth.push("The reminders of the Health monitor are not used on the joined monitor; they go with its alert channel.");
     }
     const healthGrace = health.draft.grace_seconds;
     if (healthGrace > 0) {

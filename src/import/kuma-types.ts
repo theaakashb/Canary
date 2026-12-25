@@ -24,14 +24,26 @@ export interface CreateMonitorRequest {
   follow_redirects?: boolean;
   /** Exact, case-sensitive text that must appear in the response body. */
   keyword?: string;
+  /** Down when the keyword appears. */
+  keyword_inverted?: boolean;
+  /** Dotted path into a JSON answer, with the value it must have. */
+  json_path?: string;
+  json_value?: string;
   /** Sent only for the Docker/Node target; the API refuses it on Cloudflare. */
   ignore_tls?: boolean;
-  notify_type?: "telegram" | "webhook";
+  /** A login and headers, only with secret opt-in. */
+  basic_auth?: { username: string; password: string };
+  request_headers?: { name: string; value: string }[];
+  notify_type?: "telegram" | "webhook" | "discord" | "ntfy" | "gotify";
   notify_webhook_url?: string;
   notify_telegram_bot_token?: string;
   notify_telegram_chat_id?: string;
   notify_telegram_thread_id?: string;
   notify_telegram_silent?: boolean;
+  notify_ntfy_token?: string;
+  notify_gotify_token?: string;
+  /** Sent only with a notify_type; the API refuses it without one. */
+  remind_hours?: number;
   /** An existing push token to keep, only with secret opt-in. */
   push_token?: string;
 }
@@ -53,6 +65,8 @@ export interface SecretReport {
   pushToken: boolean;
   telegramBotToken: boolean;
   webhookUrl: boolean;
+  /** A Discord webhook address, or an ntfy or Gotify address or token. */
+  alertChannel?: boolean;
   basicAuth: boolean;
   headers: boolean;
   /** The monitor URL contains a username/password. */

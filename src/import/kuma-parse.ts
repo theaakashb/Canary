@@ -67,7 +67,7 @@ export interface RawMonitor {
   tlsCa: unknown;
   tlsCert: unknown;
   tlsKey: unknown;
-  /** v2-only columns, present in `values` only when the database has them. */
+  /** Columns some versions lack, by column name; present only when the file has them. */
   optional: Record<string, unknown>;
   groupNames: string[];
   notificationIds: string[];
@@ -133,8 +133,15 @@ const REQUIRED_MONITOR_COLUMNS = [
   "tls_key",
 ] as const;
 
-/** Result-changing v2-only columns; read and reported only when present. */
+/** Port and JSON settings, and result-changing v2-only columns; read only when present. */
 const OPTIONAL_MONITOR_COLUMNS = [
+  "hostname",
+  "port",
+  "json_path",
+  "expected_value",
+  "json_path_operator",
+  "smtp_security",
+  "expected_tls_alert",
   "conditions",
   "cache_bust",
   "ip_family",
@@ -650,7 +657,8 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
     headers: row.headers ?? null,
     basicAuthUser: row.basic_auth_user ?? null,
     basicAuthPass: row.basic_auth_pass ?? null,
-    authMethod: row.authMethod ?? row.auth_method ?? null,
+    // A backup from before login methods has only a user name, which Uptime Kuma's own update makes "basic".
+    authMethod: row.authMethod ?? row.auth_method ?? (!("authMethod" in row) && !("auth_method" in row) && row.basic_auth_user ? "basic" : null),
     proxyId: row.proxyId ?? row.proxy_id ?? null,
     expiryNotification: row.expiryNotification ?? row.expiry_notification ?? null,
     resendInterval: row.resendInterval ?? row.resend_interval ?? null,
@@ -659,7 +667,12 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
     tlsCa: row.tlsCa ?? row.tls_ca ?? null,
     tlsCert: row.tlsCert ?? row.tls_cert ?? null,
     tlsKey: row.tlsKey ?? row.tls_key ?? null,
-    optional: {},
+    optional: {
+      hostname: row.hostname,
+      port: row.port,
+      json_path: row.jsonPath ?? row.json_path,
+      expected_value: row.expectedValue ?? row.expected_value,
+    },
     groupNames: [],
     notificationIds,
     maintenanceTitles: [],

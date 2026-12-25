@@ -121,6 +121,13 @@ export function isCloudflareAddress(address: Address): boolean {
   return CLOUDFLARE_NETWORKS.some((net) => contains(net, address));
 }
 
+/** `tcp://host:port` from a typed host and port. An IPv6 address may lack its brackets. */
+export function portUrl(typed: string, port: number): string {
+  const host = typed.trim();
+  const bareV6 = /^[0-9a-f:.]*$/i.test(host) && host.split(":").length > 2;
+  return `tcp://${bareV6 ? `[${host}]` : host}:${port}`;
+}
+
 /** Whether a pull monitor's address asks for a port check (`tcp://host:port`) instead of a web check. */
 export function isPortUrl(url: string | null): url is string {
   return url !== null && /^tcp:/i.test(url);
@@ -137,8 +144,13 @@ export type PortTargetCheck = { ok: true; hostname: string; port: number; url: s
  */
 export function checkPortTarget(raw: string, allowPrivate: boolean): PortTargetCheck {
   const match = /^tcp:\/\/(\[[0-9a-f:.]+\]|[^\s/\\?#@:[\]]+):(\d{1,5})$/i.exec(raw);
-  if (!match || !URL.canParse(`http://${match[1]}/`)) return { ok: false, reason: "a port check needs tcp://host:port" };
-  const { hostname } = new URL(`http://${match[1]}/`);
+  let hostname = "";
+  try {
+    if (match) hostname = new URL(`http://${match[1]}/`).hostname;
+  } catch {
+    // Not a host: refused below.
+  }
+  if (!match || hostname === "") return { ok: false, reason: "a port check needs tcp://host:port" };
   const port = Number(match[2]);
   if (port < 1 || port > 65_535) return { ok: false, reason: "the port must be between 1 and 65535" };
   if (!allowPrivate) {

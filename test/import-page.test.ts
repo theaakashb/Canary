@@ -1305,7 +1305,7 @@ test("the page says how many monitors will have no alerts, and keeps risky ones 
     httpBackup(3, "Auth Site", { basic_auth_user: "user", basic_auth_pass: "pass" }),
     httpBackup(4, "Header Site", { headers: JSON.stringify({ Authorization: "Bearer x" }) }),
   ], {}, [
-    { id: 1, name: "Discord", config: JSON.stringify({ type: "discord", webhookURL: "https://discord.example.test/hook" }), active: 1 },
+    { id: 1, name: "Discord", config: JSON.stringify({ type: "slack", slackwebhookURL: "https://slack.example.test/hook" }), active: 1 },
   ]);
   const views = buildMonitorViews(preview, {
     target: "cloudflare",
@@ -1325,7 +1325,7 @@ test("the page says how many monitors will have no alerts, and keeps risky ones 
   assert.equal(headers.group, "look");
   assert.equal(headers.note, "Headers not imported");
   const authDetails = auth.details.map((d) => d.text).join("\n");
-  assert.equal(authDetails.split("Basic auth is not imported. Add the login to the monitor in Canary.").length - 1, 1, "basic auth is said once");
+  assert.equal(authDetails.split("Login left out; turn on logins to include it.").length - 1, 1, "the login is said once");
 });
 
 test("left-out monitors with the same name are both listed, and redirects off is a difference", async () => {
@@ -1462,6 +1462,9 @@ test("every alerting kind has words once alone and once shared by several monito
   // two maintenance kinds are left out on purpose: they add alerts during a
   // maintenance window rather than losing alert messages.
   const ALERTING_IDS = [
+    "gap-channel-refused",
+    "gap-channel-not-opted",
+    "gap-channel-options",
     "change-expected_status",
     "gap-notification-missing",
     "gap-notification-unreadable",
@@ -1910,7 +1913,7 @@ test("Skip this monitor and continue gets past a monitor that always answers 5xx
   assert.equal(controller.frozen !== undefined, true, "the preview stays frozen after skipping");
 });
 
-test("keywords: keyword monitors import, inverted ones do not, and the 200-character limit and keyword budget are enforced", async () => {
+test("keywords: keyword and inverted keyword monitors import, and the 200-character limit and keyword budget are enforced", async () => {
   const keywordMonitor = (id: number, name: string, keyword: unknown, extra: Record<string, unknown> = {}) => ({
     id,
     name,
@@ -1936,7 +1939,8 @@ test("keywords: keyword monitors import, inverted ones do not, and the 200-chara
   assert.equal(byName("Keyword Site").draft?.keyword, "Ready to serve");
   assert.equal(byName("Keyword Site").draft?.type, "pull");
   assert.equal(monitorTypeLabel(byName("Keyword Site")), "Web");
-  assert.ok(byName("Inverted Keyword").skipReason?.includes("inverted"));
+  assert.equal(byName("Inverted Keyword").draft?.keyword_inverted, true);
+  assert.equal(byName("Keyword Site").draft?.keyword_inverted, undefined);
   assert.ok(byName("Long Keyword").skipReason?.includes("200-character"));
   assert.equal(byName("Exact Limit Keyword").action, "create");
   assert.equal(byName("Exact Limit Keyword").draft?.keyword, "😀".repeat(200));
@@ -1999,7 +2003,7 @@ test("a second alert channel, an unsupported service or an inactive channel is o
   const notifications = [
     { id: 1, name: "Main Telegram", config: JSON.stringify({ type: "telegram", telegramBotToken: "100200300:synthetic-bot-token-ok", telegramChatID: "100200300" }), active: 1 },
     { id: 2, name: "Second Hook", config: JSON.stringify({ type: "webhook", webhookURL: "https://hooks.example.test/second" }), active: 1 },
-    { id: 3, name: "Discord", config: JSON.stringify({ type: "discord", webhookURL: "https://discord.example.test/hook" }), active: 1 },
+    { id: 3, name: "Discord", config: JSON.stringify({ type: "slack", slackwebhookURL: "https://slack.example.test/hook" }), active: 1 },
     { id: 4, name: "Off Hook", config: JSON.stringify({ type: "webhook", webhookURL: "https://hooks.example.test/off" }), active: 0 },
   ];
   const preview = backupPreview(
@@ -2040,7 +2044,7 @@ test("a second alert channel, an unsupported service or an inactive channel is o
   const named = backupPreview(
     [pushBackup(1, "Named Channel", { notificationIDList: { "1": true } })],
     { includeSecrets: true },
-    [{ id: 1, name: "Proxy alerts", config: JSON.stringify({ type: "discord", webhookURL: "https://discord.example.test/x" }), active: 1 }],
+    [{ id: 1, name: "Proxy alerts", config: JSON.stringify({ type: "slack", slackwebhookURL: "https://slack.example.test/x" }), active: 1 }],
   );
   const namedView = buildMonitorViews(named, {
     target: "cloudflare",
@@ -2055,7 +2059,7 @@ test("a second alert channel, an unsupported service or an inactive channel is o
   assert.ok(!namedView.note.includes("Proxy"));
 });
 
-test("keyword monitors are read from a database too, and inverted ones stay not supported", async () => {
+test("keyword monitors are read from a database too, inverted ones included", async () => {
   const db = new SQL.Database();
   db.exec(schemaSql(false));
   const exec = db as unknown as ExecDb;
@@ -2068,8 +2072,8 @@ test("keyword monitors are read from a database too, and inverted ones stay not 
   assert.equal(good.action, "create");
   assert.equal(good.draft?.keyword, "Ready to serve");
   const inverted = preview.monitors.find((m) => m.name === "DB Inverted Keyword")!;
-  assert.equal(inverted.action, "skip");
-  assert.ok(inverted.skipReason?.includes("inverted"));
+  assert.equal(inverted.draft?.keyword, "Ready");
+  assert.equal(inverted.draft?.keyword_inverted, true);
 });
 
 test("an interval above one year is explained as the longest interval, not the shortest", () => {

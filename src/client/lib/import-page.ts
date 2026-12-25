@@ -70,6 +70,12 @@ export class ImportController {
   joined = new Set<string>();
   noRedirect = new Set<string>();
   run?: ImportRun;
+  /**
+   * The refused monitor being corrected and what was typed for it. Dropped
+   * whenever the editor opens, closes or applies: the secret fields open
+   * empty, and a token left here would go to the next address typed.
+   */
+  fix: { index: number; correction: Correction } | null = null;
   busy = false;
   /** Rows the person ticked after seeing "Already in Canary". */
   confirmedDuplicates = new Set<string>();
@@ -190,6 +196,7 @@ export class ImportController {
     this.joined = new Set();
     this.noRedirect = new Set();
     this.run = undefined;
+    this.fix = null;
     this.thaw();
     this.runPreview = undefined;
     this.runPlan = undefined;
@@ -211,6 +218,7 @@ export class ImportController {
     this.joined = new Set();
     this.noRedirect = new Set();
     this.run = undefined;
+    this.fix = null;
     this.thaw();
     this.runPreview = undefined;
     this.runPlan = undefined;
@@ -226,6 +234,7 @@ export class ImportController {
     if (this.busy) return;
     this.thaw();
     this.run = undefined;
+    this.fix = null;
     this.runPreview = undefined;
     this.runPlan = undefined;
     this.confirmedDuplicates = new Set();
@@ -466,9 +475,21 @@ export class ImportController {
     return true;
   }
 
+  /** Open the correction fields of a refused monitor, always empty; null closes them. */
+  editFix(index: number | null): void {
+    this.fix = index === null ? null : { index, correction: {} };
+    this.notify();
+  }
+
+  typeFix(patch: Correction): void {
+    if (this.fix) this.fix.correction = { ...this.fix.correction, ...patch };
+    this.notify();
+  }
+
   async retryOutcome(index: number, correction?: Correction): Promise<void> {
     if (!this.run) return;
     if (!this.beginAction()) return;
+    this.fix = null;
     const working = cloneRun(this.run);
     if (correction !== undefined) working.requests[index]!.body = applyCorrection(working.requests[index]!.body, correction);
     await this.execute(working, [index]);
@@ -477,6 +498,7 @@ export class ImportController {
   skipOutcome(index: number): void {
     if (!this.run) return;
     if (!this.beginAction()) return;
+    this.fix = null;
     try {
       this.run = skipRunOutcome(this.run, index);
       if (allImported(this.run)) {
