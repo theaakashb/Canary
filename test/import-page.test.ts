@@ -26,13 +26,12 @@ import {
   type ImportApi,
 } from "../src/client/lib/import.ts";
 import {
-  DIFFERENCE_KINDS,
+  ALERT_NOTES,
+  alertLossFromParts,
   buildMonitorViews,
   certificateExpiryLine,
-  differenceKindText,
   differencesFor,
   fileNotes,
-  isAlertingKind,
   leftOutMonitors,
   monitorTypeLabel,
   pushTokenChoiceNote,
@@ -42,6 +41,7 @@ import {
   shellCommand,
   withoutAlerts,
 } from "../src/client/lib/import-view.ts";
+import { DIFFERENCE_KINDS, differenceKindText } from "./helpers/import-messages.ts";
 import { ImportController } from "../src/client/lib/import-page.ts";
 import { checkCheckBudget } from "../src/budget.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
@@ -1410,6 +1410,9 @@ test("every kind of importer difference has words on the page", async () => {
     );
     assert.ok(matched, `importer message kind without words on the page: ${literal.slice(0, 90)}`);
   }
+  for (const [start, , contains = ""] of ALERT_NOTES) {
+    assert.ok([...literals].some((literal) => literal.startsWith(start) && literal.includes(contains)), `alert note matches no importer message: ${start}`);
+  }
   for (const kind of kinds) {
     const matched = [...literals].some(
       (literal) => literal.startsWith(kind.match) && (kind.contains === undefined || literal.includes(kind.contains)),
@@ -1457,14 +1460,14 @@ function bareMonitor(overrides: Partial<MonitorPreview>): MonitorPreview {
 }
 
 test("every alerting kind has words once alone and once shared by several monitors", () => {
-  // Written out here so removing the flag from a kind fails this test. The
-  // two maintenance kinds are left out on purpose: they add alerts during a
-  // maintenance window rather than losing alert messages.
+  // Written out here so removing a kind's note fails this test. The two
+  // maintenance kinds are left out on purpose: they add alerts during a
+  // maintenance window rather than losing alert messages. Certificate expiry
+  // has one line for the whole file instead of a note.
   const ALERTING_IDS = [
     "gap-channel-refused",
     "gap-channel-not-opted",
     "gap-channel-options",
-    "change-expected_status",
     "gap-notification-missing",
     "gap-notification-unreadable",
     "gap-notification-inactive",
@@ -1489,19 +1492,15 @@ test("every alerting kind has words once alone and once shared by several monito
     "gap-webhook-invalid-url",
     "gap-webhook-credentials",
     "warning-webhook-credentials",
-    "gap-certificate-expiry",
     "gap-domain-expiry",
     "gap-repeat-alerts",
     "gap-resend-unreadable",
-    "page-pair-alert-dropped",
-    "page-alert-loss",
-    "page-certificate-expiry",
   ];
   for (const kind of DIFFERENCE_KINDS) {
-    assert.equal(kind.alerting === true, ALERTING_IDS.includes(kind.id), `alerting flag wrong for ${kind.id}`);
+    if (kind.type === "change") continue;
+    const note = alertLossFromParts({ gaps: kind.type === "gap" ? [kind.sample] : [], warnings: kind.type === "warning" ? [kind.sample] : [], keptChannels: 0 });
+    assert.equal(note !== "", ALERTING_IDS.includes(kind.id), `alert note wrong for ${kind.id}`);
   }
-  assert.equal(DIFFERENCE_KINDS.find((k) => k.id === "gap-maintenance-titles")?.alerting, undefined);
-  assert.equal(DIFFERENCE_KINDS.find((k) => k.id === "gap-maintenance-under")?.alerting, undefined);
   const emptyCtx = {
     target: "cloudflare" as const,
     includeSecrets: true,
@@ -1511,10 +1510,8 @@ test("every alerting kind has words once alone and once shared by several monito
     joined: new Set<string>(),
     joinable: new Set<string>(),
   };
-  for (const kind of DIFFERENCE_KINDS.filter(isAlertingKind)) {
-    assert.ok(kind.where.length > 0, kind.id);
-    if (kind.type === "change" || kind.type === "page") continue;
-    if (kind.aggregate) {
+  for (const kind of DIFFERENCE_KINDS.filter((k) => ALERTING_IDS.includes(k.id) || k.id === "gap-certificate-expiry")) {
+    if (kind.id === "gap-certificate-expiry") {
       const preview: KumaPreview = {
         sourceFormat: "kuma-backup-v1",
         target: "cloudflare",
