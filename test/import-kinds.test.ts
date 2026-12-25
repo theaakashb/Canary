@@ -232,6 +232,8 @@ test("a login or headers come over whole, by the form's rules, or are left out w
     [{ ...LOGIN, basic_auth_pass: "secret".repeat(100) }, "512 characters", null],
     [{ ...LOGIN, url: "https://secret:secret@site.example.test/" }, "the one in the address", null],
     [{ ...LOGIN, headers: '{"authorization":"secret"}' }, "not both", "not both"],
+    [{ ...LOGIN, headers: '{"Authorization":"secret","User-Agent":"secret"}' }, "sends the Authorization header instead", "cannot be set"],
+    [{ url: "https://secret:secret@site.example.test/", headers: '{"Authorization":"secret"}' }, null, "the login in the address instead"],
     [{ headers: '{"X-Ok":"secret","User-Agent":"secret"}' }, null, "Header 2: this header cannot be set"],
     [{ headers: '{"CF-Access-Client-Secret":"secret"}' }, null, "Header 1: this header cannot be set"],
     [{ headers: '{"X-A":"secret","x-a":"secret"}' }, null, "in the list twice"],

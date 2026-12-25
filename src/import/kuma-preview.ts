@@ -758,8 +758,12 @@ function applyLoginAndHeaders(
     const parsed = parseRequestHeaders(list, []);
     if (!parsed.ok) headersProblem = parsed.message;
   }
-  if (login !== undefined && loginProblem === "" && headersProblem === "" && list.some(({ name }) => name.toLowerCase() === "authorization")) {
-    loginProblem = headersProblem = "Use a login or an Authorization header, not both.";
+  // Uptime Kuma sends a login in the address in place of an Authorization header, and that header in place of its own login.
+  const authorization = list.some(({ name }) => name.toLowerCase() === "authorization");
+  if (authorization && loginInUrl && headersProblem === "") headersProblem = "Uptime Kuma sends the login in the address instead of the Authorization header.";
+  if (authorization && login !== undefined && loginProblem === "") {
+    if (headersProblem === "") loginProblem = headersProblem = "Use a login or an Authorization header, not both.";
+    else loginProblem = "Uptime Kuma sends the Authorization header instead.";
   }
 
   if (loginProblem !== "") gaps.push(`HTTP basic auth was not imported. ${loginProblem}`);
