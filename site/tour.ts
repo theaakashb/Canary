@@ -21,11 +21,6 @@ export interface TourOptions {
   refresh(): void;
 }
 
-export interface Tour {
-  sync(): void;
-  destroy(): void;
-}
-
 function reducedMotion(): boolean {
   try {
     return matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -47,7 +42,7 @@ function isTyping(): boolean {
   return type !== "radio" && type !== "checkbox" && type !== "button" && type !== "submit" && type !== "range";
 }
 
-export function createTour(standin: Standin, opts: TourOptions): Tour {
+export function createTour(standin: Standin, opts: TourOptions): void {
   const { app, guide, demo } = opts;
 
   // The guide's nodes stay in place, so pressing a guide button keeps focus on it.
@@ -106,7 +101,6 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
   });
 
   let syncScheduled = false;
-  let destroyed = false;
   let firstSync = true;
   let lastScrollKey = "";
   let lastGuideSig = "";
@@ -117,7 +111,7 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
   const openedGroups = new Set<string>();
 
   function scheduleSync(): void {
-    if (syncScheduled || destroyed) return;
+    if (syncScheduled) return;
     syncScheduled = true;
     setTimeout(() => {
       syncScheduled = false;
@@ -336,7 +330,7 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     // Wait for the dashboard's own scroll on a screen change, and for the form to draw.
     scrollTimer = setTimeout(() => {
       scrollTimer = undefined;
-      if (destroyed || key === lastScrollKey || isTyping()) return;
+      if (key === lastScrollKey || isTyping()) return;
       lastScrollKey = key;
       const scroll = behavior();
       if (kind === "frame") {
@@ -382,7 +376,6 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
   }
 
   function sync(): void {
-    if (destroyed) return;
     const loc = opts.location();
     const route = parseRoute(loc.pathname, loc.search);
     const routePath = loc.pathname + loc.search;
@@ -438,8 +431,7 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
     firstSync = false;
   }
 
-  const observer = new MutationObserver(() => scheduleSync());
-  observer.observe(app, {
+  new MutationObserver(() => scheduleSync()).observe(app, {
     childList: true,
     subtree: true,
     characterData: true,
@@ -448,30 +440,17 @@ export function createTour(standin: Standin, opts: TourOptions): Tour {
   });
 
   const onPop = () => scheduleSync();
-  const onResize = () => {
-    lastScrollKey = "";
-    scheduleSync();
-  };
   addEventListener("popstate", onPop);
   addEventListener("hashchange", onPop);
-  addEventListener("resize", onResize);
+  addEventListener("resize", () => {
+    lastScrollKey = "";
+    scheduleSync();
+  });
 
-  const unsubscribe = standin.subscribe(() => {
+  standin.subscribe(() => {
     opts.refresh();
     scheduleSync();
   });
 
   scheduleSync();
-
-  return {
-    sync: scheduleSync,
-    destroy() {
-      destroyed = true;
-      observer.disconnect();
-      removeEventListener("popstate", onPop);
-      removeEventListener("hashchange", onPop);
-      removeEventListener("resize", onResize);
-      unsubscribe();
-    },
-  };
 }

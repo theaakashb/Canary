@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { alertContent } from "../src/alerts/format.ts";
@@ -15,7 +15,7 @@ import type { ApiFigure, ApiHistory, ApiInstallation, ApiMonitor, ApiShares, Api
 import { createStandin, type MaintenanceWindow, type StorageLike } from "../site/standin.ts";
 import { boardOnly, fromHashString, hashHref, initialHash } from "../site/demo-route.ts";
 import { advanceTour, guideName, guideView, prefillPlan } from "../site/tour-steps.ts";
-import { IMPORT_PAGE_STUB, NO_WASM, siteResolveId } from "../vite.site.config.ts";
+import { IMPORT_PAGE_STUB, NO_WASM, readFont, siteResolveId } from "../vite.site.config.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const START = new Date(2026, 11, 23, 10, 0, 0).getTime();
@@ -423,8 +423,9 @@ test("the page's sources keep their strict CSP, relative addresses and notices",
   }
   // Fonts and licences sit together; the bundled Preact notice is kept; the card is 1200 x 630.
   for (const name of ["Doto.woff2", "Geist.woff2", "GeistMono.woff2", "Doto-OFL.txt", "Geist-OFL.txt", "GeistMono-OFL.txt"]) {
-    assert.ok(existsSync(join(ROOT, "site/public/fonts", name)), `missing ${name}`);
+    assert.ok(readFont(name).length > 0, `empty ${name}`);
   }
+  assert.throws(() => readFont("Geist.woff2", join(ROOT, "no-fonts")), /needs the font file .*Geist\.woff2/);
   const notices = readFileSync(join(ROOT, "site/public/third-party-notices.txt"), "utf8");
   assert.ok(notices.includes("Preact") && notices.includes("MIT License") && notices.includes("SIL Open Font License"));
   const png = readFileSync(join(ROOT, "site/public/card.png"));
@@ -1115,6 +1116,9 @@ test("the site build swaps the import page for a stub and emits no WASM", () => 
   });
   assert.equal(result.status, 0, result.stderr);
   const files = readdirSync(join(ROOT, "dist-site"), { recursive: true, encoding: "utf8" }) as string[];
+  for (const name of ["Doto.woff2", "Geist.woff2", "GeistMono.woff2", "Doto-OFL.txt", "Geist-OFL.txt", "GeistMono-OFL.txt"]) {
+    assert.ok(files.includes(join("fonts", name)), `${name} was not built`);
+  }
   assert.equal(files.some((f) => f.endsWith(".wasm")), false, "a WASM file was built");
   assert.equal(files.some((f) => f.includes("sql-wasm")), false, "the sql.js chunk was built");
   const script = files.find((f) => f.startsWith("assets/site-") && f.endsWith(".js"));
