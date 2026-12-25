@@ -315,13 +315,46 @@ function checkConfigChanged(existing: MonitorRecord, payload: SyncMonitorPayload
   );
 }
 
+/** In the column order of both statements below: `name` to `notify_telegram_silent`. */
+function configValues({ payload: m, channel }: MonitorTarget): unknown[] {
+  return [
+    m.name,
+    m.type,
+    m.interval_seconds,
+    m.grace_seconds,
+    m.url,
+    m.method,
+    m.expected_status,
+    m.timeout_ms,
+    m.latency_threshold_ms,
+    m.follow_redirects ? 1 : 0,
+    m.keyword,
+    m.keyword_inverted ? 1 : 0,
+    m.json_path ?? null,
+    m.json_value ?? null,
+    m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
+    m.group,
+    m.id,
+    m.alerts ? 1 : 0,
+    m.remind_hours ?? null,
+    m.push_token,
+    channel.notify_type,
+    channel.notify_service,
+    channel.notify_ntfy_token,
+    channel.notify_webhook_url,
+    channel.notify_telegram_bot_token,
+    channel.notify_telegram_chat_id,
+    channel.notify_telegram_thread_id,
+    channel.notify_telegram_silent,
+  ];
+}
+
 function insertMonitorStatement(
   adapter: DbAdapter,
   target: MonitorTarget,
   now: number,
 ): DbStatement {
   const m = target.payload;
-  const channel = target.channel;
   const paused = target.desired.paused ? 1 : 0;
   const id = target.localId;
   return adapter
@@ -337,34 +370,7 @@ function insertMonitorStatement(
     )
     .bind(
       id,
-      m.name,
-      m.type,
-      m.interval_seconds,
-      m.grace_seconds,
-      m.url,
-      m.method,
-      m.expected_status,
-      m.timeout_ms,
-      m.latency_threshold_ms,
-      m.follow_redirects ? 1 : 0,
-      m.keyword,
-      m.keyword_inverted ? 1 : 0,
-      m.json_path ?? null,
-      m.json_value ?? null,
-      m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
-      m.group,
-      m.id,
-      m.alerts ? 1 : 0,
-      m.remind_hours ?? null,
-      m.push_token,
-      channel.notify_type,
-      channel.notify_service,
-      channel.notify_ntfy_token,
-      channel.notify_webhook_url,
-      channel.notify_telegram_bot_token,
-      channel.notify_telegram_chat_id,
-      channel.notify_telegram_thread_id,
-      channel.notify_telegram_silent,
+      ...configValues(target),
       paused,
       target.desired.until,
       target.desired.reason,
@@ -383,7 +389,6 @@ function configUpdateStatement(
   rev: string,
 ): DbStatement {
   const m = target.payload;
-  const channel = target.channel;
   const resetFailures = checkConfigChanged(existing, m) ? 1 : 0;
   return adapter
     .prepare(
@@ -398,34 +403,7 @@ function configUpdateStatement(
        WHERE id = ? AND copied_from IS NOT NULL AND rev = ?`,
     )
     .bind(
-      m.name,
-      m.type,
-      m.interval_seconds,
-      m.grace_seconds,
-      m.url,
-      m.method,
-      m.expected_status,
-      m.timeout_ms,
-      m.latency_threshold_ms,
-      m.follow_redirects ? 1 : 0,
-      m.keyword,
-      m.keyword_inverted ? 1 : 0,
-      m.json_path ?? null,
-      m.json_value ?? null,
-      m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
-      m.group,
-      m.id,
-      m.alerts ? 1 : 0,
-      m.remind_hours ?? null,
-      m.push_token,
-      channel.notify_type,
-      channel.notify_service,
-      channel.notify_ntfy_token,
-      channel.notify_webhook_url,
-      channel.notify_telegram_bot_token,
-      channel.notify_telegram_chat_id,
-      channel.notify_telegram_thread_id,
-      channel.notify_telegram_silent,
+      ...configValues(target),
       m.push_limit_per_hour,
       resetFailures,
       rev,
@@ -787,6 +765,17 @@ export async function applySync(
       ...payload.skipped,
       ...missingKeep.map((entry) => ({ name: entry.name, reason: "unknown" as const })),
     ];
+    const copy = {
+      monitors: payload.monitors.length,
+      windows: targetWindows.length,
+      skipped: skippedOut,
+      unheard_push: unheardPush,
+      keep: payload.keep.map((entry) => ({
+        name: entry.name,
+        since: entry.since,
+        kept: existingByMain.has(entry.id),
+      })),
+    };
     const next: SyncInState = {
       main_id: payload.main_id,
       allow_empty: false,
@@ -794,17 +783,7 @@ export async function applySync(
       last_success_at: now,
       last_success_fingerprint: payload.fingerprint,
       last_error: null,
-      last_copy: {
-        monitors: payload.monitors.length,
-        windows: targetWindows.length,
-        skipped: skippedOut,
-        unheard_push: unheardPush,
-        keep: payload.keep.map((entry) => ({
-          name: entry.name,
-          since: entry.since,
-          kept: existingByMain.has(entry.id),
-        })),
-      },
+      last_copy: copy,
       pending_confirm: null,
       confirmed_awaiting_copy: null,
     };
@@ -852,15 +831,7 @@ export async function applySync(
         version: 1,
         fingerprint: payload.fingerprint,
         at: now,
-        monitors: payload.monitors.length,
-        windows: targetWindows.length,
-        skipped: skippedOut,
-        unheard_push: unheardPush,
-        keep: payload.keep.map((entry) => ({
-          name: entry.name,
-          since: entry.since,
-          kept: existingByMain.has(entry.id),
-        })),
+        ...copy,
         changed,
       },
     };
