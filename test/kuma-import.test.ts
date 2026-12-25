@@ -1098,6 +1098,10 @@ test("untrusted input gives clear errors instead of crashing or hanging", async 
     (error: unknown) => error instanceof KumaImportError && error.code === "invalid_file",
   );
   await assert.rejects(
+    () => parseKumaImport(new TextEncoder().encode("SQLite format 3\0"), options()),
+    (error: unknown) => error instanceof KumaImportError && error.code === "invalid_file" && error.message.includes("too short"),
+  );
+  await assert.rejects(
     () => parseKumaImport(new Uint8Array(200), options()),
     (error: unknown) => error instanceof KumaImportError && error.code === "invalid_file",
   );

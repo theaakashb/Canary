@@ -97,6 +97,17 @@ const SQLITE_HEADER = [
   0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
 ];
 
+/** Bytes needed to tell a SQLite database from a JSON backup. */
+export const HEADER_BYTES = SQLITE_HEADER.length;
+
+export function startsWithSqliteHeader(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < SQLITE_HEADER.length) return false;
+  for (let i = 0; i < SQLITE_HEADER.length; i++) {
+    if (bytes[i] !== SQLITE_HEADER[i]) return false;
+  }
+  return true;
+}
+
 const REQUIRED_TABLES = ["monitor", "notification", "monitor_notification", "monitor_group", "group"] as const;
 
 /** Columns present in both v1.23.16 and v2.2.0; the reader selects all of them. */
@@ -163,11 +174,11 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function bytesToMiB(bytes: number): string {
+export function bytesToMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function toBytes(input: Uint8Array | ArrayBuffer | ArrayBufferView): Uint8Array {
+export function toBytes(input: Uint8Array | ArrayBuffer | ArrayBufferView): Uint8Array {
   if (input instanceof Uint8Array) return input;
   if (input instanceof ArrayBuffer) return new Uint8Array(input);
   return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
@@ -183,7 +194,7 @@ function checkSize(bytes: Uint8Array, limit: number, label: string, guidance: bo
   }
 }
 
-function lenientBoolean(value: unknown): boolean | null {
+export function lenientBoolean(value: unknown): boolean | null {
   if (typeof value === "boolean") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value !== 0;
   return null;
@@ -431,17 +442,10 @@ function readDatabaseBytes(input: Uint8Array | ArrayBuffer | ArrayBufferView, op
   if (bytes.byteLength < 100) {
     throw new KumaImportError("invalid_file", "File is too short to be a SQLite database.");
   }
-  for (let i = 0; i < SQLITE_HEADER.length; i++) {
-    if (bytes[i] !== SQLITE_HEADER[i]) {
-      throw new KumaImportError(
-        "invalid_file",
-        "File is not a SQLite database (missing the SQLite header). Choose an Uptime Kuma kuma.db or a v1 JSON backup.",
-      );
-    }
-  }
   return bytes;
 }
 
+/** `input` starts with the SQLite header: readKumaSnapshot checks it first. */
 export async function readDatabase(
   input: Uint8Array | ArrayBuffer | ArrayBufferView,
   options: KumaImportOptions,

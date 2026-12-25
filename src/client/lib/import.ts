@@ -16,6 +16,7 @@ import {
 import { isPortUrl } from "../../scheduler/target.ts";
 import {
   buildCreateRequests,
+  bytesToMiB,
   importLimitsFor,
   KUMA_SHRINK_GUIDANCE,
   MAX_DATABASE_BYTES,
@@ -26,25 +27,6 @@ import {
   type MonitorPreview,
   type PlannedRequest,
 } from "../../import/kuma.ts";
-
-const SQLITE_HEADER = [
-  0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
-];
-
-/** Bytes needed to tell a SQLite database from a JSON backup. */
-export const HEADER_BYTES = SQLITE_HEADER.length;
-
-export function startsWithSqliteHeader(bytes: Uint8Array): boolean {
-  if (bytes.byteLength < SQLITE_HEADER.length) return false;
-  for (let i = 0; i < SQLITE_HEADER.length; i++) {
-    if (bytes[i] !== SQLITE_HEADER[i]) return false;
-  }
-  return true;
-}
-
-function bytesToMiB(bytes: number): string {
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-}
 
 /**
  * Check a file's size before reading it into memory. A 500 MB file is refused

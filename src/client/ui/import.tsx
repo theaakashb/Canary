@@ -9,10 +9,8 @@ import { api, problemText } from "../lib/api.ts";
 import { copyText } from "../lib/copy.ts";
 import { ImportController } from "../lib/import-page.ts";
 import {
-  HEADER_BYTES,
   PHASE_TEXT,
   fileSizeProblem,
-  startsWithSqliteHeader,
   type Correction,
   type ImportOutcome,
   type ImportRun,
@@ -34,7 +32,7 @@ import { kindName } from "../lib/monitor.ts";
 import type { Actions, Data } from "./app.tsx";
 import { Switch, TextField } from "./fields.tsx";
 import { Chip, Notice } from "./parts.tsx";
-import { KumaImportError, readKumaSnapshot, type ImportTarget, type KumaPreview } from "../../import/kuma.ts";
+import { HEADER_BYTES, KumaImportError, readKumaSnapshot, startsWithSqliteHeader, type ImportTarget, type KumaPreview } from "../../import/kuma.ts";
 
 interface Loaded {
   fileName: string;

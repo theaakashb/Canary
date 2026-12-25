@@ -28,7 +28,7 @@ import {
   type SecretReport,
   type TargetImportLimits,
 } from "./kuma-types.ts";
-import type { RawMonitor, RawNotification, RawSnapshot } from "./kuma-parse.ts";
+import { lenientBoolean, type RawMonitor, type RawNotification, type RawSnapshot } from "./kuma-parse.ts";
 import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
 import { HEADER_TOKEN, isDiscordWebhook } from "../alerts/address.ts";
 import { budgetRate, shortBudgetRate } from "../budget.ts";
@@ -71,12 +71,6 @@ function emptySecrets(): SecretReport {
     oauthClientSecret: false,
     clientCertificate: false,
   };
-}
-
-function lenientBoolean(value: unknown): boolean | null {
-  if (typeof value === "boolean") return value;
-  if (typeof value === "number" && Number.isFinite(value)) return value !== 0;
-  return null;
 }
 
 type ConfigField<T> = { ok: true; value: T } | { ok: false; reason: string };

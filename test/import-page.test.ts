@@ -21,7 +21,6 @@ import {
   planImport,
   runImport,
   skipOutcome,
-  startsWithSqliteHeader,
   type FileMonitorKey,
   type ImportApi,
 } from "../src/client/lib/import.ts";
@@ -51,6 +50,7 @@ import {
   importLimitsFor,
   KUMA_SHRINK_GUIDANCE,
   readKumaSnapshot,
+  startsWithSqliteHeader,
   type CreateMonitorRequest,
   type KumaImportOptions,
   type KumaPreview,
