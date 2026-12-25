@@ -46,8 +46,6 @@ export interface RawMonitor {
   ignoreTls: unknown;
   upsideDown: unknown;
   maxRedirects: unknown;
-  /** Parsed accepted status codes (JSON backup), or null when the raw text is used. */
-  acceptedStatusCodes: unknown;
   /** Raw accepted status codes: JSON text (database) or an array (backup). */
   acceptedStatusCodesRaw: unknown;
   timeout: unknown;
@@ -396,7 +394,6 @@ function dbMonitorRow(
     ignoreTls: row.ignore_tls ?? null,
     upsideDown: row.upside_down ?? null,
     maxRedirects: row.maxredirects ?? null,
-    acceptedStatusCodes: null,
     acceptedStatusCodesRaw: row.accepted_statuscodes_json ?? null,
     timeout: row.timeout ?? null,
     retryInterval: row.retry_interval ?? null,
@@ -589,7 +586,6 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
       ignoreTls: null,
       upsideDown: null,
       maxRedirects: null,
-      acceptedStatusCodes: null,
       acceptedStatusCodesRaw: null,
       timeout: null,
       retryInterval: null,
@@ -618,7 +614,6 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
   const row = entry as Record<string, unknown>;
   const rawId = lenientId(row.id);
   const id = rawId ?? `row:${index + 1}`;
-  const accepted = row.accepted_statuscodes ?? row.accepted_statuscodes_json ?? null;
   const active = row.active ?? null;
   const notificationIds: string[] = [];
   const notificationList = row.notificationIDList;
@@ -651,8 +646,7 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
     ignoreTls: row.ignoreTls ?? row.ignore_tls ?? null,
     upsideDown: row.upsideDown ?? row.upside_down ?? null,
     maxRedirects: row.maxredirects ?? null,
-    acceptedStatusCodes: Array.isArray(accepted) ? accepted : null,
-    acceptedStatusCodesRaw: accepted,
+    acceptedStatusCodesRaw: row.accepted_statuscodes ?? row.accepted_statuscodes_json ?? null,
     timeout: row.timeout ?? null,
     retryInterval: row.retryInterval ?? row.retry_interval ?? null,
     pushToken: row.pushToken ?? row.push_token ?? null,
