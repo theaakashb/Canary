@@ -17,8 +17,8 @@ import {
   type MaintenanceWindow,
   type MaintenanceWindowRecord,
 } from "../state/maintenance.ts";
+import { fail, isRecord, parseName, type ParseResult } from "./monitors.ts";
 
-const NAME_MAX_LENGTH = 200;
 const TIMEZONE_MAX_LENGTH = 64;
 const ALLOWED_FIELDS = new Set([
   "name",
@@ -33,16 +33,6 @@ const ALLOWED_FIELDS = new Set([
   "enabled",
 ]);
 const LOCAL_START_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
-
-export type ParseResult<T> = { ok: true; value: T } | { ok: false; message: string };
-
-function fail(message: string): { ok: false; message: string } {
-  return { ok: false, message };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function canonicalTimeZone(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -70,14 +60,6 @@ export interface WindowInput {
   timezone: string | null;
   /** Absent in an edit that does not name it, so the edit leaves the stored switch alone. */
   enabled?: boolean;
-}
-
-function parseName(value: unknown): ParseResult<string> {
-  if (typeof value !== "string") return fail("name must be a string");
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return fail("name must not be empty");
-  if (trimmed.length > NAME_MAX_LENGTH) return fail(`name must be at most ${NAME_MAX_LENGTH} characters`);
-  return { ok: true, value: trimmed };
 }
 
 function parseMonitorIds(value: unknown): ParseResult<string[] | null> {

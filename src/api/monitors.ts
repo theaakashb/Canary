@@ -17,6 +17,7 @@ import {
   type BudgetMonitor,
   type TargetLimits,
 } from "./limits.ts";
+import { bytesToBase64Url } from "./auth.ts";
 import { bindToken, isDiscordWebhook, tokenFor } from "../alerts/address.ts";
 import { channelOf, destinationOf, type Channel } from "../alerts/channels.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
@@ -119,11 +120,11 @@ export interface MonitorCreateConfig extends MonitorConfig {
 
 export type ParseResult<T> = { ok: true; value: T } | { ok: false; message: string };
 
-function fail(message: string): { ok: false; message: string } {
+export function fail(message: string): { ok: false; message: string } {
   return { ok: false, message };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -137,7 +138,7 @@ function checkUnknownFields(
   return null;
 }
 
-function parseName(value: unknown): ParseResult<string> {
+export function parseName(value: unknown): ParseResult<string> {
   if (typeof value !== "string") return fail("name must be a string");
   const trimmed = value.trim();
   if (trimmed.length === 0) return fail("name must not be empty");
@@ -713,7 +714,7 @@ export function parseUpdateBody(
   return { ok: true, value: { config: parsed.value, changed, paused } };
 }
 
-function parseJsonArray<T>(raw: string): T[] {
+export function parseJsonArray<T>(raw: string): T[] {
   try {
     const parsed: unknown = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as T[]) : [];
@@ -851,12 +852,6 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
-}
-
-function bytesToBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 /** A random push token, 24 bytes (32 URL-safe characters). */
