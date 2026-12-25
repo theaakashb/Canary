@@ -350,8 +350,9 @@ What it cannot do:
 
 - With the tunnel down, or home cut off, the backup knows nothing about your
   devices. They show no data, and that time does not count as up or down. The
-  message about `Home Canary` still comes, as in step 2, and counts them among
-  the checks at home that are not being watched.
+  message about `Home Canary` still comes, as in step 2. It counts the devices
+  that already show no data at that moment. A device that is checked less often
+  may not have missed a check yet, and is then not counted.
 - A monitor uses a route only when its scheme, host and port are exactly those
   of an `origin`. The backup refuses every other home address, also when a
   device redirects to it.

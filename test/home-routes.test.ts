@@ -618,7 +618,8 @@ both("a removed route: a copy kept because its name cannot be looked up still ma
   assert.ok(!hits.some((url) => url.startsWith(NAMED)));
 });
 
-both("a removed route: one name that cannot be looked up keeps only its own copy without a request", async (backup, main) => {
+/** Two named devices copied and checked at home; then both routes go, and only the wiki's name can be looked up. */
+async function removedRoutes(main: DbAdapter, backup: DbAdapter) {
   await namedSetup(main, backup);
   await insertDevice(main, { id: "wiki", name: "Wiki - Example", url: "https://wiki.example.test/" });
   const home = new Home({ [ORIGIN]: 200, [NAMED]: 200, "https://wiki.example.test": 200 });
@@ -634,6 +635,18 @@ both("a removed route: one name that cannot be looked up keeps only its own copy
   assert.equal((await copy(main, backup, {}, H + 6 * MIN, later)).status, 200);
   const hits: string[] = [];
   const web: FetchLike = async (url) => (hits.push(url), new Response("ok"));
+  return { hits, web };
+}
+
+/** `home_routes_seen` as the first version with home routes reads it: the strings of a list. */
+async function seenByOldVersion(adapter: DbAdapter): Promise<unknown[]> {
+  const row = await adapter.prepare("SELECT value FROM settings WHERE key = 'home_routes_seen'").first<{ value: string }>();
+  const value: unknown = JSON.parse(row?.value ?? "[]");
+  return Array.isArray(value) ? value.filter((entry) => typeof entry === "string") : [];
+}
+
+both("a removed route: one name that cannot be looked up keeps only its own copy without a request", async (backup, main) => {
+  const { hits, web } = await removedRoutes(main, backup);
   await runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + 7 * MIN, fetch: web });
   assert.equal((await byMain(backup, "wiki")).state, "up");
   assert.equal((await byMain(backup, "nas")).own_message, ROUTE_GONE);
@@ -644,6 +657,36 @@ both("a removed route: one name that cannot be looked up keeps only its own copy
   hits.length = 0;
   await runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + 9 * MIN, fetch: web });
   assert.ok(!hits.some((url) => url.startsWith(NAMED) || url.startsWith("https://wiki.example.test")));
+});
+
+both("a removed route: an older version still finds every gone origin in the stored list", async (backup, main) => {
+  const { web } = await removedRoutes(main, backup);
+  const gone = [ORIGIN, NAMED, "https://wiki.example.test"].sort();
+  assert.deepEqual((await seenByOldVersion(backup)).sort(), gone);
+
+  // Also after a route is new again.
+  await tick(backup, new Home({ "https://wiki.example.test": 200 }), 8, web);
+  assert.deepEqual((await seenByOldVersion(backup)).sort(), gone);
+});
+
+both("a removed route: a later failed lookup does not stop a monitor already found on the internet", async (backup, main) => {
+  const { hits, web } = await removedRoutes(main, backup);
+  await runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + 7 * MIN, fetch: web });
+  assert.equal((await byMain(backup, "wiki")).state, "up");
+
+  await main.prepare("UPDATE monitors SET name = 'Site 3 - Example' WHERE id = 'site'").run();
+  assert.equal((await copy(main, backup, {}, H + 8 * MIN, async (host) => (host.endsWith(".test") ? [] : ["203.0.113.7"]))).status, 200);
+  assert.equal((await byMain(backup, "site")).name, "Site 3 - Example");
+  hits.length = 0;
+  await runTick(backup, { limits: CLOUDFLARE_LIMITS, now: H + 9 * MIN, fetch: web });
+  assert.ok(hits.some((url) => url.startsWith("https://wiki.example.test")));
+  assert.ok(!hits.some((url) => url.startsWith(NAMED)));
+  assert.equal((await byMain(backup, "nas")).own_message, ROUTE_GONE);
+
+  // Once every name is looked up, nothing is held any more.
+  await main.prepare("UPDATE monitors SET name = 'Site 4 - Example' WHERE id = 'site'").run();
+  assert.equal((await copy(main, backup, {}, H + 10 * MIN, async () => ["203.0.113.7"])).status, 200);
+  assert.deepEqual(await seenByOldVersion(backup), []);
 });
 
 both("the copy: the main one keeps at most 100 routes from the backup, and only origins", async (main) => {

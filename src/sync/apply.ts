@@ -37,6 +37,7 @@ import { parseSyncPayload, type SyncMonitorPayload, type SyncPayload, type SyncW
 import { safeLine } from "../alerts/format.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import {
+  formatHomeRoutesSeen,
   HOME_ROUTES_SEEN_KEY,
   acquireSyncLock,
   parseHomeRoutesSeen,
@@ -811,13 +812,17 @@ export async function applySync(
     }
     // The main has now decided about every monitor without the routes that are
     // gone, except the copies kept because their name could not be looked up:
-    // those are still from before.
+    // those are still from before. An origin held earlier concerns only the
+    // copies kept ever since: the main has decided about the others in between.
     const routes = options.homeRoutes ?? [];
     const seen = parseHomeRoutesSeen(await readSettingRaw(adapter, HOME_ROUTES_SEEN_KEY));
-    const gone = [...new Set([...seen.origins, ...seen.held])].filter((origin) => !routes.includes(origin));
-    if (gone.length > 0 || seen.only.length > 0) {
-      const next = gone.length > 0 && keepLocalIds.length > 0 ? { origins: routes, held: gone, only: keepLocalIds } : routes;
-      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify(next));
+    const gone = seen.origins.filter((origin) => !routes.includes(origin));
+    if (gone.length > 0 || seen.held.length > 0) {
+      const held = [
+        ...seen.held.map((entry) => ({ ...entry, only: entry.only.filter((id) => keepLocalIds.includes(id)) })),
+        { origins: gone, only: keepLocalIds },
+      ];
+      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, formatHomeRoutesSeen({ origins: [...routes], held }));
     }
     await releaseSyncLock(adapter, lockId);
 

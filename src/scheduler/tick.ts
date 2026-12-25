@@ -18,7 +18,7 @@ import { hasKeyword } from "./keyword.ts";
 import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
 import type { HomeRoutes } from "../home-routes.ts";
-import { HOME_ROUTES_SEEN_KEY, parseHomeRoutesSeen, writeSetting } from "../sync/state.ts";
+import { formatHomeRoutesSeen, HOME_ROUTES_SEEN_KEY, parseHomeRoutesSeen, writeSetting } from "../sync/state.ts";
 import {
   activeMaintenanceByMonitor,
   maintenanceRequests,
@@ -388,13 +388,12 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     const added = [...(routes?.keys() ?? [])].filter((origin) => !stored.origins.includes(origin));
     const origins = [...stored.origins, ...added];
     if (added.length > 0) {
-      const next = stored.only.length > 0 ? { ...stored, origins } : origins;
-      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify(next));
+      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, formatHomeRoutesSeen({ origins, held: stored.held }));
     }
-    const gone = (list: string[]) => new Set(list.filter((origin) => !routes?.has(origin)));
-    const goneRoutes = gone(origins);
-    const only = new Set(stored.only);
-    const goneForKept = gone([...origins, ...stored.held]);
+    const goneRoutes = (id: string) => {
+      const held = stored.held.filter((entry) => entry.only.includes(id)).flatMap((entry) => entry.origins);
+      return new Set([...origins, ...held].filter((origin) => !routes?.has(origin)));
+    };
 
     const results = new Map<string, { result: CheckResult; key: string }>();
     /** Failures that count only if the tunnel works. */
@@ -411,7 +410,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
         fetch: doFetch,
         insecureFetch: options.insecureFetch,
         homeRoutes: options.homeRoutes,
-        goneRoutes: only.has(row.id) ? goneForKept : goneRoutes,
+        goneRoutes: goneRoutes(row.id),
         signal: options.signal,
         now: clock,
       });

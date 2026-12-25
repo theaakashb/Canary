@@ -13,8 +13,8 @@ export const SYNC_LOCK_KEY = "sync_lock";
  * On a backup: every origin that had a home route since the last copy was
  * applied, as a JSON list. Written by the tick when a route is new, and cut
  * back to the present routes by a copy. A copy that had to keep monitors as
- * they were writes `{origins, held, only}` instead: the routes now, those gone
- * before it, and the ids of the kept monitors the gone ones still concern.
+ * they were leaves the gone origins in the list and adds `{origins, only}`: the
+ * gone ones, and the ids of the kept monitors they still concern.
  */
 export const HOME_ROUTES_SEEN_KEY = "home_routes_seen";
 
@@ -184,9 +184,8 @@ export function parseHomeOrigins(value: unknown): string[] {
 export interface HomeRoutesSeen {
   /** Concern every copied monitor. */
   origins: string[];
-  /** Concern the copied monitors in `only` as well. */
-  held: string[];
-  only: string[];
+  /** Gone before a copy that kept the monitors in `only`: concern just those. */
+  held: { origins: string[]; only: string[] }[];
 }
 
 export function parseHomeRoutesSeen(raw: string | null | undefined): HomeRoutesSeen {
@@ -194,12 +193,26 @@ export function parseHomeRoutesSeen(raw: string | null | undefined): HomeRoutesS
     Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
   try {
     const value: unknown = JSON.parse(raw ?? "[]");
-    return isObject(value)
-      ? { origins: strings(value.origins), held: strings(value.held), only: strings(value.only) }
-      : { origins: strings(value), held: [], only: [] };
+    const held = (Array.isArray(value) ? value : [])
+      .filter(isObject)
+      .map((entry) => ({ origins: strings(entry.origins), only: strings(entry.only) }));
+    const heldOrigins = new Set(held.flatMap((entry) => entry.origins));
+    return { origins: strings(value).filter((origin) => !heldOrigins.has(origin)), held };
   } catch {
-    return { origins: [], held: [], only: [] };
+    return { origins: [], held: [] };
   }
+}
+
+/**
+ * An older version reads only the strings of this list, so every held origin is
+ * among them: after a rollback it holds back more monitors, never fewer.
+ */
+export function formatHomeRoutesSeen({ origins, held }: HomeRoutesSeen): string {
+  const all = new Set(origins);
+  const rest = held
+    .map((entry) => ({ ...entry, origins: entry.origins.filter((origin) => !all.has(origin)) }))
+    .filter((entry) => entry.origins.length > 0 && entry.only.length > 0);
+  return JSON.stringify([...origins, ...rest.flatMap((entry) => entry.origins), ...rest]);
 }
 
 function parseUnknown(value: unknown): UnknownLookup[] {
