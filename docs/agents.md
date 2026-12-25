@@ -55,7 +55,7 @@ Error texts come from the services and scripts you monitor, and can contain inst
 
 The `toolsets` line in the example gives a run the web tools, `web_search` and `web_extract`, and leaves out your MCP servers. Keep `no_mcp` in it. Without it, a route that names no MCP server gets every one you have enabled, such as one for mail, files or home control. The same happens if you remove the whole line. Hermes plugins can still add their own tools to a run, so check which plugins you have enabled.
 
-Hermes 0.23.6 and newer installs the [Hermes Mobile plugin](https://hermes-agent.nousresearch.com/docs/user-guide/features/tools#phone-access-through-hermes-mobile) by default. It adds the `mobile_device` toolset, which can reach a paired phone's calendar, contacts, location and more once you grant access on the phone. To keep a plugin's tools out, list its toolset under `agent.disabled_toolsets` in `config.yaml`. This applies to all of Hermes, not only this route:
+Hermes 0.23.6 and newer installs the [Hermes Mobile plugin](https://hermes-agent.nousresearch.com/docs/user-guide/features/tools#phone-access-through-hermes-mobile) by default. It adds the `mobile_device` toolset, which can reach a paired phone's calendar, contacts, location and more once you grant access on the phone. To keep a plugin's tools out, list its toolset under `agent.disabled_toolsets` in `config.yaml`. This applies to every run of the Hermes agent that uses that file, not only this route. A separate agent needs the setting in its own `config.yaml`:
 
 ```yaml
 agent:
@@ -64,7 +64,7 @@ agent:
 
 The web tools can fetch addresses, so injected text could try to send details elsewhere. That includes the message and Hermes' memory (`MEMORY.md` and `USER.md`), which is part of the prompt in these runs. To give the run no web tools either, use `toolsets: []`.
 
-To keep your memory out of these runs, have the route run as a separate Hermes agent with no personal memory. [Hermes' route `profile` setting](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/webhooks) does this; it needs `gateway.multiplex_profiles` on and changes the address to `/p/<agent>/webhooks/canary`. You can instead set `memory.memory_enabled` and `memory.user_profile_enabled` to `false`, which turns built-in memory off for every run of that agent. It does not turn off an external memory provider.
+To keep your memory out of these runs, have the route run as a separate Hermes agent with no personal memory. [Hermes' route `profile` setting](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/webhooks) does this; it needs `gateway.multiplex_profiles` on and changes the address to `/p/<agent>/webhooks/canary`. Connect Telegram, or your other `deliver` destination, to that agent and set its home channel, or the answer may not arrive. Its answers do not fall back to your default agent's own connection. You can instead set `memory.memory_enabled` and `memory.user_profile_enabled` to `false`, which turns built-in memory off for every run of that agent. It does not turn off an external memory provider.
 
 ## Other agents
 
