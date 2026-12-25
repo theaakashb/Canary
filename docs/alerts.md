@@ -12,6 +12,7 @@ page, under **Alerts**, so two monitors can use different channels.
 - [Send a test alert](#send-a-test-alert)
 - [What sends an alert](#what-sends-an-alert)
 - [If nothing arrives](#if-nothing-arrives)
+- [Going back to an older version](#going-back-to-an-older-version)
 
 ## Set up Telegram
 
@@ -150,7 +151,9 @@ because `http` sends it unencrypted.
 
 Canary never shows a saved address or token again. **Remove the saved token**
 deletes the token. A token is only ever sent to the server it was saved for, so
-it is also dropped when the address moves to another server.
+it is also dropped when the address moves to another server. Changing `http` to
+`https`, or the port, counts as another server: type the token again if the
+topic needs one.
 
 ntfy limits how often one IP address may publish. Cloudflare Workers share
 addresses, so the public server may refuse you because of other people's
@@ -270,7 +273,11 @@ and sends them JSON.
 - Discord refuses it, and the monitor shows the failed alert.
 - An ntfy topic that is open shows the JSON as the message.
 - An ntfy topic that needs a token refuses it, because the older version does
-  not send the token. The alert is lost after the retries end.
+  not send the token. Canary gives up on that alert at once, and the monitor
+  shows the failure.
+- If you change such a monitor's address in the older version, Canary still
+  treats it as Discord or ntfy after you upgrade again, and sends that format
+  to the new address. Choose its alert channel again after upgrading.
 
 Before going back, move monitors whose alerts you cannot miss to Telegram or a
 webhook.

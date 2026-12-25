@@ -87,7 +87,9 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
         : await api.create(built.body);
       actions.put(saved);
       actions.navigate(`/monitors/${encodeURIComponent(saved.id)}`);
-      actions.say(existing ? "Saved." : `Added ${saved.name}.`);
+      // The API drops a token when the address moves to another server, scheme or port.
+      const tokenDropped = existing?.notify_ntfy_token_set && saved.notify_type === "ntfy" && !saved.notify_ntfy_token_set && !("notify_ntfy_token" in built.body);
+      actions.say(tokenDropped ? "Saved. The access token was removed. Type it again if the topic needs one." : existing ? "Saved." : `Added ${saved.name}.`);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         // The session ended: keep the form as it is, sign in again in a dialog, then Save again.

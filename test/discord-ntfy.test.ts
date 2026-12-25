@@ -257,8 +257,9 @@ both("bulk alerts on a mixed selection follow the single-edit rules, each row ke
     notify_webhook_url: `https://${host}/topic`,
     notify_ntfy_token: bindToken(`https://${host}/`, token),
   });
-  await insertMonitor(adapter, { id: "a", ...own("one.example.com", "tk_one") });
-  await insertMonitor(adapter, { id: "b", ...own("two.example.com", "tk_two") });
+  const pull = { type: "pull" as const, url: "https://example.com/" };
+  await insertMonitor(adapter, { id: "a", ...pull, json_path: "status", json_value: "ok", ...own("one.example.com", "tk_one") });
+  await insertMonitor(adapter, { id: "b", ...pull, keyword: "Fatal", keyword_inverted: 1, ...own("two.example.com", "tk_two") });
   await insertMonitor(adapter, { id: "hook", notify_type: "webhook", notify_webhook_url: "https://hooks.example.com/x" });
   await insertMonitor(adapter, { id: "tg", notify_type: "telegram", notify_telegram_bot_token: `1:${"a".repeat(30)}`, notify_telegram_chat_id: "1" });
   const run = async (alerts: Record<string, unknown>) => {
@@ -295,4 +296,8 @@ both("bulk alerts on a mixed selection follow the single-edit rules, each row ke
   assert.deepEqual(await stored("tg"), ["webhook", "ntfy", "https://ntfy.sh/t", "https://ntfy.sh tk_new"]);
   assert.deepEqual(await run({ notify_type: null }), []);
   assert.deepEqual(await stored("a"), [null, null, null, null]);
+  const kept = await getMonitor(adapter, "a");
+  assert.deepEqual([kept.json_path, kept.json_value], ["status", "ok"]);
+  const inverted = await getMonitor(adapter, "b");
+  assert.deepEqual([inverted.keyword, inverted.keyword_inverted], ["Fatal", 1]);
 });
