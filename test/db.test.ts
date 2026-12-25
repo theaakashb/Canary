@@ -2,29 +2,18 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, test } from "node:test";
+import { test } from "node:test";
 import { INITIAL_SCHEMA_SQL, MIGRATIONS, applyMigrations, migrationFile } from "../src/db/schema.ts";
 import { createSqliteAdapter } from "../src/db/sqlite.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   insertMonitor,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
 } from "./helpers/backends.ts";
 
-let d1: TestBackend;
-let sqlite: TestBackend;
-
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
+useBackends();
 
 test("D1Database satisfies DbAdapter structurally", () => {
   const assignable: (db: D1Database) => DbAdapter = (db) => db;

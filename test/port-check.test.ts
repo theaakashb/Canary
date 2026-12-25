@@ -1,7 +1,7 @@
 // Port checks: a pull monitor whose address is `tcp://host:port`.
 
 import assert from "node:assert/strict";
-import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { after, before, beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import { apiProblem, buildBody, emptyForm, formFrom } from "../src/client/lib/form.ts";
@@ -18,7 +18,8 @@ import { checkPortTarget, checkTarget, isPortUrl } from "../src/scheduler/target
 import { HOME_FIRST_EVERY, HOME_FIRST_MINUTES, planChecks, runTick } from "../src/scheduler/tick.ts";
 import { prepareSync, runPreparedSync } from "../src/sync/client.ts";
 import { readSyncOut } from "../src/sync/state.ts";
-import { createD1Backend, createSqliteBackend, getAlerts, getMonitor, insertMonitor, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { getAlerts, getMonitor, insertMonitor, resetBackend, d1, sqlite, useBackends } from "./helpers/backends.ts";
+import { listen } from "./helpers/targets.ts";
 
 const MIN = 60_000;
 const H = 1_700_006_400_000;
@@ -26,33 +27,26 @@ const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const SYNC_TOKEN = "unit-test-sync-token-bbbbbbbbbbbbbbbbbb";
 const CF: TickLimits = { ...CLOUDFLARE_LIMITS, maxTimeoutMs: 100 };
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let server: Server;
 let open: number;
 let shut: number;
 const accepted = new Set<Socket>();
 const received: Buffer[] = [];
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   server = createServer((socket) => {
     accepted.add(socket);
     socket.on("data", (data) => received.push(data));
     socket.on("error", () => undefined);
     socket.on("close", () => accepted.delete(socket));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  open = (server.address() as AddressInfo).port;
+  open = await listen(server);
   const other = createServer();
-  await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
-  shut = (other.address() as AddressInfo).port;
+  shut = await listen(other);
   await new Promise((resolve) => other.close(resolve));
 });
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   for (const socket of accepted) socket.destroy();
   server.close();
 });

@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { after, before, beforeEach, test } from "node:test";
+import { before, beforeEach, test } from "node:test";
 import initSqlJs from "sql.js";
 import { app } from "../src/app.ts";
 import { REMIND_HOURS } from "../src/api/monitors.ts";
@@ -18,21 +18,15 @@ import { buildPreview, readKumaSnapshot, type CreateMonitorRequest, type KumaPre
 import { portUrl } from "../src/scheduler/target.ts";
 import { REMIND_CHOICES, plainJsonPath } from "../src/import/kuma-preview.ts";
 import { parseKumaBackupJson } from "./helpers/kuma.ts";
-import { createD1Backend, createSqliteBackend, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { resetBackend, type TestBackend, d1, sqlite, useBackends } from "./helpers/backends.ts";
 
 const ADMIN_TOKEN = "synthetic-admin-token-for-import-kinds";
 let SQL: SqlJsStatic;
-let d1: TestBackend;
-let sqlite: TestBackend;
 
+useBackends();
 before(async () => {
   const wasm = await readFile("node_modules/sql.js/dist/sql-wasm.wasm");
   SQL = (await initSqlJs({ wasmBinary: wasm as unknown as ArrayBuffer })) as unknown as SqlJsStatic;
-  [d1, sqlite] = await Promise.all([createD1Backend(), createSqliteBackend()]);
-});
-after(async () => {
-  await d1.close();
-  await sqlite.close();
 });
 beforeEach(async () => {
   for (const backend of [d1, sqlite]) await resetBackend(backend.adapter);
