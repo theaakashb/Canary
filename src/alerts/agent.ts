@@ -259,10 +259,16 @@ function mayAsk(row: Candidate, now: number): boolean {
  * Ask about the first of `toldDown` (monitors whose `down` was just
  * delivered) that the limits allow; the message names the others. The request
  * is claimed before it is sent and never repeated, so a lost answer or a
- * stopped process costs one investigation, not a second request. Null when
- * nothing was asked. Never rejects.
+ * stopped process costs one investigation, not a second request. A claim lost
+ * to another write, such as a test, is tried once more. Null when nothing was
+ * asked. Never rejects.
  */
-export async function askAgent(db: DbAdapter, toldDown: readonly string[], options: AskOptions): Promise<AgentOutcome | null> {
+export async function askAgent(
+  db: DbAdapter,
+  toldDown: readonly string[],
+  options: AskOptions,
+  retries = 1,
+): Promise<AgentOutcome | null> {
   const { now } = options;
   try {
     const rawConfig = (await settingStatement(db, CONFIG_KEY).first<{ value: string }>())?.value ?? null;
@@ -312,7 +318,8 @@ export async function askAgent(db: DbAdapter, toldDown: readonly string[], optio
         )
         .bind(STATE_KEY, claimed, STATE_KEY, rawState, chosen.id, now),
     ]);
-    if (claims[1].meta.changes === 0) return null;
+    // Nothing was written: read again, so every limit applies to what is stored now.
+    if (claims[1].meta.changes === 0) return retries > 0 ? askAgent(db, toldDown, options, retries - 1) : null;
 
     const subject = subjectOf(chosen, downRows.results);
     const outcome = await send({ url, secret }, id, JSON.stringify(agentPayload(subject, now)), options);

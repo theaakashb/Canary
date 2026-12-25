@@ -604,3 +604,55 @@ both("a test is not sent if the secret is replaced before it is claimed", async 
   assert.equal(!result.ok && result.reason, "conflict");
   assert.equal(asked().length, 0);
 });
+
+// "claims": the test claims between the run's read and its claim. "answers": it
+// claimed before the read, and stores its answer between the two.
+for (const when of ["claims", "answers"] as const) {
+  both(`an outage's request is still sent when a test ${when} between its read and its claim`, async (adapter) => {
+    await monitor(adapter, "m1");
+    await push(adapter, "m1", H, "down");
+    // Delivered while asking is off, so only the call below asks.
+    await tick(adapter, H + SEC);
+    await switchOn(adapter);
+    const options = { fetch, now: H + SEC, timeoutMs: 5 * SEC, allowPrivateTargets: true };
+    const answer = Promise.withResolvers<Response>();
+    const sent = Promise.withResolvers<void>();
+    let test: ReturnType<typeof testAgent> | undefined;
+    let raced = false;
+    if (when === "answers") {
+      test = testAgent(adapter, "m1", {
+        ...options,
+        fetch: () => {
+          sent.resolve();
+          return answer.promise;
+        },
+      });
+      await sent.promise;
+    }
+    const racing: typeof adapter = {
+      ...adapter,
+      prepare: (sql) => adapter.prepare(sql),
+      async batch<T>(statements: Parameters<typeof adapter.batch>[0]) {
+        const results = await adapter.batch<T>(statements);
+        // The run's read: the last request, the candidates and the other down monitors.
+        if (statements.length === 3 && !raced) {
+          raced = true;
+          answer.resolve(new Response(null, { status: 202 }));
+          test ??= testAgent(adapter, "m1", options);
+          assert.equal((await test).ok, true);
+        }
+        return results;
+      },
+    };
+    const outcome = await askAgent(racing, ["m1"], { ...options, log: () => undefined });
+    assert.ok(raced);
+    assert.deepEqual(outcome, { ok: true, error: null, subrequests: 1 });
+    // The test's request, unless its fetch was the held one, then the outage's.
+    assert.deepEqual(
+      asked().map((request) => (request.json!.data as { test?: true }).test ?? false),
+      when === "claims" ? [true, false] : [false],
+    );
+    assert.equal(JSON.parse((await adapter.prepare("SELECT value FROM settings WHERE key = 'agent_state'").first<{ value: string }>())!.value).count, 2);
+  });
+}
+
