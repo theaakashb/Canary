@@ -150,14 +150,6 @@ export function duplicateText(key: FileMonitorKey, match: ApiMonitor): string {
   return "A monitor with this address already exists in Canary.";
 }
 
-/** Why a single monitor in the file matches one Canary already has, if it does. */
-export function duplicateReason(monitor: MonitorPreview, existing: readonly ApiMonitor[]): string | null {
-  const key = previewKey(monitor);
-  if (key === null) return null;
-  const match = matchFileMonitors([key], existing).get(key.sourceId);
-  return match === undefined ? null : duplicateText(key, match);
-}
-
 /** Pairs whose main half is already in Canary: the Health half is not ticked and cannot be combined. */
 export function pairsWithExistingMain(preview: KumaPreview, existing: readonly ApiMonitor[], excludeIds: ReadonlySet<string> = new Set()): Set<string> {
   const keys = preview.monitors.map(previewKey).filter((k): k is FileMonitorKey => k !== null);
@@ -438,22 +430,6 @@ export function matchUnknownMonitor(request: CreateMonitorRequest, candidates: r
     return candidates.find((m) => m.push_token === request.push_token);
   }
   return candidates.find((m) => m.type === request.type && m.name.trim() === request.name.trim());
-}
-
-export function remainingCount(run: ImportRun): number {
-  return run.outcomes.filter((outcome) => outcome.status === "pending" || outcome.status === "unknown").length;
-}
-
-export function refusedCount(run: ImportRun): number {
-  return run.outcomes.filter((outcome) => outcome.status === "refused").length;
-}
-
-export function createdCount(run: ImportRun): number {
-  return run.outcomes.filter((outcome) => outcome.status === "created").length;
-}
-
-export function skippedCount(run: ImportRun): number {
-  return run.outcomes.filter((outcome) => outcome.status === "skipped").length;
 }
 
 /** Every outcome is terminal (created, refused or skipped) and the run did not stop. */
@@ -791,24 +767,6 @@ export function applyCorrection(body: CreateMonitorRequest, correction: Correcti
   }
   if (correction.new_push_token === true) delete next.push_token;
   return next;
-}
-
-/** One plain sentence about an outcome, used in the progress and result lists. */
-export function describeOutcome(outcome: ImportOutcome): string {
-  switch (outcome.status) {
-    case "created":
-      return outcome.recovered
-        ? `Created ${outcome.name} (found on Canary after the error; not created twice).`
-        : `Created ${outcome.name}.`;
-    case "refused":
-      return `Refused: ${outcome.name}. ${outcome.error ?? "Canary refused it."}`;
-    case "skipped":
-      return `Not imported: ${outcome.name}. ${outcome.skipReason ?? "Skipped."}`;
-    case "unknown":
-      return `Unknown: ${outcome.name}. Canary did not answer, so it is not known yet whether it was created.`;
-    case "pending":
-      return `Not tried yet: ${outcome.name}.`;
-  }
 }
 
 /** The alert destination that will be imported, without any secret. */

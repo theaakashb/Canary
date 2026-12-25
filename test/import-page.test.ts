@@ -6,23 +6,19 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { after, before, test } from "node:test";
 import initSqlJs from "sql.js";
-import { ApiError } from "../src/client/lib/problem.ts";
+import { ApiError, problemText } from "../src/client/lib/problem.ts";
 import {
   PHASE_TEXT,
   alertDestination,
   allImported,
   applyCorrection,
   createImportRun,
-  createdCount,
   defaultSelection,
-  describeOutcome,
-  duplicateReason,
   fileSizeProblem,
   importPhase,
   joinablePairs,
   matchFileMonitors,
   planImport,
-  refusedCount,
   runImport,
   skipOutcome,
   startsWithSqliteHeader,
@@ -319,9 +315,19 @@ test("duplicates by name or address are marked and unticked by default", async (
   const preview = await previewFor(false);
   const nameDup = monitor(preview, "Duplicate Example");
   const urlDup = monitor(preview, "Same Address");
-  assert.match(duplicateReason(nameDup, EXISTING) ?? "", /already exists/);
-  assert.match(duplicateReason(urlDup, EXISTING) ?? "", /address already exists/);
-  assert.equal(duplicateReason(monitor(preview, "Private Example"), EXISTING), null);
+  const { views } = buildMonitorViews(preview, {
+    target: "cloudflare",
+    includeSecrets: false,
+    keepPushTokens: false,
+    existing: EXISTING,
+    noRedirect: new Set(),
+    joined: new Set(),
+    joinable: new Set(),
+  });
+  const duplicate = (name: string): string | null => views.find((v) => v.monitor.name === name)!.duplicate;
+  assert.match(duplicate("Duplicate Example") ?? "", /already exists/);
+  assert.match(duplicate("Same Address") ?? "", /address already exists/);
+  assert.equal(duplicate("Private Example"), null);
   const selection = defaultSelection(preview, EXISTING);
   assert.ok(!selection.has(nameDup.sourceId));
   assert.ok(!selection.has(urlDup.sourceId));
@@ -626,12 +632,11 @@ test("a refused monitor does not block the rest, and can be corrected, skipped o
   await runImport(run, fake.api);
   assert.deepEqual(run.outcomes.map((o) => o.status), ["created", "refused", "created"]);
   assert.equal(allImported(run), true, "a 4xx refusal is terminal, not a stopped run");
-  assert.equal(refusedCount(run), 1);
-  assert.equal(createdCount(run), 2);
   assert.equal(run.stop, undefined);
   assert.equal(importPhase(run, false), "finished-refused");
   assert.equal(PHASE_TEXT["finished-refused"], "Import finished with some refused");
-  assert.ok(describeOutcome(run.outcomes[1]!).startsWith("Refused: Second Push."));
+  assert.equal(run.outcomes[1]!.name, "Second Push");
+  assert.equal(run.outcomes[1]!.error, problemText(new ApiError(409, "push_token_in_use", "push_token is already in use")));
   assert.equal(fake.calls.create, 3, "the third monitor was still tried after the second was refused");
 
   // Correct the refused one: use a new push token, then retry only it.
@@ -697,7 +702,6 @@ test("a lost connection, an ended session or a 5xx stops the run, and continuing
   assert.equal(run5.outcomes[2]!.status, "pending");
   assert.equal(run5.stop?.kind, "server");
   assert.equal(importPhase(run5, false), "stopped");
-  assert.ok(describeOutcome(run5.outcomes[1]!).startsWith("Unknown: Second Push."));
   serverError = false;
   await runImport(run5, fake5.api);
   assert.equal(importPhase(run5, false), "finished");
@@ -745,10 +749,6 @@ test("a lost answer is unknown until the monitor list is read again, then resolv
   assert.equal(run.outcomes[2]!.status, "pending");
   assert.equal(run.stop?.kind, "connection");
   assert.equal(importPhase(run, false), "stopped");
-  const unknownLine = describeOutcome(run.outcomes[1]!);
-  assert.ok(unknownLine.startsWith("Unknown: Second Push."), unknownLine);
-  assert.ok(unknownLine.includes("not known yet whether it was created"), "does not claim it was not created");
-  assert.ok(!unknownLine.includes("Not created"));
   assert.equal(createCalls, 2);
   await runImport(run, api);
   assert.equal(run.outcomes[1]!.status, "created");
@@ -1172,7 +1172,6 @@ test("no internal words appear in the preview's or the result's text", async () 
       texts.push(...leftOutMonitors(preview, plan, undefined).map((m) => `${m.name}: ${m.reason}`));
       const run = createImportRun(plan.requests, EXISTING);
       for (const outcome of run.outcomes) {
-        texts.push(describeOutcome(outcome));
         if (outcome.monitor === undefined) {
           outcome.monitor = existingMonitor({ id: `m-${outcome.name}`, name: outcome.name, type: "push", push_token: "tok" });
         }
