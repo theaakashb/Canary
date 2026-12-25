@@ -81,6 +81,12 @@ must therefore work with the version that is already deployed: add tables and
 columns first, and remove or rename them only in a later release, once no
 deployed version uses them.
 
+Before rolling back to a version without migration `0015`, pause or change
+monitors that use **Down when the text appears** or a JSON check. That version
+reads the first as an ordinary keyword, so a healthy page shows as down and a
+page with the text shows as up. It ignores the second, so a wrong value shows
+as up.
+
 If two production builds overlap, the slower one can fail with
 `UNIQUE constraint failed: d1_migrations.name`. The data stays correct, but if
 the newer commit is the one that fails, production stays on the older version

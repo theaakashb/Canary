@@ -98,6 +98,9 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `follow_redirects` | `false` | Pull only. Follows up to 3 redirects, so on Cloudflare it counts as 4 checks in the budget. |
 | `ignore_tls` | `false` | Pull only, Docker/Node only. Accepts a self-signed or otherwise unverifiable certificate from the monitor's own host; a request setting it to `true` is refused with 400 on Cloudflare. Changing `url` keeps it: switch it off when the new host has a valid certificate. Read the risk in [HTTP checks](http-checks.md#self-signed-certificates-docker--node-only) first. |
 | `keyword` | `null` | Pull only. Exact, case-sensitive text that must appear in the response body; empty or `null` is no keyword. At most 200 Unicode characters; control characters and text that is not valid Unicode are refused. Not trimmed: spaces are part of the text. Refused on push monitors, and refused with `method: "HEAD"` when `method` or `keyword` is part of the request (a `HEAD` answer has no body). Counts towards the keyword limit on Cloudflare. The public status endpoint never returns it. See [HTTP checks](http-checks.md#keyword-checks). |
+| `keyword_inverted` | `false` | Pull only, needs a keyword. The monitor is down when the text appears. Removing the keyword turns it off. |
+| `json_path` | `null` | Pull only, with `json_value`, without a keyword. Dotted keys and list indexes, such as `data.items.0.state`, at most 200 characters. See [JSON checks](http-checks.md#json-checks). |
+| `json_value` | `null` | The value `json_path` must have, at most 200 characters. |
 | `push_limit_per_hour` | `120` | 1 to 120 on Cloudflare (the daily write quota), 1 to 86,400 on Docker/Node. |
 | `push_token` | random | Push monitors, create only: 10 to 32 characters from letters, digits, `_` and `-`. Supplying your own keeps existing senders working; otherwise a random token is generated. A supplied token must be random (the push endpoint has no other protection), not a guessable value such as `aaaaaaaaaa` or `1234567890`, which Canary does not detect and accepts. Refused on pull monitors. |
 | `notify_type` | `null` | `telegram`, `webhook` or `null`. |
@@ -129,7 +132,7 @@ White space in a `group` is trimmed and each run of it becomes one space. At mos
 
 - **Intervals:** under 60 s is refused on Cloudflare and under 10 s on Docker/Node, with a message naming the target.
 - **Push limit:** `push_limit_per_hour` above 120 is refused on Cloudflare because one monitor could exceed the daily D1 write quota; see the write budget in [SPEC.md](SPEC.md).
-- **Pull budget (Cloudflare only):** at most 40 pull checks per minute, 50 results per minute in total (pull and push), and Canary's own limit of 4 keyword checks per minute. Docker has no such budget.
+- **Pull budget (Cloudflare only):** at most 40 pull checks per minute, 50 results per minute in total (pull and push), and Canary's own limit of 4 keyword checks per minute (JSON checks count as keyword checks). Docker has no such budget.
   - A create, change, resume or resume-all that would exceed a limit is refused with 400 `over_budget` and the reason.
   - A change that does not raise the use of a limit already over its limit is allowed (for example a rename, a slower interval, removing a keyword, or a monitor without a keyword), so an over-budget installation can be edited back down.
   - Paused monitors are left out, except timed pauses, which resume by themselves and still count.
@@ -294,7 +297,7 @@ The list is cheap to poll: the settled days of every monitor come from one store
 - A paused monitor shows "no data", keeps the open hour's counters, and raises no missed-push or expiry alert when paused or resumed.
 - Pausing credits the time up to the pause to the state the monitor was in. A monitor already `down` after a missed push, or with a sub-check already expired, is credited up to the pause, less any time Canary was not running.
 
-Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`, `keyword`) resets its failure count, so a failure of the old target does not count against the new one. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
+Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`, `keyword`, `keyword_inverted`, `json_path`, `json_value`) resets its failure count, so a failure of the old target does not count against the new one. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
 
 Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied). Then it moves a pending deadline to one full new interval plus grace from the change. So the change itself never causes a missed push, and a shorter interval takes effect at once.
 
@@ -382,9 +385,9 @@ Visibility is one setting for the whole instance, `off` by default:
 - `maintenance` is `null`, or `{"ends_at": <epoch ms>}` while an active maintenance window covers the monitor. The window's name is never public, at either visibility level.
 - `uptime` holds the three time-weighted shares of daily rollups plus the open hour's counters, each between 0 and 1; all are 0 when there is no data.
 - `refresh_seconds` is the refresh setting (see [Refresh](#refresh)), and `updated_at` the time in epoch milliseconds when the answer was built. The page shows that time as "Updated 10:13".
-- Target URLs, push tokens, notification settings, keywords and the last 60 results are never public. At `status` level, messages and check names are not public either.
+- Target URLs, push tokens, notification settings, keywords, JSON checks and the last 60 results are never public. At `status` level, messages and check names are not public either.
 - The public endpoint does not return `ignore_tls`, stored messages never name it, and the common failure messages read the same whether a check verified the certificate or not. Someone who knows a host has a self-signed certificate can still infer it from that monitor being `up`.
-- A keyword check's failure message says only that the keyword was not found (and whether the first 64 KB, or 1 MB on Docker/Node, were read). It never quotes the body or the keyword.
+- A keyword check's failure message says only that the keyword was not found (and whether the first 64 KB, or 1 MB on Docker/Node, were read). It never quotes the body or the keyword. A JSON check's message holds neither the path nor a value.
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/settings \

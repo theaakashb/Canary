@@ -49,9 +49,10 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   const maxTimeout = inst ? inst.max_timeout_ms / 1000 : undefined;
   const cloudflare = inst?.platform === "cloudflare";
   const keywordHint =
-    "The monitor is down if the page's source does not contain this text. Capital letters matter. " +
-    "Canary reads the first 64 KB (1 MB on Docker). Letters beyond plain English only match on UTF-8 pages." +
-    (cloudflare ? " On Cloudflare, Canary allows 4 keyword checks a minute across all monitors." : "");
+    `The monitor is down if the page's source ${v.inverted ? "contains" : "does not contain"} this text. Capital letters matter. ` +
+    "Canary reads the first 64 KB (1 MB on Docker). " +
+    (v.inverted ? "A page it cannot read as UTF-8 text counts as down." : "Letters beyond plain English only match on UTF-8 pages.") +
+    (cloudflare ? " On Cloudflare, Canary allows 4 keyword checks a minute across all monitors, JSON checks included." : "");
   const back = existing ? `/monitors/${encodeURIComponent(existing.id)}` : "/";
 
   async function save(e: Event) {
@@ -88,6 +89,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
       } else if (error instanceof ApiError && error.status !== 0) {
         // A problem the API pins to a field goes to that field; anything else goes to the notice.
         const found = apiProblem(error.code, error.message, v.kind, inst);
+        // The API's budget refusal names keywords; a JSON check shares that budget.
+        if (found.field === "keyword" && v.jsonPath.trim()) found.field = "jsonPath";
         if (found.field && document.getElementById(`f-${found.field}`)) {
           setProblems({ [found.field]: found.text });
           setFormProblem(undefined);
@@ -227,7 +230,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
               <UnitField id="f-every" label="Check every" value={v.every} units={EVERY_UNITS} onInput={(x) => set("every", x)} problem={p.every} hint={minText ? `${minText} or more here.` : undefined} />
               <UnitField id="f-slow" label="Slow after" value={v.slow} units={SLOW_UNITS} onInput={(x) => set("slow", x)} problem={p.slow} hint="A slower answer counts as degraded. Leave it empty to turn this off." />
             </div>
-            <details class="cn-more" open={!!(p.expected || p.timeout || p.keyword || existing?.keyword)}>
+            <details class="cn-more" open={!!(p.expected || p.timeout || p.keyword || p.jsonPath || p.jsonValue || existing?.keyword || existing?.json_path)}>
               <summary class="cn-btn cn-btn-text">More options</summary>
               <div class="cn-stack cn-more-body">
                 <div class="cn-field-row">
@@ -250,6 +253,13 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
                   problem={p.keyword}
                   hint={keywordHint}
                 />
+                {v.keyword !== "" ? (
+                  <Switch label="Down when the text appears" note="For an error message that should never be on the page." checked={v.inverted} onChange={(x) => set("inverted", x)} />
+                ) : null}
+                <div class="cn-field-row">
+                  <TextField id="f-jsonPath" label="JSON path" mono placeholder="Optional" value={v.jsonPath} onInput={(x) => set("jsonPath", x)} problem={p.jsonPath} hint="For an address that answers with JSON. Dots go between keys and list numbers: data.items.0.state" />
+                  <TextField id="f-jsonValue" label="Expected value" mono value={v.jsonValue} onInput={(x) => set("jsonValue", x)} problem={p.jsonValue} hint="The monitor is down unless the value is this. Write text without quotes." />
+                </div>
                 <Switch label="Follow redirects" note={cloudflare ? "Up to 3 redirects. Counts as 4 checks toward the limit." : "Up to 3 redirects."} checked={v.follow} onChange={(x) => set("follow", x)} />
                 <Switch
                   label="Accept unverified certificates"

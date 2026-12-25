@@ -13,7 +13,7 @@ Open **Import from Uptime Kuma** from Settings, or from the empty monitors page.
 Uptime Kuma keyword monitors (type `keyword`) import as web monitors with the same exact, case-sensitive keyword.
 
 - A plain web monitor's leftover keyword column is ignored, as Uptime Kuma ignores it.
-- Inverted keyword monitors are left out.
+- Inverted keyword monitors are left out. Add them by hand and turn on **Down when the text appears**.
 - A keyword over Canary's 200-character limit, with control characters, or used with HEAD is left out with the reason.
 - Canary reads the first 64 KB of the response on Cloudflare and the first 1 MB on Docker/Node, so a keyword further down the page shows as down.
 - On Cloudflare, keyword checks share Canary's limit of 4 a minute, counted in the preview like the web-check limit.

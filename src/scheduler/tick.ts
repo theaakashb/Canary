@@ -14,7 +14,7 @@ import {
   type OperationRequest,
 } from "../state/engine.ts";
 import { HOME_UNREACHABLE, effectiveTimeoutMs, runHttpCheck, tunnelAlive, type CheckResult, type FetchLike } from "./http-check.ts";
-import { hasKeyword } from "./keyword.ts";
+import { hasBodyCheck } from "./keyword.ts";
 import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
 import type { HomeRoutes } from "../home-routes.ts";
@@ -166,9 +166,9 @@ export function planChecks(rows: readonly MonitorRecord[], now: number, limits: 
     .sort((a, b) => waitsForHome(a) - waitsForHome(b) || (a.own_at ?? -1) - (b.own_at ?? -1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   // Put the keyword monitors in due order into the keyword positions of the
   // base order; monitors without a keyword stay exactly where they were.
-  const keywordRows = base.filter((row) => hasKeyword(row)).sort(compareKeywordDue);
+  const keywordRows = base.filter((row) => hasBodyCheck(row)).sort(compareKeywordDue);
   let keywordIndex = 0;
-  const due = base.map((row) => (hasKeyword(row) ? keywordRows[keywordIndex++]! : row));
+  const due = base.map((row) => (hasBodyCheck(row) ? keywordRows[keywordIndex++]! : row));
   const checks: MonitorRecord[] = [];
   const deferred: MonitorRecord[] = [];
   let reserved = 0;
@@ -179,7 +179,7 @@ export function planChecks(rows: readonly MonitorRecord[], now: number, limits: 
       deferred.push(row);
       continue;
     }
-    const keyword = hasKeyword(row);
+    const keyword = hasBodyCheck(row);
     if (keyword && keywordChecks >= limits.keywordChecksPerTick) {
       deferred.push(row);
       continue;

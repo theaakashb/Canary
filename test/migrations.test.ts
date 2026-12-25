@@ -16,6 +16,7 @@ import {
   KEYWORD_SCHEMA_SQL,
   SYNC_SCHEMA_SQL,
   AGENT_SCHEMA_SQL,
+  BODY_CHECKS_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
   applyMigrations,
@@ -39,6 +40,7 @@ const ALL_IDS = [
   "0010_keyword",
   "0011_sync",
   "0012_agent",
+  "0015_body_checks",
 ];
 
 test("the migration files match the shared schema SQL", async () => {
@@ -67,6 +69,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(sync.trim(), SYNC_SCHEMA_SQL.trim());
   const agent = await readFile(join(dir, "0012_agent.sql"), "utf8");
   assert.equal(agent.trim(), AGENT_SCHEMA_SQL.trim());
+  const bodyChecks = await readFile(join(dir, "0015_body_checks.sql"), "utf8");
+  assert.equal(bodyChecks.trim(), BODY_CHECKS_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
     ALL_IDS,
@@ -273,6 +277,7 @@ for (const backend of ["sqlite", "d1"] as const) {
         "0010_keyword",
         "0011_sync",
         "0012_agent",
+        "0015_body_checks",
       ]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");

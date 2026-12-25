@@ -129,6 +129,11 @@ export interface MonitorRecord {
   follow_redirects: number;
   /** Text that must appear in the response body; null means no keyword check (migration 0010). */
   keyword: string | null;
+  /** 1 when the keyword must not appear (migration 0015). */
+  keyword_inverted: number;
+  /** Dotted path into a JSON body, and the value it must have; both null or both set (0015). */
+  json_path: string | null;
+  json_value: string | null;
   /** 1 when the check skips TLS certificate verification for its own host (Docker/Node only). */
   ignore_tls: number;
   /** The admin list's group, or null for none (migration 0009). Never public. */
@@ -460,6 +465,9 @@ export function pullCheckKey(row: MonitorRecord): string {
     row.follow_redirects,
     row.ignore_tls,
     row.keyword ?? null,
+    row.keyword_inverted ?? 0,
+    row.json_path ?? null,
+    row.json_value ?? null,
   ]);
 }
 
