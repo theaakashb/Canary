@@ -604,3 +604,139 @@ both("a test is not sent if the secret is replaced before it is claimed", async 
   assert.equal(!result.ok && result.reason, "conflict");
   assert.equal(asked().length, 0);
 });
+
+const stored = async (adapter: DbAdapter) =>
+  JSON.parse((await adapter.prepare("SELECT value FROM settings WHERE key = 'agent_state'").first<{ value: string }>())!.value);
+
+/** Calls `step` after each of a run's reads (the last request, the candidates and the other down monitors), with their number so far. */
+function afterReads(adapter: DbAdapter, step: (read: number) => Promise<void>): DbAdapter {
+  let reads = 0;
+  return {
+    prepare: (sql) => adapter.prepare(sql),
+    async batch<T>(statements: Parameters<DbAdapter["batch"]>[0]) {
+      const results = await adapter.batch<T>(statements);
+      if (statements.length === 3) await step(++reads);
+      return results;
+    },
+  };
+}
+
+// A run about m1 against one other request, which is claimed and answered at
+// each point of the run: 0 is after the run took its time but before its first
+// read, 1 between that read and its claim, 2 between the retry's read and its
+// claim, 3 after the run.
+const POINTS = [[0, 0], [0, 1], [0, 3], [1, 1], [1, 2], [1, 3]] as const;
+const OTHERS = [
+  { other: "a run about m1", now: H + MIN, limit: 10, sends: false },
+  { other: "a run about m2", now: H + MIN, limit: 10, sends: false },
+  { other: "a test", now: H + MIN, limit: 10, sends: true },
+  { other: "a test that uses the day's last request", now: H + MIN, limit: 1, sends: false },
+  { other: "a test just after midnight that uses the new day's only request", now: H - 1, limit: 1, sends: false },
+];
+for (const { other, now, limit, sends } of OTHERS) {
+  for (const later of now < H ? [5] : [-5, 0, 5]) {
+    for (const [claimedAt, answeredAt] of POINTS) {
+      both(`${other}, ${later} ms later, claimed at ${claimedAt} and answered at ${answeredAt}: the run ${sends ? "still asks" : "does not ask"}`, async (adapter) => {
+        for (const id of ["m1", "m2"]) {
+          await monitor(adapter, id);
+          await push(adapter, id, H - 2 * MIN, "down");
+        }
+        await tick(adapter, H - MIN); // delivered while the agent is off
+        await switchOn(adapter, limit);
+        const options = { fetch, now, timeoutMs: 5 * SEC, allowPrivateTargets: true, log: () => undefined };
+        const sent = Promise.withResolvers<void>();
+        const answer = Promise.withResolvers<Response>();
+        const held = {
+          ...options,
+          now: now + later,
+          fetch: () => {
+            sent.resolve();
+            return answer.promise;
+          },
+        };
+        let request: Promise<{ ok: boolean } | null> | undefined;
+        const step = async (point: number) => {
+          if (point === claimedAt) {
+            request = other.startsWith("a test") ? testAgent(adapter, "m1", held) : askAgent(adapter, [other.slice(-2)], held);
+            await Promise.race([sent.promise, request]);
+          }
+          if (point === answeredAt) {
+            answer.resolve(new Response(null, { status: 202 }));
+            assert.equal((await request)?.ok, true);
+          }
+        };
+        await step(0);
+        const outcome = await askAgent(afterReads(adapter, step), ["m1"], options);
+        const { at, asked_at, day, count } = await stored(adapter);
+        if (answeredAt > 1) await step(answeredAt); // a point the run did not reach, or its second look at a settled answer
+        assert.equal(outcome?.ok ?? null, sends ? true : null);
+        assert.equal(asked().length, sends ? 1 : 0, "the other request's fetch is the held one");
+        assert.deepEqual({ day, count }, { day: "2023-11-15", count: sends ? 2 : 1 });
+        assert.equal(at, sends ? Math.max(now, now + later) : now + later);
+        assert.equal(asked_at, sends ? at : other.startsWith("a test") ? null : at);
+      });
+    }
+  }
+}
+
+both("a test counts a run's request made just after the test took its time", async (adapter) => {
+  await monitor(adapter, "m1");
+  await push(adapter, "m1", H - MIN, "down");
+  await tick(adapter, H - 30 * SEC); // delivered while the agent is off
+  await switchOn(adapter, 1);
+  const options = { fetch, now: H + 4, timeoutMs: SHORT, allowPrivateTargets: true };
+  assert.equal((await askAgent(adapter, ["m1"], { ...options, log: () => undefined }))?.ok, true);
+  const refusal = async () => {
+    const result = await testAgent(adapter, "m1", { ...options, now: H - 1 });
+    return !result.ok && result.reason;
+  };
+  assert.equal(await refusal(), "daily_limit", "the new day's only request");
+  await changeAgentConfig(adapter, (config) => ({ ...config, daily_limit: 10 }));
+  assert.equal(await refusal(), "rate_limited");
+  assert.equal(asked().length, 1);
+  assert.equal((await stored(adapter)).count, 1);
+});
+
+both("a damaged last request does not stop the next one", async (adapter) => {
+  await monitor(adapter, "m1");
+  await push(adapter, "m1", H, "down");
+  await switchOn(adapter);
+  await adapter.prepare("INSERT INTO settings (key, value) VALUES ('agent_state', '{')").run();
+  assert.equal((await tick(adapter, H + SEC)).agent?.ok, true);
+});
+
+both("a request from before the clock went back does not block a retry", async (adapter) => {
+  await monitor(adapter, "m1");
+  await push(adapter, "m1", H, "down");
+  await tick(adapter, H + SEC); // delivered while the agent is off
+  await switchOn(adapter);
+  const at = H + 48 * HOUR;
+  await adapter
+    .prepare("INSERT INTO settings (key, value) VALUES ('agent_state', ?)")
+    .bind(JSON.stringify({ id: "msg_old", at, asked_at: at, day: "2023-11-17", count: 1, ok: true, error: null }))
+    .run();
+  // The first claim is lost to a change of the settings.
+  const racing = afterReads(adapter, async (read) => {
+    if (read === 1) await changeAgentConfig(adapter, (config) => ({ ...config, daily_limit: 5 }));
+  });
+  const options = { fetch, now: H + MIN, timeoutMs: 5 * SEC, allowPrivateTargets: true, log: () => undefined };
+  assert.equal((await askAgent(racing, ["m1"], options))?.ok, true);
+  assert.deepEqual(askedNames(), ["Watchdog - m1"]);
+});
+
+for (const [ahead, sends] of [[MIN - 1, false], [MIN, true]] as const) {
+  both(`a stored request ${ahead} ms ahead ${sends ? "means the clock went back" : "counts as recent"}`, async (adapter) => {
+    await monitor(adapter, "m1");
+    await push(adapter, "m1", H, "down");
+    await tick(adapter, H + SEC); // delivered while the agent is off
+    await switchOn(adapter);
+    const at = H + MIN + ahead;
+    await adapter
+      .prepare("INSERT INTO settings (key, value) VALUES ('agent_state', ?)")
+      .bind(JSON.stringify({ id: "msg_old", at, asked_at: at, day: "2023-11-15", count: 1, ok: true, error: null }))
+      .run();
+    const options = { fetch, now: H + MIN, timeoutMs: SHORT, allowPrivateTargets: true, log: () => undefined };
+    assert.equal((await askAgent(adapter, ["m1"], options))?.ok ?? null, sends ? true : null);
+    assert.equal(asked().length, sends ? 1 : 0);
+  });
+}

@@ -100,3 +100,5 @@ export const AGENT_MAX_PER_DAY = 10;
 export const AGENT_INTERVAL_MS = 15 * 60_000;
 export const AGENT_MONITOR_INTERVAL_MS = 3_600_000;
 export const AGENT_TIMEOUT_MS = 5_000;
+/** A stored request at least this far ahead is from before the clock went back; one nearer was made meanwhile. */
+export const CLOCK_WENT_BACK_MS = 60_000;
