@@ -123,6 +123,8 @@ async function bodyFailure(row: MonitorRecord, body: Response["body"], limitByte
   const scan = await scanBodyForKeyword(body, row.keyword!, limitBytes);
   if (row.keyword_inverted) {
     if (scan.found) return "keyword found";
+    // Text in another charset or an encoding nobody decoded is not reported as clean either.
+    if (scan.unreadable) return "the page could not be read as UTF-8 text";
     // The rest was never seen, so it is not reported as clean.
     return scan.reachedLimit ? `only ${within} could be checked for the keyword` : null;
   }

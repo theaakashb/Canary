@@ -432,7 +432,7 @@ function applyFields(
   // A HEAD answer has no body to check. Refused when any of these fields is
   // part of the request (or on create), not on a rename of a row that already
   // held both.
-  if (config.method === "HEAD" && (has("keyword") || has("json_path") || has("method"))) {
+  if (config.method === "HEAD" && (has("keyword") || has("json_path") || has("method") || (has("keyword_inverted") && config.keyword_inverted === 1))) {
     if (config.keyword !== null) return fail("keyword cannot be checked with method HEAD; use GET or clear the keyword");
     if (config.json_path !== null) return fail("json_path cannot be checked with method HEAD; use GET or clear the JSON check");
   }

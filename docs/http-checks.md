@@ -76,9 +76,13 @@ text that scripts add later is not seen.
   the other way round, for an error message that should never be on the page.
   Finding it gives `HTTP 200, keyword found`. Canary calls the page clean only
   after reading all of it: a page longer than the limit is `down` with
-  `HTTP 200, only the first 64 KB could be checked for the keyword`. It also
-  cannot see a text it cannot decode (another charset, see below), so such a
-  page passes.
+  `HTTP 200, only the first 64 KB could be checked for the keyword`.
+- An inverted check also needs to read the page. If the text is not found and
+  the page does not decode cleanly as UTF-8 text (another charset with accented
+  letters, UTF-16, an encoding Canary cannot unpack), the result is `down` with
+  `HTTP 200, the page could not be read as UTF-8 text`. Canary spots this by the
+  replacement character `U+FFFD` or a NUL character in the decoded page, so a
+  page that really contains one of them is `down` with this check too.
 - The body is read as a stream and reading stops at the first match.
   Cloudflare reads at most **64 KB** of decoded body; Docker / Node reads at
   most **1 MB**. If the limit is reached without a match, the result is `down`
@@ -113,6 +117,9 @@ For the answer `{"data":{"items":[{"state":"ready","count":3}]}}`:
   wildcards or expressions, and a key with a dot in it cannot be reached.
 - Write text without quotes; capital letters matter. Numbers match by value,
   so `3` and `3.0` are the same. `true`, `false` and `null` match those words.
+  A number beyond 9007199254740991 (positive or negative) never matches,
+  because Canary could not tell it from its neighbours; have the API send it
+  as text.
   A missing value, an object or a list never matches.
 - The result is `down` with `HTTP 200, JSON value does not match`,
   `JSON value not found`, `answer is not JSON`, or
@@ -150,7 +157,7 @@ Real CPU time on Cloudflare is not measured; the local measurements are in
   across chunk borders and inside multi-byte characters; invalid bytes become
   `U+FFFD`. Only UTF-8 pages match letters beyond plain English ones (Workers
   can decode only UTF-8), so a page in another charset may not match its
-  accented text.
+  accented text. An inverted keyword goes `down` on such a page (see above).
 - `gzip` and `brotli` answers are decoded on both request paths, including
   `ignore_tls` monitors. Node's `fetch` also decodes `deflate`; local workerd
   did not decode `deflate`, so a `deflate` answer may not match on Cloudflare.

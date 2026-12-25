@@ -50,7 +50,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
   const cloudflare = inst?.platform === "cloudflare";
   const keywordHint =
     `The monitor is down if the page's source ${v.inverted ? "contains" : "does not contain"} this text. Capital letters matter. ` +
-    "Canary reads the first 64 KB (1 MB on Docker). Letters beyond plain English only match on UTF-8 pages." +
+    "Canary reads the first 64 KB (1 MB on Docker). " +
+    (v.inverted ? "A page it cannot read as UTF-8 text counts as down." : "Letters beyond plain English only match on UTF-8 pages.") +
     (cloudflare ? " On Cloudflare, Canary allows 4 keyword checks a minute across all monitors, JSON checks included." : "");
   const back = existing ? `/monitors/${encodeURIComponent(existing.id)}` : "/";
 

@@ -32,7 +32,8 @@ export function keywordBodyLimitLabel(limitBytes: number): string {
 
 export type KeywordScanResult =
   | { found: true }
-  | { found: false; reachedLimit: boolean };
+  /** `unreadable`: the text read so far holds U+FFFD or NUL, so it was not all UTF-8 text. */
+  | { found: false; reachedLimit: boolean; unreadable?: true };
 
 /**
  * Stream `body` as decoded UTF-8 text into `onText`, reading at most
@@ -86,13 +87,16 @@ export async function scanBodyForKeyword(
 ): Promise<KeywordScanResult> {
   const overlap = keyword.length - 1;
   let carry = "";
+  let unreadable = false;
   const read = await readBody(body, limitBytes, (chunk) => {
     const text = carry + chunk;
     if (text.indexOf(keyword) !== -1) return true;
+    unreadable ||= /[\0\uFFFD]/.test(chunk);
     carry = overlap > 0 ? text.slice(-overlap) : "";
     return false;
   });
-  return read.stopped ? { found: true } : { found: false, reachedLimit: read.reachedLimit };
+  if (read.stopped) return { found: true };
+  return { found: false, reachedLimit: read.reachedLimit, ...(unreadable ? { unreadable } : {}) };
 }
 
 export type JsonCheckResult = "match" | "mismatch" | "missing" | "not_json" | "too_large";
@@ -127,6 +131,8 @@ export function valueAtPath(document: unknown, path: string): unknown {
 export function jsonValueMatches(found: unknown, expected: string): boolean {
   if (typeof found === "string") return found === expected;
   if (typeof found === "number") {
+    // Past this a double stands for several whole numbers, so a neighbour would match.
+    if (Math.abs(found) > Number.MAX_SAFE_INTEGER) return false;
     return /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(expected) && Number(expected) === found;
   }
   if (typeof found === "boolean" || found === null) return String(found) === expected;
