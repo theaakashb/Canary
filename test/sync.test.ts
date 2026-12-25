@@ -656,6 +656,24 @@ both("a switched-off window is copied as off, and switching it on pauses the cop
   assert.equal(copied.pause_reason, "maintenance");
 });
 
+both("a copy stops a monitor's clock at the start of the window that is on, not an earlier one that is off", async (backend) => {
+  const { main, backup } = sides(backend);
+  await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });
+  await insertMonitor(backup, { id: "home", name: "Home Canary - Example", type: "push", push_token: "home-token-00000001" });
+  await setStandbyForStatement(backup, "home").run();
+  const copy = async () => assert.equal((await applySync(backup, payloadOf(await buildSnapshot(main, "main-1")), { target: "cloudflare", now: H })).status, 200);
+  const copied = async () => (await backup.prepare("SELECT * FROM monitors WHERE copied_from = 'm1'").first<MonitorRecord>())!;
+  await copy();
+  await backup.prepare("UPDATE monitors SET evaluated_at = ? WHERE copied_from = 'm1'").bind(H - 20 * MIN).run();
+  await insertWindow(main, { id: "w-off", monitor_ids: ["m1"], starts_at: H - 10 * MIN, ends_at: H + 90 * MIN });
+  await insertWindow(main, { id: "w-on", monitor_ids: ["m1"], starts_at: H - 2 * MIN, ends_at: H + 20 * MIN });
+  await main.prepare("UPDATE maintenance_windows SET enabled = 0 WHERE id = 'w-off'").run();
+  await main.prepare("UPDATE monitors SET paused = 1, pause_reason = 'maintenance', paused_until = ? WHERE id = 'm1'").bind(H + 20 * MIN).run();
+  await copy();
+  const row = await copied();
+  assert.deepEqual([row.paused_until, row.evaluated_at], [H + 20 * MIN, H - 2 * MIN]);
+});
+
 both("a copy waits while another copy holds the backup's lock", async (backend) => {
   const { main, backup } = sides(backend);
   await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });

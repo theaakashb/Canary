@@ -81,11 +81,16 @@ must therefore work with the version that is already deployed: add tables and
 columns first, and remove or rename them only in a later release, once no
 deployed version uses them.
 
-Before rolling back to a version without migration `0015`, pause or change
-monitors that use **Down when the text appears** or a JSON check. That version
-reads the first as an ordinary keyword, so a healthy page shows as down and a
-page with the text shows as up. It ignores the second, so a wrong value shows
-as up.
+Before rolling back, check what the older version would read wrongly:
+
+- **Without migration `0015`:** pause or change monitors that use **Down when
+  the text appears** or a JSON check. That version reads the first as an
+  ordinary keyword, so a healthy page shows as down and a page with the text
+  shows as up. It ignores the second, so a wrong value shows as up.
+- **Without migration `0018`:** delete the maintenance windows you switched
+  off. That version ignores the switch and treats every window as on, so it
+  pauses their monitors without any error: no checks and no alerts while those
+  windows run. Any you keep are off again once you return to a newer version.
 
 If two production builds overlap, the slower one can fail with
 `UNIQUE constraint failed: d1_migrations.name`. The data stays correct, but if

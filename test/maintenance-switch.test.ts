@@ -140,6 +140,17 @@ for (const [label, until] of [["open-ended", null], ["timed", H + 900 * SEC]] as
   });
 }
 
+both("an edit saved while the window is switched off leaves it off", async (adapter) => {
+  const window = await addWindow(adapter, { name: "Work", mode: "once", starts_at: H, ends_at: H + 100 * SEC }, H);
+  // Read while on, written after the switch.
+  const rename = parseUpdateWindowBody((await getMaintenanceWindow(adapter, window))!, { name: "Renamed" });
+  assert.ok(rename.ok);
+  await setEnabled(adapter, window, false, H + 10 * SEC);
+  assert.ok((await updateMaintenanceWindow(adapter, window, rename.value, H + 20 * SEC)).ok);
+  const stored = (await getMaintenanceWindow(adapter, window))!;
+  assert.deepEqual([stored.name, stored.enabled], ["Renamed", false]);
+});
+
 both("off leaves an overlapping window in force until its own end", async (adapter) => {
   const id = await pushed(adapter, H);
   await addWindow(adapter, { name: "Short", mode: "once", starts_at: H, ends_at: H + 100 * SEC }, H);

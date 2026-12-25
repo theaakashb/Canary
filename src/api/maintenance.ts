@@ -68,7 +68,8 @@ export interface WindowInput {
   localStart: string | null;
   durationSeconds: number | null;
   timezone: string | null;
-  enabled: boolean;
+  /** Absent in an edit that does not name it, so the edit leaves the stored switch alone. */
+  enabled?: boolean;
 }
 
 function parseName(value: unknown): ParseResult<string> {
@@ -262,7 +263,6 @@ function windowInputFrom(existing: MaintenanceWindow): WindowInput {
         : `${String(existing.localStart.hour).padStart(2, "0")}:${String(existing.localStart.minute).padStart(2, "0")}`,
     durationSeconds: existing.durationSeconds,
     timezone: existing.timezone,
-    enabled: existing.enabled,
   };
 }
 
@@ -318,7 +318,7 @@ export async function insertMaintenanceWindow(
       input.timezone,
       now,
       now,
-      input.enabled ? 1 : 0,
+      input.enabled === false ? 0 : 1,
       now,
       MAX_MAINTENANCE_WINDOWS,
       MAX_STORED_MAINTENANCE_WINDOWS,
@@ -350,7 +350,7 @@ export async function updateMaintenanceWindow(
     .prepare(
       `UPDATE maintenance_windows SET
          name = ?, monitor_ids = ?, mode = ?, starts_at = ?, ends_at = ?, weekdays = ?,
-         local_start = ?, duration_seconds = ?, timezone = ?, enabled = ?, updated_at = ?
+         local_start = ?, duration_seconds = ?, timezone = ?, enabled = COALESCE(?, enabled), updated_at = ?
        WHERE id = ?
          AND (SELECT COUNT(*) FROM maintenance_windows
               WHERE id <> ? AND (mode = 'repeating' OR ends_at > ?)) < ?`,
@@ -365,7 +365,7 @@ export async function updateMaintenanceWindow(
       input.localStart,
       input.durationSeconds,
       input.timezone,
-      input.enabled ? 1 : 0,
+      input.enabled === undefined ? null : input.enabled ? 1 : 0,
       now,
       id,
       id,

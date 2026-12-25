@@ -413,6 +413,11 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
             </Notice>
           </div>
         ) : null}
+        {existing?.enabled === false ? (
+          <Notice lead="This window is off.">
+            It pauses nothing, also after you save. Switch it on in the <a href="/maintenance">maintenance list</a>.
+          </Notice>
+        ) : null}
         <fieldset class="cn-fieldset">
           <legend>When it runs</legend>
           <TextField id="w-name" label="Name" value={v.name} onInput={(x) => set("name", x)} problem={p.name} />
