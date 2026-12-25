@@ -18,7 +18,7 @@ import { hasKeyword } from "./keyword.ts";
 import { schedulerContext } from "./last-run.ts";
 import { checkSubrequestCost, type TickLimits } from "./limits.ts";
 import type { HomeRoutes } from "../home-routes.ts";
-import { HOME_ROUTES_SEEN_KEY, parseHomeRoutesSeen, writeSetting } from "../sync/state.ts";
+import { formatHomeRoutesSeen, HOME_ROUTES_SEEN_KEY, parseHomeRoutesSeen, writeSetting } from "../sync/state.ts";
 import {
   activeMaintenanceByMonitor,
   maintenanceRequests,
@@ -384,10 +384,16 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     // Remember a new route before its first check, so that a copied monitor
     // is never sent over the public internet once the route is gone.
     const routes = options.homeRoutes?.routes;
-    const seen = new Set(parseHomeRoutesSeen((routesSeenRow?.results[0] as { value: string } | undefined)?.value));
-    const added = [...(routes?.keys() ?? [])].filter((origin) => !seen.has(origin));
-    if (added.length > 0) await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, JSON.stringify([...seen, ...added]));
-    const goneRoutes = new Set([...seen].filter((origin) => !routes?.has(origin)));
+    const stored = parseHomeRoutesSeen((routesSeenRow?.results[0] as { value: string } | undefined)?.value);
+    const added = [...(routes?.keys() ?? [])].filter((origin) => !stored.origins.includes(origin));
+    const origins = [...stored.origins, ...added];
+    if (added.length > 0) {
+      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, formatHomeRoutesSeen({ origins, held: stored.held }));
+    }
+    const goneRoutes = (id: string) => {
+      const held = stored.held.filter((entry) => entry.only.includes(id)).flatMap((entry) => entry.origins);
+      return new Set([...origins, ...held].filter((origin) => !routes?.has(origin)));
+    };
 
     const results = new Map<string, { result: CheckResult; key: string }>();
     /** Failures that count only if the tunnel works. */
@@ -404,7 +410,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
         fetch: doFetch,
         insecureFetch: options.insecureFetch,
         homeRoutes: options.homeRoutes,
-        goneRoutes,
+        goneRoutes: goneRoutes(row.id),
         signal: options.signal,
         now: clock,
       });

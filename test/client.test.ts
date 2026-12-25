@@ -276,6 +276,10 @@ test("the top of the page names the worst state, and the rest are counted", () =
     lead: "1 of 4 are up. 1 paused, 1 in maintenance, 1 has no data yet.",
     down: [],
   });
+  const lost = monitor({ id: "n", state: null, own_state: null, own_message: "Home can't be reached right now" });
+  assert.equal(hero([up, lost], NOW).lead, "1 of 2 are up. 1 has no data right now.");
+  const never = monitor({ id: "n", state: null, own_state: null, own_at: null });
+  assert.equal(hero([up, never], NOW).lead, "1 of 2 are up. 1 has no data yet.");
   assert.equal(hero([up, monitor({ id: "b" })], NOW).lead, "All 2 are up.");
   const slow = monitor({ id: "s", name: "API", state: "degraded", results: [...results("uuuuu", 63), { at: NOW, status: "degraded", message: "", latency_ms: 1840 }] });
   assert.deepEqual(hero([up, slow], NOW).title, "1 is slow");

@@ -72,7 +72,7 @@ interface Run {
 }
 
 /** Runs the script in the project copy against `api`, as Workers Builds would. */
-async function runScript(target: string, api: FakeApi): Promise<Run> {
+async function runScript(target: string, api: FakeApi, extra: Record<string, string> = {}): Promise<Run> {
   const reportFile = join(work, `report-${Date.now()}.json`);
   const child = spawn(process.execPath, [join(project, "scripts", "workers-builds.ts"), target], {
     cwd: project,
@@ -83,6 +83,7 @@ async function runScript(target: string, api: FakeApi): Promise<Run> {
       CLOUDFLARE_API_BASE_URL: api.url,
       WORKERS_CI_BRANCH: "feature-x",
       WRANGLER_OUTPUT_FILE_PATH: reportFile,
+      ...extra,
     }),
   });
   let output = "";
@@ -310,6 +311,15 @@ test("HOME_ROUTES: any other dashboard change still stops the deploy, and is nam
   }
 });
 
+test("HOME_ROUTES: a Worker secret with that name stops the deploy, and the log says a line was left out", TIMEOUT, async () => {
+  const secret = { name: "HOME_ROUTES", type: "secret_text" };
+  const { run, uploads } = await deployOver([], [PHOTOS], { bindings: [secret] });
+  assert.notEqual(run.status, 0, run.output);
+  assert.equal(uploads, 0);
+  assert.match(run.output, /Left out of this log: text about a home route[\s\S]*Aborting the upload/);
+  assert.doesNotMatch(run.output, ANY_ROUTE);
+});
+
 test("HOME_ROUTES: a broken list stops the build without quoting it, and a Preview ignores the list", TIMEOUT, async () => {
   await resetProject();
   const broken = buildWith(HOME_LIST.slice(0, -1));
@@ -321,6 +331,15 @@ test("HOME_ROUTES: a broken list stops the build without quoting it, and a Previ
   assert.equal(preview.status, 0, preview.output);
   const worker = await readFile(join(project, ".cloudflare", "output", "v1", "workers", "default", "worker.config.json"), "utf8");
   assert.doesNotMatch(worker, /HOME_|10\.0\.0\.5/);
+
+  const api = await startFakeApi();
+  try {
+    api.addDatabase("canary");
+    const run = await runScript("preview", api, { HOME_ROUTES: HOME_LIST.slice(0, -1) });
+    assert.equal(run.status, 0, run.output);
+  } finally {
+    await api.close();
+  }
 });
 
 test("a failing migration stops before the deploy and is not recorded", TIMEOUT, async () => {
