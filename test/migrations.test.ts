@@ -18,6 +18,7 @@ import {
   AGENT_SCHEMA_SQL,
   DISCORD_NTFY_SCHEMA_SQL,
   BODY_CHECKS_SCHEMA_SQL,
+  DOWN_REMINDERS_SCHEMA_SQL,
   MAINTENANCE_SWITCH_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
@@ -44,6 +45,7 @@ const ALL_IDS = [
   "0012_agent",
   "0014_discord_ntfy",
   "0015_body_checks",
+  "0016_down_reminders",
   "0018_maintenance_switch",
 ];
 
@@ -77,6 +79,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(services.trim(), DISCORD_NTFY_SCHEMA_SQL.trim());
   const bodyChecks = await readFile(join(dir, "0015_body_checks.sql"), "utf8");
   assert.equal(bodyChecks.trim(), BODY_CHECKS_SCHEMA_SQL.trim());
+  const reminders = await readFile(join(dir, "0016_down_reminders.sql"), "utf8");
+  assert.equal(reminders.trim(), DOWN_REMINDERS_SCHEMA_SQL.trim());
   const maintenanceSwitch = await readFile(join(dir, "0018_maintenance_switch.sql"), "utf8");
   assert.equal(maintenanceSwitch.trim(), MAINTENANCE_SWITCH_SCHEMA_SQL.trim());
   assert.deepEqual(
@@ -287,6 +291,7 @@ for (const backend of ["sqlite", "d1"] as const) {
         "0012_agent",
         "0014_discord_ntfy",
         "0015_body_checks",
+        "0016_down_reminders",
         "0018_maintenance_switch",
       ]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
@@ -328,6 +333,24 @@ for (const backend of ["sqlite", "d1"] as const) {
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");
     } finally {
       fresh.close();
+      sqlite?.close();
+      await d1?.close();
+    }
+  });
+}
+
+for (const backend of ["sqlite", "d1"] as const) {
+  test(`0016 applies to a database that already has a later migration, and leaves reminders off [${backend}]`, async () => {
+    const d1 = backend === "d1" ? await createD1Backend({ migrate: false }) : null;
+    const sqlite = backend === "sqlite" ? createSqliteAdapter(":memory:") : null;
+    const adapter: DbAdapter = d1?.adapter ?? sqlite!;
+    try {
+      const later = { id: "0018_example", sql: "ALTER TABLE maintenance_windows ADD COLUMN example INTEGER;" };
+      await applyMigrations(adapter, [...MIGRATIONS.filter((m) => m.id < "0016"), later]);
+      await adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES ('m', 'Example', 'push', 60, 'r', 0, 0)").run();
+      assert.ok((await applyMigrations(adapter)).includes("0016_down_reminders"));
+      assert.equal((await adapter.prepare("SELECT remind_hours FROM monitors").first<{ remind_hours: number | null }>())?.remind_hours, null);
+    } finally {
       sqlite?.close();
       await d1?.close();
     }

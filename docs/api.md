@@ -110,6 +110,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `notify_telegram_chat_id` | `null` | Required when `notify_type` is `telegram`. |
 | `notify_telegram_thread_id` | `null` | Optional. |
 | `notify_telegram_silent` | `false` | Boolean. |
+| `remind_hours` | `null` | `1`, `3`, `6`, `12` or `24`: send a [reminder](alerts.md#get-a-reminder-while-a-monitor-is-down) this often while the monitor stays down. `null` sends none. Needs a `notify_type`, and goes back to `null` when that is cleared. |
 | `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
 | `group` | `null` | Optional group name for the admin list; `null` or empty is no group. Never public. See [Groups](#groups). |
 
@@ -311,7 +312,7 @@ Changing `interval_seconds` or `grace_seconds` first credits the time so far und
 | `"pause"` | `duration_seconds`, optional | Pauses them. A timed pause leaves an open-ended pause as it is. |
 | `"resume"` | | Resumes them. |
 | `"group"` | `group`, a name or `null` | Sets or removes their group. |
-| `"alerts"` | `alerts`, an object with `notify_type` and any other `notify_*` field | Changes their alert settings as `PATCH` would. |
+| `"alerts"` | `alerts`, an object with `notify_type` and any other `notify_*` field or `remind_hours` | Changes their alert settings as `PATCH` would. |
 | `"delete"` | | Deletes them with their rollups, events and alerts. At most 50 on Cloudflare. |
 
 The answer is 200 with `monitors` (every monitor, as the list returns them) and `refused`, a list of `{"id", "name", "message"}` for the monitors left as they were. The others are changed, so check `refused`. `name` is `null` for an id that no monitor has. A malformed request is refused with 400 and changes nothing.

@@ -14,6 +14,7 @@ import {
   type DegradedState,
   type HeartbeatOutcome,
 } from "./heartbeat.ts";
+import { sendReminders, type ReminderReport } from "./remind.ts";
 import type { AlertLimits } from "./limits.ts";
 import { prepareSync, runPreparedSync, syncStale, type PreparedSync } from "../sync/client.ts";
 import type { ResolveHost } from "../sync/snapshot.ts";
@@ -47,6 +48,8 @@ export interface ScheduledTickReport {
   tick: TickReport;
   /** Null when the tick did not run, was stopped, or delivery failed on the database. */
   alerts: DeliveryReport | null;
+  /** Missing when no monitor with reminders was down, or alerts did not run. */
+  reminders?: ReminderReport;
   /** Null when no heartbeat was sent. */
   heartbeat: HeartbeatOutcome | null;
   /** Whether the heartbeat said `degraded`: the alerts could not be delivered. */
@@ -71,7 +74,12 @@ export interface ScheduledTickReport {
  */
 export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTickOptions): Promise<ScheduledTickReport> {
   const copyActive = copyIsOn(options.syncToken, options.syncUrl);
-  const tick = await runTick(adapter, { ...options, copyOn: copyActive });
+  const heartbeatUrl = options.heartbeatUrl?.trim() ?? "";
+  const tick = await runTick(adapter, {
+    ...options,
+    copyOn: copyActive,
+    hasBackup: heartbeatUrl !== "" || hasSyncUrl(options.syncUrl),
+  });
   const report: ScheduledTickReport = { tick, alerts: null, heartbeat: null, subrequests: tick.subrequests };
   if (!tick.ran || options.signal?.aborted) return report;
 
@@ -87,7 +95,6 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       log(`copied alert channels could not be updated: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  const heartbeatUrl = options.heartbeatUrl?.trim() ?? "";
   const now = options.now ?? Date.now();
   let prepared: PreparedSync | null = null;
   try {
@@ -128,6 +135,27 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
     // The alerts stay stored, so a later tick sends them.
     trouble = true;
     log(`alert delivery failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  // After the alerts and inside the same number of requests, so a reminder
+  // never takes a new alert's place.
+  if (tick.remind && report.alerts !== null && !options.signal?.aborted) {
+    const used = report.alerts.subrequests;
+    try {
+      report.reminders = await sendReminders(adapter, {
+        limits: options.alertLimits,
+        maxSends: Math.min(options.alertLimits.maxSends, left) - used,
+        now: tick.startedAt,
+        fetch: doFetch,
+        signal: options.signal,
+        telegramApi: options.telegramApi,
+        log,
+        copyOn: copyActive,
+        syncUrlSet: hasSyncUrl(options.syncUrl),
+      });
+      report.subrequests += report.reminders.subrequests;
+    } catch (error) {
+      log(`reminders failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   let syncState: SyncOutState | null = prepared?.state ?? null;
   if (prepared !== null && syncDue && !options.signal?.aborted) {

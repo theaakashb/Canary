@@ -623,6 +623,15 @@ test("keyword: sent exactly, cleared as null, validated at the field, and only s
   assert.deepEqual(meter(4, 4), { text: "4 of 4", share: 1, over: false });
 });
 
+test("reminders: off unless chosen, sent only when changed, and gone with the channel", () => {
+  const existing = monitor({ notify_type: "telegram", notify_telegram_bot_token_set: true, notify_telegram_chat_id: "-100", remind_hours: 6 });
+  assert.equal(formFrom(existing).remind, "6");
+  assert.equal(formFrom(monitor({ remind_hours: undefined })).remind, "off");
+  assert.deepEqual(edit(existing, (v) => ({ ...v, remind: "24" })), { body: { remind_hours: 24 } });
+  assert.deepEqual(edit(existing, (v) => ({ ...v, remind: "off" })), { body: { remind_hours: null } });
+  assert.deepEqual(edit(existing, (v) => ({ ...v, channel: "none", remind: "1" })), { body: { notify_type: null } });
+});
+
 test("telegram settings: topic ID and silent are sent when changed, and saved secrets stay saved", () => {
   const existing = monitor({ notify_type: "telegram", notify_telegram_bot_token_set: true, notify_telegram_chat_id: "-100", notify_telegram_thread_id: "7", notify_telegram_silent: false });
   // Topic ID changed: sent on its own; the saved bot token and chat ID are untouched.

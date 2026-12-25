@@ -279,7 +279,7 @@ Limits read from Cloudflare's docs on 2026-12-22. D1 quotas are shared by the wh
 | Worker requests | 100,000/day on the Free plan | With `runWorkerFirst: true`, every request runs the Worker, including static assets and refused requests, so one page load uses a request per file fetched. Cloudflare's docs do not say whether asset requests that invoke the Worker count; assume they do |
 | D1 rows written | 100,000/day | The binding limit. See Writes |
 | D1 rows read | 5 million/day | With `HEARTBEAT_URL` set, each tick also reads the one `heartbeat_degraded` settings row (1,440 rows a day); `alert_status` is read only when alerts wait, as for any waiting alert. The overview reads monitor rows and daily rollups only (see Admin page reads). Public status traffic reads at most about 760,000 rows a day at 50 monitors and 100,000 requests a day with the public page refreshing every minute (the default), about 530,000 every 5 minutes and 470,000 every 15 minutes, from one stored snapshot (see Public status snapshot) |
-| External subrequests | 50/invocation, redirects included | At most 40 checks per tick, and at most 40 subrequests for them, redirect hops reserved in advance, and with home routes at most one tunnel check; then at most 9 alert requests, never more than those left over, and the self-heartbeat: 50. The request to the owner's agent is made only if one is still left. Alerts and the heartbeat never follow redirects. A test alert uses one subrequest of its own request |
+| External subrequests | 50/invocation, redirects included | At most 40 checks per tick, and at most 40 subrequests for them, redirect hops reserved in advance, and with home routes at most one tunnel check; then at most 9 requests for alerts and reminders together, never more than those left over, and the self-heartbeat: 50. The request to the owner's agent is made only if one is still left. Alerts and the heartbeat never follow redirects. A test alert uses one subrequest of its own request |
 | D1 queries | 50/invocation; one `batch()` counts as one | See D1 queries below |
 | Open connections | 6 waiting for headers | Checks queue, so at most 6 checks run at once (3 port checks, after the others), each timeout starts with its own check, and timeouts are at most 8 s: 40 dead targets then take 56 s, inside one tick |
 | CPU | 10 ms/invocation | See CPU below |
@@ -288,6 +288,7 @@ Limits read from Cloudflare's docs on 2026-12-22. D1 quotas are shared by the wh
 
 - A tick makes two: the read `batch()` (which also takes the lease and reads maintenance windows) and the write `batch()`. Add retries for lost races, one more to release the lease if the write fails, and one write when a home route is new.
 - Sending adds one read, and with alerts waiting a second read `batch()`, a claim `batch()` and a result `batch()`: 6 at most without races, as simulated without an agent (see Simulated day). With `HEARTBEAT_URL` set, add the one read of `heartbeat_degraded` (7), and one write when that row changes, as after a give-up (8).
+- While a monitor with reminders is down, a tick adds one read `batch()` (about 3 rows a monitor), and when one is due a claim `batch()` and at most one result `batch()`: 3 more at most. A tick without such a monitor adds none.
 - A delivered `down` with a subrequest left then adds one read of the agent's settings while it is off, and when a request is made also a read `batch()`, a claim `batch()` and one write for its answer. A lost claim adds one more try: a settings read, a read `batch()` and a claim `batch()`. Without a lost claim, that is 7 at most while it is off and 10 with a request, or 9 and 12 with `HEARTBEAT_URL`. On a backup after a recovery it told, add one batch of `events` reads (see Backup mode).
 - A push uses 4 (as simulated, before maintenance windows), plus one read of `maintenance_windows` (without a sort). While any window is stored, add one read of its monitor row to bring the pause in line, and a write when that changes it.
 - A public snapshot rebuild adds one; window admin routes add their own reads and writes.
@@ -334,6 +335,7 @@ That leaves room for about 59 such monitors at the quota.
 - Sending costs at most 2 rows a tick per monitor on top, whatever the number of its waiting alerts, because one request carries all of them and the delivery state is one `alert_status` row per monitor. That is 1 to claim it before the send, and 1 for everything else that tick: ending the batch when delivered or given up, a longer wait asked by the destination, the count of trimmed alerts, or bringing the wait forward when the destination answered for another monitor. Add 1 the first time a monitor gets its row.
 - A monitor sends at most once a tick, so that is at most 120 rows an hour for one monitor, and about 2 rows per state change for a quiet one.
 - A test alert writes 1 row (2 the first time).
+- A reminder writes 1 row, its claim on `alert_status`, and 1 more if it failed or was the first message to arrive about the outage. At one an hour that is at most 48 rows a day for a monitor. All 50 monitors of the supported budget down all day with hourly reminders write 50 × 48 = 2,400: with their checks (50 × 1,544), the scheduler's 2,880, the public snapshot's 5,765 and the agent's 30 that is 88,275 of 100,000. After Canary itself was off for longer than the interval, add 1 row for each monitor that is down (2 the first time).
 - Asking the owner's agent writes 3 rows (1 more the first time): `asked_at` on the monitor's `alert_status` row, the claim and its answer in `settings`. That is at most 30 a day, and none per check. A test writes 2 rows and counts towards the same 10 a day. The runaway worst case below then leaves 725 rows a day instead of 755, above the reserve of 700. With `HEARTBEAT_URL` set, that worst case is already over the quota, and this adds the same 30.
 
 **Supported budget: 50 results per minute in total, pull and push, of which at most 40 are pull.**
@@ -535,6 +537,7 @@ With alerts on and the shortest push interval of 60 s, in D1 rows an hour:
 | **Total** | **3,705 an hour, 88,920 a day (3,825 an hour, 91,800 a day with `HEARTBEAT_URL`)** |
 
 - A missed deadline adds an event and an alert, but needs 70 s without a push, which costs more own pushes than it adds.
+- Reminders add nothing here: a monitor that changes state all the time is never down for the hour the shortest interval needs. An hour in which it does stay down replaces its 1,920 rows of own changes with at most 2, so the reserve stays 755 (725 with the agent).
 - Sending is counted per tick, not per alert, so a broken destination (a claim and a retry or give-up write every tick) is inside the 120; with `HEARTBEAT_URL` set, inside the 240.
 - Without `HEARTBEAT_URL` one runaway monitor stays under the daily quota of 100,000, but takes up to 89% of it. With the scheduler's 2,880 rows a day, retention's 1,680 at most for a handful of monitors and the public snapshot's 5,765, that is 99,245, and 755 rows are left for every other monitor: less than one one-minute monitor. Two runaway monitors exhaust the quota in about 13 hours.
 - With `HEARTBEAT_URL` set the same worst case is 102,125 (102,128 with an unchanged daily copy), 2,125 over the quota.
@@ -693,7 +696,9 @@ The main Canary copies its monitors and maintenance windows to its backup, in on
 
 The inverted switch and JSON check are sent only when set, so a backup on an older version refuses a copy only while a monitor uses them.
 
-**What is copied:** monitor name, type, interval (at least 60 s), grace, URL, method, expected status, timeout (at most 8 s), latency threshold, redirects, keyword and whether it is inverted, JSON check, group, push token, push limit (at most 120), manual pause and its end time, maintenance pause (with the windows), and whether it alerts.
+`remind_hours` is sent only when set, and only to a backup whose last answer said `"reminders": true`. An older backup therefore keeps taking copies, without reminders. If a backup goes back to such a version, it refuses one copy and gets the next, a minute later, without the field.
+
+**What is copied:** monitor name, type, interval (at least 60 s), grace, URL, method, expected status, timeout (at most 8 s), latency threshold, redirects, keyword and whether it is inverted, JSON check, group, push token, push limit (at most 120), manual pause and its end time, maintenance pause (with the windows), whether it alerts, and its reminder interval.
 
 - Skipped and listed: pull checks at private or local addresses, names resolving to one (resolved on the main Canary), the backup's own origin, and `ignore_tls` checks. The exception is a check whose exact origin the backup has a home route for: it is copied, also with `ignore_tls`.
 - The backup lists the origins of its home routes as `home_routes` in its answer to every authorized copy it can read, refusals included, when it has any. The main stores the list and uses it from its next copy on, so no home address leaves before the backup has listed it. A backup without the list, such as an older version, gets no home check. The main keeps at most 100 entries, and only `http` and `https` origins.
@@ -935,13 +940,23 @@ Telegram, a generic JSON webhook, Discord and ntfy, sent on state changes. One c
 - Alerts never follow redirects.
 - The API refuses channel settings that delivery would always refuse (a bot token that is not one, a thread that is not a number, a webhook URL that breaks these rules), so the first alert is not given up at once.
 
-**Webhook payload:** `POST` with `Content-Type: application/json` and `{"event": "state_change", "monitor": {"id", "name"}, "state": <latest to-state>, "skipped": <earlier changes dropped unsent>, "alerts": [{"id", "from", "to", "at" (ISO 8601), "text", "since_change_seconds"}]}`, oldest first. `since_change_seconds` is set on a recovery: the time on the clock since the monitor stopped being up. A test sends `"event": "test"` with no alerts.
+**Webhook payload:** `POST` with `Content-Type: application/json` and `{"event": "state_change", "monitor": {"id", "name"}, "state": <latest to-state>, "skipped": <earlier changes dropped unsent>, "alerts": [{"id", "from", "to", "at" (ISO 8601), "text", "since_change_seconds"}]}`, oldest first. `since_change_seconds` is set on a recovery: the time on the clock since the monitor stopped being up. A test sends `"event": "test"` with no alerts. A reminder sends `"event": "reminder"`, `"state": "down"`, an empty `alerts`, `"at"` and `"reminder": {"down_since", "down_seconds", "every_hours", "text"}`; the first two are null once the event is past retention. The `state_change` shape is unchanged, so a receiver that acts on that event, or on `alerts`, sees no new outage.
 
 **Monitor changes and queued alerts.**
 
 - Queued alerts are sent with the monitor's settings at sending time: a changed channel or destination gets them, and turning alerts off (`notify_type` null) deletes them unsent at the next tick.
 - Pausing does not hold them back, because they describe changes that happened. Pausing and resuming, by hand or when a timed pause ends, raise no alert.
 - Deleting a monitor deletes its queued alerts and its `alert_status` row with it (foreign keys), also while a send is in flight: the send's result then writes nothing for it.
+
+**Reminders.** Off by default. With `remind_hours` 1, 3, 6, 12 or 24 (migration 0016), a monitor that stays `down` sends one message each time that many hours have passed since its last message. `src/alerts/remind.ts` runs after the tick's alerts and in what they left of the 9 requests (50 on Docker/Node), longest overdue first; the rest wait for the next tick.
+
+- **One clock.** `alert_status.claimed_at`, which every alert's claim already sets, is when the last message was claimed. A reminder sets it too. It is due when `remind_hours` have passed since the latest of that time and the change to `down`. So a late or skipped run sends one, and nothing is written per check.
+- **At most once.** A reminder is claimed before it is sent, guarded on the time read, on the monitor still being down and unpaused, and on no alert of it waiting. Two overlapping runs or a restart cannot send it twice. It has one attempt: a retry after a lost answer could be a second message. The price is that a failed reminder, or one whose tick was cut off after the claim, is lost and the next comes an interval later.
+- **A failed reminder** is recorded as the monitor's `alert_failure`. It does not mark the self-heartbeat `degraded`, because no change went untold.
+- **A failed first alert.** Nothing is sent while an alert of the monitor waits, so reminders do not pile up behind it. Once it is given up, the next reminder comes `remind_hours` after its last attempt, carries the count of changes not sent, and records that the outage is now told. The failure stays on show.
+- **Pause and maintenance.** A paused monitor has no state, by hand or in a window, so it sends none. The pause does not restart the interval, or a daily window would silence a 24 h reminder for good. If the monitor is still down afterwards, an overdue reminder is sent once, after a result from after the pause: the next failed check, or for a push monitor the next push or missed deadline. A push monitor that had already missed its push before a window needs no new result.
+- **The owner's agent** is asked about alerts only, never by a reminder.
+- **Settings copy and backup:** see Settings copy and Backup mode.
 
 **Test alert.** `POST /api/v1/monitors/:id/test-alert` (admin token or session) sends a test message through its stored channel and reports success, or the error in the same safe words, never a secret. At most one per monitor every 30 s, kept in `alert_status` so every isolate shares it. It makes one request, without redirects, with the alert timeout.
 
@@ -1028,6 +1043,13 @@ In the dark, the alerts of copied push monitors that missed their push wait, but
 - The back line says the backup holds its alerts again only when backup mode holds something. While a copy waits for confirmation it says a copy waits for confirmation in Settings and the backup keeps alerting. Otherwise it says the backup is alerting.
 - A silent message adds how many checks at home the backup cannot watch (and how many with unverified certificates), from the skipped list of the last copy.
 - Every message names itself "Backup Canary:" on its first line, and a webhook gets `"backup": true` and `"note"` (the line, or null).
+
+**Reminders in backup mode.** The rule above decides about a reminder as about a change made now, whatever this backup told before.
+
+- While the main one is alive, and for missed pushes in an announced dark, the backup sends no reminders.
+- On duty, it counts from when the main one stopped being `up` (the change in `events`), so its first reminder comes a full interval later. After a gap of its own it waits until the main one has pushed or missed its deadline.
+- When nothing is held (a copy waits for confirmation, or the copy was turned off), reminders go out like alerts, and an overdue one is sent at once.
+- A Canary with `HEARTBEAT_URL` or `SYNC_URL` set may have a backup. When it returns after a gap at least as long as a monitor's interval, the count starts again in the tick's write batch, because the backup may have reminded. After a shorter gap the backup cannot have, so an overdue reminder is sent.
 
 **Cost.**
 

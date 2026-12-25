@@ -459,6 +459,15 @@ treats it as not alive and sends its own alerts meanwhile. That hour is
 counted from the first heartbeat that gets through after the give-up, so it
 still reaches the backup after a long internet cut.
 
+**Reminders.** A copied monitor keeps the reminder interval it has on the main
+Canary. The backup sends none while the main one is alive, even about an outage
+the backup reported. When the main one stops being alive, the backup waits one
+full interval before its first reminder. When the main one comes back after a
+gap longer than the interval, it counts from its return. After a shorter gap an
+overdue reminder goes out at once, which is safe because the backup has not
+sent one yet. While the main one is `degraded` both may remind you, as with
+alerts.
+
 **The longest wait** for a web check is its interval + D. A daily check can wait
 24 h 5 min 30 s with the values above, or 24 h 11 min 30 s with a grace of 10
 minutes (intervals can be up to a year). It counts from the change or from the

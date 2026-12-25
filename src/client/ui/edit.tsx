@@ -9,6 +9,8 @@ import {
   FIELD_ORDER,
   GRACE_UNITS,
   PUSH_UNITS,
+  REMIND_HINT,
+  REMIND_OPTIONS,
   SLOW_UNITS,
   TIMEOUT_UNITS,
   apiProblem,
@@ -382,6 +384,9 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
               />
             ) : null}
           </div>
+        ) : null}
+        {v.channel !== "none" ? (
+          <Seg id="f-remind" label="Remind me while it is down" value={v.remind} options={REMIND_OPTIONS} onChange={(x) => set("remind", x)} hint={REMIND_HINT} />
         ) : null}
         {v.channel !== "none" ? (
           <div class="cn-row-actions">

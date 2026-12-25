@@ -60,6 +60,7 @@ const CREATE_FIELDS = new Set([
   "notify_telegram_thread_id",
   "notify_telegram_silent",
   "notify_ntfy_token",
+  "remind_hours",
   "push_token",
   "group",
 ]);
@@ -94,6 +95,8 @@ export interface MonitorConfig {
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;
   notify_telegram_silent: number;
+  /** Hours between reminders while the monitor stays down; null means none. */
+  remind_hours: number | null;
   push_limit_per_hour: number;
 }
 
@@ -220,6 +223,13 @@ function parseNullableId(value: unknown, label: string): ParseResult<string | nu
   if (trimmed.length === 0) return fail(`${label} must not be empty`);
   if (trimmed.length > CHAT_ID_MAX_LENGTH) return fail(`${label} must be at most ${CHAT_ID_MAX_LENGTH} characters`);
   return { ok: true, value: trimmed };
+}
+
+export const REMIND_HOURS: readonly unknown[] = [1, 3, 6, 12, 24];
+
+function parseRemindHours(value: unknown): ParseResult<number | null> {
+  if (value !== null && !REMIND_HOURS.includes(value)) return fail("remind_hours must be 1, 3, 6, 12, 24 or null");
+  return { ok: true, value: value as number | null };
 }
 
 function parseBoolean(value: unknown, label: string): ParseResult<boolean> {
@@ -447,6 +457,7 @@ function applyFields(
     apply("notify_telegram_chat_id", (value) => parseNullableId(value, "notify_telegram_chat_id"), (value) => (config.notify_telegram_chat_id = value)),
     apply("notify_telegram_thread_id", (value) => parseNullableId(value, "notify_telegram_thread_id"), (value) => (config.notify_telegram_thread_id = value)),
     apply("notify_telegram_silent", (value) => parseBoolean(value, "notify_telegram_silent"), (value) => (config.notify_telegram_silent = value ? 1 : 0)),
+    apply("remind_hours", parseRemindHours, (value) => (config.remind_hours = value)),
   ];
   const firstError = errors.find((error) => error !== null);
   if (firstError !== undefined && firstError !== null) return fail(firstError);
@@ -458,6 +469,12 @@ function applyFields(
     config.notify_telegram_chat_id = null;
     config.notify_telegram_thread_id = null;
     config.notify_telegram_silent = 0;
+  }
+
+  // Nothing can be sent without a channel, so turning alerts off turns this off.
+  if (config.notify_type === null) {
+    if (has("remind_hours") && config.remind_hours !== null) return fail("remind_hours needs a notify_type");
+    config.remind_hours = null;
   }
 
   // Removing the keyword removes its switch with it.
@@ -540,6 +557,7 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
   notify_telegram_chat_id: null,
   notify_telegram_thread_id: null,
   notify_telegram_silent: 0,
+  remind_hours: null,
   push_limit_per_hour: 120,
 };
 
@@ -618,6 +636,7 @@ export function parseUpdateBody(
     notify_telegram_chat_id: existing.notify_telegram_chat_id,
     notify_telegram_thread_id: existing.notify_telegram_thread_id,
     notify_telegram_silent: existing.notify_telegram_silent,
+    remind_hours: existing.remind_hours ?? null,
     push_limit_per_hour: existing.push_limit_per_hour,
   };
   if (Object.prototype.hasOwnProperty.call(body, "type") && body.type !== existing.type) {
@@ -673,6 +692,7 @@ export interface AdminMonitor {
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;
   notify_telegram_silent: boolean;
+  remind_hours: number | null;
   paused: boolean;
   paused_until: number | null;
   /** Why the monitor is paused: manual or an active maintenance window; null when unpaused. */
@@ -728,6 +748,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     notify_telegram_chat_id: row.notify_telegram_chat_id,
     notify_telegram_thread_id: row.notify_telegram_thread_id,
     notify_telegram_silent: row.notify_telegram_silent !== 0,
+    remind_hours: row.remind_hours ?? null,
     paused: row.paused !== 0,
     paused_until: row.paused_until ?? null,
     pause_reason: row.paused === 0 ? null : row.pause_reason === "maintenance" ? "maintenance" : "manual",
@@ -803,11 +824,11 @@ export async function insertMonitorRow(
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
          keyword, keyword_inverted, json_path, json_value, group_name, push_token,
          notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token,
-         notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
+         notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent, remind_hours,
          visibility, paused, push_limit_per_hour, rev, created_at, updated_at
        ) VALUES (
          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
        )`,
     )
     .bind(
@@ -837,6 +858,7 @@ export async function insertMonitorRow(
       config.notify_telegram_chat_id,
       config.notify_telegram_thread_id,
       config.notify_telegram_silent,
+      config.remind_hours,
       config.push_limit_per_hour,
       rev,
       now,
@@ -868,7 +890,7 @@ export function updateMonitorStatement(
          latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, keyword = ?,
          keyword_inverted = ?, json_path = ?, json_value = ?, group_name = ?,
          notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
-         notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
+         notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?, remind_hours = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
          rev = ?, updated_at = ?
        WHERE id = ? AND rev = ?`,
@@ -897,6 +919,7 @@ export function updateMonitorStatement(
       config.notify_telegram_chat_id,
       config.notify_telegram_thread_id,
       config.notify_telegram_silent,
+      config.remind_hours,
       config.push_limit_per_hour,
       resetFailures ? 1 : 0,
       newRev,

@@ -152,6 +152,8 @@ export interface MonitorRecord {
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;
   notify_telegram_silent: number;
+  /** Hours between reminders while the monitor stays down; null means none (migration 0016). */
+  remind_hours: number | null;
   visibility: "off" | "status" | "details";
   paused: number;
   /** When a paused monitor resumes by itself (epoch ms); null means open-ended. */
