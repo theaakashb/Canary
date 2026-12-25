@@ -286,6 +286,26 @@ both("a maintenance window holds reminders; one comes after it", async (adapter)
   assert.ok(minutes("a")[0] >= 150 && minutes("a")[0] <= 151, String(minutes("a")));
 });
 
+both("a window that is switched off, or off in the middle, does not hold reminders", async (adapter) => {
+  await silent(adapter, "a", 1);
+  const window = (id: string, enabled: number) =>
+    adapter
+      .prepare(
+        "INSERT INTO maintenance_windows (id, name, monitor_ids, mode, starts_at, ends_at, enabled, created_at, updated_at) VALUES (?, 'Work - Example', NULL, 'once', ?, ?, ?, ?, ?)",
+      )
+      .bind(id, T0 + 30 * MIN, T0 + 10 * HOUR, enabled, T0, T0)
+      .run();
+  await window("off", 0);
+  await run(adapter, T0, T0 + HOUR);
+  assert.deepEqual(minutes("a"), [60]);
+  await window("on", 1);
+  await run(adapter, T0 + 61 * MIN, T0 + 150 * MIN, {}, stride(adapter));
+  assert.deepEqual(minutes("a"), [60]);
+  await adapter.prepare("UPDATE maintenance_windows SET enabled = 0 WHERE id = 'on'").run();
+  await run(adapter, T0 + 151 * MIN, T0 + 160 * MIN);
+  assert.equal(minutes("a").length, 2);
+});
+
 both("many monitors down stay inside the alert cap, and none is lost", async (adapter) => {
   for (let i = 0; i < 25; i += 1) await silent(adapter, `m${i}`, 1);
   await run(adapter, T0, T0 + 5 * MIN);
