@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { El, page } from "./helpers/dom.ts";
 
 const { h, render, options } = await import(String("preact"));
+const { useEffect } = await import(String("preact/hooks"));
 // A computed path: the server type check must not pull in browser code or its DOM types.
 const { lazyScreen } = await import(new URL("../src/client/ui/lazy.tsx", import.meta.url).href);
 
@@ -31,14 +32,18 @@ function screen() {
   let arrive = () => {};
   let fail = () => {};
   const Loaded = () => h("h1", { id: "main-title", tabindex: -1 }, "The screen");
-  const Lazy = lazyScreen(
-    () =>
-      new Promise((resolve, reject) => {
-        arrive = () => resolve(Loaded);
-        fail = () => reject(new Error("no file"));
-      }),
-  );
-  return { open: () => render(h(Lazy, {}), root as never), leave: (to?: unknown) => render(to ?? null, root as never), arrive: () => arrive(), fail: () => fail() };
+  // One promise for every call, as `import()` gives.
+  const file = new Promise((resolve, reject) => {
+    arrive = () => resolve(Loaded);
+    fail = () => reject(new Error("no file"));
+  });
+  const Lazy = lazyScreen(() => file);
+  // As the app does: it focuses the title from a parent's effect.
+  const App = () => {
+    useEffect(() => title().focus(), []);
+    return h(Lazy, {});
+  };
+  return { open: () => render(h(Lazy, {}), root as never), openInApp: () => render(h(App, {}), root as never), leave: (to?: unknown) => render(to ?? null, root as never), arrive: () => arrive(), fail: () => fail() };
 }
 
 test("the screen replaces the loading title and takes over its focus", async (t) => {
@@ -60,10 +65,14 @@ test("a file that arrives between a second visit's drawing and its effect still 
   s.open();
   await runEffects();
   s.leave();
-  s.open();
+  // A browser moves focus off a removed element; this DOM does not.
+  page.activeElement = page.body;
+  page.focused = undefined;
+  s.openInApp();
   s.arrive();
   await runEffects();
   assert.equal(title().text, "The screen");
+  assert.equal(page.focused, "The screen");
 });
 
 test("a file that arrives after the person has left changes nothing on their screen", async (t) => {

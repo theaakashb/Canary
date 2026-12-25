@@ -9,8 +9,31 @@ const { h, render } = await import(String("preact"));
 // Computed paths: the server type check must not pull in browser code or its DOM types.
 const { SettingsPage } = await import(new URL("../src/client/ui/pages.tsx", import.meta.url).href);
 
-/** Lets answers arrive and Preact render and run its effects. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
+// Requests out, and how often that has changed. A held answer counts as neither.
+let pending = 0;
+let moved = 0;
+function count(by: 1 | -1) {
+  pending += by;
+  moved++;
+}
+
+/** Until every answer has arrived and 60 ms have passed for Preact to render and run its effects. */
+async function settle() {
+  let before: number;
+  do {
+    before = moved;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  } while (pending > 0 || moved !== before);
+}
+
+async function held<T>(answer: Promise<T>): Promise<T> {
+  count(-1);
+  try {
+    return await answer;
+  } finally {
+    count(1);
+  }
+}
 
 interface Settings {
   visibility: string;
@@ -33,9 +56,12 @@ async function open(start: Partial<Settings> = {}, copy: object = {}) {
   };
   const seen = { said: [] as string[], refreshed: 0, expired: 0 };
   const real = globalThis.fetch;
-  globalThis.fetch = (async (url: string, init: RequestInit) => {
+  const answer = async (url: string, init: RequestInit) => {
     if (url.endsWith("/sync")) return Response.json({ configured: true, role: "backup", show: false, last_copy_at: null, skipped: [], unheard_push: [], ...copy });
-    if (url.includes("/agent")) return server.agent(url, init);
+    if (url.includes("/agent")) {
+      const given = server.agent(url, init) as Response | Promise<Response>;
+      return given instanceof Promise ? held(given) : given;
+    }
     if (init.method !== "PATCH") {
       server.reads++;
       if (server.unreadable) throw new TypeError("connection lost");
@@ -47,8 +73,16 @@ async function open(start: Partial<Settings> = {}, copy: object = {}) {
     if (server.next === "signed-out") return Response.json({ error: "unauthorized", message: "sign in" }, { status: 401 });
     Object.assign(server.has, body);
     if (server.next === "lost") throw new TypeError("connection lost");
-    if (server.next === "held") await new Promise<void>((resolve) => (server.release = resolve));
+    if (server.next === "held") await held(new Promise<void>((resolve) => (server.release = resolve)));
     return Response.json(server.has);
+  };
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    count(1);
+    try {
+      return await answer(url, init);
+    } finally {
+      count(-1);
+    }
   }) as typeof fetch;
 
   const data = {

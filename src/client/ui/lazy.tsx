@@ -14,19 +14,15 @@ export function lazyScreen<P extends object>(load: () => Promise<ComponentType<P
     const [, setDone] = useState(0);
     const [failed, setFailed] = useState(false);
     useEffect(() => {
-      // The loading title may hold the focus: hand it to the screen's own.
-      const show = () => {
-        const focused = document.activeElement?.id === "main-title";
-        setDone(1);
-        if (focused) setTimeout(() => document.getElementById("main-title")?.focus());
-      };
-      // The file can arrive between this visit's render and its effect.
-      if (Loaded) return show();
       let open = true;
       load().then(
         (screen) => {
           Loaded = screen;
-          if (open) show();
+          if (!open) return;
+          // The loading title may hold the focus: hand it to the screen's own.
+          const focused = document.activeElement?.id === "main-title";
+          setDone(1);
+          if (focused) setTimeout(() => document.getElementById("main-title")?.focus());
         },
         (error: unknown) => {
           console.error("Canary: a screen did not load:", error);
