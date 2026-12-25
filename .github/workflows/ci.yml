@@ -155,6 +155,10 @@ jobs:
           curl -fsS http://127.0.0.1:8080/api/health | grep -q '"status":"ok"'
           curl -fsS http://127.0.0.1:8080/ | grep -q "<title>Canary</title>"
           curl -fsS http://127.0.0.1:8080/monitors/example | grep -q "<title>Canary</title>"
+          # The build's compressed copies are sent. This script's name is the same in every build.
+          headers=$(curl -fsS -D - -o /dev/null -H 'Accept-Encoding: br' http://127.0.0.1:8080/status/app.js)
+          grep -qi '^content-type: *text/javascript' <<< "$headers"
+          grep -qi '^content-encoding: *br' <<< "$headers"
           status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/unknown)
           test "$status" = "404"
           health=""
