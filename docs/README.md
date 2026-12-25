@@ -35,4 +35,5 @@ the dashboard or through the API, or import them from
 - [Two Canaries](two-canaries.md): two Canaries that watch each other, and a quiet backup that alerts only while the main one cannot.
 - [Deploying to Cloudflare from GitHub](deploy.md): deploy `main` and branch Previews from GitHub with Workers Builds.
 - [Importing from Uptime Kuma](import.md): export `kuma.db` safely, preview monitors, secrets and push tokens, Watchdog pairs, retry and limits.
+- [Checking a change in the running app](verify.md): for contributors. Start a throwaway Canary and walk through what people see.
 - [Specification](SPEC.md): the v1 design reference, not a user guide.
