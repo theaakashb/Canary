@@ -778,7 +778,8 @@ function failureCount(text: string): number | null {
 /**
  * The least and the most seconds from one check to the next. Cloudflare looks for due checks every minute, and
  * one is due 10 seconds early: at 70 seconds the next look comes just in time or just too soon, so it takes 1
- * or 2 minutes. Docker looks every 10 seconds, but not while a check still waits for its answer.
+ * or 2 minutes. Docker looks every 10 seconds, but not while a check still waits for its answer: one that runs
+ * into a long timeout moves the looks after it.
  */
 function checkSpacing(interval: number, timeout: number, platform?: ApiInstallation["platform"]): [number, number] {
   if (platform === undefined) return [interval, interval];
@@ -786,8 +787,10 @@ function checkSpacing(interval: number, timeout: number, platform?: ApiInstallat
     const looks = (interval - 10) / 60;
     return [Math.max(1, Math.ceil(looks)) * 60, Math.max(1, Math.floor(looks) + 1) * 60];
   }
-  const least = Math.max(10, Math.ceil((interval - 2) / 10) * 10);
-  return [least, Math.max(least, timeout)];
+  /** When the next check runs, if this one holds up the looks for `held` seconds. */
+  const next = (held: number) => held + Math.max(0, Math.ceil((interval - 2 - held) / 10)) * 10;
+  const [atOnce, timedOut] = [next(10), next(Math.max(10, timeout))];
+  return [Math.min(atOnce, timedOut), Math.max(atOnce, timedOut)];
 }
 
 /** "50 to 60 seconds", "1 to 2 minutes", "1.8 to 2 hours"; with one figure, "1 minute". */

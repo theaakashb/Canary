@@ -315,6 +315,23 @@ test("the form's time until an outage shows is what the scheduler's due rule giv
       }
     }
   }
+  // On Docker the look after a check comes when it is done, so one that times out moves the later looks.
+  const dueAfter = (every: number, held: number) => {
+    let at = Math.max(10, held);
+    while (!isCheckDue({ type: "pull", paused: 0, url: "https://example.com/", own_at: 0, interval_seconds: every } as MonitorRecord, at * 1000, NODE_LIMITS)) at += 10;
+    return at;
+  };
+  for (const every of [10, 11, 15, 20, 22, 30, 38, 45, 60, 62, 65, 90, 120, 300, 600, 3600]) {
+    for (let timeout = 1; timeout <= 30; timeout++) {
+      const gaps = [dueAfter(every, 0), dueAfter(every, timeout)];
+      for (let n = 1; n <= 10; n++) {
+        const text = failuresHint({ kind: "pull", every: { n: String(every), unit: "seconds" }, timeout: { n: String(timeout), unit: "seconds" }, failures: String(n) }, "node");
+        const [, from, to, unit] = text.match(/about (?:([\d.]+) to )?([\d.]+)\u00a0(second|minute|hour|day)/)!;
+        const shown = (seconds: number) => Math.round((seconds / SECONDS[unit as keyof typeof SECONDS]) * 10) / 10;
+        assert.deepEqual([from === undefined ? 0 : Number(from), Number(to)], [shown((n - 1) * Math.min(...gaps)), shown(n * Math.max(...gaps))], `every ${every}, timeout ${timeout}, ${n} failed`);
+      }
+    }
+  }
   const slow = (timeout: string) => failuresHint({ kind: "pull", every: { n: "10", unit: "seconds" }, timeout: { n: timeout, unit: "seconds" }, failures: "2" }, "node").replaceAll("\u00a0", " ");
   assert.match(slow("25"), /about 10 to 50 seconds/, "a check that fails at once does not wait for the timeout");
 });

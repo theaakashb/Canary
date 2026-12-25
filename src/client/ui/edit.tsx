@@ -449,7 +449,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
           <div class="cn-stack">
             <TextField id="f-bot" label="Bot token" type="password" mono placeholder={telegramSaved ? SAVED : undefined} value={v.bot} onInput={(x) => set("bot", x)} problem={p.bot} hint="Canary never shows a saved token again." />
             <div class="cn-field-row">
-              <TextField id="f-chat" label="Chat ID" mono value={v.chat} onInput={(x) => set("chat", x)} problem={p.chat} />
+              <TextField id="f-chat" label="Chat ID" mono secret value={v.chat} onInput={(x) => set("chat", x)} problem={p.chat} />
               <TextField id="f-thread" label="Topic ID" mono inputMode="numeric" placeholder="Optional" value={v.thread} onInput={(x) => set("thread", x)} problem={p.thread} />
             </div>
             <Switch label="Send silently" note="The message arrives without a sound." checked={v.silent} onChange={(x) => set("silent", x)} />

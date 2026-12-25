@@ -49,9 +49,9 @@ function drive(root: El) {
   };
 }
 
-async function openForm(t: { after(fn: () => void): void }) {
+async function openForm(t: { after(fn: () => void): void }, existing?: object) {
   const root = new El("div");
-  render(h(EditPage as never, { kind: "pull", data: { monitors: [], installation: null, now: 0 }, actions: {} }), root as never);
+  render(h(EditPage as never, { kind: "pull", existing, data: { monitors: [], installation: null, now: 0 }, actions: {} }), root as never);
   t.after(() => render(null, root as never));
   await settle();
   return drive(root);
@@ -88,10 +88,10 @@ test("the note shows only when a fill was undone, and stays until the person typ
   assert.deepEqual(form.notes(), []);
 });
 
-async function openList(t: { after(fn: () => void): void }) {
+async function openList(t: { after(fn: () => void): void }, ids = ["one", "two"]) {
   const root = new El("div");
   const seen = { refreshed: 0 };
-  const monitors = ["one", "two"].map((id) => ({ id, name: id, type: "push", state: "up", results: [], paused: false }));
+  const monitors = ids.map((id) => ({ id, name: id, type: "push", state: "up", results: [], paused: false }));
   const actions = { put() {}, drop() {}, sessionExpired() {}, refresh: async () => void seen.refreshed++ };
   render(h(Selection as never, { monitors, shown: monitors, now: 0, actions, maintenance: false, cloudflare: false }), root as never);
   t.after(() => render(null, root as never));
@@ -145,8 +145,11 @@ async function openPause(t: { after(fn: () => void): void }, n: number) {
   render(h(PauseDialog as never, { targets, onClose() {}, onChanged() {}, onRefresh: () => seen.refreshed++ }), root as never);
   t.after(() => render(null, root as never));
   await settle();
-  await drive(root).fire(root.all((el) => el.localName === "form")[0]!, "submit");
-  return { text: alertText(root), refreshed: seen.refreshed };
+  const press = async () => {
+    await drive(root).fire(root.all((el) => el.localName === "form")[0]!, "submit");
+    return { text: alertText(root), refreshed: seen.refreshed };
+  };
+  return { ...(await press()), press };
 }
 
 test("a pause that failed halfway reads the list again and says what may be paused", async (t) => {
@@ -166,4 +169,39 @@ test("a pause that failed halfway reads the list again and says what may be paus
   assert.equal(refused.refreshed, 0);
   answers(t);
   assert.match((await openPause(t, 1)).text, /^It may be paused\./);
+});
+
+test("a fill of the chat ID is undone, and a saved one still shows and can be changed", async (t) => {
+  const saved = { id: "m", name: "m", type: "pull", url: "https://example.com/", method: "GET", interval_seconds: 60, grace_seconds: 0, timeout_ms: 8000, latency_threshold_ms: null, notify_type: "telegram", notify_telegram_chat_id: "-100123", notify_telegram_bot_token_set: true, results: [] };
+  const form = await openForm(t, saved);
+  const chat = form.field("Chat ID");
+  assert.deepEqual([chat.value, chat.attr("type")], ["-100123", "text"]);
+  await form.fill(chat, "admin");
+  assert.deepEqual([chat.value, form.notes()], ["-100123", ["f-chat-u"]]);
+  await form.type(chat, "-100456");
+  assert.deepEqual([chat.value, form.notes()], ["-100456", []]);
+
+  const list = await openList(t);
+  await list.press("Set alerts");
+  await list.choose("telegram");
+  await list.fill(list.field("Chat ID"), "admin");
+  assert.deepEqual([list.field("Chat ID").value, list.notes().length], ["", 1]);
+});
+
+test("a second try that is refused still says that the first may have paused some", async (t) => {
+  const done = { status: 200, body: { monitors: [], refused: [] } };
+  const refusal = { status: 400, body: { error: "invalid_request", message: "no" } };
+  for (const first of [{ status: 500, body: {} }, { status: 401, body: {} }]) {
+    answers(t, done, first, refusal);
+    const again = await (await openPause(t, 510)).press();
+    assert.match(again.text, /^Some may be paused/, `after ${first.status}`);
+    assert.ok(again.refreshed >= 1);
+  }
+});
+
+test("a lost answer for one monitor speaks of one monitor", async (t) => {
+  const list = await openList(t, ["one"]);
+  answers(t);
+  await list.press("Resume");
+  assert.match(alertText(list.root), /The monitor may have changed, so check the list/);
 });

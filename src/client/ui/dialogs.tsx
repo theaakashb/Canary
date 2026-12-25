@@ -109,8 +109,8 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, onRefresh, ma
     }
     setFieldProblem(undefined);
     setBusy(true);
-    // An earlier batch was answered, so some are paused whatever happens to the next one.
-    let some = false;
+    // Once a batch or an earlier try may have paused some, that stays so whatever happens next.
+    let some = unknown;
     try {
       if (targets.length === 1 && !onBulk) {
         onChanged([await api.pause(targets[0].id, seconds ?? undefined)]);
@@ -133,11 +133,11 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, onRefresh, ma
       }
       onClose();
     } catch (error) {
+      some ||= isUnknown(error);
+      setUnknown(some);
       // The session ended: offer sign-in over this dialog instead of an error; press Pause again after.
       if (error instanceof ApiError && error.status === 401) onExpired?.();
       else {
-        some ||= isUnknown(error);
-        setUnknown(some);
         if (some) onRefresh();
         setProblem(`${targets.length === 1 ? targets[0].name : `${targets.length} monitors`}: ${problemText(error)}`);
       }

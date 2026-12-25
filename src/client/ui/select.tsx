@@ -74,7 +74,7 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else if (isUnknown(error)) {
         setDialog(undefined);
-        setProblem(`${problemText(error)} Some monitors may have changed, so check the list before trying again.`);
+        setProblem(`${problemText(error)} ${ids.length === 1 ? "The monitor" : "Some monitors"} may have changed, so check the list before trying again.`);
         void actions.refresh();
       } else setProblem(problemText(error));
     } finally {
@@ -285,7 +285,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
         {channel === "telegram" ? (
           <div class="cn-stack">
             <TextField id={`${id}-b`} label="Bot token" type="password" mono value={bot} onInput={setBot} problem={missing.bot} />
-            <TextField id={`${id}-h`} label="Chat ID" mono value={chat} onInput={setChat} problem={missing.chat} />
+            <TextField id={`${id}-h`} label="Chat ID" mono secret value={chat} onInput={setChat} problem={missing.chat} />
             <TextField id={`${id}-r`} label="Topic ID" mono inputMode="numeric" placeholder="Optional" value={thread} onInput={setThread} />
             <Switch label="Send silently" note="The message arrives without a sound." checked={silent} onChange={setSilent} />
           </div>
