@@ -8,9 +8,9 @@ import { apiProblem, buildBody, emptyForm, failuresHint, formFrom } from "../src
 import type { ApiInstallation, ApiMonitor } from "../src/client/lib/types.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import type { FetchLike } from "../src/scheduler/http-check.ts";
-import { NODE_LIMITS } from "../src/scheduler/limits.ts";
-import { runTick } from "../src/scheduler/tick.ts";
-import { applyPullResult, commitOperations, planOperation, pullCheckKey, setMonitorPaused, type MonitorState } from "../src/state/engine.ts";
+import { CLOUDFLARE_LIMITS, NODE_LIMITS, type TickLimits } from "../src/scheduler/limits.ts";
+import { isCheckDue, runTick } from "../src/scheduler/tick.ts";
+import { applyPullResult, commitOperations, planOperation, pullCheckKey, setMonitorPaused, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
 import { applySync } from "../src/sync/apply.ts";
 import { buildSnapshot, payloadOf } from "../src/sync/snapshot.ts";
 import { createD1Backend, createSqliteBackend, getAlerts, getEvents, getMonitor, insertMonitor, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
@@ -284,5 +284,37 @@ test("the form says how long an outage takes to show, as the checks really run",
   assert.match(hint(3600, "10", "node"), /about 9 to 10 hours/);
   assert.match(hint(60, "2", "cloudflare", "port"), /longer while more than three ports are failing\.$/);
   assert.doesNotMatch(hint(60, "2", "node", "port"), /longer/);
+  // Due exactly at a look, which can come a moment early: then the check waits for the next one.
+  assert.match(hint(70, "3", "cloudflare"), /about 2 to 6 minutes/);
+  assert.match(hint(70, "1", "cloudflare"), /within about 2 minutes/);
   assert.equal(hint(60, "0", "node"), "From 1 to 10.");
+});
+
+test("the form's time until an outage shows is what the scheduler's due rule gives", () => {
+  const SECONDS = { second: 1, minute: 60, hour: 3_600, day: 86_400 };
+  /** Seconds between two checks when every look comes `drift` ms later (or earlier) than the one before it should. */
+  const gap = (every: number, limits: TickLimits, lookMs: number, drift: number) => {
+    let looks = 1;
+    while (!isCheckDue({ type: "pull", paused: 0, url: "https://example.com/", own_at: 0, interval_seconds: every } as MonitorRecord, looks * (lookMs + drift), limits)) looks++;
+    return (looks * lookMs) / 1000;
+  };
+  for (const [platform, limits, lookMs, intervals] of [
+    ["cloudflare", CLOUDFLARE_LIMITS, 60_000, [60, 65, 69, 70, 71, 90, 120, 130, 131, 190, 250, 300, 310, 600, 610, 3600, 3610, 86_400]],
+    // The Docker timer runs from the look before, so a look is never early.
+    ["node", NODE_LIMITS, 10_000, [10, 11, 12, 13, 20, 22, 25, 30, 60, 62, 65, 90, 300, 3600]],
+  ] as const) {
+    for (const every of intervals) {
+      const least = gap(every, limits, lookMs, 1);
+      const most = platform === "node" ? least : gap(every, limits, lookMs, -1);
+      for (let n = 1; n <= 10; n++) {
+        const text = failuresHint({ kind: "pull", every: { n: String(every), unit: "seconds" }, timeout: { n: "8", unit: "seconds" }, failures: String(n) }, platform);
+        const [, from, to, unit] = text.match(/about (?:([\d.]+) to )?([\d.]+)\u00a0(second|minute|hour|day)/)!;
+        const size = SECONDS[unit as keyof typeof SECONDS];
+        const shown = (seconds: number) => Math.round((seconds / size) * 10) / 10;
+        assert.deepEqual([from === undefined ? 0 : Number(from), Number(to)], [shown((n - 1) * least), shown(n * most)], `${platform}, every ${every}, ${n} failed`);
+      }
+    }
+  }
+  const slow = (timeout: string) => failuresHint({ kind: "pull", every: { n: "10", unit: "seconds" }, timeout: { n: timeout, unit: "seconds" }, failures: "2" }, "node").replaceAll("\u00a0", " ");
+  assert.match(slow("25"), /about 10 to 50 seconds/, "a check that fails at once does not wait for the timeout");
 });
