@@ -181,7 +181,6 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-table-plain tbody th { overflow-wrap: anywhere; }
 .cn-table td { font: 400 15px var(--font-mono); }
 .cn-table .cn-num { padding-left: 10px; text-align: right; }
-.cn-table .cn-col-now { white-space: nowrap; }
 .cn-table-plain tbody th, .cn-table-plain td { padding: 4px 16px 4px 0; }
 .cn-table-plain td:last-child, .cn-table-plain th:last-child { padding-right: 0; }
 .cn-group { display: flex; align-items: center; gap: 12px; width: 100%; min-height: var(--control); padding: 0; border: 0; background: transparent; color: var(--text); font: 500 16px var(--font-sans); text-align: left; cursor: pointer; }
@@ -227,7 +226,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 /* Definition rows, events, sub-checks */
 .cn-facts { display: grid; grid-template-columns: minmax(120px, 34%) 1fr; }
 .cn-facts > * { padding: 10px 0; border-bottom: 1px solid var(--line); }
-.cn-facts dt { color: var(--muted); font: 400 14px/1.7 var(--font-mono); }
+.cn-facts dt { padding-right: 8px; color: var(--muted); font: 400 14px/1.7 var(--font-mono); }
 .cn-facts dd { font: 400 15px/1.6 var(--font-mono); overflow-wrap: anywhere; }
 .cn-facts > :nth-last-child(-n + 2) { border-bottom: 0; }
 .cn-list > li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 16px; padding: 10px 0; border-bottom: 1px solid var(--line); }
@@ -351,7 +350,6 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   .cn-table-rows, .cn-table-rows tbody { display: block; }
   .cn-table-rows thead { display: none; }
   .cn-table-rows tr { display: grid; grid-template-columns: minmax(45%, 1fr) auto; align-items: center; border-bottom: 1px solid var(--line); }
-  .cn-table .cn-col-now { white-space: normal; }
   .cn-table-rows .cn-monitor { padding-right: 8px; }
   .cn-table-rows .cn-monitor .cn-chip { display: none; }
   .cn-table-rows .cn-name { white-space: normal; }
@@ -393,8 +391,10 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-signin-bird { width: 120px; }
 .cn-more-body { padding-top: 18px; }
 .cn-form-actions { justify-content: space-between; }
-/* The Now column keeps its width: without the left padding the longest state line ("Maintenance · until 03:00") fits its column at 1440 px, and anything longer is clipped rather than spilling over the card. */
-.cn-table .cn-col-now { padding-left: 0; overflow: hidden; text-overflow: ellipsis; }
+/* The Now column keeps its width: without the left padding "Maintenance · until 03:00" fits it at 1440 px, and a longer state line wraps to a second line. */
+.cn-table .cn-col-now { padding-left: 0; }
+/* Below this the 30-day bar under the uptime figure is wider than its column and reaches into Now. */
+@media (min-width: 721px) and (max-width: 900px) { .cn-table .cn-col-now { padding-left: 16px; } }
 .cn-w-uptime { width: 16%; }
 /* The no-data line is wider than 16% of the table; without this it pushes its figure out of line. */
 .cn-table:has(.cn-uptime-gap) .cn-w-uptime { width: 140px; }

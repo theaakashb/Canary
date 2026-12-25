@@ -4,7 +4,7 @@
 
 import { isPortUrl } from "../../scheduler/target.ts";
 import type { Mood } from "./bird.ts";
-import { clock, duration, every, isAre, ms, names, type Shares } from "./format.ts";
+import { clock, duration, every, isAre, ms, names, NBSP, type Shares } from "./format.ts";
 import type { ApiChange, ApiFigure, ApiMonitor, ApiShares, ApiState } from "./types.ts";
 
 export type Kind = "up" | "degraded" | "down" | "paused" | "maintenance" | "nodata";
@@ -118,7 +118,7 @@ export function detail(m: ApiMonitor, kind: Kind, now: number, changes?: readonl
   if (kind === "maintenance" && m.maintenance) {
     const end = m.maintenance.ends_at;
     const sameDay = new Date(end).toDateString() === new Date(now).toDateString();
-    return sameDay ? `until ${clock(end)}` : `until ${new Date(end).getDate()} ${new Date(end).toLocaleString("en-GB", { month: "short" })} ${clock(end)}`;
+    return sameDay ? `until ${clock(end)}` : `until ${new Date(end).getDate()}${NBSP}${new Date(end).toLocaleString("en-GB", { month: "short" })}${NBSP}${clock(end)}`;
   }
   return undefined;
 }
