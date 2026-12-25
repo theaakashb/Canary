@@ -578,6 +578,8 @@ With alerts on and the shortest push interval of 60 s, in D1 rows an hour:
 - Sending is counted per tick, not per alert, so a broken destination (a claim and a retry or give-up write every tick) is inside the 120; with `HEARTBEAT_URL` set, inside the 240.
 - Without `HEARTBEAT_URL` one runaway monitor stays under the daily quota of 100,000, but takes up to 89% of it. With the scheduler's 2,880 rows a day, retention's 1,680 at most for a handful of monitors and the public snapshot's 5,765, that is 99,245, and 755 rows are left for every other monitor: less than one one-minute monitor. Two runaway monitors exhaust the quota in about 13 hours.
 - With `HEARTBEAT_URL` set the same worst case is 102,125 (102,128 with an unchanged daily copy), 2,125 over the quota.
+- A runaway writes about 450 events an hour, more than retention deletes (30 an hour), so its events outlive 90 days until it stops. That costs storage, not writes.
+- A shorter push interval or a higher limit raises the first part (own pushes at a 30 s interval: 3,840 an hour), which is why Cloudflare's shortest push interval is 60 s.
 
 **A failing or flapping web monitor** costs less. Checked every minute with alerts on, it writes 60 rows an hour for its results and 5 for closing the hour. Counting failures adds nothing, and neither does staying `down`. Each change of state adds 9: 4 for the event, 3 for the alert and 2 for sending it. The most changes come from N failures followed by one success, over and over, where N is `failures_for_down`:
 
@@ -590,8 +592,6 @@ With alerts on and the shortest push interval of 60 s, in D1 rows an hour:
 | 10 | about 11 | about 163 | about 3,920 |
 
 605 is no new maximum: a monitor that alternates between `up` and `degraded` already changes state at every check. So the worst case above and its reserve of 755 rows stay the same. That reserve does not cover many monitors that flap at every check. With the 10,325 rows of the scheduler, retention and the public snapshot, six such monitors stay under the quota for a day and seven do not.
-- A runaway writes about 450 events an hour, more than retention deletes (30 an hour), so its events outlive 90 days until it stops. That costs storage, not writes.
-- A shorter push interval or a higher limit raises the first part (own pushes at a 30 s interval: 3,840 an hour), which is why Cloudflare's shortest push interval is 60 s.
 
 Measured on local D1 over a full clock hour, with a tick every minute:
 
@@ -829,6 +829,7 @@ A maintenance window is a planned pause. It is stored once in `maintenance_windo
 
 - At most 20 windows that have not ended are stored, on create and after an edit alike, and at most 40 rows in all. The hourly retention run deletes a once window a day after it ended.
 - Ids of monitors deleted later are ignored, and only ids sent in a request are checked.
+- An edit writes only the fields it names, so another change saved at the same moment stays. The fields that say when a window runs are checked together. If they changed after they were read, an edit of any of them answers 503 `conflict` and changes nothing.
 
 **Local times.** Repeating local times are resolved with the platform's `Intl`, with no dependency. A local start that exists twice on a daylight-saving change (fall back) uses the first, earlier instant; one that does not exist (spring forward) moves forward by the gap (02:30 becomes 03:30). `duration_seconds` is real elapsed time from that instant. A window can cross midnight and a daylight-saving change.
 

@@ -189,6 +189,32 @@ both("an alert change that loses a race is checked again", async (env) => {
   assert.equal(byId(done.data.monitors, b).notify_type, "webhook");
 });
 
+both("a monitor that was changed and then checked is not reported as unchanged", async (env) => {
+  const a = await create(env, "A", { notify_type: "webhook", notify_webhook_url: "https://hooks.example/a" });
+  const b = await create(env, "B", { notify_type: "webhook", notify_webhook_url: "https://hooks.example/b" });
+  // As a check does: only the rev moves.
+  const checked = (id: string) => env.DB!.prepare("UPDATE monitors SET rev = ? WHERE id = ?").bind(crypto.randomUUID(), id).run();
+  for (const alerts of [{ notify_type: "webhook", notify_webhook_url: "https://hooks.example/new" }, { notify_type: null }]) {
+    const DB: typeof env.DB = {
+      prepare: (query) => env.DB!.prepare(query),
+      // A loses every try. B is written in the first one, and checked before it is read again.
+      async batch<T>(statements: Parameters<NonNullable<typeof env.DB>["batch"]>[0]) {
+        await checked(a);
+        const results = await env.DB!.batch<T>(statements);
+        await checked(b);
+        return results;
+      },
+    };
+    const done = await bulk({ ...env, DB }, [a, b], { action: "alerts", alerts });
+    assert.deepEqual(done.data.refused.map((r) => [r.name, r.message]), [["A", "Changed at the same time. Try again."]]);
+    const stored = await env.DB!.prepare("SELECT notify_type, notify_webhook_url FROM monitors ORDER BY name").all();
+    assert.deepEqual(stored.results.map((row) => ({ ...row })), [
+      { notify_type: "webhook", notify_webhook_url: "https://hooks.example/a" },
+      { notify_type: alerts.notify_type, notify_webhook_url: alerts.notify_webhook_url ?? null },
+    ]);
+  }
+});
+
 both("resume inside a maintenance window keeps the monitor paused for it", async (env) => {
   const a = await create(env, "A");
   await bulk(env, [a], { action: "pause" });

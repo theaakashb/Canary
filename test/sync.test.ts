@@ -576,6 +576,8 @@ both("every refusal stores its reason and frees the lock in one batch, and the n
     weekdays: null, local_start: null, duration_seconds: null, timezone: null, early_end_at: null,
   };
   const cases: { payload: unknown; status: number; code: string; message: string; pending?: object }[] = [
+    // The home monitor has no alert channel.
+    { payload: { ...good, monitors: [{ ...job, alerts: true }] }, status: 400, code: "no_alert_channel", message: "On the backup, open Settings. Under Backup mode, choose the monitor that watches the main Canary, and give it an alert channel." },
     { payload: { ...good, main_id: "main-2" }, status: 409, code: "confirmation_required", pending: { main_id: "main-2", empty: false, at: H + MIN }, message: "A different main Canary wants to copy its settings. Confirm it on the backup Canary." },
     { payload: { ...good, monitors: [] }, status: 409, code: "confirmation_required", pending: { main_id: "main-1", empty: true, at: H + MIN }, message: "The main Canary sent an empty copy. Confirm it on the backup Canary to remove the copied monitors." },
     { payload: { ...good, monitors: [{ ...job, push_token: "home-token-00000001" }] }, status: 400, code: "push_token_in_use", message: 'A copied push token is already used by the monitor "Home Canary - Example" made on this backup. Delete that monitor first.' },

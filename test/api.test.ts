@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { after, before, beforeEach, test, type TestContext } from "node:test";
 import { app } from "../src/app.ts";
 import { createSessionValue, SESSION_COOKIE_NAME } from "../src/api/auth.ts";
 import {
@@ -50,9 +50,15 @@ beforeEach(async () => {
   }
 });
 
-/** Server cache age plus browser max-age stays within 60 s. */
+/** Stop the clock, so an answer's cache age does not depend on how fast the test runs. */
+function stopClock(t: TestContext): void {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+}
+
+/** Built at this same moment: the browser may keep it for the whole 60 s. */
 function assertPublicCacheControl(response: Response): void {
-  assert.match(response.headers.get("cache-control") ?? "", /^public, max-age=(59|60)$/);
+  assert.equal(response.headers.get("cache-control"), "public, max-age=60");
 }
 
 function envFor(backend: TestBackend, overrides: Partial<ApiBindings> = {}): ApiBindings {
@@ -100,12 +106,12 @@ function sessionFrom(response: Response): { value: string; header: string } {
   return { value: match[1], header };
 }
 
-function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
-  test(`${name} [d1]`, async () => {
-    await fn(d1);
+function both(name: string, fn: (backend: TestBackend, t: TestContext) => Promise<void>): void {
+  test(`${name} [d1]`, async (t) => {
+    await fn(d1, t);
   });
-  test(`${name} [sqlite]`, async () => {
-    await fn(sqlite);
+  test(`${name} [sqlite]`, async (t) => {
+    await fn(sqlite, t);
   });
 }
 
@@ -173,7 +179,8 @@ const ROUTE_ANSWERS: Record<string, string> = {
 };
 
 test("every route keeps its answer without a sign-in and without a database", async () => {
-  const routes = app.routes.filter((route) => route.method !== "ALL").map((route) => `${route.method} ${route.path}`);
+  // Middleware is registered as ALL on a path that ends in "*"; a route made with `.all()` counts.
+  const routes = app.routes.filter((route) => route.method !== "ALL" || !route.path.endsWith("*")).map((route) => `${route.method} ${route.path}`);
   const answers: Record<string, string> = {};
   for (const route of new Set([...routes, ...Object.keys(ROUTE_ANSWERS)])) {
     const [method, path] = route.split(" ");
@@ -985,7 +992,8 @@ both("pause and resume through the API keep counters and raise no alert", async 
 
 // ------------------------------------------------------------ public visibility
 
-both("the public status endpoint is off by default and shows exact fields per level", async (backend) => {
+both("the public status endpoint is off by default and shows exact fields per level", async (backend, t) => {
+  stopClock(t);
   const env = envFor(backend);
   const H = 1_700_006_400_000;
   const adapter: DbAdapter = backend.adapter;
@@ -1120,7 +1128,8 @@ both("the public status endpoint is off by default and shows exact fields per le
   assertPublicCacheControl(afterOff);
 });
 
-both("public_refresh_seconds accepts 60, 300 or 900 only and drives the answer's cache time", async (backend) => {
+both("public_refresh_seconds accepts 60, 300 or 900 only and drives the answer's cache time", async (backend, t) => {
+  stopClock(t);
   const env = envFor(backend);
   await call(env, "PATCH", "/api/v1/settings", { token: ADMIN_TOKEN, body: { visibility: "status" } });
   for (const bad of [0, 30, 59, 120, 600, 1800, "60", null, true]) {
@@ -1144,7 +1153,7 @@ both("public_refresh_seconds accepts 60, 300 or 900 only and drives the answer's
     assert.deepEqual(await saved.json(), { visibility: "status", standby_for: null, public_refresh_seconds: value, public_history_days: null, public_notice: null });
     const status = await call(env, "GET", "/api/status");
     assert.equal(status.status, 200);
-    assert.match(status.headers.get("cache-control") ?? "", new RegExp(`^public, max-age=(${value - 1}|${value})$`));
+    assert.equal(status.headers.get("cache-control"), `public, max-age=${value}`);
     assert.equal(((await status.json()) as { refresh_seconds: number }).refresh_seconds, value);
   }
   const row = await backend.adapter

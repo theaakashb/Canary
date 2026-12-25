@@ -151,6 +151,74 @@ both("an edit saved while the window is switched off leaves it off", async (adap
   assert.deepEqual([stored.name, stored.enabled], ["Renamed", false]);
 });
 
+both("two changes of a window saved at the same moment are both kept, or the second is refused", async (adapter) => {
+  const env = { DB: adapter, ADMIN_TOKEN: "unit-test-admin-token-aaaaaaaaaaaaaaaa", TARGET: "node" as const };
+  const patch = (id: string, body: object, DB = adapter) =>
+    app.fetch(
+      new Request(`https://canary.example/api/v1/maintenance-windows/${id}`, {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+      { ...env, DB },
+    );
+  const start = Date.now() + 1000 * SEC;
+  const end = start + 1000 * SEC;
+  const weekly = { mode: "repeating", weekdays: [1], local_start: "02:30", duration_seconds: 3600, timezone: "UTC" };
+  const cases: [first: object, second: object, status: number][] = [
+    [{ ends_at: end + SEC }, { enabled: false }, 200],
+    [{ enabled: false }, { ends_at: end + SEC }, 200],
+    [{ name: "Renamed" }, { ends_at: end + SEC }, 200],
+    [{ ends_at: end + SEC }, { name: "Renamed" }, 200],
+    [{ monitor_ids: ["job"] }, { name: "Renamed", enabled: false }, 200],
+    // Each fits the stored schedule, but not the other one.
+    [{ ends_at: start + 10 * SEC }, { starts_at: start + 20 * SEC }, 503],
+    [weekly, { ends_at: end + SEC }, 503],
+    [{ ends_at: end + SEC }, { ...weekly, name: "Renamed" }, 503],
+  ];
+  await insertMonitor(adapter, { id: "job" });
+  for (const [first, second, status] of cases) {
+    const id = await addWindow(adapter, { name: "Work", mode: "once", starts_at: start, ends_at: end }, start);
+    const label = JSON.stringify([first, second]);
+    let crossed = 0;
+    // The first change lands after the second one was read and checked, right before it is written.
+    const crossing: Adapter = {
+      batch: (statements) => adapter.batch(statements),
+      prepare: (query) => {
+        const statement = adapter.prepare(query);
+        if (!query.startsWith("UPDATE maintenance_windows")) return statement;
+        return {
+          ...statement,
+          bind: (...values) => {
+            const bound = statement.bind(...values);
+            return {
+              ...bound,
+              run: async <T>() => {
+                crossed += 1;
+                assert.equal((await patch(id, first)).status, 200, label);
+                return bound.run<T>();
+              },
+            };
+          },
+        };
+      },
+    };
+    const answer = await patch(id, second, crossing);
+    assert.equal(crossed, 1);
+    assert.equal(answer.status, status, label);
+    const body = (await answer.json()) as { error?: string };
+    if (status === 503) assert.equal(body.error, "conflict");
+    const stored = await adapter.prepare("SELECT * FROM maintenance_windows WHERE id = ?").bind(id).first<Record<string, unknown>>();
+    const expected: [string, unknown][] = Object.entries({ ...first, ...(status === 200 ? second : {}) }).map(([key, value]) => [
+      key,
+      Array.isArray(value) ? JSON.stringify(value) : typeof value === "boolean" ? Number(value) : value,
+    ]);
+    assert.deepEqual(expected.map(([key]) => [key, stored![key]]), expected, label);
+    if (status === 503) assert.equal(stored!.name, "Work", "nothing of a refused change is stored");
+    await adapter.prepare("DELETE FROM maintenance_windows").run();
+  }
+});
+
 both("off leaves an overlapping window in force until its own end", async (adapter) => {
   const id = await pushed(adapter, H);
   await addWindow(adapter, { name: "Short", mode: "once", starts_at: H, ends_at: H + 100 * SEC }, H);

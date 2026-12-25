@@ -269,7 +269,7 @@ function requestFor(
     return { headers, body: cutBytes(content.text, NTFY_BYTE_LIMIT) };
   }
   if (destination.kind === "gotify") {
-    // The first line is always the monitor's name. Gotify sets no length limit; the text is at most 4,096 characters.
+    // The first line is always the monitor's name. Not cut: the text is at most 4,096 characters, far below Gotify's request limit of 10 MiB.
     const [title, ...lines] = content.text.split("\n");
     const down = content.payload.event === "state_change" && content.payload.state === "down";
     return {

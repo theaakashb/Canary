@@ -904,13 +904,14 @@ async function updateMaintenanceWindowRoute(c: Context<ApiEnv>): Promise<Respons
   if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
   // Only ids sent now are checked: a stored id of a deleted monitor is ignored.
   const sent = (body.value as Record<string, unknown>).monitor_ids;
-  if (sent !== undefined && (await missingMonitorIds(db, parsed.value.monitorIds))) {
+  if (sent !== undefined && (await missingMonitorIds(db, parsed.value.after.monitorIds))) {
     return errorResponse(c, 400, "invalid_request", "monitor_ids contains an unknown monitor");
   }
   const now = Date.now();
   const updated = await updateMaintenanceWindow(db, id, parsed.value, now);
   if (!updated.ok) {
     if (updated.reason === "not_found") return errorResponse(c, 404, "not_found", "maintenance window not found");
+    if (updated.reason === "conflict") return errorResponse(c, 503, "conflict", "maintenance window was changed concurrently; try again");
     return errorResponse(c, 400, "invalid_request", `at most ${MAX_MAINTENANCE_WINDOWS} maintenance windows that have not ended`);
   }
   await reconcileMaintenance(db, now, await readSchedulerContext(db));

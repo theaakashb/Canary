@@ -221,7 +221,7 @@ async function writeAlerts(
 ): Promise<void> {
   let pending = targets;
   for (let attempt = 0; attempt < 3 && pending.length > 0; attempt += 1) {
-    const accepted: MonitorRecord[] = [];
+    const accepted: { row: MonitorRecord; columns: (typeof ALERT_COLUMNS)[number][]; values: unknown[] }[] = [];
     const writes = new Map<string, { columns: string[]; values: unknown[]; rows: [string, string][] }>();
     for (const row of pending) {
       const parsed = parseUpdateBody(alerts, row, limits);
@@ -244,7 +244,7 @@ async function writeAlerts(
       const write = writes.get(key) ?? { columns, values, rows: [] };
       write.rows.push([row.id, row.rev]);
       writes.set(key, write);
-      accepted.push(row);
+      accepted.push({ row, columns, values });
     }
     if (accepted.length === 0) return;
     const rev = crypto.randomUUID();
@@ -260,11 +260,13 @@ async function writeAlerts(
     const results = await db.batch([...updates, ...(off ? [clearSentStateForRevStatement(db, rev)] : [])]);
     const changed = results.slice(0, updates.length).reduce((sum, result) => sum + (result.meta.changes ?? 0), 0);
     if (changed === accepted.length) return;
-    const current = await readMonitors(db, accepted.map((row) => row.id));
-    pending = accepted.flatMap((row) => {
+    const current = await readMonitors(db, accepted.map(({ row }) => row.id));
+    pending = accepted.flatMap(({ row, columns, values }) => {
       const next = current.get(row.id);
       if (next === undefined) refused.push({ id: row.id, name: row.name, message: "This monitor no longer exists." });
-      return next === undefined || next.rev === rev ? [] : [next];
+      if (next === undefined || next.rev === rev) return [];
+      // Written, and then a check moved its rev: it has the new settings.
+      return columns.every((field, i) => next[field] === values[i]) ? [] : [next];
     });
   }
   for (const row of pending) refuse(row, "Changed at the same time. Try again.");

@@ -461,7 +461,7 @@ export async function applySync(
     // monitor must be set and have alerts. Otherwise nothing is changed, and
     // copies made before keep the channel they already have.
     if (payload.monitors.some((monitor) => monitor.alerts) && workingStandby === undefined) {
-      return refuseCopy(
+      return await refuseCopy(
         adapter,
         state,
         now,
