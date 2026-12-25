@@ -14,9 +14,10 @@ import { ImportController } from "../src/client/lib/import-page.ts";
 import { alertDestination, applyCorrection, createImportRun, defaultSelection, planImport, runImport, type Correction, type ImportApi } from "../src/client/lib/import.ts";
 import { buildMonitorViews, hasLoginChoice, monitorTypeLabel, secretChoice, shortSkipReason } from "../src/client/lib/import-view.ts";
 import type { ApiInstallation, ApiMonitor } from "../src/client/lib/types.ts";
-import { buildPreview, parseKumaBackupJson, readKumaSnapshot, type CreateMonitorRequest, type KumaPreview, type SqlJsStatic } from "../src/import/kuma.ts";
+import { buildPreview, readKumaSnapshot, type CreateMonitorRequest, type KumaPreview, type SqlJsStatic } from "../src/import/kuma.ts";
 import { portUrl } from "../src/scheduler/target.ts";
 import { REMIND_CHOICES, plainJsonPath } from "../src/import/kuma-preview.ts";
+import { parseKumaBackupJson } from "./helpers/kuma.ts";
 import { createD1Backend, createSqliteBackend, resetBackend, type TestBackend } from "./helpers/backends.ts";
 
 const ADMIN_TOKEN = "synthetic-admin-token-for-import-kinds";

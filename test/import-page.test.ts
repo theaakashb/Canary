@@ -42,6 +42,7 @@ import {
   withoutAlerts,
 } from "../src/client/lib/import-view.ts";
 import { DIFFERENCE_KINDS, differenceKindText } from "./helpers/import-messages.ts";
+import { parseKumaBackupJson } from "./helpers/kuma.ts";
 import { ImportController } from "../src/client/lib/import-page.ts";
 import { checkCheckBudget } from "../src/budget.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
@@ -49,7 +50,6 @@ import {
   buildPreview,
   importLimitsFor,
   KUMA_SHRINK_GUIDANCE,
-  parseKumaBackupJson,
   readKumaSnapshot,
   type CreateMonitorRequest,
   type KumaImportOptions,

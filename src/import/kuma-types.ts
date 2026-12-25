@@ -283,7 +283,6 @@ export const MAX_NAME_LENGTH = 200;
 export const MAX_URL_LENGTH = 2048;
 export const MAX_CHAT_ID_LENGTH = 128;
 export const MAX_SECRET_LENGTH = 512;
-export const MAX_PUSH_TOKEN_LENGTH = 512;
 
 export function importLimitsFor(target: ImportTarget): TargetImportLimits {
   if (target === "node") {
@@ -317,25 +316,6 @@ export function importLimitsFor(target: ImportTarget): TargetImportLimits {
     keywordBodyLimitBytes: 65_536,
   };
 }
-
-/**
- * Shown by the import page: Uptime Kuma runs SQLite in WAL mode (v1.23.16 and
- * v2.2.0 both set PRAGMA journal_mode = WAL), so copying kuma.db while it is
- * running can miss recent changes still in the -wal file. SQLite's backup
- * command takes a consistent copy without stopping Uptime Kuma.
- */
-export const KUMA_EXPORT_GUIDANCE =
-  "Uptime Kuma runs SQLite in WAL mode, so a plain copy of kuma.db can miss recent changes. " +
-  "Export a consistent copy from the running instance with " +
-  KUMA_SAFE_COPY_COMMAND +
-  " (it only reads kuma.db and writes the copy), then copy /tmp/kuma-copy.db out of the container. " +
-  "If Uptime Kuma is stopped, run the same command on its kuma.db: it reads any kuma.db-wal file left after an unclean stop, " +
-  "so the single copy holds every change. " +
-  "If the copy is too large to import, shrink the copy, never the live kuma.db, with " +
-  KUMA_SHRINK_COPY_COMMAND +
-  "; monitor history is not imported, so this loses nothing for the import. " +
-  "-readonly still creates a kuma.db-shm file next to kuma.db, so run the command where the data folder is writable, " +
-  "for example inside the container; on a read-only mount it fails and leaves an empty copy.";
 
 export const SUPPORTED_PUSH_SUFFIX = " health";
 export const DEFAULT_SUBCHECK_NAME = "health";

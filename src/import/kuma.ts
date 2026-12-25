@@ -2,9 +2,8 @@
 // planner). sql.js is imported lazily inside readDatabase, so only the import
 // page pays for the WASM bundle.
 
-import { KumaImportError, type KumaImportOptions, type KumaPreview } from "./kuma-types.ts";
+import { KumaImportError, type KumaImportOptions } from "./kuma-types.ts";
 import { readBackupJson, readDatabase, type RawSnapshot } from "./kuma-parse.ts";
-import { buildPreview } from "./kuma-preview.ts";
 
 export * from "./kuma-types.ts";
 export type { RawSnapshot } from "./kuma-parse.ts";
@@ -28,21 +27,6 @@ function inputBytes(input: Exclude<KumaImportInput, string>): Uint8Array {
   if (input instanceof Uint8Array) return input;
   if (input instanceof ArrayBuffer) return new Uint8Array(input);
   return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-}
-
-/** Parse an Uptime Kuma SQLite database (v1 or v2) into a preview. */
-export async function parseKumaDatabase(
-  input: Exclude<KumaImportInput, string>,
-  options: KumaImportOptions,
-): Promise<KumaPreview> {
-  const snapshot = await readDatabase(input, options);
-  return buildPreview(snapshot, options);
-}
-
-/** Parse an Uptime Kuma v1 JSON backup into a preview. */
-export function parseKumaBackupJson(input: KumaImportInput, options: KumaImportOptions): KumaPreview {
-  const snapshot = readBackupJson(input, options);
-  return buildPreview(snapshot, options);
 }
 
 /**
@@ -76,13 +60,4 @@ export async function readKumaSnapshot(input: KumaImportInput, options: KumaImpo
     "invalid_file",
     "File is not a SQLite database or a JSON backup. Choose an Uptime Kuma kuma.db or a v1 JSON backup.",
   );
-}
-
-/**
- * Auto-detect the input: SQLite bytes for a kuma.db, or JSON text/bytes for a
- * v1 backup. Anything else gets a clear error.
- */
-export async function parseKumaImport(input: KumaImportInput, options: KumaImportOptions): Promise<KumaPreview> {
-  const snapshot = await readKumaSnapshot(input, options);
-  return buildPreview(snapshot, options);
 }
