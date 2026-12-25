@@ -5,10 +5,6 @@
 
 import type { PublicMonitor } from "./public.ts";
 
-export type BadgeState = "up" | "degraded" | "down" | "paused" | "maintenance" | "nodata";
-
-export const BADGE_STATE_WORD = "Up";
-
 /** The badge's word for a monitor, from the public snapshot's internal fields. */
 export function badgeState(monitor: Pick<PublicMonitor, "state" | "paused" | "maintenance">): { word: string; colour: string } {
   if (monitor.maintenance !== null) return { word: "Maintenance", colour: "#a3a39f" };
