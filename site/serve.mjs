@@ -23,31 +23,48 @@ const TYPES = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-/** The headers for /* from the built _headers file. */
-function readHeaders() {
-  const headers = {};
+/** The rules of the built _headers file: a path pattern and its header lines. */
+function readRules() {
+  const rules = [];
   const file = join(root, "_headers");
-  if (!existsSync(file)) return headers;
+  if (!existsSync(file)) return rules;
   for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
-    if (!line.trim() || line.startsWith("#") || !/^\s/.test(line)) continue;
-    const index = line.indexOf(":");
-    if (index < 0) continue;
-    headers[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    if (/^\s/.test(line)) rules.at(-1)?.lines.push(line.trim());
+    else rules.push({ path: line.trim(), lines: [] });
+  }
+  return rules;
+}
+
+const rules = readRules();
+
+/** Like Cloudflare: every matching rule applies, "! Name" detaches, repeats are joined. */
+function headersFor(pathname) {
+  const headers = {};
+  for (const { path, lines } of rules) {
+    if (!(path.endsWith("*") ? pathname.startsWith(path.slice(0, -1)) : pathname === path)) continue;
+    for (const line of lines) {
+      if (line.startsWith("! ")) delete headers[line.slice(2)];
+      const index = line.indexOf(":");
+      if (index < 0) continue;
+      const name = line.slice(0, index).trim();
+      const value = line.slice(index + 1).trim();
+      headers[name] = name in headers ? `${headers[name]}, ${value}` : value;
+    }
   }
   return headers;
 }
-
-const headers = readHeaders();
 
 const server = createServer((req, res) => {
   let pathname;
   try {
     pathname = decodeURIComponent(new URL(req.url ?? "/", `http://${host}`).pathname);
   } catch {
-    res.writeHead(400, headers);
+    res.writeHead(400, headersFor("/"));
     res.end("Bad request");
     return;
   }
+  const headers = headersFor(pathname);
   let file = normalize(join(root, pathname));
   if (!file.startsWith(root)) {
     res.writeHead(403, headers);

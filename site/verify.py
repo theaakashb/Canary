@@ -960,6 +960,13 @@ class Checker:
         csp = response.headers.get("content-security-policy", "")
         for part in ["default-src 'none'", "script-src 'self'", "connect-src 'none'", "font-src 'self'", "img-src 'self'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'none'"]:
             self.expect(part in csp, f"{label}: CSP missing {part!r}")
+        # The page, under any path, forbids Cloudflare's script injection; other files stay compressible.
+        cached = "public, max-age=0, must-revalidate"
+        files = [f.relative_to(DIST).as_posix() for f in DIST.rglob("*") if f.is_file() and f.name not in ("_headers", "index.html")]
+        for path in ["", "settings", "monitors/api/edit", *files]:
+            want = cached if path in files else f"{cached}, no-transform"
+            got = page.request.get(self.base + path).headers.get("cache-control")
+            self.expect(got == want, f"{label}: Cache-Control of /{path} is {got!r}, not {want!r}")
         page.evaluate("localStorage.clear()")
         page.reload(wait_until="networkidle")
         page.wait_for_timeout(400)
