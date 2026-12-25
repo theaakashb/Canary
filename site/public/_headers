@@ -5,3 +5,22 @@
   Permissions-Policy: geolocation=(), camera=(), microphone=(), payment=(), usb=()
   Cross-Origin-Opener-Policy: same-origin
   X-Frame-Options: DENY
+  # no-transform keeps Cloudflare from injecting its analytics script into the page.
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
+
+# It also turns compression off, so every other file drops it. A new file needs a line here.
+/assets/*
+  ! Cache-Control
+  Cache-Control: public, max-age=0, must-revalidate
+/card.png
+  ! Cache-Control
+  Cache-Control: public, max-age=0, must-revalidate
+/fonts/*
+  ! Cache-Control
+  Cache-Control: public, max-age=0, must-revalidate
+/site.css
+  ! Cache-Control
+  Cache-Control: public, max-age=0, must-revalidate
+/third-party-notices.txt
+  ! Cache-Control
+  Cache-Control: public, max-age=0, must-revalidate
