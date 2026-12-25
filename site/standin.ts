@@ -1031,6 +1031,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       notify_ntfy_token_set: false,
       // Gotify always needs one, and the form checks it.
       notify_gotify_token_set: m.notify_type === "gotify",
+      notify_server_mark: null,
       basic_auth_set: false,
       request_header_names: [],
       paused,

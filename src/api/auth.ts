@@ -2,6 +2,7 @@
 // check for cookie-authenticated requests that change data.
 
 import type { Context, Next } from "hono";
+import type { MonitorRecord } from "../state/engine.ts";
 import type { ApiEnv } from "./types.ts";
 
 export const ADMIN_TOKEN_MIN_LENGTH = 32;
@@ -80,10 +81,10 @@ function base64UrlToBytes(text: string): Uint8Array | null {
   }
 }
 
-async function sessionKey(token: string) {
+async function signingKey(purpose: "canary-session-v1" | "canary-alert-server-v1", token: string) {
   // The signing key is derived from the admin token, so rotating the token
   // invalidates every existing session. The token itself never enters the cookie.
-  const material = await sha256(`canary-session-v1\0${token}`);
+  const material = await sha256(`${purpose}\0${token}`);
   return crypto.subtle.importKey(
     "raw",
     material,
@@ -93,8 +94,22 @@ async function sessionKey(token: string) {
   );
 }
 
+/**
+ * What stands for a monitor's ntfy or Gotify server in the admin API, or null
+ * without one: it changes when the server does, so a form left open can tell,
+ * and being keyed it cannot be used to test guesses of the write-only address.
+ */
+export async function alertServerMarker(token: string) {
+  const key = await signingKey("canary-alert-server-v1", token);
+  return async ({ id, notify_service, notify_webhook_url: url }: MonitorRecord): Promise<string | null> => {
+    if ((notify_service !== "ntfy" && notify_service !== "gotify") || url === null || !URL.canParse(url)) return null;
+    const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(`${id}\0${new URL(url).origin}`));
+    return bytesToBase64Url(new Uint8Array(signature));
+  };
+}
+
 async function signSession(payload: string, token: string): Promise<string> {
-  const key = await sessionKey(token);
+  const key = await signingKey("canary-session-v1", token);
   const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(payload));
   return bytesToBase64Url(new Uint8Array(signature));
 }

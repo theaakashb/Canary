@@ -134,6 +134,8 @@ White space in a `group` is trimmed and each run of it becomes one space. At mos
 
 `notify_webhook_url`, `notify_telegram_bot_token`, `notify_ntfy_token` and `notify_gotify_token` are write-only. Responses include `notify_webhook_url_set`, `notify_telegram_bot_token_set`, `notify_ntfy_token_set` and `notify_gotify_token_set` instead of the values, and the admin token is never returned. On `PATCH`, omitting a secret keeps it, `null` clears it, and setting `notify_type` to `null` clears the notification settings and secrets.
 
+`notify_server_mark` stands for the scheme, host and port of an ntfy or Gotify address without naming them; it is `null` for the other types. It is different for every monitor, and changes when the server or `ADMIN_TOKEN` does. On `PATCH`, the optional `secrets_server_mark` is the mark you read before the token was typed: if the monitor has another one by then, the request is refused with 400 and nothing changes. The dashboard sends it with a token that comes without an address. When you send the address in the same request, the token belongs to that address and you can leave the mark out.
+
 `basic_auth` and `request_headers` are write-only too. Responses include `basic_auth_set` and `request_header_names` (a list of names) instead. Changing `url` to another scheme, host or port removes both, unless the same request sends new ones, so check these two fields in the answer. On `PATCH`, the optional `secrets_url` is the address they were typed for: if the monitor's address is on another server by then, the request is refused with 400 and nothing changes. The dashboard always sends it. An error names a header by its place in the list and never quotes what was sent.
 
 ### Limits

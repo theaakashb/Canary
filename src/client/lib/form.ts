@@ -266,6 +266,8 @@ export interface Context {
   existing?: ApiMonitor;
   /** The values the form opened with. Present for an edit: only fields that differ are sent. */
   initial?: FormValues;
+  /** The alert server's mark when the form opened: `existing` follows later changes. */
+  serverMark?: string | null;
   installation?: ApiInstallation;
   /** Whether the server knows about groups. */
   groups: boolean;
@@ -542,6 +544,11 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
     }
   }
 
+  // A token without its address is for the server the form opened with; the API refuses it for any other.
+  if (edit && ("notify_ntfy_token" in body || "notify_gotify_token" in body) && !("notify_webhook_url" in body)) {
+    body.secrets_server_mark = ctx.serverMark ?? null;
+  }
+
   // Without a channel there is nothing to repeat, and the server turns it off.
   if (v.channel !== "none" && (t ? t.remind : v.remind !== "off")) body.remind_hours = remindHours(v.remind);
 
@@ -614,6 +621,7 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
     return { text: saveProblem(code, message) };
   }
   if (message.startsWith("secrets_url")) return { text: "The address was changed to another server since you opened this page. Reload the page, check the address, then type the login and headers again." };
+  if (message.startsWith("secrets_server_mark")) return { text: "The alert server was changed since you opened this page. Reload the page, then type both the alert address and the token." };
   const named = message.match(/^([a-z_]+)\b/);
   let field: Field | undefined;
   if (named) {
