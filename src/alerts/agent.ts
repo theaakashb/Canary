@@ -353,7 +353,8 @@ export type AgentTestResult =
 export async function testAgent(db: DbAdapter, monitorId: string, options: Omit<AskOptions, "log">): Promise<AgentTestResult> {
   const { now } = options;
   const [configRows, stateRows] = await db.batch<{ value: string }>([settingStatement(db, CONFIG_KEY), settingStatement(db, STATE_KEY)]);
-  const { url, secret, daily_limit: dailyLimit } = parseConfig(configRows.results[0]?.value ?? null);
+  const rawConfig = configRows.results[0]?.value ?? null;
+  const { url, secret, daily_limit: dailyLimit } = parseConfig(rawConfig);
   if (url === null || secret === null) {
     return { ok: false, reason: "not_configured", error: "save the agent's address and create a secret first" };
   }
@@ -383,8 +384,16 @@ export async function testAgent(db: DbAdapter, monitorId: string, options: Omit<
   }
   const id = `msg_${crypto.randomUUID()}`;
   const state: AgentState = { id, at: now, asked_at: lastAskedAt(last), day, count: today + 1, ok: null, error: null };
-  const claim = await replaceSettingStatement(db, STATE_KEY, JSON.stringify(state), rawState).run();
-  if (claim.meta.changes === 0) return { ok: false, reason: "conflict", error: "the agent was sent another request just now; try again" };
+  // As for a real request: not claimed if the address or secret read above has been replaced.
+  const claim = await db
+    .prepare(
+      `INSERT INTO settings (key, value) SELECT ?, ?
+       WHERE (SELECT value FROM settings WHERE key = ?) IS ? AND (SELECT value FROM settings WHERE key = ?) IS ?
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    )
+    .bind(STATE_KEY, JSON.stringify(state), STATE_KEY, rawState, CONFIG_KEY, rawConfig)
+    .run();
+  if (claim.meta.changes === 0) return { ok: false, reason: "conflict", error: "the agent's settings or last request changed just now; try again" };
   const outcome = await send({ url, secret }, id, JSON.stringify(payload), options);
   await storeAnswer(db, state, outcome);
   return outcome.ok ? { ok: true } : { ok: false, reason: "failed", error: outcome.error ?? "" };

@@ -586,3 +586,21 @@ both("two tests at once send one; a failed one says why without the address or t
   assert.equal(denied.ok, false);
   assert.ok(!JSON.stringify([refused, denied]).includes("url-token") && !JSON.stringify([refused, denied]).includes(secret));
 });
+
+both("a test is not sent if the secret is replaced before it is claimed", async (adapter) => {
+  await switchOn(adapter);
+  await monitor(adapter, "m1");
+  let reads = 0;
+  const replaced: typeof adapter = {
+    ...adapter,
+    prepare: (sql) => adapter.prepare(sql),
+    async batch<T>(statements: Parameters<typeof adapter.batch>[0]) {
+      const results = await adapter.batch<T>(statements);
+      if (++reads === 1) await changeAgentConfig(adapter, (config) => ({ ...config, secret: newAgentSecret() }));
+      return results;
+    },
+  };
+  const result = await testAgent(replaced, "m1", { fetch, now: H, timeoutMs: SHORT, allowPrivateTargets: true });
+  assert.equal(!result.ok && result.reason, "conflict");
+  assert.equal(asked().length, 0);
+});

@@ -289,7 +289,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-switch input:checked { border-color: var(--text); background: var(--text); }
 .cn-switch input:checked::before { left: 26px; background: var(--page); }
 .cn-switch input:checked::after { content: ""; position: absolute; top: 9px; left: 9px; width: 10px; height: 6px; border-left: 2px solid var(--page); border-bottom: 2px solid var(--page); transform: rotate(-45deg); }
-.cn-switch input:disabled { opacity: 0.45; cursor: not-allowed; }
+.cn-switch input:disabled, .cn-switch input[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
 
 /* Meter: how much of a limit is used */
 .cn-meter { display: flex; flex-direction: column; gap: 8px; }

@@ -42,6 +42,7 @@ export function AgentSettings({ data, actions, onUnsaved }: { data: Data; action
   const secretField = useRef<HTMLTextAreaElement>(null);
   const secretButton = useRef<HTMLButtonElement>(null);
   useEffect(() => secretField.current?.focus(), [secret]);
+  useEffect(() => onUnsaved(address.trim() !== ""), [address]);
 
   useEffect(() => {
     let live = true;
@@ -62,7 +63,7 @@ export function AgentSettings({ data, actions, onUnsaved }: { data: Data; action
     };
   }, [data.signInTick]);
 
-  /** One action at a time. The controls stay enabled, so they keep keyboard focus. */
+  /** One action at a time. A button pressed meanwhile does nothing; the switch also shows that it is waiting. */
   async function run(what: Action, failed: string, action: () => Promise<void>) {
     if (busy) return;
     setBusy(what);
@@ -80,18 +81,18 @@ export function AgentSettings({ data, actions, onUnsaved }: { data: Data; action
   function typeAddress(text: string) {
     setAddress(text);
     setAddressError(undefined);
-    onUnsaved(text.trim() !== "");
   }
 
   function saveAddress() {
     const problem = addressProblem(address, data.installation?.platform);
     if (problem) {
-      setAddressError(`Problem: ${problem.replace("Type the address Canary should visit.", "Type your agent's address.")}`);
+      setAddressError(problem.replace("Type the address Canary should visit.", "Type your agent's address."));
       return;
     }
     void run("address", "Address not saved.", async () => {
       setAgent(await api.saveAgent({ url: address.trim() }));
-      typeAddress("");
+      // Anything typed while this was saving stays.
+      setAddress((typed) => (typed === address ? "" : typed));
       setSaid({ at: "address", lead: "Address saved." });
     });
   }
@@ -320,6 +321,7 @@ export function AgentSettings({ data, actions, onUnsaved }: { data: Data; action
             note={ready ? "Only for monitors with an alert channel, once the alert has been delivered." : "Save the address and create a secret first."}
             checked={agent.enabled}
             disabled={!ready}
+            busy={busy !== undefined}
             onChange={(enabled) =>
               void run("switch", "Not switched.", async () => {
                 setAgent(await api.saveAgent({ enabled }));

@@ -422,7 +422,9 @@ test("the agent: address, a secret shown once, the message, a test and the switc
     };
     await type("agent.example");
     await page.press("Save address");
-    assert.match(page.text(), /Problem: Start the address with http/);
+    assert.match(page.text(), /Start the address with http/);
+    // The error style adds "Problem: " itself.
+    assert.doesNotMatch(page.text(), /Problem:/);
     assert.equal(calls.length, 0);
     await type("https://agent.example/hook?key=url-token");
     await page.save();
@@ -468,6 +470,46 @@ test("the agent: address, a secret shown once, the message, a test and the switc
       'POST /agent/test {"monitor_id":"zulu"}',
       'PATCH /agent {"enabled":true}',
     ]);
+  } finally {
+    page.close();
+  }
+});
+
+test("the agent: while an action is out the switch refuses clicks, and text typed during a save stays", async () => {
+  const page = await open();
+  const has = { enabled: false, url_origin: "https://agent.example", secret_set: true, daily_limit: 10, last: null };
+  page.server.agent = (_url, init) => {
+    if (init.method === "GET") return Response.json(has);
+    return new Promise<Response>((resolve) => (page.server.release = () => resolve(Response.json(has)))) as unknown as Response;
+  };
+  const clickRefused = () => {
+    let refused = false;
+    page.fire(page.agentSwitch()!, "click", { preventDefault: () => (refused = true) });
+    return refused;
+  };
+  try {
+    await page.signInAgain();
+    assert.equal(clickRefused(), false);
+    await page.press("Send test");
+    assert.equal(clickRefused(), true);
+    assert.equal(page.agentSwitch()!.attr("aria-disabled"), "true");
+    assert.equal(page.agentSwitch()!.disabled, false, "it keeps keyboard focus");
+    page.server.release();
+    await settle();
+    assert.equal(clickRefused(), false);
+
+    const type = async (text: string) => {
+      const field = page.byId("agent-url")!;
+      field.value = text;
+      page.fire(field, "input");
+      await settle();
+    };
+    await type("https://agent.example/one");
+    await page.press("Save address");
+    await type("https://agent.example/two");
+    page.server.release();
+    await settle();
+    assert.equal(page.byId("agent-url")!.value, "https://agent.example/two");
   } finally {
     page.close();
   }
