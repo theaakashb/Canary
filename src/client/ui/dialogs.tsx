@@ -119,14 +119,16 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, onRefresh, ma
         let monitors: ApiMonitor[] = [];
         const refused: Refusal[] = [];
         for (let i = 0; i < ids.length; i += MAX_BULK_IDS) {
-          const answer = await api.bulk(ids.slice(i, i + MAX_BULK_IDS), { action: "pause", duration_seconds: seconds ?? undefined });
+          const batch = ids.slice(i, i + MAX_BULK_IDS);
+          const answer = await api.bulk(batch, { action: "pause", duration_seconds: seconds ?? undefined });
           monitors = answer.monitors;
           refused.push(...answer.refused);
-          some = true;
+          some ||= answer.refused.length < batch.length;
         }
         onChanged(monitors.filter((m) => ids.includes(m.id)));
         if (onBulk) onBulk(refused);
         else if (refused.length) {
+          setUnknown(some);
           setProblem(refused.map((r) => `${r.name ?? "Deleted monitor"}: ${r.message}`).join(" "));
           return;
         }

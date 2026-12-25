@@ -201,6 +201,19 @@ test("a second try that is refused still says that the first may have paused som
   }
 });
 
+test("a pause that refused only some says that the others may be paused, also after a refused retry", async (t) => {
+  const no = (id: string) => ({ id, name: id, message: "no" });
+  const refusal = { status: 400, body: { error: "invalid_request", message: "no" } };
+  answers(t, { status: 200, body: { monitors: [], refused: [no("m0")] } }, refusal);
+  const partly = await openPause(t, 2);
+  assert.match(partly.text, /^Some may be paused\. Check the list\./);
+  assert.match((await partly.press()).text, /^Some may be paused\./);
+  answers(t, { status: 200, body: { monitors: [], refused: [no("m0"), no("m1")] } }, refusal);
+  const none = await openPause(t, 2);
+  assert.match(none.text, /^Not paused\./, "every monitor was refused");
+  assert.match((await none.press()).text, /^Not paused\./);
+});
+
 test("a lost answer for one monitor speaks of one monitor", async (t) => {
   const list = await openList(t, ["one"]);
   answers(t);
