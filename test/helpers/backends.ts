@@ -1,3 +1,4 @@
+import { after, before, test, type TestContext } from "node:test";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { applyMigrations } from "../../src/db/schema.ts";
 import { createSqliteAdapter, type SqliteAdapter } from "../../src/db/sqlite.ts";
@@ -47,6 +48,40 @@ export async function createSqliteBackend(): Promise<TestBackend> {
       adapter.close();
     },
   };
+}
+
+// node --test runs each file in its own process, so these belong to one test file.
+export let d1: TestBackend;
+export let sqlite: TestBackend;
+
+/** Open `d1` and `sqlite` before the file's tests and close them after. */
+export function useBackends(): void {
+  before(async () => {
+    d1 = await createD1Backend();
+    sqlite = await createSqliteBackend();
+  });
+  after(async () => {
+    await d1?.close();
+    await sqlite?.close();
+  });
+}
+
+/** Register one test for D1 and one for SQLite, handing each its backend. */
+export function bothBackends(name: string, fn: (backend: TestBackend, t: TestContext) => Promise<void>): void {
+  test(`${name} [d1]`, async (t) => fn(d1, t));
+  test(`${name} [sqlite]`, async (t) => fn(sqlite, t));
+}
+
+/** The same, handing each test the database and its name. */
+export function bothAdapters(name: string, fn: (adapter: DbAdapter, backend: TestBackend["name"]) => Promise<void>): void {
+  test(`${name} [d1]`, async () => fn(d1.adapter, "d1"));
+  test(`${name} [sqlite]`, async () => fn(sqlite.adapter, "sqlite"));
+}
+
+export async function resetScheduler(adapter: DbAdapter): Promise<void> {
+  await adapter
+    .prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1")
+    .run();
 }
 
 export async function resetBackend(adapter: DbAdapter): Promise<void> {

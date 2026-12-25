@@ -21,13 +21,15 @@ import type { FetchLike } from "../src/scheduler/http-check.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS, type TickLimits } from "../src/scheduler/limits.ts";
 import { ROW_COST, applyPush, setMonitorPaused, type EngineContext, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getAlerts,
   insertMonitor,
   recordingAdapter,
   resetBackend,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  bothAdapters as both,
+  resetScheduler,
 } from "./helpers/backends.ts";
 import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
 import { startTargets, type FakeTargets } from "./helpers/targets.ts";
@@ -41,8 +43,6 @@ const RUNNING: EngineContext = { lastRunAt: null };
 const TOKEN = "123456:TEST-not-a-real-token-0000000000";
 const SHORT = 300;
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let fake: FakeAlerts;
 let targets: FakeTargets;
 
@@ -51,16 +51,13 @@ const CF_ALERTS: AlertLimits = { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs: SHORT, a
 const NODE_ALERTS: AlertLimits = { ...NODE_ALERT_LIMITS, timeoutMs: SHORT };
 const CF_TICK: TickLimits = { ...CLOUDFLARE_LIMITS, maxTimeoutMs: SHORT, deadlineMs: 7 * SHORT + 1000, allowPrivateTargets: true };
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   fake = await startFakeAlerts();
   targets = await startTargets();
 });
 
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   await fake.close();
   await targets.close();
 });
@@ -68,18 +65,11 @@ after(async () => {
 beforeEach(async () => {
   for (const backend of [d1, sqlite]) {
     await resetBackend(backend.adapter);
-    await backend.adapter
-      .prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1")
-      .run();
+    await resetScheduler(backend.adapter);
   }
   fake.reset();
   targets.reset();
 });
-
-function both(name: string, fn: (adapter: DbAdapter, backend: "d1" | "sqlite") => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1.adapter, "d1"));
-  test(`${name} [sqlite]`, async () => fn(sqlite.adapter, "sqlite"));
-}
 
 function webhook(name: string): Partial<MonitorRecord> {
   return { notify_type: "webhook", notify_webhook_url: fake.url(`/hook/${name}?secret=hook-secret-${name}`) };

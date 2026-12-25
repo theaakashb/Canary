@@ -15,8 +15,6 @@ import { createPushRoutes } from "../src/push/routes.ts";
 import { readSchedulerContext, readSchedulerLastRunAt } from "../src/scheduler/last-run.ts";
 import type { MonitorRecord, SubCheck } from "../src/state/engine.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getAlerts,
   getEvents,
   getMonitor,
@@ -24,7 +22,10 @@ import {
   losingAdapter,
   recordingAdapter,
   resetBackend,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  bothAdapters as both,
 } from "./helpers/backends.ts";
 
 const SEC = 1000;
@@ -33,20 +34,15 @@ const H = 1_700_006_400_000;
 const TOKEN = "push-token-example";
 const WEBHOOK = { notify_type: "webhook", notify_webhook_url: "https://example.invalid/hook" } as const;
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let staticRoot: string;
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   staticRoot = await mkdtemp(join(tmpdir(), "canary-push-static-"));
   await writeFile(join(staticRoot, "index.html"), "<h1>Canary</h1>");
 });
 
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   await rm(staticRoot, { recursive: true, force: true });
 });
 
@@ -56,15 +52,6 @@ beforeEach(async () => {
     await backend.adapter.prepare("DROP TABLE IF EXISTS scheduler_state").run();
   }
 });
-
-function both(name: string, fn: (adapter: DbAdapter, backendName: TestBackend["name"]) => Promise<void>): void {
-  test(`${name} [d1]`, async () => {
-    await fn(d1.adapter, "d1");
-  });
-  test(`${name} [sqlite]`, async () => {
-    await fn(sqlite.adapter, "sqlite");
-  });
-}
 
 function clockedApp(now: () => number): Hono {
   return new Hono().route("/api/push", createPushRoutes({ now }));

@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createTlsServer } from "node:https";
-import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { deflateSync } from "node:zlib";
@@ -22,6 +21,7 @@ import { applySync } from "../src/sync/apply.ts";
 import { buildSnapshot, payloadOf } from "../src/sync/snapshot.ts";
 import { createSqliteBackend, getMonitor, insertMonitor, type TestBackend } from "./helpers/backends.ts";
 import { makeCertificate } from "./helpers/tls.ts";
+import { listen } from "./helpers/targets.ts";
 
 const LIMIT = CLOUDFLARE_LIMITS.keywordBodyLimitBytes;
 const TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
@@ -219,11 +219,6 @@ function servePage(request: IncomingMessage, response: ServerResponse): void {
   response
     .writeHead(200, { "content-length": page.body.length, ...(page.encoding ? { "content-encoding": page.encoding } : {}) })
     .end(page.body);
-}
-
-async function listen(server: ReturnType<typeof createServer>): Promise<number> {
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return (server.address() as AddressInfo).port;
 }
 
 test("an inverted check is not up on a page it cannot read (Node fetch and ignore_tls)", async () => {

@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, mock, test } from "node:test";
+import { beforeEach, mock, test } from "node:test";
 import { app } from "../src/app.ts";
-import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { limitsFor } from "../src/api/limits.ts";
-import { resetVisibilityCache } from "../src/api/visibility.ts";
 import {
   insertMaintenanceWindow,
   parseCreateWindowBody,
@@ -17,47 +15,29 @@ import { buildSnapshot, parseSyncPayload, payloadOf } from "../src/sync/snapshot
 import { applyPush, setMonitorPaused, type EngineContext } from "../src/state/engine.ts";
 import { activeOccurrence, getMaintenanceWindow } from "../src/state/maintenance.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getAlerts,
   getEvents,
   getMonitor,
   insertMonitor,
-  resetBackend,
   type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  bothAdapters as both,
+  resetScheduler,
 } from "./helpers/backends.ts";
+import { resetBothAndCaches } from "./helpers/api.ts";
 
 const SEC = 1000;
 const H = 1_700_006_400_000;
 const RUNNING: EngineContext = { lastRunAt: null };
 const WEBHOOK = { notify_type: "webhook", notify_webhook_url: "https://hooks.example.invalid/hook" } as const;
 
-let d1: TestBackend;
-let sqlite: TestBackend;
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
+useBackends();
 beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
-  for (const backend of [d1, sqlite]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-    await backend.adapter
-      .prepare("UPDATE scheduler_state SET last_run_at = NULL, lease_id = NULL, lease_until = 0, gap_from = NULL, gap_to = NULL WHERE id = 1")
-      .run();
-  }
+  await resetBothAndCaches();
+  for (const backend of [d1, sqlite]) await resetScheduler(backend.adapter);
 });
-
-function both(name: string, fn: (adapter: TestBackend["adapter"]) => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1.adapter));
-  test(`${name} [sqlite]`, async () => fn(sqlite.adapter));
-}
 
 type Adapter = TestBackend["adapter"];
 const tick = (adapter: Adapter, now: number) => runTick(adapter, { limits: NODE_LIMITS, now });

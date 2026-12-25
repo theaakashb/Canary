@@ -1,52 +1,22 @@
 // The announcement on the public status page.
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
-import { app } from "../src/app.ts";
-import { PublicStatusCache, resetPublicStatusCache, type PublicAnswer } from "../src/api/public-cache.ts";
+import { beforeEach, test } from "node:test";
+import { PublicStatusCache, type PublicAnswer } from "../src/api/public-cache.ts";
 import { setPublicNoticeStatement, setVisibility } from "../src/api/settings.ts";
-import type { ApiBindings } from "../src/api/types.ts";
-import { resetVisibilityCache } from "../src/api/visibility.ts";
 import { startPublicPage, type PublicPageView } from "../src/client/lib/public-status.ts";
 import { NOTICE_MAX_LENGTH, type PublicNotice } from "../src/public-notice.ts";
 import { applySync } from "../src/sync/apply.ts";
 import { buildSnapshot, payloadOf } from "../src/sync/snapshot.ts";
-import { createD1Backend, createSqliteBackend, insertMonitor, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { insertMonitor, recordingAdapter, type TestBackend, d1, sqlite, useBackends, bothBackends as both } from "./helpers/backends.ts";
+import { adminRequest, envFor, resetBothAndCaches } from "./helpers/api.ts";
 
-const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 /** 2023-11-15 00:00 UTC. */
 const NOW = 1_700_006_400_000;
 
-let d1: TestBackend;
-let sqlite: TestBackend;
+useBackends();beforeEach(resetBothAndCaches);
 
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
-beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
-  for (const backend of [d1, sqlite]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-  }
-});
-
-function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1));
-  test(`${name} [sqlite]`, async () => fn(sqlite));
-}
-
-async function call(backend: TestBackend, method: string, path: string, body?: unknown): Promise<Response> {
-  const env: ApiBindings = { DB: backend.adapter, ADMIN_TOKEN, TARGET: backend.name === "d1" ? "cloudflare" : "node" };
-  const headers: Record<string, string> = { authorization: `Bearer ${ADMIN_TOKEN}` };
-  if (body !== undefined) headers["content-type"] = "application/json";
-  return app.fetch(new Request(`https://canary.example${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }), env);
-}
+const call = (backend: TestBackend, method: string, path: string, body?: unknown) =>
+  adminRequest(envFor(backend), method, path, body);
 
 const json = async (response: Response) => (await response.json()) as Record<string, unknown>;
 const noticeIn = (answer: PublicAnswer) => (answer.kind === "ok" ? answer.payload.notice : undefined);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test, type TestContext } from "node:test";
+import { beforeEach, test, type TestContext } from "node:test";
 import { app } from "../src/app.ts";
 import { createSessionValue, SESSION_COOKIE_NAME } from "../src/api/auth.ts";
 import {
@@ -8,47 +8,27 @@ import {
   cloudflareRunawayRowsPerDay,
 } from "../src/api/limits.ts";
 import type { ApiBindings } from "../src/api/types.ts";
-import { resetPublicStatusCache } from "../src/api/public-cache.ts";
-import { resetVisibilityCache } from "../src/api/visibility.ts";
 import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
 import worker from "../src/cloudflare.ts";
 import type { DbAdapter, DbStatement } from "../src/db/types.ts";
 import { applyPush, evaluateMonitor, resumeDueMonitors } from "../src/state/engine.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getAlerts,
   getEvents,
   getMonitor,
   insertMonitor,
-  resetBackend,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  bothBackends as both,
 } from "./helpers/backends.ts";
+import { envFor, resetBothAndCaches, ADMIN_TOKEN } from "./helpers/api.ts";
 
-const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const ORIGIN = "https://canary.example";
 
-let d1: TestBackend;
-let sqlite: TestBackend;
+useBackends();
 
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
-
-beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
-  for (const backend of [d1, sqlite]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-  }
-});
+beforeEach(resetBothAndCaches);
 
 /** Stop the clock, so an answer's cache age does not depend on how fast the test runs. */
 function stopClock(t: TestContext): void {
@@ -59,15 +39,6 @@ function stopClock(t: TestContext): void {
 /** Built at this same moment: the browser may keep it for the whole 60 s. */
 function assertPublicCacheControl(response: Response): void {
   assert.equal(response.headers.get("cache-control"), "public, max-age=60");
-}
-
-function envFor(backend: TestBackend, overrides: Partial<ApiBindings> = {}): ApiBindings {
-  return {
-    DB: backend.adapter,
-    ADMIN_TOKEN,
-    TARGET: backend.name === "d1" ? "cloudflare" : "node",
-    ...overrides,
-  };
 }
 
 interface CallOptions {
@@ -104,15 +75,6 @@ function sessionFrom(response: Response): { value: string; header: string } {
   const match = /canary_session=([^;]*)/.exec(header);
   assert.ok(match, `unexpected cookie: ${header}`);
   return { value: match[1], header };
-}
-
-function both(name: string, fn: (backend: TestBackend, t: TestContext) => Promise<void>): void {
-  test(`${name} [d1]`, async (t) => {
-    await fn(d1, t);
-  });
-  test(`${name} [sqlite]`, async (t) => {
-    await fn(sqlite, t);
-  });
 }
 
 async function createMonitor(

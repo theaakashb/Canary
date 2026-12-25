@@ -5,7 +5,6 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createTlsServer } from "node:https";
-import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { brotliCompressSync, constants, deflateSync, gzipSync } from "node:zlib";
 import { runHttpCheck, type CheckOutcome } from "../src/scheduler/http-check.ts";
@@ -15,6 +14,7 @@ import { CLOUDFLARE_LIMITS, NODE_LIMITS } from "../src/scheduler/limits.ts";
 import { nodeFetch } from "../src/scheduler/node-fetch.ts";
 import type { MonitorRecord } from "../src/state/engine.ts";
 import { makeCertificate } from "./helpers/tls.ts";
+import { listen } from "./helpers/targets.ts";
 import { startWorkerd } from "./helpers/workerd.ts";
 
 const TOO_LONG = "HTTP 200, not checked, the compressed answer is too long";
@@ -189,10 +189,7 @@ let worker: Awaited<ReturnType<typeof startWorkerd>>;
 const servers = [createServer(serve), createTlsServer(makeCertificate(), serve)];
 
 before(async () => {
-  const ports = servers.map(async (server) => {
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    return (server.address() as AddressInfo).port;
-  });
+  const ports = servers.map((server) => listen(server));
   const [plain, secure] = await Promise.all(ports);
   base = `http://127.0.0.1:${plain}`;
   secureBase = `https://127.0.0.1:${secure}`;

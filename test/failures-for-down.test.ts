@@ -1,7 +1,7 @@
 // The number of failed checks in a row that make a web or port monitor down.
 
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { holdDecision, standbyView, type StandbyMonitor } from "../src/alerts/standby.ts";
 import { app } from "../src/app.ts";
 import { apiProblem, buildBody, emptyForm, failuresHint, formFrom } from "../src/client/lib/form.ts";
@@ -13,7 +13,7 @@ import { isCheckDue, runTick } from "../src/scheduler/tick.ts";
 import { applyPullResult, commitOperations, planOperation, pullCheckKey, setMonitorPaused, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
 import { applySync } from "../src/sync/apply.ts";
 import { buildSnapshot, payloadOf } from "../src/sync/snapshot.ts";
-import { createD1Backend, createSqliteBackend, getAlerts, getEvents, getMonitor, insertMonitor, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { createSqliteBackend, getAlerts, getEvents, getMonitor, insertMonitor, recordingAdapter, resetBackend, d1, sqlite, useBackends, bothAdapters as both } from "./helpers/backends.ts";
 
 const MIN = 60_000;
 /** 2023-11-15T00:00:00Z. */
@@ -22,25 +22,10 @@ const RUNNING = { lastRunAt: null };
 const TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const PULL = { type: "pull", url: "https://example.com/", grace_seconds: 0, notify_type: "webhook", notify_webhook_url: "https://example.invalid/hook" } as const;
 
-let d1: TestBackend;
-let sqlite: TestBackend;
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
-beforeEach(async () => {
+useBackends();beforeEach(async () => {
   await resetBackend(d1.adapter);
   await resetBackend(sqlite.adapter);
 });
-
-function both(name: string, fn: (adapter: DbAdapter, backend: "d1" | "sqlite") => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1.adapter, "d1"));
-  test(`${name} [sqlite]`, async () => fn(sqlite.adapter, "sqlite"));
-}
 
 const result = (adapter: DbAdapter, id: string, minute: number, status: MonitorState) =>
   applyPullResult(adapter, id, { status, message: status === "down" ? "HTTP 503" : "HTTP 200", at: H + minute * MIN }, RUNNING);

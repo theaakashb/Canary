@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import {
   PUBLIC_CLAIM_MS,
@@ -22,51 +22,23 @@ import {
 import { setPublicHistoryDaysStatement, setPublicRefreshSecondsStatement, setVisibility } from "../src/api/settings.ts";
 import type { PublicRefreshSeconds } from "../src/public-refresh.ts";
 import type { ApiBindings } from "../src/api/types.ts";
-import { resetVisibilityCache } from "../src/api/visibility.ts";
 import type { DbAdapter, DbResult, DbStatement } from "../src/db/types.ts";
 import { DAY_MS } from "../src/state/engine.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   insertMonitor,
-  resetBackend,
   type TestBackend,
+  d1,
+  useBackends,
+  bothBackends as both,
 } from "./helpers/backends.ts";
+import { envFor, resetBothAndCaches, ADMIN_TOKEN } from "./helpers/api.ts";
 
-const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 /** 2023-11-15 00:00 UTC. */
 const MIDNIGHT = 1_700_006_400_000;
 
-let d1: TestBackend;
-let sqlite: TestBackend;
+useBackends();
 
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
-
-beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
-  for (const backend of [d1, sqlite]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-  }
-});
-
-function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
-  test(`${name} [d1]`, async () => {
-    await fn(d1);
-  });
-  test(`${name} [sqlite]`, async () => {
-    await fn(sqlite);
-  });
-}
+beforeEach(resetBothAndCaches);
 
 /**
  * Counts queries by kind and, on D1, the rows each one read (`rows_read`).
@@ -157,10 +129,6 @@ async function seedLarge(backend: TestBackend, monitors: number, days: number): 
     )
     .bind(MIDNIGHT, DAY_MS, days)
     .run();
-}
-
-function envFor(backend: TestBackend, db: DbAdapter = backend.adapter): ApiBindings {
-  return { DB: db, ADMIN_TOKEN, TARGET: backend.name === "d1" ? "cloudflare" : "node" };
 }
 
 async function getStatus(env: ApiBindings, query = ""): Promise<Response> {
@@ -376,7 +344,7 @@ both("repeated requests in one isolate read nothing more, whatever the query str
   await seedLarge(backend, 3, 3);
   await setVisibility(backend.adapter, "details");
   const meter = meteredAdapter(backend.adapter);
-  const env = envFor(backend, meter.adapter);
+  const env = envFor(backend, { DB: meter.adapter });
   const first = await getStatus(env);
   assert.equal(first.status, 200);
   const body = await first.text();
@@ -487,7 +455,7 @@ both("a failed read is not cached, holds the isolate back briefly, then recovers
   await flaky.prepare("UPDATE settings SET value = json_set(value, '$.dirty', 1, '$.claimed_at', 0) WHERE key = ?")
     .bind(SNAPSHOT_KEY)
     .run();
-  const refused = await getStatus(envFor(backend, flaky));
+  const refused = await getStatus(envFor(backend, { DB: flaky }));
   assert.equal(refused.status, 503);
   assert.equal(refused.headers.get("cache-control"), "no-store");
   assert.ok(Number(refused.headers.get("retry-after")) > 0);

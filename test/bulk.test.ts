@@ -1,24 +1,14 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import { createSessionValue, SESSION_COOKIE_NAME } from "../src/api/auth.ts";
-import { createD1Backend, createSqliteBackend, racingAdapter, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { racingAdapter, recordingAdapter, resetBackend, d1, sqlite, useBackends } from "./helpers/backends.ts";
 
 const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
-let d1: TestBackend;
-let sqlite: TestBackend;
 
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
-beforeEach(async () => {
+useBackends();beforeEach(async () => {
   resetPublicStatusCache();
   for (const backend of [d1, sqlite]) await resetBackend(backend.adapter);
 });

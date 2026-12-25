@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../src/alerts/limits.ts";
 import { sendReminders } from "../src/alerts/remind.ts";
 import { runScheduledTick, type ScheduledTickReport } from "../src/alerts/run.ts";
@@ -13,7 +13,7 @@ import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS, NODE_LIMITS } from "../src/s
 import { applyPush, commitOperations, type MonitorRecord } from "../src/state/engine.ts";
 import { prepareSync, runPreparedSync } from "../src/sync/client.ts";
 import { readSyncOut } from "../src/sync/state.ts";
-import { createD1Backend, createSqliteBackend, insertMonitor, recordingAdapter, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { insertMonitor, recordingAdapter, resetBackend, d1, sqlite, useBackends, bothAdapters as both } from "./helpers/backends.ts";
 
 /*
  * Reminders through the real scheduled tick, on D1 and node:sqlite, with
@@ -34,8 +34,6 @@ interface Sent {
   body: { event: string; text?: string } & Record<string, unknown>;
 }
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let sent: Sent[] = [];
 /** Paths on the alert host that answer 500. */
 let broken = new Set<string>();
@@ -52,15 +50,7 @@ const net: FetchLike = async (input, init) => {
   return new Response("", { status: broken.has(to) ? 500 : 200 });
 };
 
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
-beforeEach(async () => {
+useBackends();beforeEach(async () => {
   for (const { adapter } of [d1, sqlite]) {
     await resetBackend(adapter);
     await adapter.batch([
@@ -75,11 +65,6 @@ beforeEach(async () => {
   broken = new Set();
   siteUp = false;
 });
-
-function both(name: string, fn: (adapter: DbAdapter) => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1.adapter));
-  test(`${name} [sqlite]`, async () => fn(sqlite.adapter));
-}
 
 function tick(adapter: DbAdapter, at: number, extra: { heartbeatUrl?: string } = {}): Promise<ScheduledTickReport> {
   clock = at;

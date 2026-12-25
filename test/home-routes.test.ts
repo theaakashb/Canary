@@ -2,7 +2,7 @@
 // The fake bindings throw the errors measured on the real ones.
 
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { app } from "../src/app.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { setStandbyForStatement, setVisibility } from "../src/api/settings.ts";
@@ -19,15 +19,15 @@ import { applyPush, type MonitorRecord } from "../src/state/engine.ts";
 import { prepareSync, runPreparedSync } from "../src/sync/client.ts";
 import { readSyncOut } from "../src/sync/state.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getAlerts,
   getDailyRollups,
   getEvents,
   getMonitor,
   insertMonitor,
   resetBackend,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
 } from "./helpers/backends.ts";
 
 const MIN = 60_000;
@@ -39,17 +39,7 @@ const GONE = "ProxyError: destination_unavailable";
 const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const SYNC_TOKEN = "unit-test-sync-token-bbbbbbbbbbbbbbbbbb";
 
-let d1: TestBackend;
-let sqlite: TestBackend;
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
-beforeEach(async () => {
+useBackends();beforeEach(async () => {
   for (const { adapter } of [d1, sqlite]) {
     await resetBackend(adapter);
     await adapter.batch([

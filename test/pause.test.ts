@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { beforeEach } from "node:test";
 import type { DbAdapter } from "../src/db/types.ts";
 import { limitsFor } from "../src/api/limits.ts";
 import { parseUpdateBody, updateMonitorRow } from "../src/api/monitors.ts";
@@ -17,8 +17,6 @@ import {
   type SubCheck,
 } from "../src/state/engine.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getAlerts,
   getEvents,
   getHourlyRollups,
@@ -27,7 +25,10 @@ import {
   racingAdapter,
   recordingAdapter,
   resetBackend,
-  type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  bothAdapters as both,
 } from "./helpers/backends.ts";
 
 const SEC = 1000;
@@ -38,32 +39,12 @@ const WEBHOOK = {
   notify_webhook_url: "https://hooks.example.invalid/hook",
 } as const;
 
-let d1: TestBackend;
-let sqlite: TestBackend;
-
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
+useBackends();
 
 beforeEach(async () => {
   await resetBackend(d1.adapter);
   await resetBackend(sqlite.adapter);
 });
-
-function both(name: string, fn: (adapter: DbAdapter) => Promise<void>): void {
-  test(`${name} [d1]`, async () => {
-    await fn(d1.adapter);
-  });
-  test(`${name} [sqlite]`, async () => {
-    await fn(sqlite.adapter);
-  });
-}
 
 function subchecks(row: MonitorRecord): SubCheck[] {
   return JSON.parse(row.subchecks) as SubCheck[];

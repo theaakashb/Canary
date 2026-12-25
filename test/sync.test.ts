@@ -26,13 +26,15 @@ import { prepareSync, runPreparedSync, SYNC_DAILY_MS, SYNC_STALE_MS } from "../s
 import { SYNC_STALE_MESSAGE } from "../src/alerts/heartbeat.ts";
 import { holdDecision, mainNote, standbyView, type StandbyMonitor } from "../src/alerts/standby.ts";
 import {
-  createD1Backend,
-  createSqliteBackend,
   getMonitor,
   insertMonitor,
   recordingAdapter,
   resetBackend,
   type TestBackend,
+  d1,
+  sqlite,
+  useBackends,
+  bothBackends as both,
 } from "./helpers/backends.ts";
 import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
 
@@ -43,18 +45,13 @@ const BACKUP_TOKEN_SECRET = "654321:BACKUPBACKUPBACKUPBACKUP";
 const MIN = 60_000;
 const H = 1_700_006_400_000;
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let fake: FakeAlerts;
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   fake = await startFakeAlerts();
 });
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   await fake.close();
 });
 
@@ -71,11 +68,6 @@ beforeEach(async () => {
   for (const backend of [d1, sqlite]) await reset(backend.adapter);
   fake.reset();
 });
-
-function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1));
-  test(`${name} [sqlite]`, async () => fn(sqlite));
-}
 
 function envFor(backend: TestBackend, overrides: Partial<ApiBindings> = {}): ApiBindings {
   return {

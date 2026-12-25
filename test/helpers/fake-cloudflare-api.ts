@@ -5,8 +5,8 @@
 
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
-import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
+import { listen } from "./targets.ts";
 
 export interface RecordedRequest {
   method: string;
@@ -189,8 +189,7 @@ export async function startFakeApi(): Promise<FakeApi> {
     unhandled.push(`${method} ${path}`);
     send(200, ok({}));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
+  const port = await listen(server);
   Object.assign(api, {
     url: `http://127.0.0.1:${port}/client/v4`,
     requests,

@@ -1,30 +1,20 @@
 // A token typed in a form that was left open is refused once the alerts go to another server.
 
 import assert from "node:assert/strict";
-import { after, before, beforeEach, test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { bindToken } from "../src/alerts/address.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { app } from "../src/app.ts";
 import { apiProblem, buildBody, formFrom, type FormValues } from "../src/client/lib/form.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import type { DbAdapter } from "../src/db/types.ts";
-import { createD1Backend, createSqliteBackend, getMonitor, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { getMonitor, resetBackend, type TestBackend, d1, sqlite, useBackends } from "./helpers/backends.ts";
 
 const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const A = "https://a.example";
 const B = "https://b.example";
-let d1: TestBackend;
-let sqlite: TestBackend;
 
-before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
-});
-after(async () => {
-  await d1.close();
-  await sqlite.close();
-});
-beforeEach(async () => {
+useBackends();beforeEach(async () => {
   for (const backend of [d1, sqlite]) await resetBackend(backend.adapter);
 });
 

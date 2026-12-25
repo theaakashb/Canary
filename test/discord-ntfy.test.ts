@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, test } from "node:test";
 import { bindToken } from "../src/alerts/address.ts";
 import { sendToDestination, type SendOptions } from "../src/alerts/channels.ts";
@@ -15,37 +14,28 @@ import { limitsFor } from "../src/api/limits.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { applyPush, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
 import { syncCopiedChannels } from "../src/sync/channel.ts";
-import { createD1Backend, createSqliteBackend, getMonitor, insertMonitor, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { getMonitor, insertMonitor, resetBackend, d1, sqlite, useBackends, bothAdapters as both } from "./helpers/backends.ts";
 import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
+import { listen } from "./helpers/targets.ts";
 
 const H = 1_700_006_400_000;
 const MIN = 60_000;
 const NTFY_TOKEN = "tk_not-a-real-token-000000000000";
 const LIMITS: AlertLimits = { ...NODE_ALERT_LIMITS, timeoutMs: 300 };
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let fake: FakeAlerts;
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   fake = await startFakeAlerts();
 });
 after(async () => {
-  await d1.close();
-  await sqlite.close();
   await fake.close();
 });
 beforeEach(async () => {
   for (const backend of [d1, sqlite]) await resetBackend(backend.adapter);
   fake.reset();
 });
-
-function both(name: string, fn: (adapter: DbAdapter) => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1.adapter));
-  test(`${name} [sqlite]`, async () => fn(sqlite.adapter));
-}
 
 const discord = (mode: string): Partial<MonitorRecord> => ({
   notify_type: "webhook",
@@ -116,8 +106,7 @@ test("Discord is sent to API v10, whose 429 wait is in seconds, from the header 
     if (request.url?.includes("/header")) response.writeHead(429, { "retry-after": String(2 * factor) }).end();
     else response.writeHead(429, { "content-type": "application/json" }).end(JSON.stringify({ retry_after: 1.5 * factor }));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const base = `http://127.0.0.1:${await listen(server)}`;
   const options: SendOptions = { fetch: (input, init) => fetch(input, init), timeoutMs: 2000, allowPrivateTargets: true };
   try {
     for (const [path, waited] of [

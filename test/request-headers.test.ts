@@ -3,7 +3,6 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type RequestListener } from "node:http";
 import { createServer as createTlsServer } from "node:https";
-import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, test } from "node:test";
 import { bindToken } from "../src/alerts/address.ts";
 import { changeAgentConfig, newAgentSecret } from "../src/alerts/agent.ts";
@@ -11,9 +10,7 @@ import { NODE_ALERT_LIMITS } from "../src/alerts/limits.ts";
 import { runScheduledTick } from "../src/alerts/run.ts";
 import { limitsFor } from "../src/api/limits.ts";
 import { getMonitorRow, parseCreateBody, parseUpdateBody } from "../src/api/monitors.ts";
-import { resetPublicStatusCache } from "../src/api/public-cache.ts";
 import type { ApiBindings } from "../src/api/types.ts";
-import { resetVisibilityCache } from "../src/api/visibility.ts";
 import { app } from "../src/app.ts";
 import { apiProblem, buildBody, emptyForm, formFrom, typedByPerson, type FormValues } from "../src/client/lib/form.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
@@ -27,20 +24,19 @@ import { countingFetch } from "../src/scheduler/worker-fetch.ts";
 import type { MonitorRecord } from "../src/state/engine.ts";
 import { applySync } from "../src/sync/apply.ts";
 import { buildSnapshot, payloadOf } from "../src/sync/snapshot.ts";
-import { createD1Backend, createSqliteBackend, insertMonitor, resetBackend, type TestBackend } from "./helpers/backends.ts";
+import { createSqliteBackend, insertMonitor, sqlite, useBackends, bothBackends as both } from "./helpers/backends.ts";
 import { startFakeAlerts, type FakeAlerts } from "./helpers/fake-alerts.ts";
 import { makeCertificate } from "./helpers/tls.ts";
+import { listen } from "./helpers/targets.ts";
 import { startWorkerd } from "./helpers/workerd.ts";
+import { resetBothAndCaches, ADMIN_TOKEN } from "./helpers/api.ts";
 
-const ADMIN_TOKEN = "unit-test-admin-token-aaaaaaaaaaaaaaaa";
 const USER = "marker-user";
 const PASS = "marker-päss:word";
 const KEY = "marker-header-value";
 const LOGIN = Buffer.from(`${USER}:${PASS}`, "utf8").toString("base64");
 const NODE = limitsFor("node");
 
-let d1: TestBackend;
-let sqlite: TestBackend;
 let alerts: FakeAlerts;
 const stops: (() => void)[] = [];
 
@@ -61,12 +57,12 @@ async function site(tls?: { key: string; cert: string }, host = "127.0.0.1"): Pr
     response.writeHead(ok ? 200 : 401).end(ok ? "ok" : `refused ${authorization} ${key}`);
   };
   const server = tls ? createTlsServer(tls, handle) : createServer(handle);
-  await new Promise<void>((resolve) => server.listen(0, host, resolve));
+  const port = await listen(server, host);
   stops.push(() => {
     server.closeAllConnections();
     server.close();
   });
-  return { origin: `${tls ? "https" : "http"}://${host}:${(server.address() as AddressInfo).port}`, seen };
+  return { origin: `${tls ? "https" : "http"}://${host}:${port}`, seen };
 }
 
 let a: Site;
@@ -74,34 +70,21 @@ let b: Site;
 let secureA: Site;
 let secureB: Site;
 
+useBackends();
 before(async () => {
-  d1 = await createD1Backend();
-  sqlite = await createSqliteBackend();
   alerts = await startFakeAlerts();
   const certificate = makeCertificate();
   [a, b, secureA, secureB] = await Promise.all([site(), site(), site(certificate), site(certificate)]);
 });
 after(async () => {
   for (const stop of stops) stop();
-  await d1.close();
-  await sqlite.close();
   await alerts.close();
 });
 beforeEach(async () => {
-  resetVisibilityCache();
-  resetPublicStatusCache();
+  await resetBothAndCaches();
   alerts.reset();
   for (const each of [a, b, secureA, secureB]) each.seen.length = 0;
-  for (const backend of [d1, sqlite]) {
-    await resetBackend(backend.adapter);
-    await backend.adapter.prepare("DELETE FROM settings").run();
-  }
 });
-
-function both(name: string, fn: (backend: TestBackend) => Promise<void>): void {
-  test(`${name} [d1]`, async () => fn(d1));
-  test(`${name} [sqlite]`, async () => fn(sqlite));
-}
 
 const secretsFor = (url: string): Partial<MonitorRecord> => ({
   basic_auth: bindToken(url, LOGIN),
