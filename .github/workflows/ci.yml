@@ -9,7 +9,51 @@ permissions:
   contents: read
 
 jobs:
+  # Required by the rules on main, so the name stays. GitHub counts a skipped
+  # required job as passed: always() makes this one run whatever happened to
+  # the jobs it stands for, and it passes only if each of them succeeded.
   checks:
+    if: always()
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every job succeeded
+        env:
+          RESULTS: test=${{ needs.test.result }} build=${{ needs.build.result }}
+        run: |
+          echo "$RESULTS"
+          test "$RESULTS" = "test=success build=success"
+
+  test:
+    strategy:
+      # One failing group does not hide failures in the others.
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: test
+        shell: bash # with pipefail, so a failing test fails the step
+        env:
+          # From the job's place in the matrix, so no edit to the list can leave a group out.
+          GROUP_INDEX: ${{ strategy.job-index }}
+          GROUP_COUNT: ${{ strategy.job-total }}
+        run: |
+          TEST_SHARD="$((GROUP_INDEX + 1))/$GROUP_COUNT" make test | tee test.log
+          # Node passes when no file matches or a group is empty.
+          grep -Eq '^ℹ tests [1-9]' test.log || { echo "This group ran no tests"; exit 1; }
+
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -25,8 +69,6 @@ jobs:
         run: make lint
       - name: typecheck
         run: make typecheck
-      - name: test
-        run: make test
       - name: build
         run: npm run build
       - name: build public page

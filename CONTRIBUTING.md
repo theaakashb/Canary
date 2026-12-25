@@ -25,7 +25,7 @@ make test
 - `make typecheck` generates Worker types from `cloudflare.config.ts` and runs `tsc --noEmit` for the server and client code.
 - `make test` runs the `node --test` suite.
 
-CI runs the same three commands. It also builds both targets, smoke tests the health route and page under Node and `cf dev`, builds the Docker image and checks the container's health route, and scans the full Git history for secrets.
+CI runs the same three commands, with the tests split into groups that run side by side. `TEST_SHARD=1/4 make test` runs the first of four groups. CI also builds both targets, smoke tests the health route and page under Node and `cf dev`, builds the Docker image and checks the container's health route, and scans the full Git history for secrets.
 
 If your change is one people can see, also check it in the running app: [docs/verify.md](docs/verify.md).
 
