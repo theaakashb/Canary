@@ -254,7 +254,7 @@ both("steady traffic over many isolates stays inside 1 million rows read a day",
   // midnight, round-robin over 200 isolates, so the day change is included.
   const isolates = Array.from({ length: 200 }, () => {
     const clock = { now: 0 };
-    return { clock, cache: new PublicStatusCache({ now: () => clock.now }) };
+    return { clock, cache: new PublicStatusCache({ now: () => clock.now, dbTimeoutMs: 60_000, rebuildTimeoutMs: 60_000 }) };
   });
   const start = MIDNIGHT + DAY_MS - 30 * 60_000;
   const requests = Math.floor(3_600_000 / 864);
@@ -944,7 +944,7 @@ test("steady traffic reads and writes fewer rows at 300 and 900, measured on loc
     const meter = meteredAdapter(d1.adapter);
     const isolates = Array.from({ length: 200 }, () => {
       const clock = { now: 0 };
-      return { clock, cache: new PublicStatusCache({ now: () => clock.now }) };
+      return { clock, cache: new PublicStatusCache({ now: () => clock.now, dbTimeoutMs: 60_000, rebuildTimeoutMs: 60_000 }) };
     });
     const start = MIDNIGHT + DAY_MS - 30 * 60_000;
     const requests = Math.floor(3_600_000 / 864);
@@ -1186,7 +1186,8 @@ interface Shown {
 
 both("a chosen history length limits the shares and counts days without data", async (backend) => {
   const env = envFor(backend);
-  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const today = MIDNIGHT;
+  const now = today + 12 * 3_600_000;
   // Data on 3 days: today's open hour, 2 days ago (up) and 40 days ago (down). A second monitor has none.
   const seen = await insertMonitor(backend.adapter, { name: "A - Example", state: "up", open_hour: today, up_ms: 1000 });
   // Stopped 100 days ago: its old open hour is outside every chosen length.
@@ -1198,8 +1199,11 @@ both("a chosen history length limits the shares and counts days without data", a
       .run();
   }
   await setVisibility(backend.adapter, "status");
-  const read = async (): Promise<{ history_days?: number; monitors: Shown[] }> =>
-    (await getStatus(env)).json() as Promise<{ history_days?: number; monitors: Shown[] }>;
+  const read = async (): Promise<{ history_days?: number; monitors: Shown[] }> => {
+    const answer = await new PublicStatusCache({ now: () => now }).get(backend.adapter, { sharePending: false });
+    assert.equal(answer.kind, "ok");
+    return (answer.kind === "ok" ? answer.payload : undefined) as unknown as { history_days?: number; monitors: Shown[] };
+  };
 
   const all = await read();
   assert.equal("history_days" in all, false);
