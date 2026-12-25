@@ -173,6 +173,44 @@ function portTurn(row: MonitorRecord, limits: Pick<TickLimits, "maxSilentPorts">
 export const HOME_FIRST_MINUTES = 10;
 export const HOME_FIRST_EVERY = 29;
 
+/**
+ * The home checks on "no data" that follow redirects and have their turn this
+ * minute: once every interval, rounded up to whole minutes. They need 4 free
+ * subrequests at once, which web checks may never leave together, so in their
+ * turn they go before everything else. That is no more than the check budget
+ * counts for them, so other checks still fit while home stays unreachable.
+ *
+ * The minute comes from the place in the list of all monitors that follow
+ * redirects, which a result does not change. Consecutive places for the same
+ * kind and interval spread the turns, so that they do not share a minute. If
+ * more meet than fit, longer intervals go first.
+ *
+ * A turn in a minute without a completed tick is taken at the next tick, or a
+ * minute that is missed every time could keep a check waiting for good. Only
+ * the last `TURN_CATCH_UP_MINUTES` count, so that an outage of Canary itself
+ * does not bring every turn at once.
+ */
+const TURN_CATCH_UP_MINUTES = 5;
+function homeRedirectTurns(rows: readonly MonitorRecord[], now: number, limits: TickLimits, lastRunAt: number | null): MonitorRecord[] {
+  if (limits.subrequests === Number.POSITIVE_INFINITY) return [];
+  const minute = Math.floor(now / 60_000);
+  // Without a last run, or with one ahead of a clock set back, only this minute counts.
+  const last = lastRunAt === null || lastRunAt > now ? minute - 1 : Math.floor(lastRunAt / 60_000);
+  const after = Math.max(last, minute - TURN_CATCH_UP_MINUTES);
+  const hasTurn = (row: MonitorRecord, place: number): boolean => {
+    const every = Math.ceil(row.interval_seconds / 60);
+    return Math.floor((minute + place) / every) > Math.floor((after + place) / every);
+  };
+  return rows
+    .filter((row) => row.follow_redirects && row.type === "pull" && !isPortUrl(row.url))
+    .sort(
+      (a, b) =>
+        Number(hasBodyCheck(a)) - Number(hasBodyCheck(b)) || a.interval_seconds - b.interval_seconds || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+    .filter((row, place) => waitsForHome(row) && isCheckDue(row, now, limits) && hasTurn(row, place))
+    .sort((a, b) => b.interval_seconds - a.interval_seconds);
+}
+
 function compareKeywordDue(a: MonitorRecord, b: MonitorRecord): number {
   const waits = waitsForHome(a) - waitsForHome(b);
   if (waits !== 0) return waits;
@@ -193,18 +231,23 @@ function compareKeywordDue(a: MonitorRecord, b: MonitorRecord): number {
  * For the subrequest budget, selection stops at the first monitor that does
  * not fit, so one that follows redirects is not passed over by cheaper ones
  * and goes first on the next tick. Ports may use the places it leaves empty.
+ * A home check on "no data" that does not fit stops nothing: it has its own
+ * turn (see `homeRedirectTurns`).
  *
  * On Cloudflare the order is: web checks, ports that worked, the first
  * `maxSilentPorts` failing ports, home checks on "no data", the other failing
  * ports. A tick meets no more silent ports than that, so the others would only
  * hold places a home check needs to recover. In some minutes the home checks
  * go before all ports (see `HOME_FIRST_MINUTES`).
+ *
+ * `lastRunAt` is the start of the last completed tick.
  */
-export function planChecks(rows: readonly MonitorRecord[], now: number, limits: TickLimits): TickPlan {
+export function planChecks(rows: readonly MonitorRecord[], now: number, limits: TickLimits, lastRunAt: number | null = null): TickPlan {
   const homeTurn = Math.floor(now / 60_000) % HOME_FIRST_EVERY < HOME_FIRST_MINUTES ? 0.5 : 3;
   const turn = (row: MonitorRecord): number => portTurn(row, limits) || waitsForHome(row) * homeTurn;
+  const first = homeRedirectTurns(rows, now, limits, lastRunAt);
   const base = rows
-    .filter((row) => isCheckDue(row, now, limits))
+    .filter((row) => isCheckDue(row, now, limits) && !first.includes(row))
     .sort((a, b) => turn(a) - turn(b) || (a.own_at ?? -1) - (b.own_at ?? -1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const later = new Set(base.filter((row) => portTurn(row, limits) === 2).slice(limits.maxSilentPorts));
   base.sort((a, b) => Number(later.has(a)) - Number(later.has(b)));
@@ -212,7 +255,7 @@ export function planChecks(rows: readonly MonitorRecord[], now: number, limits: 
   // base order; monitors without a keyword stay exactly where they were.
   const keywordRows = base.filter((row) => hasBodyCheck(row)).sort(compareKeywordDue);
   let keywordIndex = 0;
-  const due = base.map((row) => (hasBodyCheck(row) ? keywordRows[keywordIndex++]! : row));
+  const due = [...first, ...base.map((row) => (hasBodyCheck(row) ? keywordRows[keywordIndex++]! : row))];
   const checks: MonitorRecord[] = [];
   const deferred: MonitorRecord[] = [];
   let reserved = 0;
@@ -231,7 +274,7 @@ export function planChecks(rows: readonly MonitorRecord[], now: number, limits: 
     const cost = checkSubrequestCost(Boolean(row.follow_redirects), limits);
     if (reserved + cost > limits.subrequests) {
       deferred.push(row);
-      webFull = true;
+      webFull ||= !waitsForHome(row);
       continue;
     }
     reserved += cost;
@@ -429,7 +472,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
       }
     }
 
-    const plan = planChecks([...rows.values()], startedAt, limits);
+    const plan = planChecks([...rows.values()], startedAt, limits, lastRunAt);
     report.due = plan.checks.length + plan.deferred.length;
     report.deferred = plan.deferred.length;
 
