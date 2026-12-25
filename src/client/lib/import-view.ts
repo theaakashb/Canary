@@ -272,7 +272,7 @@ export function certificateExpiryLine(preview: KumaPreview, sourceIds: readonly 
 
 export function translateGap(gap: string): string {
   if (gap.startsWith("This monitor is paused in Uptime Kuma.")) return "Starts paused, as it is in Uptime Kuma.";
-  if (gap.startsWith("HTTP basic auth was left out")) return "Login left out; turn on logins to include it.";
+  if (gap.startsWith("HTTP basic auth was left out")) return "Login left out, so this monitor will usually show as down; turn on logins to include it.";
   if (gap.startsWith("HTTP basic auth")) return gap.replace("HTTP basic auth was not imported.", "The login is not imported.");
   if (gap.startsWith("Custom HTTP request headers were left out")) return "Request headers left out; turn on headers to include them.";
   if (gap.startsWith("Custom HTTP request headers")) return gap.replace("Custom HTTP request headers were not imported.", "The request headers are not imported.");
