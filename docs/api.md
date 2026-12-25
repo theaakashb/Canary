@@ -61,6 +61,7 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `GET` | `/api/v1/installation` | The installation's facts and limits. See [Installation](#installation). |
 | `POST` | `/api/v1/monitors/pause` | Pause every monitor, with the same optional duration body. |
 | `POST` | `/api/v1/monitors/resume` | Resume every monitor. |
+| `POST` | `/api/v1/monitors/bulk` | Change chosen monitors. See [Several monitors at once](#several-monitors-at-once). |
 | `GET` | `/api/v1/maintenance-windows` | List maintenance windows: `{"windows": [...]}`. |
 | `POST` | `/api/v1/maintenance-windows` | Create a maintenance window. Returns 201 and the window. |
 | `GET` | `/api/v1/maintenance-windows/:id` | One maintenance window, or 404. |
@@ -296,6 +297,24 @@ The list is cheap to poll: the settled days of every monitor come from one store
 Changing a pull monitor's check settings (`url`, `method`, `expected_status`, `timeout_ms`, `latency_threshold_ms`, `follow_redirects`, `ignore_tls`, `keyword`) resets its failure count, so a failure of the old target does not count against the new one. Edits and pauses use the scheduler's last run and any gap it has not closed yet, so time when Canary was not running is never counted as a state.
 
 Changing `interval_seconds` or `grace_seconds` first credits the time so far under the old deadline (a deadline that has already passed is applied). Then it moves a pending deadline to one full new interval plus grace from the change. So the change itself never causes a missed push, and a shorter interval takes effect at once.
+
+## Several monitors at once
+
+`POST /api/v1/monitors/bulk` takes `ids` (1 to 500 monitor ids) and an `action`:
+
+| `action` | Also send | What it does |
+|---|---|---|
+| `"pause"` | `duration_seconds`, optional | Pauses them. A timed pause leaves an open-ended pause as it is. |
+| `"resume"` | | Resumes them. |
+| `"group"` | `group`, a name or `null` | Sets or removes their group. |
+| `"alerts"` | `alerts`, an object with `notify_type` and any other `notify_*` field | Changes their alert settings as `PATCH` would. |
+| `"delete"` | | Deletes them with their rollups, events and alerts. At most 50 on Cloudflare. |
+
+The answer is 200 with `monitors` (every monitor, as the list returns them) and `refused`, a list of `{"id", "name", "message"}` for the monitors left as they were. The others are changed, so check `refused`. `name` is `null` for an id that no monitor has. A malformed request is refused with 400 and changes nothing.
+
+On Cloudflare a delete of more than 50 is refused with 400, because removing their history spends the daily D1 write quota. Turning alerts off (`"notify_type": null`) empties every stored alert setting.
+
+Copied monitors are refused while the copy is on. If resuming would exceed the Cloudflare budget, every chosen monitor with an open-ended pause is refused and the other chosen ones resume.
 
 ## Maintenance windows
 

@@ -8,3 +8,13 @@ import type { DbAdapter, DbStatement } from "../db/types.ts";
 export function clearSentStateStatement(adapter: DbAdapter, monitorId: string): DbStatement {
   return adapter.prepare("UPDATE alert_status SET sent_state = NULL, sent_note = NULL WHERE monitor_id = ?").bind(monitorId);
 }
+
+/** The same for every monitor a write left at `rev` with its alerts off. */
+export function clearSentStateForRevStatement(adapter: DbAdapter, rev: string): DbStatement {
+  return adapter
+    .prepare(
+      `UPDATE alert_status SET sent_state = NULL, sent_note = NULL
+       WHERE monitor_id IN (SELECT id FROM monitors WHERE rev = ? AND notify_type IS NULL)`,
+    )
+    .bind(rev);
+}

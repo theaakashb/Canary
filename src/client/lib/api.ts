@@ -119,6 +119,20 @@ interface ApiSettings {
   standby_for?: string | null;
 }
 
+export type BulkAction =
+  | { action: "pause"; duration_seconds?: number }
+  | { action: "resume" }
+  | { action: "group"; group: string | null }
+  | { action: "alerts"; alerts: Record<string, unknown> }
+  | { action: "delete" };
+
+/** A monitor a bulk action left as it was. `name` is null when it no longer exists. */
+export interface Refusal {
+  id: string;
+  name: string | null;
+  message: string;
+}
+
 export const api = {
   signIn: (token: string) => call<{ expires_at: number }>("POST", "/session", { token }),
   signOut: () => call<void>("DELETE", "/session"),
@@ -129,6 +143,7 @@ export const api = {
   pause: (id: string, seconds?: number) =>
     call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/pause`, seconds === undefined ? undefined : { duration_seconds: seconds }),
   resume: (id: string) => call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/resume`),
+  bulk: (ids: string[], action: BulkAction) => call<{ monitors: ApiMonitor[]; refused: Refusal[] }>("POST", "/monitors/bulk", { ids, ...action }),
   testAlert: (id: string) => call<{ ok: true }>("POST", `/monitors/${encodeURIComponent(id)}/test-alert`),
   uptime: (id: string) => call<ApiUptime>("GET", `/monitors/${encodeURIComponent(id)}/uptime`),
   history: (id: string) => call<ApiHistory>("GET", `/monitors/${encodeURIComponent(id)}/history`),

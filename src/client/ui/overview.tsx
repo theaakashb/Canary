@@ -26,6 +26,7 @@ import type { Actions, Data } from "./app.tsx";
 import { Top } from "./app.tsx";
 import { PauseDialog } from "./dialogs.tsx";
 import { Bird, Chevron, Chip, Days, Fig, Uptime } from "./parts.tsx";
+import { Selection } from "./select.tsx";
 import { SidePage } from "./side.tsx";
 
 function Flags({ m }: { m: ApiMonitor }) {
@@ -49,8 +50,10 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
   const [view, setView] = useState(prefs.view());
   const [opened, setOpened] = useState<Set<string>>(new Set());
   const [pausing, setPausing] = useState<ApiMonitor[]>();
+  const [selecting, setSelecting] = useState(false);
   const top = useMemo(() => hero(monitors, now), [monitors, now]);
-  const list = useMemo(() => listing(monitors.filter((m) => matches(m, query))), [monitors, query]);
+  const found = useMemo(() => monitors.filter((m) => matches(m, query)), [monitors, query]);
+  const list = useMemo(() => listing(found), [found]);
   const showDays = monitors.some((m) => m.days !== undefined);
   const showUptime = monitors.some((m) => m.uptime_30d !== undefined);
   const lost = data.error !== undefined;
@@ -154,10 +157,15 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
         onInput={(e) => setQuery(e.currentTarget.value)}
       />
       <div class="cn-row-actions">
-        <button type="button" class="cn-btn cn-btn-text" onClick={switchView}>
-          {view === "tiles" ? "Show timeline" : "Show tiles"}
+        <button type="button" class="cn-btn cn-btn-text" onClick={() => setSelecting(!selecting)}>
+          {selecting ? "Done selecting" : "Select"}
         </button>
-        {view === "timeline" && list.groups.length && !query.trim() ? (
+        {selecting ? null : (
+          <button type="button" class="cn-btn cn-btn-text" onClick={switchView}>
+            {view === "tiles" ? "Show timeline" : "Show tiles"}
+          </button>
+        )}
+        {!selecting && view === "timeline" && list.groups.length && !query.trim() ? (
           <button type="button" class="cn-btn cn-btn-text" onClick={() => setOpened(allOpen ? new Set() : new Set(list.groups.map((g) => g.name)))}>
             {allOpen ? "Close all" : "Open all"}
           </button>
@@ -185,7 +193,13 @@ export function MonitorsPage({ data, actions, open }: { data: Data; actions: Act
           ))}
         </section>
       ) : null}
-      {view === "tiles" ? (
+      {selecting ? (
+        <section class={`cn-table-card${lost ? " cn-is-stale" : ""}`} aria-label="Monitors">
+          {tools}
+          {found.length === 0 ? nothing : null}
+          <Selection monitors={monitors} shown={found} now={now} actions={actions} maintenance={monitors.some((m) => m.pause_reason !== undefined)} cloudflare={data.installation?.platform === "cloudflare"} />
+        </section>
+      ) : view === "tiles" ? (
         <>
           <section class="cn-table-card" aria-label="Monitors">
             {tools}

@@ -6,6 +6,11 @@
 
 import { CLOUDFLARE_LIMITS, checkSubrequestCost } from "./scheduler/limits.ts";
 
+/** Monitors one bulk request may name. */
+export const MAX_BULK_IDS = 500;
+/** On Cloudflare a delete takes its history with it, hundreds of rows a monitor out of 100,000 writes a day. */
+export const CLOUDFLARE_MAX_BULK_DELETE = 50;
+
 export interface BudgetLimits {
   maxPullPerMinute: number | null;
   maxTotalPerMinute: number | null;

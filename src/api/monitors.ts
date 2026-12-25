@@ -289,20 +289,20 @@ export function parseGroup(value: unknown): ParseResult<string | null> {
 /**
  * The spelling of an existing group that matches `group` ignoring case, so
  * "web" joins "Web" rather than starting a second group; `group` itself when
- * no other monitor has it. Reads every other monitor's group (one row each).
+ * no monitor outside `excludeIds` has it. Reads those monitors' groups (one row each).
  */
 export async function canonicalGroupName(
   db: DbAdapter,
   group: string | null,
-  excludeId: string | null,
+  excludeIds: readonly string[],
 ): Promise<string | null> {
   if (group === null) return null;
   const key = group.toLowerCase();
   const result = await db
     .prepare(
-      "SELECT group_name FROM monitors WHERE group_name IS NOT NULL AND id <> ? ORDER BY created_at ASC, id ASC",
+      "SELECT group_name FROM monitors WHERE group_name IS NOT NULL AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY created_at ASC, id ASC",
     )
-    .bind(excludeId ?? "")
+    .bind(JSON.stringify(excludeIds))
     .all<{ group_name: string }>();
   return result.results.find((row) => row.group_name.toLowerCase() === key)?.group_name ?? group;
 }
@@ -857,8 +857,9 @@ export async function updateMonitorRow(
   return (results[0]?.meta.changes ?? 0) > 0;
 }
 
-export async function deleteMonitorRow(db: DbAdapter, id: string): Promise<boolean> {
-  const result = await db.prepare("DELETE FROM monitors WHERE id = ?").bind(id).run();
+/** Delete monitors; their history and waiting alerts go with them (foreign keys). */
+export async function deleteMonitorRows(db: DbAdapter, ids: readonly string[]): Promise<boolean> {
+  const result = await db.prepare("DELETE FROM monitors WHERE id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(ids)).run();
   return (result.meta.changes ?? 0) > 0;
 }
 
@@ -909,4 +910,16 @@ export async function checkMonitorBudget(
   const previousSet = previous === undefined ? undefined : previous === null ? others : [...others, previous];
   const result = checkCheckBudget([...others, candidate], limits, previousSet);
   return result.ok ? null : result.message;
+}
+
+/** A stored monitor row as the budget sees it. */
+export function storedBudgetMonitor(row: MonitorRecord): BudgetMonitor {
+  return {
+    type: row.type,
+    interval_seconds: row.interval_seconds,
+    follow_redirects: row.follow_redirects,
+    keyword: row.keyword !== null && row.keyword.length > 0,
+    paused: row.paused !== 0,
+    paused_until: row.paused_until ?? null,
+  };
 }

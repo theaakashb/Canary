@@ -504,7 +504,7 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - When the token is unset, short or invalid, every `/api/v1` route refuses with 503 and the Node server logs why; the health route still answers.
 - No endpoint runs SQL or restarts anything. The admin token is never returned.
 
-**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause` and `/resume`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds` and `standby_for`), `GET|PATCH /api/v1/agent`, `POST /api/v1/agent/secret`, `GET /api/v1/agent/preview`, `POST /api/v1/agent/test`, `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
+**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause` and `/resume`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `POST /api/v1/monitors/bulk` (chosen monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds` and `standby_for`), `GET|PATCH /api/v1/agent`, `POST /api/v1/agent/secret`, `GET /api/v1/agent/preview`, `POST /api/v1/agent/test`, `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
 
 - Every route other than sign-in and the copy endpoint rejects a missing or wrong credential with 401. An `Authorization` header is checked as a Bearer token only.
 - Admin responses carry `Cache-Control: no-store`.
@@ -528,6 +528,14 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - White space is trimmed and each run of it becomes one space; empty is no group; at most 64 characters.
 - Control and format characters are refused, except the zero-width joiner that emoji use. Text that is not valid Unicode, or has no visible character, is refused too.
 - A name that matches another monitor's group ignoring case takes that group's spelling.
+
+**Several monitors at once.** `POST /api/v1/monitors/bulk` pauses, resumes, groups, sets the alerts of, or deletes up to 500 chosen monitors. Each follows the rules of the single-monitor action. A monitor that cannot be changed is left as it is and listed in `refused` with the reason; the others are changed.
+
+- A timed pause leaves an open-ended pause as it is, as pause-all does.
+- When resuming would exceed the Cloudflare budget, every chosen monitor with an open-ended pause stays paused, so none is picked over another. Chosen monitors that already count (timed or maintenance pauses) resume.
+- On Cloudflare one bulk delete takes at most 50 monitors (more is 400). Their history goes with them, and each row removed is a row written: about 530 a monitor with a year of daily and a week of hourly figures, as measured on local D1, so about 27,000 of the day's 100,000 writes for 50. Single and repeated deletes are not limited.
+- Alert settings are written from the request only, never from another monitor's row, and turning them off empties every one. The write matches each monitor's `rev` and is tried again for a monitor that changed meanwhile.
+- The number of D1 queries does not grow with the number of monitors (a `batch()` counts as one), so 500 stay inside 50. A request that loses a race reads and writes again, as a tick does.
 
 **Uptime figures.** Days are UTC days, as the daily rollups are. A day or hour without data is `null`, and shares are of the time with data, `null` when there is none, so unknown time never reads as uptime.
 
