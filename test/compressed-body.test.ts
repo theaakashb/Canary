@@ -197,7 +197,7 @@ before(async () => {
   base = `http://127.0.0.1:${plain}`;
   secureBase = `https://127.0.0.1:${secure}`;
   worker = await startWorkerd(WORKER, [
-    ...["http-check", "worker-fetch", "keyword", "certificate", "failure", "target"].map((name) => `scheduler/${name}.ts`),
+    ...["http-check", "worker-fetch", "keyword", "certificate", "failure", "limits", "target"].map((name) => `scheduler/${name}.ts`),
     "state/engine.ts",
     "access/ip.ts",
   ]);
