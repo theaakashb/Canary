@@ -1116,6 +1116,9 @@ test("the site build swaps the import page for a stub and emits no WASM", () => 
   });
   assert.equal(result.status, 0, result.stderr);
   const files = readdirSync(join(ROOT, "dist-site"), { recursive: true, encoding: "utf8" }) as string[];
+  for (const name of ["Doto.woff2", "Geist.woff2", "GeistMono.woff2", "Doto-OFL.txt", "Geist-OFL.txt", "GeistMono-OFL.txt"]) {
+    assert.ok(files.includes(join("fonts", name)), `${name} was not built`);
+  }
   assert.equal(files.some((f) => f.endsWith(".wasm")), false, "a WASM file was built");
   assert.equal(files.some((f) => f.includes("sql-wasm")), false, "the sql.js chunk was built");
   const script = files.find((f) => f.startsWith("assets/site-") && f.endsWith(".js"));
