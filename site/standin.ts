@@ -258,7 +258,6 @@ function seededRandom(text: string): () => number {
 }
 
 function seedDays(seed: SeedMonitor, now: number): (ApiFigure | null)[] {
-  const daysStart = dayStart(now) - (HISTORY_DAYS - 1) * DAY_MS;
   const days: (ApiFigure | null)[] = Array.from({ length: HISTORY_DAYS }, () => null);
   if (!seed.shares) return days;
   // The older 335 days are up; the last 30 days carry the invented shares, with today elapsed so far.
@@ -291,7 +290,6 @@ function seedDays(seed: SeedMonitor, now: number): (ApiFigure | null)[] {
       day.up_ms -= amount;
     }
   }
-  void daysStart;
   return days;
 }
 
@@ -320,7 +318,7 @@ function seedHours(days: readonly (ApiFigure | null)[], daysStart: number, now: 
   return { hours, hoursStart };
 }
 
-function seedAlerts(days: readonly (ApiFigure | null)[], daysStart: number, now: number, timeOfDay: number): StoredAlert[] {
+function seedAlerts(days: readonly (ApiFigure | null)[], daysStart: number, timeOfDay: number): StoredAlert[] {
   const alerts: StoredAlert[] = [];
   const first = Math.max(0, HISTORY_DAYS - 90);
   for (let i = first; i < HISTORY_DAYS; i++) {
@@ -345,7 +343,6 @@ function seedAlerts(days: readonly (ApiFigure | null)[], daysStart: number, now:
       push("up", windows.degraded.end, { ms: windows.degraded.end - windows.degraded.start, states: ["degraded"] });
     }
   }
-  void now;
   return alerts;
 }
 
@@ -359,7 +356,7 @@ function seedMonitor(seed: SeedMonitor, index: number, now: number): StoredMonit
   const daysStart = dayStart(now) - (HISTORY_DAYS - 1) * DAY_MS;
   const timeOfDay = lastAt - dayStart(lastAt);
   const { hours, hoursStart } = seedHours(days, daysStart, now, timeOfDay);
-  const alerts = seedAlerts(days, daysStart, now, timeOfDay);
+  const alerts = seedAlerts(days, daysStart, timeOfDay);
   const results: ApiResult[] = [];
   if (!nodata) {
     const base = seed.base_ms ?? 120;
@@ -1220,7 +1217,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
     return monitor;
   }
 
-  function updateMonitor(m: StoredMonitor, body: Record<string, unknown>, now: number, previous: readonly StoredMonitor[]): Failure | null {
+  function updateMonitor(m: StoredMonitor, body: Record<string, unknown>, previous: readonly StoredMonitor[]): Failure | null {
     const text = (key: string, max: number): string | null | undefined => {
       if (!(key in body)) return undefined;
       const value = body[key];
@@ -1287,7 +1284,6 @@ export function createStandin(options: StandinOptions = {}): Standin {
       if (!isFailures(body.failures_for_down)) return apiFailure(400, "invalid_request", FAILURES_REFUSED);
       m.failures_for_down = body.failures_for_down;
     }
-    void now;
     const over = budgetProblem(state.monitors, previous);
     if (over) return over;
     return null;
@@ -1519,7 +1515,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
           m.manual_paused_until = null;
           if (!body.paused) m.next_check_at = now + 800;
         }
-        const problem = updateMonitor(m, body, now, previous);
+        const problem = updateMonitor(m, body, previous);
         if (problem) {
           Object.assign(m, snapshot);
           return fail(problem.status, problem.error, problem.message);
