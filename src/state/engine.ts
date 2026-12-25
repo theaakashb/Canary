@@ -353,6 +353,14 @@ function effectiveMessage(row: MonitorRecord, subchecks: readonly SubCheck[]): s
 }
 
 /**
+ * The words for a change this result causes. The first state after no data can
+ * come from a sub-check that failed before it, so then the result's own text is not the reason.
+ */
+function changeMessage(draft: MonitorWrite, previous: MonitorState | null, message: string): string {
+  return previous === null ? effectiveMessage(draft.row, draft.subchecks) : message;
+}
+
+/**
  * A pull failure keeps the current state until `PULL_FAILURES_FOR_DOWN` in a
  * row; any other result is the state.
  */
@@ -1008,7 +1016,8 @@ function planPush(row: MonitorRecord, input: PushInput, context: EngineContext):
 
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
-  recordStateChange(draft, previous, next, message || input.status, now, now, context);
+  const reason = changeMessage(draft, previous, message || input.status);
+  recordStateChange(draft, previous, next, reason, now, now, context);
 
   if (check !== null) {
     // Charge the whole write, less what expiries in it already charged, and
@@ -1103,7 +1112,8 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
 
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
-  recordStateChange(draft, previous, next, message || input.status, now, now, context);
+  const reason = changeMessage(draft, previous, message || input.status);
+  recordStateChange(draft, previous, next, reason, now, now, context);
   return { kind: "write", write: draft };
 }
 
