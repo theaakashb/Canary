@@ -15,7 +15,7 @@ import type { DbAdapter, DbStatement } from "../db/types.ts";
 import { limitsFor } from "../api/limits.ts";
 import { checkCheckBudget, type BudgetMonitor } from "../budget.ts";
 import type { ApiTarget } from "../api/types.ts";
-import { listMonitorRows } from "../api/monitors.ts";
+import { listMonitorRows, storedBudgetMonitor } from "../api/monitors.ts";
 import { getStandbyFor } from "../api/settings.ts";
 import { markPublicSnapshotDirty } from "../api/public-cache.ts";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
@@ -531,14 +531,7 @@ export async function applySync(
 
     // The whole set the backup would run must fit its check budget.
     const budgetMonitors: BudgetMonitor[] = [
-      ...handMade.map((row) => ({
-        type: row.type,
-        interval_seconds: row.interval_seconds,
-        follow_redirects: row.follow_redirects !== 0,
-        keyword: hasBodyCheck(row),
-        paused: row.paused !== 0,
-        paused_until: row.paused_until ?? null,
-      })),
+      ...handMade.map(storedBudgetMonitor),
       ...payload.monitors.map((monitor) => ({
         type: monitor.type,
         interval_seconds: monitor.interval_seconds,
@@ -547,14 +540,7 @@ export async function applySync(
         paused: monitor.paused,
         paused_until: monitor.paused_until,
       })),
-      ...keepExisting.map((row) => ({
-        type: row.type,
-        interval_seconds: row.interval_seconds,
-        follow_redirects: row.follow_redirects !== 0,
-        keyword: hasBodyCheck(row),
-        paused: row.paused !== 0,
-        paused_until: row.paused_until ?? null,
-      })),
+      ...keepExisting.map(storedBudgetMonitor),
     ];
     const budget = checkCheckBudget(budgetMonitors, limits);
     if (!budget.ok) {
