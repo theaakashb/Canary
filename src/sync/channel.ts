@@ -10,6 +10,8 @@ import { copiedAlertsEnabled } from "./active.ts";
 
 interface ChannelRow {
   notify_type: string | null;
+  notify_service: string | null;
+  notify_ntfy_token: string | null;
   notify_webhook_url: string | null;
   notify_telegram_bot_token: string | null;
   notify_telegram_chat_id: string | null;
@@ -18,7 +20,7 @@ interface ChannelRow {
 }
 
 const CHANNEL_COLUMNS =
-  "notify_type, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent";
+  "notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent";
 
 /**
  * Give every copied monitor that alerts the channel of the standby_for
@@ -36,6 +38,8 @@ export async function syncCopiedChannels(adapter: DbAdapter, copyOn = true): Pro
   if (standby === null || standby.notify_type === null) return;
   const values = [
     standby.notify_type,
+    standby.notify_service,
+    standby.notify_ntfy_token,
     standby.notify_webhook_url,
     standby.notify_telegram_bot_token,
     standby.notify_telegram_chat_id,
@@ -43,7 +47,7 @@ export async function syncCopiedChannels(adapter: DbAdapter, copyOn = true): Pro
     standby.notify_telegram_silent,
   ] as const;
   const differs =
-    "notify_type IS NOT ? OR notify_webhook_url IS NOT ? OR notify_telegram_bot_token IS NOT ? " +
+    "notify_type IS NOT ? OR notify_service IS NOT ? OR notify_ntfy_token IS NOT ? OR notify_webhook_url IS NOT ? OR notify_telegram_bot_token IS NOT ? " +
     "OR notify_telegram_chat_id IS NOT ? OR notify_telegram_thread_id IS NOT ? OR notify_telegram_silent IS NOT ?";
   const rows = await adapter
     .prepare(
@@ -58,7 +62,7 @@ export async function syncCopiedChannels(adapter: DbAdapter, copyOn = true): Pro
       adapter
         .prepare(
           `UPDATE monitors SET
-             notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
+             notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
              notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?
            WHERE id = ? AND (${differs})`,
         )

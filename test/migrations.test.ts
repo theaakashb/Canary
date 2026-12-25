@@ -16,6 +16,7 @@ import {
   KEYWORD_SCHEMA_SQL,
   SYNC_SCHEMA_SQL,
   AGENT_SCHEMA_SQL,
+  DISCORD_NTFY_SCHEMA_SQL,
   BODY_CHECKS_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
@@ -40,6 +41,7 @@ const ALL_IDS = [
   "0010_keyword",
   "0011_sync",
   "0012_agent",
+  "0014_discord_ntfy",
   "0015_body_checks",
 ];
 
@@ -69,6 +71,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(sync.trim(), SYNC_SCHEMA_SQL.trim());
   const agent = await readFile(join(dir, "0012_agent.sql"), "utf8");
   assert.equal(agent.trim(), AGENT_SCHEMA_SQL.trim());
+  const services = await readFile(join(dir, "0014_discord_ntfy.sql"), "utf8");
+  assert.equal(services.trim(), DISCORD_NTFY_SCHEMA_SQL.trim());
   const bodyChecks = await readFile(join(dir, "0015_body_checks.sql"), "utf8");
   assert.equal(bodyChecks.trim(), BODY_CHECKS_SCHEMA_SQL.trim());
   assert.deepEqual(
@@ -277,6 +281,7 @@ for (const backend of ["sqlite", "d1"] as const) {
         "0010_keyword",
         "0011_sync",
         "0012_agent",
+        "0014_discord_ntfy",
         "0015_body_checks",
       ]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
@@ -289,6 +294,35 @@ for (const backend of ["sqlite", "d1"] as const) {
       // previous version stores after it waits to be sent.
       assert.deepEqual(marks.results.map((row) => row.sent_at), [0, null]);
     } finally {
+      sqlite?.close();
+      await d1?.close();
+    }
+  });
+}
+
+for (const backend of ["sqlite", "d1"] as const) {
+  test(`0014 applies to a database that already has 0015, keeping its monitors [${backend}]`, async () => {
+    const d1 = backend === "d1" ? await createD1Backend({ migrate: false }) : null;
+    const sqlite = backend === "sqlite" ? createSqliteAdapter(":memory:") : null;
+    const adapter: DbAdapter = d1?.adapter ?? sqlite!;
+    const fresh = createSqliteAdapter(":memory:");
+    const columns = async (db: DbAdapter) =>
+      (await db.prepare("SELECT name, type, \"notnull\" AS not_null, dflt_value FROM pragma_table_info('monitors') ORDER BY name").all()).results.map((row) => ({ ...(row as object) }));
+    const read = () => adapter.prepare("SELECT * FROM monitors").first<Record<string, unknown>>();
+    try {
+      // An install that was updated to 0015 before 0014 existed.
+      await applyMigrations(adapter, MIGRATIONS.filter((m) => m.id !== "0014_discord_ntfy"));
+      await adapter
+        .prepare("INSERT INTO monitors (id, name, type, interval_seconds, url, keyword, keyword_inverted, json_path, json_value, notify_type, notify_webhook_url, rev, created_at, updated_at) VALUES ('m', 'Example', 'pull', 60, 'https://example.com/', 'error', 1, 'status', 'ok', 'webhook', 'https://example.com/hook', 'r', 0, 0)")
+        .run();
+      const before = await read();
+      assert.deepEqual(await applyMigrations(adapter), ["0014_discord_ntfy"]);
+      assert.deepEqual({ ...(await read()) }, { ...before, notify_service: null, notify_ntfy_token: null });
+      await applyMigrations(fresh);
+      assert.deepEqual(await columns(adapter), await columns(fresh), "same columns as a new install");
+      assert.deepEqual(await applyMigrations(adapter), [], "applied once");
+    } finally {
+      fresh.close();
       sqlite?.close();
       await d1?.close();
     }

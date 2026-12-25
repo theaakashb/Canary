@@ -1,11 +1,14 @@
 # Alerts
 
 Canary sends a message when a monitor changes state. Each monitor has one alert
-channel: a Telegram chat or a webhook. You choose it on the monitor's edit
+channel: Telegram, a webhook, Discord or ntfy. You choose it on the monitor's edit
 page, under **Alerts**, so two monitors can use different channels.
 
 - [Set up Telegram](#set-up-telegram)
 - [Set up a webhook](#set-up-a-webhook)
+- [Set up Discord](#set-up-discord)
+- [Set up ntfy](#set-up-ntfy)
+- [Set alerts on several monitors](#set-alerts-on-several-monitors)
 - [Send a test alert](#send-a-test-alert)
 - [What sends an alert](#what-sends-an-alert)
 - [If nothing arrives](#if-nothing-arrives)
@@ -26,7 +29,8 @@ the chat it should write to.
 
 Anyone who has the token can control the bot. Paste it into Canary and nowhere
 else: not into a chat, a web address or another website. If it leaks, send
-`/revoke` to BotFather to cancel it, then save the new token in Canary.
+`/revoke` to BotFather and choose the bot. Check that the token you get is
+different from the old one, then save it in Canary.
 
 ### 2. Let the bot write to you
 
@@ -115,11 +119,52 @@ Answer with any `2xx` status. Canary does not follow redirects.
 A webhook gets this JSON only. Canary cannot change the body or add headers, so
 a service that expects its own format needs something in between.
 
+## Set up Discord
+
+1. In Discord, open the channel's settings, then **Integrations**, then
+   **Webhooks**. Make a webhook and copy its URL.
+2. Add a monitor, or open one and press **Edit**.
+3. Under **Alerts**, set **Tell me through** to **Discord**.
+4. Paste the URL into **Discord webhook address** and press **Save**.
+
+Canary saves only a Discord webhook address: `https`, on Discord's own site,
+with a path that starts `/api/webhooks/`. Anyone who has it can post in the
+channel, and Canary never shows a saved one again.
+
+The message is the same text Telegram gets. A monitor's name cannot mention
+anyone, and formatting marks in it show as typed.
+
+## Set up ntfy
+
+1. Choose a topic. On the public server `ntfy.sh`, anyone who knows the topic
+   can read it, so pick a long name that is hard to guess.
+2. Subscribe to it in the ntfy app.
+3. Add a monitor, or open one and press **Edit**.
+4. Under **Alerts**, set **Tell me through** to **ntfy**.
+5. Type the **Topic address**, such as `https://ntfy.sh/your-topic`. If the
+   topic needs a login, paste an **Access token**. Press **Save**.
+
+A self-hosted server works the same way. On Docker it can be on your own
+network. On Cloudflare it must have a public address. Use `https` with a token,
+because `http` sends it unencrypted.
+
+Canary never shows a saved address or token again. **Remove the saved token**
+deletes the token. A token is only ever sent to the server it was saved for, so
+it is also dropped when the address moves to another server.
+
+ntfy limits how often one IP address may publish. Cloudflare Workers share
+addresses, so the public server may refuse you because of other people's
+traffic.
+
 ## Set alerts on several monitors
 
 In the list, press **Select**, tick the monitors and press **Set alerts**. What
 you enter replaces their alert settings. Choosing **Nothing** turns alerts off
-and removes the saved token or address.
+and removes the saved tokens and addresses.
+
+For Discord and ntfy the dialog asks for the address, with the same rules as for
+one monitor. For ntfy, the access token you type is saved on each monitor. Leave
+it empty to have none.
 
 ## Send a test alert
 
@@ -135,7 +180,8 @@ Website
 Test alert from Canary, 2026-12-25 18:00 UTC. Alerts for this monitor arrive here.
 ```
 
-If the test fails, the page says why. You can also
+Discord and ntfy get the same two lines. If the test fails, the page says why.
+You can also
 [send a test through the API](api.md#test-alerts).
 
 ## What sends an alert
@@ -155,7 +201,7 @@ If the test fails, the page says why. You can also
 | You pause or resume a monitor | No |
 | A monitor is paused or in [maintenance](#pause-and-maintenance) | No |
 
-A Telegram message has the monitor's name and one line for each change, with
+A Telegram, Discord or ntfy message has the monitor's name and one line for each change, with
 the time in UTC:
 
 ```
@@ -204,11 +250,27 @@ To hear about it when Canary itself stops or cannot deliver alerts, set
 |---|---|
 | `Telegram answered HTTP 401` or `404` | The token. Copy it again from BotFather. |
 | `Telegram answered HTTP 400` | Read the words after the number. `chat not found`: press **Start** in the bot's chat, or add the bot to the group or channel, then check the chat ID and its minus sign. `administrator rights`: let the bot post in the channel. `upgraded to a supergroup`: look up the group's new ID. `thread not found`: check the topic ID. |
-| `Telegram answered HTTP 403` | You blocked the bot, or it was removed from the group or channel. Unblock it or add it back. |
+| `Telegram answered HTTP 403` | The bot may not write there. For your own chat, press **Start**, and unblock the bot if you blocked it. For a group or channel, add the bot, or add it back if it was removed. |
+| `Discord answered HTTP 401` or `404` | The webhook was deleted or the address is wrong. Make or copy it again. |
+| `ntfy answered HTTP 401` or `403` | The access token, and that it may publish to the topic. |
+| `ntfy answered HTTP 429` | The server's publishing limit. Canary tries again later. |
 | `webhook answered HTTP …` | The receiver's logs. `3xx` means it redirects: save the final address. |
-| `webhook URL refused` | On Cloudflare the address must be public. |
+| `webhook URL refused` or `ntfy URL refused` | On Cloudflare the address must be public. |
 | `no answer within …` or `network error` | The service is up and reachable from the machine that runs Canary. Canary waits 5 seconds on Cloudflare and 10 on Docker. |
 
 If the test arrives but an alert did not, look at the monitor's history: did
 its state change while it was neither paused nor in maintenance? See
 [What sends an alert](#what-sends-an-alert).
+
+## Going back to an older version
+
+A version from before Discord and ntfy treats these monitors as plain webhooks
+and sends them JSON.
+
+- Discord refuses it, and the monitor shows the failed alert.
+- An ntfy topic that is open shows the JSON as the message.
+- An ntfy topic that needs a token refuses it, because the older version does
+  not send the token. The alert is lost after the retries end.
+
+Before going back, move monitors whose alerts you cannot miss to Telegram or a
+webhook.

@@ -1,0 +1,34 @@
+// What the channel addresses must look like, shared by the API, delivery and the form.
+
+const DISCORD_HOSTS = new Set(["discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"]);
+const DISCORD_PATH = /^\/api\/(v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]+\/?$/;
+
+/** Checked when a monitor is saved: any 2xx counts as delivered, so a wrong address would lose alerts unnoticed. */
+export function isDiscordWebhook(address: string): boolean {
+  if (!URL.canParse(address)) return false;
+  const url = new URL(address);
+  return url.protocol === "https:" && url.port === "" && DISCORD_HOSTS.has(url.hostname) && DISCORD_PATH.test(url.pathname);
+}
+
+/**
+ * The address alerts are posted to. An unversioned or old version answers a
+ * rate limit in milliseconds; v10 answers in seconds.
+ */
+export function discordSendAddress(address: string): string {
+  const url = new URL(address);
+  url.pathname = url.pathname.replace(/^\/api\/(v\d+\/)?webhooks\//, "/api/v10/webhooks/");
+  return url.href;
+}
+
+// An ntfy token is stored as "<origin> <token>", so it is only ever sent to the
+// server it was saved for, whatever a version without these columns did to the address.
+export function bindToken(address: string, token: string): string {
+  return `${new URL(address).origin} ${token}`;
+}
+
+/** The stored token if it belongs to this address's server, else null. */
+export function tokenFor(address: string | null, stored: string | null): string | null {
+  if (address === null || stored === null || !URL.canParse(address)) return null;
+  const prefix = `${new URL(address).origin} `;
+  return stored.startsWith(prefix) ? stored.slice(prefix.length) : null;
+}

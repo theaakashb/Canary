@@ -21,12 +21,15 @@ export const MAX_PAUSE_SECONDS = 31_536_000;
 
 const ALERT_FIELDS = [
   "notify_type",
+  "notify_ntfy_token",
   "notify_webhook_url",
   "notify_telegram_bot_token",
   "notify_telegram_chat_id",
   "notify_telegram_thread_id",
   "notify_telegram_silent",
 ] as const;
+/** What an alerts change may write: the request's fields, and the service `notify_type` is stored with. */
+const ALERT_COLUMNS = [...ALERT_FIELDS, "notify_service"] as const;
 
 export type BulkRequest = { ids: string[] } & (
   | { action: "pause"; durationSeconds: number | null }
@@ -195,10 +198,13 @@ export async function applyBulk(
 }
 
 /**
- * The one write of bulk alert settings. Each value comes from the request (or
- * is empty when alerts go off), never from a stored row, which could copy one
- * monitor's secret onto another. Guarded by `rev` like a single edit: a row
- * that changed meanwhile is read, checked and written again.
+ * The one write of bulk alert settings. Each value is worked out for its own
+ * row from the request and that row, never from another one, which could copy
+ * one monitor's secret onto another; rows that come out alike share a
+ * statement. A field the request did not name is written only when the
+ * change empties it (an address or token that does not carry over). Guarded by
+ * `rev` like a single edit: a row that changed meanwhile is read, checked and
+ * written again.
  */
 async function writeAlerts(
   db: DbAdapter,
@@ -214,8 +220,7 @@ async function writeAlerts(
   let pending = targets;
   for (let attempt = 0; attempt < 3 && pending.length > 0; attempt += 1) {
     const accepted: MonitorRecord[] = [];
-    let columns: (typeof ALERT_FIELDS)[number][] = [];
-    let values: unknown[] = [];
+    const writes = new Map<string, { columns: string[]; values: unknown[]; rows: [string, string][] }>();
     for (const row of pending) {
       const parsed = parseUpdateBody(alerts, row, limits);
       if (!parsed.ok) {
@@ -224,21 +229,30 @@ async function writeAlerts(
       }
       const { config } = parsed.value;
       const off = config.notify_type === null;
-      columns = ALERT_FIELDS.filter((field) => off || Object.hasOwn(alerts, field));
-      values = columns.map((field) => (off ? (field === "notify_telegram_silent" ? 0 : null) : config[field]));
+      const columns = ALERT_COLUMNS.filter(
+        (field) => off || field === "notify_service" || Object.hasOwn(alerts, field) || (config[field] === null && row[field] !== null),
+      );
+      const values = columns.map((field) => (off ? (field === "notify_telegram_silent" ? 0 : null) : config[field]));
+      const key = JSON.stringify([columns, values]);
+      const write = writes.get(key) ?? { columns, values, rows: [] };
+      write.rows.push([row.id, row.rev]);
+      writes.set(key, write);
       accepted.push(row);
     }
     if (accepted.length === 0) return;
     const rev = crypto.randomUUID();
-    const update = db
-      .prepare(
-        `UPDATE monitors SET ${columns.map((column) => `${column} = ?`).join(", ")}, rev = ?, updated_at = ?
-         WHERE (id, rev) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))`,
-      )
-      .bind(...values, rev, now, JSON.stringify(accepted.map((row) => [row.id, row.rev])));
+    const updates = [...writes.values()].map(({ columns, values, rows }) =>
+      db
+        .prepare(
+          `UPDATE monitors SET ${columns.map((column) => `${column} = ?`).join(", ")}, rev = ?, updated_at = ?
+           WHERE (id, rev) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))`,
+        )
+        .bind(...values, rev, now, JSON.stringify(rows)),
+    );
     const off = alerts.notify_type === null;
-    const [written] = await db.batch([update, ...(off ? [clearSentStateForRevStatement(db, rev)] : [])]);
-    if (written.meta.changes === accepted.length) return;
+    const results = await db.batch([...updates, ...(off ? [clearSentStateForRevStatement(db, rev)] : [])]);
+    const changed = results.slice(0, updates.length).reduce((sum, result) => sum + (result.meta.changes ?? 0), 0);
+    if (changed === accepted.length) return;
     const current = await readMonitors(db, accepted.map((row) => row.id));
     pending = accepted.flatMap((row) => {
       const next = current.get(row.id);

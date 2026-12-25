@@ -17,7 +17,8 @@ import {
   type BudgetMonitor,
   type TargetLimits,
 } from "./limits.ts";
-import { destinationOf } from "../alerts/channels.ts";
+import { bindToken, isDiscordWebhook, tokenFor } from "../alerts/address.ts";
+import { channelOf, destinationOf, type Channel } from "../alerts/channels.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import { KEYWORD_MAX_LENGTH, hasBodyCheck, jsonPathProblem } from "../scheduler/keyword.ts";
 import { checkTarget } from "../scheduler/target.ts";
@@ -58,6 +59,7 @@ const CREATE_FIELDS = new Set([
   "notify_telegram_chat_id",
   "notify_telegram_thread_id",
   "notify_telegram_silent",
+  "notify_ntfy_token",
   "push_token",
   "group",
 ]);
@@ -85,6 +87,8 @@ export interface MonitorConfig {
   /** Null means no group. */
   group_name: string | null;
   notify_type: "telegram" | "webhook" | null;
+  notify_service: MonitorRecord["notify_service"];
+  notify_ntfy_token: string | null;
   notify_webhook_url: string | null;
   notify_telegram_bot_token: string | null;
   notify_telegram_chat_id: string | null;
@@ -321,11 +325,11 @@ export async function canonicalGroupName(
   return result.results.find((row) => row.group_name.toLowerCase() === key)?.group_name ?? group;
 }
 
-function parseNotifyType(value: unknown): ParseResult<"telegram" | "webhook" | null> {
-  if (value === null || value === "telegram" || value === "webhook") {
+function parseNotifyType(value: unknown): ParseResult<Channel | null> {
+  if (value === null || value === "telegram" || value === "webhook" || value === "discord" || value === "ntfy") {
     return { ok: true, value };
   }
-  return fail("notify_type must be 'telegram', 'webhook' or null");
+  return fail("notify_type must be 'telegram', 'webhook', 'discord', 'ntfy' or null");
 }
 
 function validateCrossFields(config: MonitorConfig): string | null {
@@ -355,7 +359,7 @@ function validateCrossFields(config: MonitorConfig): string | null {
     }
   } else if (config.notify_type === "webhook") {
     if (config.notify_webhook_url === null) {
-      return "notify_webhook_url is required when notify_type is webhook";
+      return `notify_webhook_url is required when notify_type is ${channelOf(config)}`;
     }
   }
   return null;
@@ -405,7 +409,11 @@ function applyFields(
     apply("json_value", (value) => parseKeyword(value, "json_value"), (value) => (config.json_value = value)),
     apply("group", parseGroup, (value) => (config.group_name = value)),
     apply("push_limit_per_hour", (value) => parsePushLimit(value, limits), (value) => (config.push_limit_per_hour = value)),
-    apply("notify_type", parseNotifyType, (value) => (config.notify_type = value)),
+    apply("notify_type", parseNotifyType, (value) => {
+      config.notify_type = value === "discord" || value === "ntfy" ? "webhook" : value;
+      config.notify_service = value === "discord" || value === "ntfy" ? value : null;
+    }),
+    apply("notify_ntfy_token", (value) => parseSecret(value, "notify_ntfy_token"), (value) => (config.notify_ntfy_token = value)),
     apply("notify_webhook_url", (value) => parseNullableUrl(value, "notify_webhook_url"), (value) => (config.notify_webhook_url = value)),
     apply("notify_telegram_bot_token", (value) => parseSecret(value, "notify_telegram_bot_token"), (value) => (config.notify_telegram_bot_token = value)),
     apply("notify_telegram_chat_id", (value) => parseNullableId(value, "notify_telegram_chat_id"), (value) => (config.notify_telegram_chat_id = value)),
@@ -426,6 +434,20 @@ function applyFields(
 
   // Removing the keyword removes its switch with it.
   if (config.keyword === null && !has("keyword_inverted")) config.keyword_inverted = 0;
+  // A Discord or ntfy address is only ever used as that: moving to or from
+  // either needs a new one. A saved ntfy token never follows to another server.
+  const was = channelOf(base);
+  const now = channelOf(config);
+  const special = (channel: Channel | null): boolean => channel === "discord" || channel === "ntfy";
+  if (was !== now && (special(was) || special(now)) && !has("notify_webhook_url")) config.notify_webhook_url = null;
+  if (has("notify_ntfy_token") && config.notify_ntfy_token !== null && now !== "ntfy") {
+    return fail("notify_ntfy_token is only for notify_type ntfy");
+  }
+  const url = config.notify_webhook_url;
+  if (has("notify_ntfy_token") && config.notify_ntfy_token !== null && url !== null) {
+    config.notify_ntfy_token = bindToken(url, config.notify_ntfy_token);
+  }
+  if (now !== "ntfy" || tokenFor(url, config.notify_ntfy_token) === null) config.notify_ntfy_token = null;
 
   const crossError = validateCrossFields(config);
   if (crossError !== null) return fail(crossError);
@@ -458,9 +480,12 @@ function channelSettingsError(config: MonitorConfig, limits: TargetLimits): stri
   const destination = destinationOf(config);
   if (destination === null) return null;
   if ("error" in destination) return destination.error;
-  if (destination.kind === "webhook") {
+  if (destination.kind !== "telegram") {
     const target = checkTarget(destination.url, limits.target === "node");
     if (!target.ok) return `notify_webhook_url is refused: ${target.reason}`;
+    if (destination.kind === "discord" && !isDiscordWebhook(destination.url)) {
+      return "notify_webhook_url is not a Discord webhook address: copy the webhook URL from the channel's Integrations settings. It starts with https://discord.com/api/webhooks/";
+    }
   }
   return null;
 }
@@ -480,6 +505,8 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
   json_value: null,
   group_name: null,
   notify_type: null,
+  notify_service: null,
+  notify_ntfy_token: null,
   notify_webhook_url: null,
   notify_telegram_bot_token: null,
   notify_telegram_chat_id: null,
@@ -556,6 +583,8 @@ export function parseUpdateBody(
     json_value: existing.json_value ?? null,
     group_name: existing.group_name ?? null,
     notify_type: existing.notify_type,
+    notify_service: existing.notify_service,
+    notify_ntfy_token: existing.notify_ntfy_token,
     notify_webhook_url: existing.notify_webhook_url,
     notify_telegram_bot_token: existing.notify_telegram_bot_token,
     notify_telegram_chat_id: existing.notify_telegram_chat_id,
@@ -609,8 +638,9 @@ export interface AdminMonitor {
   /** True when this row is read-only here (copied and the copy is on). */
   read_only: boolean;
   push_token: string | null;
-  notify_type: "telegram" | "webhook" | null;
+  notify_type: Channel | null;
   notify_webhook_url_set: boolean;
+  notify_ntfy_token_set: boolean;
   notify_telegram_bot_token_set: boolean;
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;
@@ -662,7 +692,8 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     copied: row.copied_from !== null,
     read_only: row.copied_from !== null,
     push_token: row.push_token,
-    notify_type: row.notify_type,
+    notify_type: channelOf(row),
+    notify_ntfy_token_set: tokenFor(row.notify_webhook_url, row.notify_ntfy_token) !== null,
     notify_webhook_url_set: row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
     notify_telegram_bot_token_set:
       row.notify_telegram_bot_token !== null && row.notify_telegram_bot_token.length > 0,
@@ -743,12 +774,12 @@ export async function insertMonitorRow(
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
          keyword, keyword_inverted, json_path, json_value, group_name, push_token,
-         notify_type, notify_webhook_url, notify_telegram_bot_token,
+         notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, push_limit_per_hour, rev, created_at, updated_at
        ) VALUES (
          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-         ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
        )`,
     )
     .bind(
@@ -771,6 +802,8 @@ export async function insertMonitorRow(
       config.group_name,
       pushToken,
       config.notify_type,
+      config.notify_service,
+      config.notify_ntfy_token,
       config.notify_webhook_url,
       config.notify_telegram_bot_token,
       config.notify_telegram_chat_id,
@@ -806,7 +839,7 @@ export function updateMonitorStatement(
          url = ?, method = ?, expected_status = ?, timeout_ms = ?,
          latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, keyword = ?,
          keyword_inverted = ?, json_path = ?, json_value = ?, group_name = ?,
-         notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
+         notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
          rev = ?, updated_at = ?
@@ -829,6 +862,8 @@ export function updateMonitorStatement(
       config.json_value,
       config.group_name,
       config.notify_type,
+      config.notify_service,
+      config.notify_ntfy_token,
       config.notify_webhook_url,
       config.notify_telegram_bot_token,
       config.notify_telegram_chat_id,

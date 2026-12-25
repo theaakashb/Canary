@@ -129,6 +129,8 @@ function monitorMatches(row: MonitorRecord | undefined, target: MonitorTarget): 
     row.push_token === m.push_token &&
     row.push_limit_per_hour === m.push_limit_per_hour &&
     row.notify_type === c.notify_type &&
+    row.notify_service === c.notify_service &&
+    row.notify_ntfy_token === c.notify_ntfy_token &&
     row.notify_webhook_url === c.notify_webhook_url &&
     row.notify_telegram_bot_token === c.notify_telegram_bot_token &&
     row.notify_telegram_chat_id === c.notify_telegram_chat_id &&
@@ -252,6 +254,8 @@ function channelFields(
   standby: MonitorRecord | undefined,
 ): {
   notify_type: "telegram" | "webhook" | null;
+  notify_service: MonitorRecord["notify_service"];
+  notify_ntfy_token: string | null;
   notify_webhook_url: string | null;
   notify_telegram_bot_token: string | null;
   notify_telegram_chat_id: string | null;
@@ -261,6 +265,8 @@ function channelFields(
   if (alerts && standby !== undefined && standby.notify_type !== null) {
     return {
       notify_type: standby.notify_type,
+      notify_service: standby.notify_service,
+      notify_ntfy_token: standby.notify_ntfy_token,
       notify_webhook_url: standby.notify_webhook_url,
       notify_telegram_bot_token: standby.notify_telegram_bot_token,
       notify_telegram_chat_id: standby.notify_telegram_chat_id,
@@ -270,6 +276,8 @@ function channelFields(
   }
   return {
     notify_type: null,
+    notify_service: null,
+    notify_ntfy_token: null,
     notify_webhook_url: null,
     notify_telegram_bot_token: null,
     notify_telegram_chat_id: null,
@@ -317,10 +325,10 @@ function insertMonitorStatement(
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
          keyword, keyword_inverted, json_path, json_value, group_name, copied_from, sync_alerts, push_token,
-         notify_type, notify_webhook_url, notify_telegram_bot_token,
+         notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, paused_until, pause_reason, push_limit_per_hour, rev, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -343,6 +351,8 @@ function insertMonitorStatement(
       m.alerts ? 1 : 0,
       m.push_token,
       channel.notify_type,
+      channel.notify_service,
+      channel.notify_ntfy_token,
       channel.notify_webhook_url,
       channel.notify_telegram_bot_token,
       channel.notify_telegram_chat_id,
@@ -374,7 +384,7 @@ function configUpdateStatement(
          name = ?, type = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?, latency_threshold_ms = ?,
          follow_redirects = ?, keyword = ?, keyword_inverted = ?, json_path = ?, json_value = ?, group_name = ?, copied_from = ?, sync_alerts = ?, push_token = ?,
-         notify_type = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
+         notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
          rev = ?, updated_at = ?
@@ -400,6 +410,8 @@ function configUpdateStatement(
       m.alerts ? 1 : 0,
       m.push_token,
       channel.notify_type,
+      channel.notify_service,
+      channel.notify_ntfy_token,
       channel.notify_webhook_url,
       channel.notify_telegram_bot_token,
       channel.notify_telegram_chat_id,
@@ -630,6 +642,8 @@ export async function applySync(
         current.sync_alerts !== (m.alerts ? 1 : 0) ||
         current.copied_from !== m.id ||
         current.notify_type !== target.channel.notify_type ||
+        current.notify_service !== target.channel.notify_service ||
+        current.notify_ntfy_token !== target.channel.notify_ntfy_token ||
         current.notify_webhook_url !== target.channel.notify_webhook_url ||
         current.notify_telegram_bot_token !== target.channel.notify_telegram_bot_token ||
         current.notify_telegram_chat_id !== target.channel.notify_telegram_chat_id ||
@@ -668,6 +682,8 @@ export async function applySync(
           sync_alerts: m.alerts ? 1 : 0,
           push_token: m.push_token,
           notify_type: target.channel.notify_type,
+          notify_service: target.channel.notify_service,
+          notify_ntfy_token: target.channel.notify_ntfy_token,
           notify_webhook_url: target.channel.notify_webhook_url,
           notify_telegram_bot_token: target.channel.notify_telegram_bot_token,
           notify_telegram_chat_id: target.channel.notify_telegram_chat_id,

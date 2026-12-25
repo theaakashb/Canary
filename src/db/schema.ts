@@ -352,6 +352,19 @@ export const AGENT_SCHEMA_SQL = `-- Migration number: 0012
 ALTER TABLE alert_status ADD COLUMN asked_at INTEGER;
 `;
 
+/** `migrations/0014_discord_ntfy.sql`; a test asserts the two stay identical. */
+export const DISCORD_NTFY_SCHEMA_SQL = `-- Migration number: 0014
+-- Discord and ntfy alerts. Both are stored as notify_type 'webhook' (the
+-- column's CHECK allows only 'telegram' and 'webhook', and rebuilding monitors
+-- would cascade into its history), with the address in notify_webhook_url.
+-- notify_service: 'discord' or 'ntfy'; NULL means a plain webhook.
+-- notify_ntfy_token: the optional ntfy access token, a secret.
+-- Written only when a monitor is created or changed, never per check.
+
+ALTER TABLE monitors ADD COLUMN notify_service TEXT;
+ALTER TABLE monitors ADD COLUMN notify_ntfy_token TEXT;
+`;
+
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -377,6 +390,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0010_keyword", sql: KEYWORD_SCHEMA_SQL },
   { id: "0011_sync", sql: SYNC_SCHEMA_SQL },
   { id: "0012_agent", sql: AGENT_SCHEMA_SQL },
+  { id: "0014_discord_ntfy", sql: DISCORD_NTFY_SCHEMA_SQL },
   { id: "0015_body_checks", sql: BODY_CHECKS_SCHEMA_SQL },
 ];
 

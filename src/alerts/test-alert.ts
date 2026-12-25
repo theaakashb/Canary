@@ -28,11 +28,11 @@ export async function sendTestAlert(
   const now = options.now ?? Date.now();
   const row = await adapter
     .prepare(
-      `SELECT id, name, notify_type, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
+      `SELECT id, name, notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
               notify_telegram_thread_id, notify_telegram_silent FROM monitors WHERE id = ?`,
     )
     .bind(monitorId)
-    .first<Pick<MonitorRecord, "id" | "name" | "notify_type" | "notify_webhook_url" | "notify_telegram_bot_token" | "notify_telegram_chat_id" | "notify_telegram_thread_id" | "notify_telegram_silent">>();
+    .first<Pick<MonitorRecord, "id" | "name" | "notify_type" | "notify_service" | "notify_ntfy_token" | "notify_webhook_url" | "notify_telegram_bot_token" | "notify_telegram_chat_id" | "notify_telegram_thread_id" | "notify_telegram_silent">>();
   if (row === null) return { ok: false, reason: "not_found", error: "no such monitor" };
   const destination = destinationOf(row);
   if (destination === null) return { ok: false, reason: "not_configured", error: "this monitor has no notification channel" };

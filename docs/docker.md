@@ -175,8 +175,8 @@ API from another device. Use the API from the host itself, or set up
   mark the monitor up, degraded or down, from anywhere: push URLs are outside
   the access list. Prefer sending it in a Bearer header; see
   [Push checks](push.md).
-- **Alert secrets:** the Telegram bot token and the webhook URL are
-  write-only. The API never returns them, only whether each is set.
+- **Alert secrets:** the Telegram bot token, the ntfy token and
+  alert addresses are write-only. The API never returns them, only whether each is set.
 - **`.env`, `canary-data` and backups** hold these secrets. `.env` is readable
   only by you (mode 600), and `canary-data` and its backups only by the
   container's user (mode 700). `.dockerignore` keeps all three out of the
