@@ -90,7 +90,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `type` | required | `push` or `pull`. Cannot be changed later. |
 | `interval_seconds` | required | At least 60 on Cloudflare, 10 on Docker/Node; at most 31,536,000. |
 | `grace_seconds` | `0` | 0 to 31,536,000. |
-| `url` | pull only | `http` or `https` URL. Required for pull; refused for push. |
+| `url` | pull only | `http` or `https` URL, or `tcp://host:port` for a [port check](port-checks.md), which refuses `method`, `expected_status`, `follow_redirects`, `ignore_tls` and `keyword`. Required for pull; refused for push. |
 | `method` | `GET` | Pull only: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. Only `GET` and `HEAD` are ever sent; a check with another method fails. |
 | `expected_status` | `null` | Pull only: HTTP status 100 to 599, or `null`. |
 | `timeout_ms` | `8000` | 1 to 8000 on Cloudflare, 1 to 30000 on Docker/Node: the scheduler's limit on each target. |

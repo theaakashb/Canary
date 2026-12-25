@@ -2,6 +2,7 @@
 // word, pinned rows, groups, the top of the page and the check bars. Pure, so
 // it can be tested without a browser.
 
+import { isPortUrl } from "../../scheduler/target.ts";
 import type { Mood } from "./bird.ts";
 import { clock, duration, every, isAre, ms, names, type Shares } from "./format.ts";
 import type { ApiChange, ApiFigure, ApiMonitor, ApiShares, ApiState } from "./types.ts";
@@ -26,7 +27,10 @@ export const MOOD: Record<Kind, Mood> = {
   nodata: "nodata",
 };
 
-export const KIND_NAME = { pull: "Web", push: "Push" } as const;
+/** The word for a monitor's kind: a port check is a pull monitor with a `tcp://` address. */
+export function kindName(m: Pick<ApiMonitor, "type" | "url">): "Web" | "Port" | "Push" {
+  return m.type === "push" ? "Push" : isPortUrl(m.url) ? "Port" : "Web";
+}
 
 export function kindOf(m: ApiMonitor): Kind {
   if (m.paused) {
@@ -390,7 +394,7 @@ export function linkable(url: string | null): url is string {
   }
 }
 
-/** The second line of a monitor's head: its address, or its push schedule. */
+/** The second line of a monitor's head: its address, `host:port` for a port check, or its push schedule. */
 export function where(m: ApiMonitor): string {
-  return m.type === "pull" ? (m.url ?? "") : `Expects a push every ${every(m.interval_seconds)}`;
+  return m.type === "pull" ? (isPortUrl(m.url) ? m.url.slice("tcp://".length) : (m.url ?? "")) : `Expects a push every ${every(m.interval_seconds)}`;
 }

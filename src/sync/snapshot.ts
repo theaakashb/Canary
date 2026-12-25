@@ -5,14 +5,15 @@
 // sides, so they travel in the HTTPS body and are never logged or returned.
 
 import type { DbAdapter } from "../db/types.ts";
-import { isRefusedAddress, checkTarget } from "../scheduler/target.ts";
+import { checkPortTarget, checkTarget, isCloudflareAddress, isPortUrl, isPrivateHostname, isRefusedAddress } from "../scheduler/target.ts";
 import { parseAddress } from "../access/ip.ts";
 import { isValidPushToken } from "../push-token.ts";
 import { MAX_GRACE_SECONDS, MAX_INTERVAL_SECONDS, type TargetLimits } from "../api/limits.ts";
 import { KEYWORD_MAX_LENGTH, jsonPathProblem } from "../scheduler/keyword.ts";
 import { readMaintenanceWindows, type MaintenanceWindow } from "../state/maintenance.ts";
-import { listMonitorRows } from "../api/monitors.ts";
+import { listMonitorRows, webOnlyField } from "../api/monitors.ts";
 import type { MonitorRecord } from "../state/engine.ts";
+import type { SkippedMonitor } from "./state.ts";
 
 export const SYNC_PROTOCOL_VERSION = 1;
 /** Values the backup's Cloudflare target allows; a copy is adjusted to these. */
@@ -110,7 +111,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** How one pull check is classified for the copy. */
-export type PullClass = "copy" | "backup" | "home" | "self-signed" | "keep";
+export type PullClass = "copy" | "backup" | "home" | "self-signed" | "keep" | "port";
 
 /**
  * Whether a pull check points at the backup's own address (the SYNC_URL
@@ -135,6 +136,14 @@ export async function classifyPull(
   homeRoutes: readonly string[] = [],
 ): Promise<PullClass> {
   if (row.url === null) return "copy";
+  if (isPortUrl(row.url)) {
+    const port = checkPortTarget(row.url, true);
+    if (!port.ok) return "port";
+    if (backupOrigins.some((origin) => origin && new URL(origin).hostname === port.hostname)) return "backup";
+    if (isPrivateHostname(port.hostname)) return "home";
+    if (!checkPortTarget(row.url, false).ok) return "port";
+    return classifyHost(port.hostname, resolveHost, true);
+  }
   if (isBackupSelf(row.url, backupOrigins)) return "backup";
   // The backup reaches this origin through its own route, where the VPC
   // service decides about certificates: `ignore_tls` does not matter there.
@@ -143,18 +152,19 @@ export async function classifyPull(
   const target = checkTarget(row.url, false);
   if (!target.ok) return "home";
   if (row.ignore_tls !== 0) return "self-signed";
-  const host = target.url.hostname.replace(/^\[|\]$/g, "");
+  return classifyHost(target.url.hostname, resolveHost, false);
+}
+
+/** Where a public-looking host leads: a private address is at home, and a port on Cloudflare's own is out of a Worker's reach. */
+async function classifyHost(hostname: string, resolveHost: ResolveHost | undefined, port: boolean): Promise<PullClass> {
+  const host = hostname.replace(/^\[|\]$/g, "");
   if (parseAddress(host) !== null) return "copy";
   if (resolveHost === undefined) return "copy";
   try {
-    const addresses = await resolveHost(host);
+    const addresses = (await resolveHost(host)).map(parseAddress);
     if (addresses.length === 0) return "keep";
-    return addresses.some((text) => {
-      const address = parseAddress(text);
-      return address !== null && isRefusedAddress(address);
-    })
-      ? "home"
-      : "copy";
+    if (addresses.some((address) => address !== null && isRefusedAddress(address))) return "home";
+    return port && addresses.some((address) => address !== null && isCloudflareAddress(address)) ? "port" : "copy";
   } catch {
     return "keep";
   }
@@ -167,6 +177,11 @@ export interface BuiltSnapshot {
   keep: KeepPayload[];
   skipped: SkippedPayload[];
   home_routes?: string[];
+  /**
+   * Port checks left out that the backup is not told about, because an older
+   * version refuses a reason it does not know. Only this Canary lists them.
+   */
+  unsent: SkippedMonitor[];
   fingerprint: string;
 }
 
@@ -179,6 +194,8 @@ export async function buildSnapshot(
     backupOrigins?: readonly (string | null | undefined)[];
     /** Origins the backup said it has home routes for. */
     homeRoutes?: readonly string[];
+    /** Whether the backup said it knows port checks. */
+    portChecks?: boolean;
     unknownSince?: ReadonlyMap<string, number>;
     now?: number;
   } = {},
@@ -188,6 +205,7 @@ export async function buildSnapshot(
   const monitors: SyncMonitorPayload[] = [];
   const keep: KeepPayload[] = [];
   const skipped: SkippedPayload[] = [];
+  const unsent: SkippedMonitor[] = [];
   const routed = new Set<string>();
   const origins = options.backupOrigins ?? [];
   // Resolve hostnames together, so a slow DNS answer does not add up per monitor.
@@ -199,6 +217,14 @@ export async function buildSnapshot(
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index];
     const check = checks[index];
+    if (check === "port") {
+      unsent.push({ name: row.name, reason: "port" });
+      continue;
+    }
+    if (isPortUrl(row.url) && options.portChecks !== true && (check === "copy" || check === "keep")) {
+      unsent.push({ name: row.name, reason: "old-backup" });
+      continue;
+    }
     if (check === "keep") {
       keep.push({
         id: row.id,
@@ -251,8 +277,9 @@ export async function buildSnapshot(
     skipped,
     ...(routed.size > 0 ? { home_routes: [...routed].sort() } : {}),
   };
-  const fingerprint = await fingerprintOf(withoutFingerprint);
-  return { mainId, monitors, windows: outWindows, keep, skipped, home_routes: withoutFingerprint.home_routes, fingerprint };
+  // With the unsent ones, so that a change to them is a reason to copy, and this Canary's list stays true.
+  const fingerprint = await fingerprintOf(unsent.length > 0 ? { ...withoutFingerprint, unsent } : withoutFingerprint);
+  return { mainId, monitors, windows: outWindows, keep, skipped, unsent, home_routes: withoutFingerprint.home_routes, fingerprint };
 }
 
 function windowPayload(window: MaintenanceWindow): SyncWindowPayload {
@@ -289,7 +316,7 @@ export function payloadOf(snapshot: BuiltSnapshot): SyncPayload {
 }
 
 /** SHA-256 in hex over the canonical snapshot fields (without the fingerprint itself). */
-export async function fingerprintOf(value: Omit<SyncPayload, "fingerprint">): Promise<string> {
+export async function fingerprintOf(value: Omit<SyncPayload, "fingerprint"> & { unsent?: SkippedMonitor[] }): Promise<string> {
   const bytes = new TextEncoder().encode(JSON.stringify(value));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -359,9 +386,16 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
   if (typeof alerts !== "boolean") return bad("alerts");
   if (type === "pull") {
     if (typeof url !== "string" || url.length === 0 || url.length > 2048) return bad("url");
-    const target = checkTarget(url, true);
-    if (!target.ok) return bad("url");
-    if (!homeRoutes.includes(target.url.origin) && !checkTarget(url, limits.target === "node").ok) return bad("url");
+    if (isPortUrl(url)) {
+      const target = checkPortTarget(url, limits.target === "node");
+      if (!target.ok || target.url !== url) return bad("url");
+      const unused = webOnlyField({ method, expected_status, follow_redirects, keyword, json_path });
+      if (unused !== null) return bad(unused);
+    } else {
+      const target = checkTarget(url, true);
+      if (!target.ok) return bad("url");
+      if (!homeRoutes.includes(target.url.origin) && !checkTarget(url, limits.target === "node").ok) return bad("url");
+    }
     if (push_token !== null) return bad("push_token");
     if (method !== "GET" && method !== "HEAD") return bad("method");
     if (keyword !== null && method === "HEAD") return bad("keyword");

@@ -4,7 +4,7 @@ import { useId, useRef, useState } from "preact/hooks";
 import { isDiscordWebhook } from "../../alerts/address.ts";
 import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../../budget.ts";
 import { api, ApiError, problemText, type BulkAction, type Refusal } from "../lib/api.ts";
-import { KIND_NAME, kindOf, listing, stateLine, tone } from "../lib/monitor.ts";
+import { kindName, kindOf, listing, stateLine, tone } from "../lib/monitor.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions } from "./app.tsx";
 import { DeleteDialog, isUnknown, Modal, PauseDialog } from "./dialogs.tsx";
@@ -139,7 +139,7 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
               <span>
                 {m.name}
                 <small class={tone(kindOf(m))}>
-                  {stateLine(m, now)} · {KIND_NAME[m.type]}
+                  {stateLine(m, now)} · {kindName(m)}
                   {m.group ? ` · ${m.group}` : ""}
                 </small>
               </span>

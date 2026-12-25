@@ -154,7 +154,7 @@ export interface ApiInstallation {
 
 export interface ApiSyncSkipped {
   name: string;
-  reason: "home" | "self-signed" | "backup" | "unknown";
+  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup";
 }
 
 export interface ApiSyncStatus {

@@ -240,7 +240,10 @@ copies only when `SYNC_TOKEN` is set and `SYNC_URL` is not: a Canary with
      backup [has a route to them](#let-the-backup-see-your-home);
    - checks that accept unverified certificates, with the same exception;
    - checks to the backup itself, listed as "this is the backup itself" and
-     not counted among the checks at home.
+     not counted among the checks at home;
+   - [port checks](port-checks.md) that Cloudflare does not allow, and all port
+     checks while the backup runs a version without them. Only the main one
+     lists these.
 
    A backup on Cloudflare also does not warn
    [before a certificate expires](http-checks.md#certificate-expiry-docker--node-only).

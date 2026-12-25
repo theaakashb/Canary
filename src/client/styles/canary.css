@@ -315,7 +315,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 /* Sign-in and first run */
 .cn-center { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; min-height: 100vh; padding: 24px; }
 .cn-center .cn-fieldset { width: min(440px, 100%); }
-.cn-first { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.cn-first { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 12px; }
 .cn-first .cn-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
 
 /* Phone */

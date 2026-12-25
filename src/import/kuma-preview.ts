@@ -721,7 +721,7 @@ function buildMonitorPreview(
   const sourceType = raw.type.trim();
   const type = sourceType.toLowerCase();
   if (type !== "http" && type !== "keyword" && type !== "push") {
-    return skip(`Monitor type "${sourceType}" is not supported; Canary supports only HTTP(S) pull, keyword pull and push monitors.`);
+    return skip(`Monitor type "${sourceType}" is not supported; the import reads only HTTP(S), keyword and push monitors.`);
   }
   if (lenientBoolean(raw.upsideDown) === true) {
     return skip("This monitor is inverted (upside_down): up and down are swapped in Uptime Kuma, and Canary cannot express that.");

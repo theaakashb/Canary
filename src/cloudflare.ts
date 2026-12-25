@@ -52,8 +52,11 @@ export default {
     return devServer() ? asset : withPageHeaders(asset, pathname);
   },
   async scheduled(_controller, env): Promise<void> {
+    // Loaded here because the tests load this file in Node, which has no such module.
+    const { connect } = await import("cloudflare:sockets");
     await runScheduledTick(env.DB, {
       limits: CLOUDFLARE_LIMITS,
+      connect,
       homeRoutes: homeRoutes(env),
       alertLimits: CLOUDFLARE_ALERT_LIMITS,
       subrequestLimit: CLOUDFLARE_SUBREQUESTS,

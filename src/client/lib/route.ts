@@ -3,7 +3,7 @@
 
 export type Route =
   | { page: "monitors"; open?: string }
-  | { page: "add"; kind: "pull" | "push" }
+  | { page: "add"; kind: "pull" | "port" | "push" }
   | { page: "edit"; id: string }
   | { page: "alerts" }
   | { page: "settings" }
@@ -24,7 +24,7 @@ export function parseRoute(pathname: string, search = ""): Route {
   if (path === "/import") return { page: "import" };
   if (path === "/maintenance") return { page: "maintenance" };
   if (path === "/maintenance/new") return { page: "maintenance-new" };
-  if (path === "/add") return { page: "add", kind: q.get("type") === "push" ? "push" : "pull" };
+  if (path === "/add") return { page: "add", kind: q.get("type") === "push" ? "push" : q.get("type") === "port" ? "port" : "pull" };
   const parts = path.split("/").slice(1).map((p) => {
     try {
       return decodeURIComponent(p);
@@ -43,7 +43,7 @@ export function href(route: Route): string {
     case "monitors":
       return route.open ? `/monitors/${encodeURIComponent(route.open)}` : "/";
     case "add":
-      return route.kind === "push" ? "/add?type=push" : "/add";
+      return route.kind === "pull" ? "/add" : `/add?type=${route.kind}`;
     case "edit":
       return `/monitors/${encodeURIComponent(route.id)}/edit`;
     case "alerts":

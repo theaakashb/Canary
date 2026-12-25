@@ -351,7 +351,7 @@ function translateGap(gap: string): string {
 
 function skipReasonText(monitor: MonitorPreview): string {
   const reason = monitor.skipReason ?? "Not supported.";
-  if (reason.startsWith("Monitor type")) return `${(monitor.sourceType || "This").toUpperCase()} checks aren't supported. Canary checks web addresses and receives pushes.`;
+  if (reason.startsWith("Monitor type")) return `${(monitor.sourceType || "This").toUpperCase()} checks aren't supported by the import. It brings over web and push monitors.`;
   if (reason.startsWith("This monitor is inverted (invert_keyword)")) return "The import does not bring inverted keyword monitors across. Add this one by hand and turn on Down when the text appears.";
   if (reason.startsWith("This monitor is inverted")) return "Inverted monitors are not supported; Uptime Kuma swaps up and down for them.";
   if (reason.startsWith("Monitor has no readable name")) return "The monitor has no readable name.";

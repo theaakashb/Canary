@@ -86,3 +86,70 @@ export function checkTarget(raw: string, allowPrivate: boolean): TargetCheck {
   }
   return { ok: true, url };
 }
+
+/** Cloudflare's own addresses (cloudflare.com/ips, read 2026-12-25): a Worker may not open a TCP connection to them. */
+const CLOUDFLARE_NETWORKS: readonly Network[] = [
+  "173.245.48.0/20",
+  "103.21.244.0/22",
+  "103.22.200.0/22",
+  "103.31.4.0/22",
+  "141.101.64.0/18",
+  "108.162.192.0/18",
+  "190.93.240.0/20",
+  "188.114.96.0/20",
+  "197.234.240.0/22",
+  "198.41.128.0/17",
+  "162.158.0.0/15",
+  "104.16.0.0/13",
+  "104.24.0.0/14",
+  "172.64.0.0/13",
+  "131.0.72.0/22",
+  "2400:cb00::/32",
+  "2606:4700::/32",
+  "2803:f800::/32",
+  "2405:b500::/32",
+  "2405:8100::/32",
+  "2a06:98c0::/29",
+  "2c0f:f248::/32",
+].map((cidr) => {
+  const net = parseNetwork(cidr);
+  if (!net) throw new Error(`bad built-in range ${cidr}`);
+  return net;
+});
+
+export function isCloudflareAddress(address: Address): boolean {
+  return CLOUDFLARE_NETWORKS.some((net) => contains(net, address));
+}
+
+/** Whether a pull monitor's address asks for a port check (`tcp://host:port`) instead of a web check. */
+export function isPortUrl(url: string | null): url is string {
+  return url !== null && /^tcp:/i.test(url);
+}
+
+export type PortTargetCheck = { ok: true; hostname: string; port: number; url: string } | { ok: false; reason: string };
+
+/**
+ * Parse a port check's target, `tcp://host:port`, which is hostile input. The
+ * host is read as in a web address, so another spelling of an address, such as
+ * `0x7f.1`, is seen for what it is; `url` is the target in its plain spelling.
+ * Unless `allowPrivate` (Docker/Node), what a Worker cannot reach is refused:
+ * private and local hosts, port 25 and Cloudflare's own addresses.
+ */
+export function checkPortTarget(raw: string, allowPrivate: boolean): PortTargetCheck {
+  const match = /^tcp:\/\/(\[[0-9a-f:.]+\]|[^\s/\\?#@:[\]]+):(\d{1,5})$/i.exec(raw);
+  if (!match || !URL.canParse(`http://${match[1]}/`)) return { ok: false, reason: "a port check needs tcp://host:port" };
+  const { hostname } = new URL(`http://${match[1]}/`);
+  const port = Number(match[2]);
+  if (port < 1 || port > 65_535) return { ok: false, reason: "the port must be between 1 and 65535" };
+  if (!allowPrivate) {
+    if (isPrivateHostname(hostname)) {
+      return { ok: false, reason: "private-network and local hosts cannot be checked from Cloudflare" };
+    }
+    if (port === 25) return { ok: false, reason: "Cloudflare does not allow connections to port 25" };
+    const address = parseAddress(hostname.replace(/^\[|\]$/g, ""));
+    if (address && isCloudflareAddress(address)) {
+      return { ok: false, reason: "Cloudflare does not allow connections to its own addresses" };
+    }
+  }
+  return { ok: true, hostname, port, url: `tcp://${hostname}:${port}` };
+}

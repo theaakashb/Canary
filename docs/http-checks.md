@@ -2,7 +2,8 @@
 
 How and when Canary checks HTTP(S) endpoints ("pull" monitors). Create
 monitors as shown in [First steps with the API](first-steps.md); this guide
-describes how a monitor's settings are used.
+describes how a monitor's settings are used. To check a port instead of a web
+address, see [Port checks](port-checks.md).
 
 ## What a check does
 

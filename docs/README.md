@@ -30,6 +30,7 @@ the dashboard or through the API, or import them from
 - [API and public status](api.md): admin token, session cookie, monitor endpoints, limits, pausing and public visibility.
 - [Push checks](push.md): push heartbeats, sub-checks, TTL and limits.
 - [HTTP checks](http-checks.md): how pull monitors are checked and scheduled.
+- [Port checks](port-checks.md): check that a port on a host accepts connections.
 - [Your own agent](agents.md): have Hermes or another AI agent look into an outage.
 - [Two Canaries](two-canaries.md): two Canaries that watch each other, and a quiet backup that alerts only while the main one cannot.
 - [Deploying to Cloudflare from GitHub](deploy.md): deploy `main` and branch Previews from GitHub with Workers Builds.
