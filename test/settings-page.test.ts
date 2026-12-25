@@ -125,12 +125,15 @@ async function open(start: Partial<Settings> = {}, copy: object = {}) {
     reads: 0,
     next: "ok" as Outcome,
     unreadable: false,
+    // Like a server without it, unless a test says otherwise.
+    agent: (() => Response.json({ error: "not_found", message: "none" }, { status: 404 })) as (url: string, init: RequestInit) => Response,
     release: () => {},
   };
   const seen = { said: [] as string[], refreshed: 0, expired: 0 };
   const real = globalThis.fetch;
   globalThis.fetch = (async (url: string, init: RequestInit) => {
     if (url.endsWith("/sync")) return Response.json({ configured: true, role: "backup", show: false, last_copy_at: null, skipped: [], unheard_push: [], ...copy });
+    if (url.includes("/agent")) return server.agent(url, init);
     if (init.method !== "PATCH") {
       server.reads++;
       if (server.unreadable) throw new TypeError("connection lost");
@@ -171,6 +174,14 @@ async function open(start: Partial<Settings> = {}, copy: object = {}) {
   return {
     server,
     seen,
+    async press(label: string) {
+      fire(root.all((el) => el.localName === "button" && el.text === label)[0], "click");
+      await settle();
+    },
+    byId: (id: string) => root.all((el) => el.attr("id") === id)[0] as El | undefined,
+    button: (label: string) => root.all((el) => el.localName === "button" && el.text === label)[0] as El | undefined,
+    agentSwitch: () => root.all((el) => el.attr("role") === "switch")[0] as El | undefined,
+    fire,
     radio: (name: string, value: string) => radios(name).find((el) => el.value === value)!,
     text: () => root.text,
     // Text, never the node: a failed assert would print Preact's whole render tree and run out of memory.
@@ -367,5 +378,139 @@ test("after a save, focus goes back to the control that had it, unless the perso
       await settle();
       assert.ok(page.activeElement === (movedOn ? elsewhere : from));
     });
+  }
+});
+
+test("a server without the agent shows nothing about it", async () => {
+  await onPage(async (page) => assert.doesNotMatch(page.text(), /Your own agent/));
+});
+
+test("the agent: address, a secret shown once, the message, a test and the switch, each applied at once", async () => {
+  const page = await open();
+  const has = { enabled: false, url_origin: null as string | null, secret_set: false, daily_limit: 10, last: null as object | null };
+  const calls: string[] = [];
+  let testAnswer = () => Response.json({ ok: true });
+  page.server.agent = (url, init) => {
+    const path = url.replace("/api/v1", "");
+    if (init.method !== "GET") calls.push(`${init.method} ${path} ${init.body ?? ""}`.trim());
+    if (path === "/agent/secret") {
+      has.secret_set = true;
+      return Response.json({ secret: "whsec_example" }, { status: 201 });
+    }
+    if (path.startsWith("/agent/preview")) return Response.json({ type: "monitor.down", asked: path });
+    if (path === "/agent/test") {
+      has.last = { at: 0, ok: true, error: null };
+      return testAnswer();
+    }
+    if (init.method === "PATCH") {
+      const { url: address, enabled } = JSON.parse(String(init.body)) as { url?: string; enabled?: boolean };
+      if (address) has.url_origin = new URL(address).origin;
+      if (enabled !== undefined) has.enabled = enabled;
+    }
+    return Response.json(has);
+  };
+  try {
+    await page.signInAgain();
+    assert.equal(page.agentSwitch()!.disabled, true);
+    assert.equal(page.button("Send test")!.disabled, true);
+
+    const type = async (text: string) => {
+      const field = page.byId("agent-url")!;
+      field.value = text;
+      page.fire(field, "input");
+      await settle();
+    };
+    await type("agent.example");
+    await page.press("Save address");
+    assert.match(page.text(), /Start the address with http/);
+    // The error style adds "Problem: " itself.
+    assert.doesNotMatch(page.text(), /Problem:/);
+    assert.equal(calls.length, 0);
+    await type("https://agent.example/hook?key=url-token");
+    await page.save();
+    assert.match(page.seen.said.at(-1)!, /except your agent's address/);
+    let kept = true;
+    // The listener sits on the group around the field; this DOM does not bubble.
+    page.fire(page.byId("agent-url")!.parentNode!.parentNode!, "keydown", { key: "Enter", target: { id: "agent-url" }, preventDefault: () => (kept = false) });
+    await settle();
+    assert.equal(kept, false, "Enter saves the address, not the page");
+    assert.match(page.text(), /Address saved\./);
+    assert.match(page.text(), /an address at https:\/\/agent\.example\./);
+    assert.doesNotMatch(page.text(), /url-token/);
+    await page.save();
+    assert.equal(page.seen.said.at(-1), "Saved.");
+
+    await page.press("Create secret");
+    assert.equal(page.byId("agent-secret")!.value, "whsec_example");
+    await page.press("Hide secret");
+    assert.equal(page.byId("agent-secret"), undefined);
+    await page.press("Create new secret");
+    assert.equal(calls.filter((call) => call.includes("secret")).length, 1, "replacing asks first");
+    await page.press("Keep it");
+    assert.equal(page.button("Replace secret"), undefined);
+
+    await page.press("Show message");
+    assert.match(page.text(), /"asked": "\/agent\/preview\?monitor_id=zulu"/);
+    await page.press("Send test");
+    assert.match(page.text(), /Test accepted\.[\s\S]*Last request/);
+    testAnswer = () => Response.json({ error: "delivery_failed", message: "agent answered HTTP 403" }, { status: 502 });
+    await page.press("Send test");
+    assert.match(page.alert()!, /Test not accepted\. agent answered HTTP 403\./);
+
+    const toggle = page.agentSwitch()!;
+    toggle.checked = true;
+    page.fire(toggle, "change");
+    await settle();
+    assert.equal(has.enabled, true);
+    assert.equal(page.agentSwitch()!.checked, true);
+    assert.deepEqual(calls, [
+      'PATCH /agent {"url":"https://agent.example/hook?key=url-token"}',
+      "POST /agent/secret",
+      'POST /agent/test {"monitor_id":"zulu"}',
+      'POST /agent/test {"monitor_id":"zulu"}',
+      'PATCH /agent {"enabled":true}',
+    ]);
+  } finally {
+    page.close();
+  }
+});
+
+test("the agent: while an action is out the switch refuses clicks, and text typed during a save stays", async () => {
+  const page = await open();
+  const has = { enabled: false, url_origin: "https://agent.example", secret_set: true, daily_limit: 10, last: null };
+  page.server.agent = (_url, init) => {
+    if (init.method === "GET") return Response.json(has);
+    return new Promise<Response>((resolve) => (page.server.release = () => resolve(Response.json(has)))) as unknown as Response;
+  };
+  const clickRefused = () => {
+    let refused = false;
+    page.fire(page.agentSwitch()!, "click", { preventDefault: () => (refused = true) });
+    return refused;
+  };
+  try {
+    await page.signInAgain();
+    assert.equal(clickRefused(), false);
+    await page.press("Send test");
+    assert.equal(clickRefused(), true);
+    assert.equal(page.agentSwitch()!.attr("aria-disabled"), "true");
+    assert.equal(page.agentSwitch()!.disabled, false, "it keeps keyboard focus");
+    page.server.release();
+    await settle();
+    assert.equal(clickRefused(), false);
+
+    const type = async (text: string) => {
+      const field = page.byId("agent-url")!;
+      field.value = text;
+      page.fire(field, "input");
+      await settle();
+    };
+    await type("https://agent.example/one");
+    await page.press("Save address");
+    await type("https://agent.example/two");
+    page.server.release();
+    await settle();
+    assert.equal(page.byId("agent-url")!.value, "https://agent.example/two");
+  } finally {
+    page.close();
   }
 });

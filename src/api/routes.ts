@@ -84,7 +84,7 @@ import {
 } from "./history.ts";
 import { AGENT_MAX_PER_DAY, CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../alerts/limits.ts";
 import { badgeHeaders, badgeNotFound, badgeSvg, badgeUnknownSvg } from "./badge.ts";
-import { changeAgentConfig, newAgentSecret, readAgent } from "../alerts/agent.ts";
+import { changeAgentConfig, newAgentSecret, previewAgentMessage, readAgent, testAgent } from "../alerts/agent.ts";
 import { checkTarget } from "../scheduler/target.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
 import { confirmSyncHandler, getSyncStatusHandler, syncCopyHandler } from "./sync.ts";
@@ -476,6 +476,43 @@ async function createAgentSecret(c: Context<ApiEnv>): Promise<Response> {
   const outcome = await changeAgentConfig(c.env.DB!, (config) => ({ ...config, secret }));
   if (outcome !== "ok") return errorResponse(c, 503, "conflict", "the agent settings were changed concurrently; try again");
   return c.json({ secret }, 201, { "Cache-Control": "no-store" });
+}
+
+/** The message for one monitor, as the agent would get it. */
+async function previewAgent(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const message = await previewAgentMessage(c.env.DB!, c.req.query("monitor_id") ?? "", Date.now());
+  if (message === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  return c.json(message, 200, { "Cache-Control": "no-store" });
+}
+
+async function sendAgentTest(c: Context<ApiEnv>): Promise<Response> {
+  const unavailable = databaseUnavailable(c);
+  if (unavailable) return unavailable;
+  const body = await readJsonBody(c);
+  if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  const id = (body.value as Record<string, unknown> | null)?.monitor_id;
+  if (typeof id !== "string") return errorResponse(c, 400, "invalid_request", "give monitor_id");
+  const limits = c.env.TARGET === "node" ? NODE_ALERT_LIMITS : CLOUDFLARE_ALERT_LIMITS;
+  const result = await testAgent(c.env.DB!, id, {
+    fetch: (input, init) => fetch(input, init),
+    now: Date.now(),
+    timeoutMs: limits.timeoutMs,
+    allowPrivateTargets: limits.allowPrivateTargets,
+    signal: c.req.raw.signal,
+  });
+  if (result.ok) return c.json({ ok: true }, 200, { "Cache-Control": "no-store" });
+  if ("retryAfterSeconds" in result) {
+    return c.json({ error: result.reason, message: result.error }, 429, {
+      "Cache-Control": "no-store",
+      "Retry-After": String(result.retryAfterSeconds),
+    });
+  }
+  if (result.reason === "not_found") return errorResponse(c, 404, "not_found", result.error);
+  if (result.reason === "failed") return errorResponse(c, 502, "delivery_failed", result.error);
+  if (result.reason === "conflict") return errorResponse(c, 503, "conflict", result.error);
+  return errorResponse(c, 409, "not_configured", result.error);
 }
 
 // ----------------------------------------------------------------- monitors
@@ -1062,6 +1099,8 @@ export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => numb
   v1.get("/agent", getAgent);
   v1.patch("/agent", patchAgent);
   v1.post("/agent/secret", createAgentSecret);
+  v1.get("/agent/preview", previewAgent);
+  v1.post("/agent/test", sendAgentTest);
   v1.get("/sync", (c) => getSyncStatusHandler(c, now()));
   v1.post("/sync/confirm", (c) => confirmSyncHandler(c, now()));
 

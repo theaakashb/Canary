@@ -132,14 +132,15 @@ export function Seg<T extends string>({ id, label, value, options, onChange, hin
   );
 }
 
-export function Switch({ label, note, checked, onChange, disabled }: { label: string; note: string; checked: boolean; onChange(v: boolean): void; disabled?: boolean }) {
+/** `busy` refuses a click without `disabled`, which would drop keyboard focus. */
+export function Switch({ label, note, checked, onChange, disabled, busy }: { label: string; note: string; checked: boolean; onChange(v: boolean): void; disabled?: boolean; busy?: boolean }) {
   return (
     <label class="cn-switch">
       <span>
         {label}
         <small>{note}</small>
       </span>
-      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(e) => onChange(e.currentTarget.checked)} />
+      <input type="checkbox" role="switch" checked={checked} disabled={disabled} aria-disabled={busy || undefined} onClick={(e) => busy && e.preventDefault()} onChange={(e) => onChange(e.currentTarget.checked)} />
     </label>
   );
 }

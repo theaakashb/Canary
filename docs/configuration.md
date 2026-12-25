@@ -59,8 +59,8 @@ These are stored in the database, not in the environment. Change them with
   See [Two Canaries](two-canaries.md).
 
 - **Your own agent:** off by default. Its address, a shared secret and a daily
-  limit of 1 to 10 requests (default 10). Change them with
-  `PATCH /api/v1/agent`; there is no screen for it yet. See
+  limit of 1 to 10 requests (default 10). Set it up in Settings, under Your
+  own agent; the daily limit is changed with `PATCH /api/v1/agent`. See
   [Asking your own agent](api.md#asking-your-own-agent).
 
 Notification settings and monitor options are per monitor; see

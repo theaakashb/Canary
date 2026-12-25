@@ -2,7 +2,7 @@
 // admin token is sent once, to sign in, and never kept.
 
 import { ApiError, problemText } from "./problem.ts";
-import type { ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
+import type { ApiAgent, ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
 import type { PublicRefreshSeconds } from "../../public-refresh.ts";
 
 export { ApiError, problemText } from "./problem.ts";
@@ -138,6 +138,12 @@ export const api = {
   sync: () => call<ApiSyncStatus>("GET", "/sync"),
   confirmSync: (mainId: string, allowEmpty: boolean) =>
     call<ApiSyncStatus>("POST", "/sync/confirm", { main_id: mainId, allow_empty: allowEmpty }),
+  agent: () => call<ApiAgent>("GET", "/agent"),
+  saveAgent: (fields: { url?: string; enabled?: boolean }) => call<ApiAgent>("PATCH", "/agent", fields),
+  /** The only answer that ever holds the secret. */
+  createAgentSecret: () => call<{ secret: string }>("POST", "/agent/secret").then((r) => r.secret),
+  agentPreview: (id: string) => call<object>("GET", `/agent/preview?monitor_id=${encodeURIComponent(id)}`),
+  testAgent: (id: string) => call<{ ok: true }>("POST", "/agent/test", { monitor_id: id }),
   installation: () => call<ApiInstallation>("GET", "/installation"),
   windows: () => call<{ windows: ApiMaintenanceWindow[] }>("GET", "/maintenance-windows").then((r) => r.windows),
   /**

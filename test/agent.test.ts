@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { after, before, beforeEach, test } from "node:test";
-import { agentPayload, askAgent, changeAgentConfig, newAgentSecret, readAgent, signRequest } from "../src/alerts/agent.ts";
+import { agentPayload, askAgent, changeAgentConfig, newAgentSecret, previewAgentMessage, readAgent, signRequest, testAgent } from "../src/alerts/agent.ts";
 import { AGENT_MAX_PER_DAY, CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS, type AlertLimits } from "../src/alerts/limits.ts";
 import { runScheduledTick, type ScheduledTickOptions } from "../src/alerts/run.ts";
 import { insertMaintenanceWindow, parseCreateWindowBody } from "../src/api/maintenance.ts";
@@ -482,6 +482,12 @@ both("the API: the secret is shown once, the address only by its origin", async 
   assert.equal((await call("PATCH", "/api/v1/agent", { url, daily_limit: 3 })).status, 200);
   assert.equal((await call("PATCH", "/api/v1/agent", { enabled: true })).status, 400, "no secret yet");
 
+  await insertMonitor(adapter, { id: "m1", name: "Watchdog - Example", push_token: "push-token-m1" });
+  assert.equal((await call("POST", "/api/v1/agent/test", { monitor_id: "m1" })).json.error, "not_configured");
+  for (const body of [null, {}, { monitor_id: 1 }]) assert.equal((await call("POST", "/api/v1/agent/test", body)).status, 400);
+  assert.equal((await call("GET", "/api/v1/agent/preview?monitor_id=m1")).json.type, "monitor.down");
+  assert.equal((await call("GET", "/api/v1/agent/preview")).status, 404);
+
   const made = await call("POST", "/api/v1/agent/secret");
   assert.equal(made.status, 201);
   const secret = String(made.json.secret);
@@ -493,6 +499,7 @@ both("the API: the secret is shown once, the address only by its origin", async 
     assert.ok(!text.includes(secret) && !text.includes("url-token"), path);
   }
   assert.notEqual((await call("POST", "/api/v1/agent/secret")).json.secret, secret);
+  assert.equal((await call("POST", "/api/v1/agent/test", { monitor_id: "nobody" })).status, 404);
 
   for (const body of [
     {},
@@ -518,4 +525,82 @@ both("the API: the secret is shown once, the address only by its origin", async 
   // Removing the address forgets the secret and switches it off.
   assert.deepEqual((await call("PATCH", "/api/v1/agent", { url: null })).json, { ...off, daily_limit: 3 });
   assert.equal((await readAgent(adapter)).config.secret, null);
+});
+
+both("the preview is the message a real outage sends; a test marks it, counts towards the day and does not hold up an outage", async (adapter) => {
+  const secret = await switchOn(adapter, 2);
+  await changeAgentConfig(adapter, (config) => ({ ...config, enabled: false }));
+  await monitor(adapter, "m1");
+  await push(adapter, "m1", H - MIN, "down", "disk full");
+  const options = { fetch, now: H, timeoutMs: SHORT, allowPrivateTargets: true };
+
+  assert.equal(await previewAgentMessage(adapter, "nobody", H), null);
+  const preview = (await previewAgentMessage(adapter, "m1", H))!;
+  assert.equal(fake.requests.length, 0);
+  assert.equal((await testAgent(adapter, "nobody", options)).ok, false);
+
+  assert.deepEqual(await testAgent(adapter, "m1", options), { ok: true });
+  assert.deepEqual(asked()[0].json, { ...preview, data: { test: true, ...(preview.data as object) } });
+  const { headers, body } = asked()[0];
+  assert.equal(headers["webhook-signature"], await signRequest(secret, String(headers["webhook-id"]), H / SEC, body));
+  assert.deepEqual((await readAgent(adapter)).last, { at: H, ok: true, error: null });
+
+  const soon = await testAgent(adapter, "m1", { ...options, now: H + 10 * SEC });
+  assert.deepEqual(soon, { ok: false, reason: "rate_limited", error: "the agent was sent a request moments ago", retryAfterSeconds: 20 });
+
+  // The outage right after the test is asked about, with the previewed message; then the day's two are used.
+  await changeAgentConfig(adapter, (config) => ({ ...config, enabled: true }));
+  const report = await tick(adapter, H + MIN);
+  assert.equal(report.agent?.ok, true);
+  assert.deepEqual(asked()[1].json, { ...preview, timestamp: new Date(H + MIN).toISOString() });
+  const spent = await testAgent(adapter, "m1", { ...options, now: H + HOUR });
+  assert.deepEqual([spent.ok, !spent.ok && spent.reason, "retryAfterSeconds" in spent && spent.retryAfterSeconds], [false, "daily_limit", 23 * 3600]);
+  assert.equal(asked().length, 2);
+
+  // The next day again, and a test keeps the time of the last real request.
+  assert.equal((await testAgent(adapter, "m1", { ...options, now: H + 24 * HOUR })).ok, true);
+  const state = JSON.parse((await adapter.prepare("SELECT value FROM settings WHERE key = 'agent_state'").first<{ value: string }>())!.value) as { asked_at: number };
+  assert.equal(state.asked_at, H + MIN);
+});
+
+both("a row stored before tests existed still starts the 15 minutes", async (adapter) => {
+  await switchOn(adapter);
+  await monitor(adapter, "m1");
+  const old = { id: "msg_old", at: H - MIN, day: "2023-11-14", count: 1, ok: true, error: null };
+  await adapter.prepare("INSERT INTO settings (key, value) VALUES ('agent_state', ?)").bind(JSON.stringify(old)).run();
+  await push(adapter, "m1", H, "down");
+  await tick(adapter, H + SEC);
+  assert.equal(asked().length, 0);
+});
+
+both("two tests at once send one; a failed one says why without the address or the secret", async (adapter) => {
+  const secret = await switchOn(adapter);
+  await monitor(adapter, "m1");
+  const options = { fetch, now: H, timeoutMs: SHORT, allowPrivateTargets: true };
+  const results = await Promise.all([testAgent(adapter, "m1", options), testAgent(adapter, "m1", options)]);
+  assert.equal(results.filter((result) => result.ok).length, 1);
+  assert.equal(asked().length, 1);
+  const refused = await testAgent(adapter, "m1", { ...options, now: H + MIN, fetch: async () => new Response("no", { status: 403 }) });
+  assert.deepEqual(refused, { ok: false, reason: "failed", error: "agent answered HTTP 403" });
+  const denied = await testAgent(adapter, "m1", { ...options, now: H + 2 * MIN, allowPrivateTargets: false });
+  assert.equal(denied.ok, false);
+  assert.ok(!JSON.stringify([refused, denied]).includes("url-token") && !JSON.stringify([refused, denied]).includes(secret));
+});
+
+both("a test is not sent if the secret is replaced before it is claimed", async (adapter) => {
+  await switchOn(adapter);
+  await monitor(adapter, "m1");
+  let reads = 0;
+  const replaced: typeof adapter = {
+    ...adapter,
+    prepare: (sql) => adapter.prepare(sql),
+    async batch<T>(statements: Parameters<typeof adapter.batch>[0]) {
+      const results = await adapter.batch<T>(statements);
+      if (++reads === 1) await changeAgentConfig(adapter, (config) => ({ ...config, secret: newAgentSecret() }));
+      return results;
+    },
+  };
+  const result = await testAgent(replaced, "m1", { fetch, now: H, timeoutMs: SHORT, allowPrivateTargets: true });
+  assert.equal(!result.ok && result.reason, "conflict");
+  assert.equal(asked().length, 0);
 });

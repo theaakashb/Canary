@@ -9,7 +9,7 @@ import { checkTarget } from "../scheduler/target.ts";
 import { truncateMessage, type MonitorType, type ResultEntry } from "../state/engine.ts";
 import { USER_AGENT, discard, withTimeout } from "./channels.ts";
 import { NAME_LIMIT, safeLine } from "./format.ts";
-import { AGENT_INTERVAL_MS, AGENT_MAX_PER_DAY, AGENT_MONITOR_INTERVAL_MS, AGENT_TIMEOUT_MS } from "./limits.ts";
+import { AGENT_INTERVAL_MS, AGENT_MAX_PER_DAY, AGENT_MONITOR_INTERVAL_MS, AGENT_TIMEOUT_MS, TEST_ALERT_INTERVAL_MS } from "./limits.ts";
 
 const CONFIG_KEY = "agent";
 const STATE_KEY = "agent_state";
@@ -26,10 +26,12 @@ export interface AgentConfig {
   daily_limit: number;
 }
 
-/** The last request, and how many were made on its UTC day. */
+/** The last request, tests included, and how many were made on its UTC day. */
 interface AgentState {
   id: string;
   at: number;
+  /** The last request about an outage: a test does not hold up the next one. Missing in a row written before tests existed. */
+  asked_at?: number | null;
   day: string;
   count: number;
   /** Null until its answer is stored. */
@@ -58,6 +60,16 @@ function settingStatement(db: DbAdapter, key: string): DbStatement {
   return db.prepare("SELECT value FROM settings WHERE key = ?").bind(key);
 }
 
+/** Store a value, unless it is no longer the one read as `before`. */
+function replaceSettingStatement(db: DbAdapter, key: string, value: string, before: string | null): DbStatement {
+  return db
+    .prepare(
+      `INSERT INTO settings (key, value) SELECT ?, ? WHERE (SELECT value FROM settings WHERE key = ?) IS ?
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    )
+    .bind(key, value, key, before);
+}
+
 /** The settings as stored, and the last request without its internal fields. */
 export async function readAgent(
   db: DbAdapter,
@@ -79,13 +91,7 @@ export async function changeAgentConfig(
     const before = (await settingStatement(db, CONFIG_KEY).first<{ value: string }>())?.value ?? null;
     const next = change(parseConfig(before));
     if (next === null) return "refused";
-    const result = await db
-      .prepare(
-        `INSERT INTO settings (key, value) SELECT ?, ? WHERE (SELECT value FROM settings WHERE key = ?) IS ?
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-      )
-      .bind(CONFIG_KEY, JSON.stringify(next), CONFIG_KEY, before)
-      .run();
+    const result = await replaceSettingStatement(db, CONFIG_KEY, JSON.stringify(next), before).run();
     if (result.meta.changes > 0) return "ok";
   }
   return "conflict";
@@ -126,13 +132,14 @@ function errorText(type: MonitorType, message: string): string {
   return truncateMessage(type === "pull" ? message.replace(/\S*[.:][^\s.:]\S*/g, "[address]") : message);
 }
 
-/** The whole message: nothing else about a monitor leaves Canary. */
-export function agentPayload(subject: AgentSubject, now: number): Record<string, unknown> {
+/** The whole message: nothing else about a monitor leaves Canary. A test is the same message with `test: true`. */
+export function agentPayload(subject: AgentSubject, now: number, test = false): Record<string, unknown> {
   const iso = (at: number): string => new Date(at).toISOString();
   return {
     type: "monitor.down",
     timestamp: iso(now),
     data: {
+      ...(test ? { test: true } : {}),
       monitor: {
         name: safeLine(subject.name, NAME_LIMIT),
         type: subject.type,
@@ -161,7 +168,7 @@ interface AskOptions {
   log: (message: string) => void;
 }
 
-async function send(config: { url: string; secret: string }, id: string, body: string, options: AskOptions): Promise<AgentOutcome> {
+async function send(config: { url: string; secret: string }, id: string, body: string, options: Omit<AskOptions, "log">): Promise<AgentOutcome> {
   const target = checkTarget(config.url, options.allowPrivateTargets);
   if (!target.ok) return { ok: false, error: `agent address refused: ${target.reason}`, subrequests: 0 };
   const seconds = Math.floor(options.now / 1000);
@@ -205,6 +212,43 @@ interface Candidate {
   reason: string | null;
 }
 
+const CANDIDATE_SQL = `SELECT m.id, m.name, m.type, m.results, m.up_since, s.asked_at, e.created_at AS since, e.message AS reason
+  FROM monitors m LEFT JOIN alert_status s ON s.monitor_id = m.id
+  LEFT JOIN events e ON e.id =
+    (SELECT id FROM events WHERE monitor_id = m.id AND to_state = 'down' ORDER BY created_at DESC, id DESC LIMIT 1)`;
+
+function downStatement(db: DbAdapter): DbStatement {
+  return db.prepare("SELECT id, name FROM monitors WHERE state = 'down' AND paused = 0 ORDER BY name, id LIMIT ?").bind(OTHERS_SENT + 1);
+}
+
+function subjectOf(row: Candidate, down: readonly Record<string, unknown>[]): AgentSubject {
+  return {
+    name: row.name,
+    type: row.type,
+    since: row.since,
+    reason: row.reason,
+    results: parseStored<ResultEntry[]>(row.results) ?? [],
+    others: (down as { id: string; name: string }[]).filter((other) => other.id !== row.id).map((other) => other.name),
+  };
+}
+
+function requestsToday(last: AgentState | null, day: string): number {
+  return last?.day === day ? last.count : 0;
+}
+
+/** When the agent was last asked about an outage. */
+function lastAskedAt(last: AgentState | null): number | null {
+  return last?.asked_at === undefined ? (last?.at ?? null) : last.asked_at;
+}
+
+/** Keep what came of the request, unless another one was made since. */
+async function storeAnswer(db: DbAdapter, state: AgentState, outcome: AgentOutcome): Promise<void> {
+  await db
+    .prepare("UPDATE settings SET value = ? WHERE key = ? AND value = ?")
+    .bind(JSON.stringify({ ...state, ok: outcome.ok, error: outcome.error }), STATE_KEY, JSON.stringify(state))
+    .run();
+}
+
 /** Not asked in this outage, nor in the last hour. A time in the future means the clock went back: it does not block. */
 function mayAsk(row: Candidate, now: number): boolean {
   if (row.asked_at === null || row.asked_at > now) return true;
@@ -229,29 +273,25 @@ export async function askAgent(db: DbAdapter, toldDown: readonly string[], optio
       settingStatement(db, STATE_KEY),
       db
         .prepare(
-          `SELECT m.id, m.name, m.type, m.results, m.up_since, s.asked_at, e.created_at AS since, e.message AS reason
-           FROM monitors m JOIN alert_status s ON s.monitor_id = m.id
-           LEFT JOIN events e ON e.id =
-             (SELECT id FROM events WHERE monitor_id = m.id AND to_state = 'down' ORDER BY created_at DESC, id DESC LIMIT 1)
-           WHERE m.id IN (${toldDown.map(() => "?").join(", ")}) AND m.state = 'down' AND m.paused = 0`,
+          `${CANDIDATE_SQL} WHERE m.id IN (${toldDown.map(() => "?").join(", ")})
+             AND s.monitor_id IS NOT NULL AND m.state = 'down' AND m.paused = 0`,
         )
         .bind(...toldDown),
-      db
-        .prepare("SELECT id, name FROM monitors WHERE state = 'down' AND paused = 0 ORDER BY name, id LIMIT ?")
-        .bind(OTHERS_SENT + 1),
+      downStatement(db),
     ]);
     const rawState = (stateRows.results[0] as { value: string } | undefined)?.value ?? null;
     const last = parseStored<AgentState>(rawState);
     const day = new Date(now).toISOString().slice(0, 10);
-    const today = last?.day === day ? last.count : 0;
+    const today = requestsToday(last, day);
+    const lastAsked = lastAskedAt(last);
     if (today >= dailyLimit) return null;
-    if (last !== null && last.at <= now && now - last.at < AGENT_INTERVAL_MS) return null;
+    if (lastAsked !== null && lastAsked <= now && now - lastAsked < AGENT_INTERVAL_MS) return null;
     const candidates = new Map((candidateRows.results as unknown as Candidate[]).map((row) => [row.id, row]));
     const chosen = toldDown.map((id) => candidates.get(id)).find((row) => row !== undefined && mayAsk(row, now));
     if (chosen === undefined) return null;
 
     const id = `msg_${crypto.randomUUID()}`;
-    const state: AgentState = { id, at: now, day, count: today + 1, ok: null, error: null };
+    const state: AgentState = { id, at: now, asked_at: now, day, count: today + 1, ok: null, error: null };
     const claimed = JSON.stringify(state);
     // Both rows or neither: the second statement needs the first one's result.
     const claims = await db.batch([
@@ -274,23 +314,87 @@ export async function askAgent(db: DbAdapter, toldDown: readonly string[], optio
     ]);
     if (claims[1].meta.changes === 0) return null;
 
-    const subject: AgentSubject = {
-      name: chosen.name,
-      type: chosen.type,
-      since: chosen.since,
-      reason: chosen.reason,
-      results: parseStored<ResultEntry[]>(chosen.results) ?? [],
-      others: (downRows.results as { id: string; name: string }[]).filter((row) => row.id !== chosen.id).map((row) => row.name),
-    };
+    const subject = subjectOf(chosen, downRows.results);
     const outcome = await send({ url, secret }, id, JSON.stringify(agentPayload(subject, now)), options);
     if (!outcome.ok) options.log(`the agent was not reached: ${outcome.error}`);
-    await db
-      .prepare("UPDATE settings SET value = ? WHERE key = ? AND value = ?")
-      .bind(JSON.stringify({ ...state, ok: outcome.ok, error: outcome.error }), STATE_KEY, claimed)
-      .run();
+    await storeAnswer(db, state, outcome);
     return outcome;
   } catch (error) {
     options.log(`asking the agent failed: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   }
+}
+
+/** What the agent would be sent if this monitor went down now, with its last outage's time and reason. Null for an unknown monitor. */
+export async function previewAgentMessage(
+  db: DbAdapter,
+  monitorId: string,
+  now: number,
+  test = false,
+): Promise<Record<string, unknown> | null> {
+  const [rows, down] = await db.batch<Record<string, unknown>>([
+    db.prepare(`${CANDIDATE_SQL} WHERE m.id = ?`).bind(monitorId),
+    downStatement(db),
+  ]);
+  const row = rows.results[0] as unknown as Candidate | undefined;
+  return row === undefined ? null : agentPayload(subjectOf(row, down.results), now, test);
+}
+
+export type AgentTestResult =
+  | { ok: true }
+  | { ok: false; reason: "not_found" | "not_configured" | "conflict" | "failed"; error: string }
+  | { ok: false; reason: "rate_limited" | "daily_limit"; error: string; retryAfterSeconds: number };
+
+/**
+ * Send the agent one test, also while asking is off. It counts towards the
+ * daily limit, so the agent never gets more than that, but does not hold up
+ * the next outage's request. None within 30 s of any other request.
+ */
+export async function testAgent(db: DbAdapter, monitorId: string, options: Omit<AskOptions, "log">): Promise<AgentTestResult> {
+  const { now } = options;
+  const [configRows, stateRows] = await db.batch<{ value: string }>([settingStatement(db, CONFIG_KEY), settingStatement(db, STATE_KEY)]);
+  const rawConfig = configRows.results[0]?.value ?? null;
+  const { url, secret, daily_limit: dailyLimit } = parseConfig(rawConfig);
+  if (url === null || secret === null) {
+    return { ok: false, reason: "not_configured", error: "save the agent's address and create a secret first" };
+  }
+  const payload = await previewAgentMessage(db, monitorId, now, true);
+  if (payload === null) return { ok: false, reason: "not_found", error: "monitor not found" };
+
+  const rawState = stateRows.results[0]?.value ?? null;
+  const last = parseStored<AgentState>(rawState);
+  const day = new Date(now).toISOString().slice(0, 10);
+  const today = requestsToday(last, day);
+  if (today >= dailyLimit) {
+    return {
+      ok: false,
+      reason: "daily_limit",
+      error: `the agent was already sent ${today} of ${dailyLimit} requests today (UTC)`,
+      retryAfterSeconds: Math.ceil((Date.parse(day) + 86_400_000 - now) / 1000),
+    };
+  }
+  // A last request in the future means the clock went back: it does not block.
+  if (last !== null && last.at <= now && now - last.at < TEST_ALERT_INTERVAL_MS) {
+    return {
+      ok: false,
+      reason: "rate_limited",
+      error: "the agent was sent a request moments ago",
+      retryAfterSeconds: Math.ceil((last.at + TEST_ALERT_INTERVAL_MS - now) / 1000),
+    };
+  }
+  const id = `msg_${crypto.randomUUID()}`;
+  const state: AgentState = { id, at: now, asked_at: lastAskedAt(last), day, count: today + 1, ok: null, error: null };
+  // As for a real request: not claimed if the address or secret read above has been replaced.
+  const claim = await db
+    .prepare(
+      `INSERT INTO settings (key, value) SELECT ?, ?
+       WHERE (SELECT value FROM settings WHERE key = ?) IS ? AND (SELECT value FROM settings WHERE key = ?) IS ?
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    )
+    .bind(STATE_KEY, JSON.stringify(state), STATE_KEY, rawState, CONFIG_KEY, rawConfig)
+    .run();
+  if (claim.meta.changes === 0) return { ok: false, reason: "conflict", error: "the agent's settings or last request changed just now; try again" };
+  const outcome = await send({ url, secret }, id, JSON.stringify(payload), options);
+  await storeAnswer(db, state, outcome);
+  return outcome.ok ? { ok: true } : { ok: false, reason: "failed", error: outcome.error ?? "" };
 }
