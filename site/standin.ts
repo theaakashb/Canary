@@ -3,6 +3,7 @@
 // browser's storage and survives a reload. The monitors, history, checks and
 // maintenance windows are invented.
 
+import { resolveLocal, zoneParts } from "../src/client/lib/maintenance.ts";
 import { isPortUrl } from "../src/scheduler/target.ts";
 import type {
   ApiFigure,
@@ -480,73 +481,7 @@ function seedState(now: number): DemoState {
   };
 }
 
-// ------------------------------------------------------------ time zones
-
-interface Parts {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-  minute: number;
-  second: number;
-}
-
-const formatters = new Map<string, Intl.DateTimeFormat>();
-
-function formatter(tz: string): Intl.DateTimeFormat {
-  let f = formatters.get(tz);
-  if (!f) {
-    f = new Intl.DateTimeFormat("en-CA", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-    });
-    formatters.set(tz, f);
-  }
-  return f;
-}
-
-function zoneParts(tz: string, t: number): Parts {
-  const out: Parts = { year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0 };
-  for (const p of formatter(tz).formatToParts(new Date(t))) {
-    if (p.type === "year") out.year = Number(p.value);
-    else if (p.type === "month") out.month = Number(p.value);
-    else if (p.type === "day") out.day = Number(p.value);
-    else if (p.type === "hour") out.hour = Number(p.value) % 24;
-    else if (p.type === "minute") out.minute = Number(p.value);
-    else if (p.type === "second") out.second = Number(p.value);
-  }
-  return out;
-}
-
-function zoneOffset(tz: string, t: number): number {
-  const p = zoneParts(tz, t);
-  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(t / 1000) * 1000;
-}
-
-function resolveLocal(tz: string, year: number, month: number, day: number, hour: number, minute: number): number {
-  const desired = Date.UTC(year, month - 1, day, hour, minute);
-  const offsets = new Set<number>();
-  for (const probe of [desired - DAY_MS, desired, desired + DAY_MS]) offsets.add(zoneOffset(tz, probe));
-  for (const o of [...offsets]) offsets.add(zoneOffset(tz, desired - o));
-  for (const o of [...offsets]) offsets.add(zoneOffset(tz, desired - o));
-  const candidates = [...offsets].map((o) => desired - o);
-  const matches = candidates.filter((t) => {
-    const p = zoneParts(tz, t);
-    return p.year === year && p.month === month && p.day === day && p.hour === hour && p.minute === minute;
-  });
-  if (matches.length) return Math.min(...matches);
-  const shifted = candidates.filter((t) => {
-    const p = zoneParts(tz, t);
-    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) > desired;
-  });
-  return Math.min(...(shifted.length ? shifted : candidates));
-}
+// ------------------------------------------------------------ maintenance windows
 
 function windowCurrent(w: MaintenanceWindow, now: number): { starts_at: number; ends_at: number } | null {
   if (w.enabled === false) return null;
@@ -561,7 +496,7 @@ function windowCurrent(w: MaintenanceWindow, now: number): { starts_at: number; 
   const [hour, minute] = w.local_start.split(":").map(Number);
   if (!Number.isFinite(hour) || !Number.isFinite(minute)) return null;
   const days = new Set(w.weekdays);
-  let p: Parts;
+  let p: ReturnType<typeof zoneParts>;
   try {
     p = zoneParts(w.timezone, now);
   } catch {
