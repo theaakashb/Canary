@@ -4,6 +4,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { agentPayload, askAgent, changeAgentConfig, newAgentSecret, readAgent, signRequest } from "../src/alerts/agent.ts";
 import { AGENT_MAX_PER_DAY, CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS, type AlertLimits } from "../src/alerts/limits.ts";
 import { runScheduledTick, type ScheduledTickOptions } from "../src/alerts/run.ts";
+import { insertMaintenanceWindow, parseCreateWindowBody } from "../src/api/maintenance.ts";
 import { CLOUDFLARE_MAX_PUSH_LIMIT_PER_HOUR, CLOUDFLARE_ROW_RESERVE_PER_DAY, cloudflareRunawayRowsPerDay } from "../src/api/limits.ts";
 import type { ApiBindings } from "../src/api/types.ts";
 import { app } from "../src/app.ts";
@@ -265,6 +266,20 @@ both("no request for a recovery, a paused monitor, or a run with no request left
   assert.equal(asked().length, 0);
 });
 
+both("a monitor in maintenance is neither asked about nor named", async (adapter) => {
+  await switchOn(adapter);
+  await monitor(adapter, "m1");
+  await monitor(adapter, "m2");
+  await push(adapter, "m1", H, "down");
+  await push(adapter, "m2", H + SEC, "down");
+  const window = parseCreateWindowBody({ name: "Planned work", mode: "once", starts_at: H + SEC, ends_at: H + HOUR, monitor_ids: ["m1"] });
+  assert.ok(window.ok);
+  assert.ok((await insertMaintenanceWindow(adapter, window.value, H)).ok);
+  assert.equal((await tick(adapter, H + 2 * SEC)).alerts?.sent, 2);
+  assert.deepEqual(askedNames(), ["Watchdog - m2"]);
+  assert.deepEqual((asked()[0].json!.data as { also_down: string[] }).also_down, []);
+});
+
 both("one request per outage, one an hour per monitor, one every 15 minutes overall", async (adapter) => {
   await switchOn(adapter);
   await monitor(adapter, "m1");
@@ -336,6 +351,17 @@ both("a database error while asking does not fail the run, and damaged settings 
   assert.deepEqual(logs, ["asking the agent failed: no such column"]);
   await adapter.prepare("UPDATE settings SET value = 'whsec_broken' WHERE key = 'agent'").run();
   assert.equal((await readAgent(adapter)).config.enabled, false);
+});
+
+test("the agent gets at most 5 seconds, however long an alert may take", async () => {
+  const { adapter } = sqlite;
+  await switchOn(adapter);
+  fake.mode("agent", "dead");
+  await monitor(adapter, "m1");
+  await push(adapter, "m1", H, "down");
+  await tick(adapter, H + SEC, { subrequestLimit: 1 }); // delivered, nobody asked
+  const outcome = await askAgent(adapter, ["m1"], { fetch, now: H + MIN, timeoutMs: 30_000, allowPrivateTargets: true, log: () => undefined });
+  assert.equal(outcome?.error, "no answer within 5 seconds");
 });
 
 test("on Node a dead agent does not hold up the next tick, and stopping waits for its request", async () => {

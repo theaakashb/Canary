@@ -199,7 +199,7 @@ One tick a minute on Cloudflare (the Cron Trigger), every 10 s on Node: an in-pr
    - A pull result is dropped, and the monitor stays due, when the monitor's check settings (type, URL, method, expected status, timeout, threshold, redirects, `ignore_tls`, `keyword`) changed during the check, or when it already holds a newer result.
    - Monitors that lost their race are read again and retried (see Concurrent results).
    - If the batch fails, the tick releases the lease and the last-run time stays where it was. Finishing a tick never moves the last-run time back, and never releases or overwrites a lease or gap that a newer tick holds.
-5. **Send:** only after the write `batch()` succeeded: the stored alerts, then the self-heartbeat (see Alerts). The heartbeat goes last so it can say whether the alerts could be delivered. A tick whose write failed, or that did not get the lease, sends neither.
+5. **Send:** only after the write `batch()` succeeded: the stored alerts, then the self-heartbeat (see Alerts). The heartbeat follows the alerts so it can say whether they could be delivered. After it, the owner's agent may be asked about a `down` just delivered (see Asking your own agent). A tick whose write failed, or that did not get the lease, sends neither.
 
 On Node, stopping the process stops the timer: the running tick starts no new checks, drops the ones in flight without a result, writes the rest, releases the lease and sends nothing.
 
@@ -229,7 +229,7 @@ Limits read from Cloudflare's docs on 2026-12-22. D1 quotas are shared by the wh
 **D1 queries.**
 
 - A tick makes two: the read `batch()` (which also takes the lease and reads maintenance windows) and the write `batch()`. Add retries for lost races, one more to release the lease if the write fails, and one write when a home route is new.
-- Sending adds one read, and with alerts waiting a second read `batch()`, a claim `batch()` and a result `batch()`: 6 at most without races, as simulated (see Simulated day). On a backup after a recovery it told, add one batch of `events` reads (see Backup mode).
+- Sending adds one read, and with alerts waiting a second read `batch()`, a claim `batch()` and a result `batch()`: 6 at most without races, as simulated without an agent (see Simulated day). A delivered `down` with a subrequest left then adds one read of the agent's settings while it is off (7), and when a request is made also a read `batch()`, a claim `batch()` and one write for its answer (10). On a backup after a recovery it told, add one batch of `events` reads (see Backup mode).
 - A push uses 4 (as simulated, before maintenance windows), plus one read of `maintenance_windows` (without a sort). While any window is stored, add one read of its monitor row to bring the pause in line, and a write when that changes it.
 - A public snapshot rebuild adds one; window admin routes add their own reads and writes.
 - On a backup with the copy on, the channel rule after the checks adds 3 queries (the `standby_for` setting, its monitor row, and the copied rows whose channel differs), and 1 write `batch()` only when a channel differs. The copy off, or the main, adds none.

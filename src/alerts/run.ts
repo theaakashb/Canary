@@ -63,7 +63,7 @@ export interface ScheduledTickReport {
  * sends neither; a tick that did not get the lease leaves both to the tick
  * that holds it. Alerts get what is left of the subrequest limit after the
  * checks and the heartbeat, and never more than their own cap. The heartbeat
- * goes last so it can say `degraded` when the alerts cannot be delivered;
+ * follows the alerts so it can say `degraded` when they cannot be delivered;
  * the hour of `degraded` after a given-up batch starts at the first heartbeat
  * that gets through, and is kept in the database so a restart keeps it.
  * After all of that, the owner's agent may be asked about a monitor whose
