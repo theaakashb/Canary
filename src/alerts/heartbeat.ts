@@ -1,6 +1,7 @@
 import type { DbAdapter, DbStatement } from "../db/types.ts";
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { checkTarget } from "../scheduler/target.ts";
+import { withTimeout } from "./channels.ts";
 import { DEGRADED_WINDOW_MS } from "./limits.ts";
 
 /** The `msg` of a degraded heartbeat. */
@@ -127,29 +128,22 @@ export async function sendHeartbeat(
     target.url.searchParams.set("status", "degraded");
     target.url.searchParams.set("msg", options.degradedMessage ?? DEGRADED_MESSAGE);
   }
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, options.timeoutMs);
-  const stop = (): void => controller.abort();
-  options.signal?.addEventListener("abort", stop, { once: true });
-  try {
+  // A tick stopped just before this still sends its heartbeat.
+  const signal = options.signal?.aborted ? undefined : options.signal;
+  const answer = await withTimeout({ timeoutMs: options.timeoutMs, signal }, async (signal) => {
     const response = await options.fetch(target.url.href, {
       method: "GET",
       redirect: "manual",
       cache: "no-store",
-      signal: controller.signal,
+      signal,
       headers: { "user-agent": "Canary uptime monitor" },
     });
     await response.body?.cancel().catch(() => undefined);
-    if (response.status >= 200 && response.status <= 299) return { ok: true, requested: true };
-    return { ok: false, requested: true, error: `heartbeat answered HTTP ${response.status}` };
-  } catch {
-    return { ok: false, requested: true, error: timedOut ? `heartbeat timed out after ${options.timeoutMs} ms` : "heartbeat network error" };
-  } finally {
-    clearTimeout(timer);
-    options.signal?.removeEventListener("abort", stop);
+    return response.status;
+  });
+  if ("error" in answer) {
+    return { ok: false, requested: true, error: answer.timedOut ? `heartbeat timed out after ${options.timeoutMs} ms` : "heartbeat network error" };
   }
+  if (answer.value >= 200 && answer.value <= 299) return { ok: true, requested: true };
+  return { ok: false, requested: true, error: `heartbeat answered HTTP ${answer.value}` };
 }

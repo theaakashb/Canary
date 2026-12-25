@@ -177,7 +177,7 @@ function networkError(error: unknown): string {
 export async function withTimeout<T>(
   options: Pick<SendOptions, "timeoutMs" | "signal">,
   request: (signal: AbortSignal) => Promise<T>,
-): Promise<{ value: T } | { error: string }> {
+): Promise<{ value: T } | { error: string; timedOut?: true }> {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -190,7 +190,7 @@ export async function withTimeout<T>(
     if (options.signal?.aborted) return { error: "stopped before sending" };
     return { value: await request(controller.signal) };
   } catch (error) {
-    if (timedOut) return { error: `no answer within ${options.timeoutMs / 1000} second${options.timeoutMs === 1000 ? "" : "s"}` };
+    if (timedOut) return { error: `no answer within ${options.timeoutMs / 1000} second${options.timeoutMs === 1000 ? "" : "s"}`, timedOut: true };
     if (options.signal?.aborted) return { error: "stopped while sending" };
     return { error: networkError(error) };
   } finally {
