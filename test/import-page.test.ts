@@ -1445,8 +1445,39 @@ test("every reason the importer skips a monitor for has words on the page", asyn
     found(parse, "rowError(?::| =)[^?\\n]*\\? "),
   ];
   assert.ok(written.every((reasons) => reasons.length > 0), "a source of skip reasons was not found");
+  // The start of each reason and the exact words for it; the first start that fits counts.
+  const words: [string, string][] = [
+    ["Monitor row", "This entry could not be read"],
+    ["monitorList[", "This entry could not be read"],
+    ["Monitor type could not", "The check type could not be read"],
+    ["Monitor type ", "DNS checks aren't supported"],
+    ["This monitor is inverted", "Inverted checks aren't supported"],
+    ["Monitor has no readable name", "No readable name"],
+    ["Interval is not", "The check interval could not be read"],
+    ["URL is missing", "No address"],
+    ["URL is not a valid", "Not a valid web address"],
+    ["URL is longer", "The address is too long"],
+    ["Timeout could not", "The timeout could not be read"],
+    ["Request headers", "The headers could not be read"],
+    ["maxredirects", "The redirect limit could not be read"],
+    ["Monitor was skipped because its", "The accepted status codes could not be read"],
+    ["ignore_tls", "The certificate setting could not be read"],
+    ["HTTP method could not", "The HTTP method could not be read"],
+    ["Keyword monitor has no keyword text", "No keyword text"],
+    ["Keyword is longer", "Keyword too long"],
+    ["Keyword contains control characters", "Keyword has control characters"],
+    ["Keyword is not valid Unicode", "Keyword is not valid text"],
+    ["Keyword could not be read", "Keyword could not be read"],
+    ["Keyword checks cannot use HEAD", "Keyword needs GET"],
+    ["JSON checks cannot use HEAD", "JSON check needs GET"],
+    ["JSON", "Canary can't make the same JSON check"],
+    ["Port cannot be checked", "Cloudflare can't reach this host or port"],
+    ["Port", "Canary can't make the same port check"],
+  ];
   for (const skipReason of written.flat()) {
-    assert.notEqual(shortSkipReason(bareMonitor({ action: "skip", draft: null, skipReason })), "Not supported", `skip reason without words: ${skipReason}`);
+    const expected = words.find(([start]) => skipReason.startsWith(start))?.[1];
+    assert.ok(expected !== undefined, `skip reason without words: ${skipReason}`);
+    assert.equal(shortSkipReason(bareMonitor({ action: "skip", draft: null, sourceType: "dns", skipReason })), expected, skipReason);
   }
 });
 
