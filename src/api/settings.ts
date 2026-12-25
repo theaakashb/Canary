@@ -8,6 +8,7 @@ import {
 } from "../public-refresh.ts";
 import { parseNotice, type PublicNotice } from "../public-notice.ts";
 import { historyDaysOf, type PublicHistoryDays } from "../public-history.ts";
+import { setSettingStatement } from "../sync/state.ts";
 
 export const VISIBILITY_VALUES = ["off", "status", "details"] as const;
 export type Visibility = (typeof VISIBILITY_VALUES)[number];
@@ -26,12 +27,7 @@ export async function getVisibility(db: DbAdapter): Promise<Visibility> {
 }
 
 export function setVisibilityStatement(db: DbAdapter, value: Visibility): DbStatement {
-  return db
-    .prepare(
-      "INSERT INTO settings (key, value) VALUES ('visibility', ?) " +
-        "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(value);
+  return setSettingStatement(db, "visibility", value);
 }
 
 export async function setVisibility(db: DbAdapter, value: Visibility): Promise<void> {
@@ -51,12 +47,7 @@ export async function getPublicRefreshSeconds(db: DbAdapter): Promise<PublicRefr
 }
 
 export function setPublicRefreshSecondsStatement(db: DbAdapter, value: PublicRefreshSeconds): DbStatement {
-  return db
-    .prepare(
-      "INSERT INTO settings (key, value) VALUES (?, ?) " +
-        "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(PUBLIC_REFRESH_KEY, String(value));
+  return setSettingStatement(db, PUBLIC_REFRESH_KEY, String(value));
 }
 
 /** How many days the public status page shows; an absent row means every stored day. */
@@ -69,9 +60,7 @@ export async function getPublicHistoryDays(db: DbAdapter): Promise<PublicHistory
 
 export function setPublicHistoryDaysStatement(db: DbAdapter, value: PublicHistoryDays | null): DbStatement {
   if (value === null) return db.prepare("DELETE FROM settings WHERE key = ?").bind(PUBLIC_HISTORY_KEY);
-  return db
-    .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-    .bind(PUBLIC_HISTORY_KEY, String(value));
+  return setSettingStatement(db, PUBLIC_HISTORY_KEY, String(value));
 }
 
 /** The announcement on the public status page; an absent row means none. */
@@ -90,9 +79,7 @@ export async function getPublicNotice(db: DbAdapter): Promise<PublicNotice | nul
 
 export function setPublicNoticeStatement(db: DbAdapter, value: PublicNotice | null): DbStatement {
   if (value === null) return db.prepare("DELETE FROM settings WHERE key = ?").bind(PUBLIC_NOTICE_KEY);
-  return db
-    .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-    .bind(PUBLIC_NOTICE_KEY, JSON.stringify(value));
+  return setSettingStatement(db, PUBLIC_NOTICE_KEY, JSON.stringify(value));
 }
 
 /**
@@ -110,7 +97,5 @@ export async function getStandbyFor(db: DbAdapter): Promise<string | null> {
 
 export function setStandbyForStatement(db: DbAdapter, monitorId: string | null): DbStatement {
   if (monitorId === null) return db.prepare("DELETE FROM settings WHERE key = ?").bind(STANDBY_FOR_KEY);
-  return db
-    .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-    .bind(STANDBY_FOR_KEY, monitorId);
+  return setSettingStatement(db, STANDBY_FOR_KEY, monitorId);
 }
