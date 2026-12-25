@@ -511,7 +511,7 @@ function reportCommonDroppedSettings(raw: RawMonitor, gaps: string[]): void {
   }
 }
 
-function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[]): void {
+function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[], certificateWatched: boolean): void {
   const authMethod =
     typeof raw.authMethod === "string"
       ? raw.authMethod.trim().toLowerCase()
@@ -558,8 +558,8 @@ function reportHttpDroppedSettings(raw: RawMonitor, gaps: string[]): void {
     gaps.push("Proxy (proxy_id) could not be read and was not imported.");
   }
   // Uptime Kuma enables certificate expiry alerts by default.
-  if (lenientBoolean(raw.expiryNotification) ?? true) {
-    gaps.push("Certificate expiry alerts (expiry_notification) are not imported; Canary does not watch certificate expiry.");
+  if (!certificateWatched && (lenientBoolean(raw.expiryNotification) ?? true)) {
+    gaps.push("Certificate expiry alerts (expiry_notification) are not imported; Canary does not watch this certificate.");
   }
   const retry = raw.retryInterval;
   if (typeof retry === "number" && Number.isFinite(retry) && retry > 0) {
@@ -974,7 +974,8 @@ function buildMonitorPreview(
       }
     }
   }
-  reportHttpDroppedSettings(raw, gaps);
+  // Docker/Node warns by itself for every https monitor that verifies certificates.
+  reportHttpDroppedSettings(raw, gaps, limits.target === "node" && parsedUrl.protocol === "https:" && ignoreTls !== true);
   if (typeof raw.maxretries === "number" && Number.isInteger(raw.maxretries) && raw.maxretries >= 0) {
     gaps.push(
       `maxretries ${raw.maxretries} is not imported: Uptime Kuma alerted after ${raw.maxretries + 1} failed check${raw.maxretries === 0 ? "" : "s"} in a row; ` +

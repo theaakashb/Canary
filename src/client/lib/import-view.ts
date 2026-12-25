@@ -315,7 +315,7 @@ function translateGap(gap: string): string {
   if (gap.startsWith("HTTP basic auth is not supported")) return "Basic auth is not imported.";
   if (gap.startsWith("Request body is not imported")) return "Request bodies are not imported.";
   if (gap.startsWith("Request headers") || gap.includes("request headers")) return "Custom request headers are not imported.";
-  if (gap.startsWith("Certificate expiry alerts")) return "Certificate expiry alerts are not imported; Canary does not watch certificate expiry.";
+  if (gap.startsWith("Certificate expiry alerts")) return "Certificate expiry alerts are not imported; Canary does not watch this certificate.";
   if (gap.startsWith("Maintenance windows are not imported")) return `${stripFields(gap)}`;
   if (gap.startsWith("Status-page groups are not imported")) return stripFields(gap);
   if (gap.startsWith("Status-page groups not imported")) return stripFields(gap);
@@ -1061,7 +1061,7 @@ const RAW_DIFFERENCE_KINDS: readonly DifferenceKind[] = [
   gapKind("tls-ca", "Custom certificate authority", "Custom certificate authority (tls_ca) is not imported; a certificate it signed may show as down.", "Needs a look note, Details, What's different", "A custom certificate authority is not imported"),
   gapKind("proxy", "Proxy (proxy_id) is not imported", "Proxy (proxy_id) is not imported; the target may be reachable only through the proxy.", "Needs a look note, Details, What's different", "A proxy is not imported"),
   gapKind("proxy-unreadable", "Proxy (proxy_id) could not be read", "Proxy (proxy_id) could not be read and was not imported.", "Needs a look note, Details, What's different", "The proxy setting could not be read and was not imported."),
-  gapKind("certificate-expiry", "Certificate expiry alerts", "Certificate expiry alerts (expiry_notification) are not imported; Canary does not watch certificate expiry.", "Details, What's different", "Certificate expiry alerts are not imported; Canary does not watch certificate expiry."),
+  gapKind("certificate-expiry", "Certificate expiry alerts", "Certificate expiry alerts (expiry_notification) are not imported; Canary does not watch this certificate.", "Details, What's different", "Certificate expiry alerts are not imported; Canary does not watch this certificate."),
   gapKind("retry-interval", "Retry interval", "Retry interval 10 s (retry_interval) is not imported.", "Details, What's different", "A separate retry interval is not imported."),
   gapKind("retry-interval-unreadable", "retry_interval could not be read and was not imported.", "retry_interval could not be read and was not imported.", "Details, What's different", "The retry interval could not be read and was not imported."),
   gapKind("request-body", "Request body is not imported", "Request body is not imported; Canary does not send request bodies.", "Details, What's different", "Request bodies are not imported."),

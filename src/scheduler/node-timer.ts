@@ -3,6 +3,7 @@ import type { FetchLike } from "./http-check.ts";
 import { NODE_ALERT_LIMITS, type AlertLimits } from "../alerts/limits.ts";
 import { runScheduledTick, type ScheduledTickReport } from "../alerts/run.ts";
 import { insecureFetch } from "./insecure-fetch.ts";
+import { nodeFetch } from "./node-fetch.ts";
 import { NODE_LIMITS, NODE_TICK_MS, type TickLimits } from "./limits.ts";
 import type { TickReport } from "./tick.ts";
 import type { ResolveHost } from "../sync/snapshot.ts";
@@ -28,6 +29,7 @@ export interface NodeSchedulerOptions {
   /** Resolves hostnames for deciding whether a pull check is at home. */
   resolveHost?: ResolveHost;
   telegramApi?: string;
+  /** Defaults to `nodeFetch`, which also reads certificate end dates. */
   fetch?: FetchLike;
   /** For monitors with `ignore_tls`; defaults to `insecureFetch`. Never used for alerts or the heartbeat. */
   insecureFetch?: FetchLike;
@@ -62,7 +64,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       syncUrl: options.syncUrl,
       resolveHost: options.resolveHost,
       telegramApi: options.telegramApi,
-      fetch: options.fetch,
+      fetch: options.fetch ?? nodeFetch,
       insecureFetch: options.insecureFetch ?? insecureFetch,
       signal: controller.signal,
     })

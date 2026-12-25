@@ -748,6 +748,9 @@ test("settings that change the result are listed or skipped (finding 3)", async 
   const proxied = monitorByName(preview, "Proxied Watch");
   assert.ok(proxied.gaps.some((gap) => gap.includes("Proxy (proxy_id)")));
   assert.ok(proxied.gaps.some((gap) => gap.includes("Certificate expiry alerts")));
+  // Docker/Node watches this certificate itself, so there nothing is lost.
+  const onNode = monitorByName(await parseKumaDatabase(bytes, options({ target: "node" })), "Proxied Watch");
+  assert.ok(!onNode.gaps.some((gap) => gap.includes("Certificate expiry alerts")));
   assert.ok(proxied.gaps.some((gap) => gap.includes("every 300 consecutive down checks")));
   assert.ok(proxied.gaps.some((gap) => gap.includes("tls_ca")));
 });
