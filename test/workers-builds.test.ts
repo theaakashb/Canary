@@ -189,10 +189,11 @@ const HOME_LIST = JSON.stringify([
 // The ports count only where they stand alone, after a colon or after an escape
 // (URL, JSON, terminal colour), so that a random id or hash holding 844x passes.
 const HOME_SECRETS =
-  /10\.0\.|(?::|%(?:25)*[\dA-Fa-f]{2}|\\[nrt]|\x1b\[[\d;]*m)844\d(?!\d)|(?<![\dA-Za-z]|[\dA-Fa-f]{4}-)844\d(?![\dA-Za-z]|-[\dA-Fa-f]{4})|service-id|HOME_ROUTE_/;
+  /10\.0\.|(?::|%(?:25)*[\dA-Fa-f]{2}|\\[nrt]|\[[\d;]*m)844\d(?!\d)|(?<![\dA-Za-z]|[\dA-Fa-f]{4}-)844\d(?![\dA-Za-z]|-[\dA-Fa-f]{4})|service-id|HOME_ROUTE_/;
 
 test("the leak pattern matches a printed origin, not a random id", () => {
   assert.match("https%3A%2F%2Fnas%3A8446", HOME_SECRETS);
+  assert.match("https://nas:8446", HOME_SECRETS);
   assert.doesNotMatch("1b4e28ba-2fa1-4d3b-9054-8449f2b3546d", HOME_SECRETS);
 });
 
