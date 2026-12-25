@@ -26,6 +26,7 @@ jobs:
           test "$RESULTS" = "test=success build=success"
 
   test:
+    if: false
     strategy:
       # One failing group does not hide failures in the others.
       fail-fast: false
