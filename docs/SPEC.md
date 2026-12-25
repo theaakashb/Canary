@@ -717,7 +717,7 @@ Settings shows them briefly.
 
 A maintenance window is a planned pause. It is stored once in `maintenance_windows` (migration 0007), never per occurrence or per monitor. Whether it is active is worked out from the row at each tick, API read and public snapshot rebuild.
 
-**Fields:** `name`; `monitor_ids` (null for every monitor, or a non-empty list of existing monitor ids); `mode` `once` (`starts_at`, `ends_at` in epoch ms, at most one year long) or `repeating` (`weekdays` 0 = Sunday to 6 = Saturday, `local_start` `HH:MM`, `duration_seconds` 60 to 604,800, IANA `timezone`, stored as given).
+**Fields:** `name`; `monitor_ids` (null for every monitor, or a non-empty list of existing monitor ids); `mode` `once` (`starts_at`, `ends_at` in epoch ms, at most one year long) or `repeating` (`weekdays` 0 = Sunday to 6 = Saturday, `local_start` `HH:MM`, `duration_seconds` 60 to 604,800, IANA `timezone`, stored as given); `enabled` (default true; migration 0018).
 
 - At most 20 windows that have not ended are stored, on create and after an edit alike, and at most 40 rows in all. The hourly retention run deletes a once window a day after it ended.
 - Ids of monitors deleted later are ignored, and only ids sent in a request are checked.
@@ -760,6 +760,8 @@ A maintenance window is a planned pause. It is stored once in `maintenance_windo
 - A manual pause made during a window replaces the maintenance pause and survives the window's end.
 - A manual timed pause that ends inside a window becomes a maintenance pause until the window ends.
 - A manual resume during a window clears a manual pause but leaves the monitor paused for maintenance.
+
+**Switched off.** A window with `enabled` false has no occurrence. That one rule (`activeOccurrence`) is what the tick, the push route, the API answers, bulk resume, the public status page and a copy's pauses read, so none checks the switch itself. Switching reconciles like any other window change: off ends the pause as the window's end does, on applies it as a new window would. It writes the window row and the covered monitors' rows, nothing per check. The settings copy sends `enabled: false` only for a window that is off, so a backup from before the switch refuses that copy rather than treating the window as on. A version from before migration 0018 ignores the column and treats every window as on.
 
 **Reconciling.** Each tick reads every window in its existing read `batch()`, reconciles unpaused and maintenance-paused monitors (start, extend, shorten, end), and converts a due manual timed pause inside a window. Window create, change, delete and end also reconcile at once in the same request. Changing or deleting a window during its occurrence extends, shortens or clears the pause of the monitors it covers.
 

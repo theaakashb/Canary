@@ -275,12 +275,16 @@ export function zoneName(tz: string): string {
 }
 
 export interface WindowStatus {
-  kind: "running" | "next" | "ended";
+  kind: "running" | "next" | "ended" | "off";
   text: string;
 }
 
-/** The status word beside a window: "Running · ends in 22 min", "Next · tonight 03:00", or "Ended". */
+/** The status word beside a window: "Running · ends in 22 min", "Next · tonight 03:00", "Off" or "Ended". */
 export function describeStatus(w: ApiMaintenanceWindow, now: number): WindowStatus {
+  if (w.enabled === false) {
+    const over = w.mode === "once" && w.ends_at !== null && w.ends_at <= now;
+    return over ? { kind: "ended", text: "Ended" } : { kind: "off", text: "Off" };
+  }
   if (w.current && w.current.ends_at > now) return { kind: "running", text: `Running · ends in ${duration(w.current.ends_at - now)}` };
   // A once window ended early has ends_at set to now; so a once window whose time covers now
   // is running, even if the answer was read a moment before its start (a fast device clock).
@@ -600,6 +604,8 @@ export function changeWindowForm<K extends keyof WindowForm>(form: WindowForm, p
 export function nextBoundary(windows: readonly ApiMaintenanceWindow[], now: number): number | null {
   let next: number | null = null;
   for (const w of windows) {
+    // Off: nothing about it changes by itself.
+    if (w.enabled === false) continue;
     let at: number | null = null;
     if (w.current && w.current.ends_at > now) at = w.current.ends_at;
     else {

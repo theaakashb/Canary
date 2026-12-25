@@ -348,6 +348,7 @@ curl -X POST https://canary.example.com/api/v1/maintenance-windows \
 | `name` | 1 to 200 characters. |
 | `monitor_ids` | `null` for every monitor, or a non-empty array of existing monitor ids. A monitor deleted later is ignored. |
 | `mode` | `once` or `repeating`. |
+| `enabled` | `true` (the default) or `false`, which switches the window off. |
 | `starts_at`, `ends_at` | Once only: epoch milliseconds, `ends_at` after `starts_at`, at most one year long. |
 | `weekdays` | Repeating only: non-empty array of numbers, 0 = Sunday to 6 = Saturday. |
 | `local_start` | Repeating only: `HH:MM` in 24-hour local time. |
@@ -362,6 +363,13 @@ curl -X POST https://canary.example.com/api/v1/maintenance-windows \
 A window answer has the stored fields plus `current`: `{"starts_at", "ends_at"}` of the occurrence active now, or `null`. For a once window `ends_at` is also the stored end.
 
 `POST /api/v1/maintenance-windows/:id/end` ends the occurrence active now early. For a once window, `ends_at` becomes now. For a repeating window, every occurrence that has already started ends now, and future occurrences are unchanged. The early end stays in force after any edit; after a change of schedule, an occurrence that starts later than the early end is active. Ending when no occurrence is active answers 409 `not_active`.
+
+**Switching a window off and on.** `PATCH {"enabled": false}` keeps the window but stops it pausing anything, also with the switch on the Maintenance page.
+
+- Switched off while it is running, its monitors resume at once, as at the window's end. A monitor covered by another running window stays paused until that one ends.
+- Switched on while its time is running, it takes effect at once, as a new window would.
+- A window that is off has no `current` occurrence, so `/end` answers 409 `not_active`. It still counts toward the limits above, and a once window that is off is still deleted a day after its end.
+- **Rolling Canary back** to a version from before the switch ignores it: every stored window acts as on again, including ones you switched off. Delete them first if that matters.
 
 **Manual pause and resume.** A manual pause always wins:
 

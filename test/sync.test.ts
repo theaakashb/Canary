@@ -634,6 +634,28 @@ both("an active maintenance window pauses copied monitors only and resumes them 
   assert.equal(window?.ends_at, H + MIN);
 });
 
+both("a switched-off window is copied as off, and switching it on pauses the copy", async (backend) => {
+  const { main, backup } = sides(backend);
+  await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });
+  await insertWindow(main, { id: "w1", monitor_ids: ["m1"], starts_at: H - 10 * MIN, ends_at: H + 50 * MIN });
+  await insertMonitor(backup, { id: "home", name: "Home Canary - Example", type: "push", push_token: "home-token-00000001" });
+  await setStandbyForStatement(backup, "home").run();
+  // On: the payload has no new field, so an older backup still takes it.
+  assert.equal("enabled" in payloadOf(await buildSnapshot(main, "main-1")).windows[0], false);
+  await main.prepare("UPDATE maintenance_windows SET enabled = 0 WHERE id = 'w1'").run();
+  const off = payloadOf(await buildSnapshot(main, "main-1"));
+  assert.equal(off.windows[0].enabled, false);
+  assert.equal((await applySync(backup, off, { target: "cloudflare", now: H })).status, 200);
+  const enabled = async () => (await backup.prepare("SELECT enabled FROM maintenance_windows WHERE copied_from = 'w1'").first<{ enabled: number }>())!.enabled;
+  assert.equal(await enabled(), 0);
+  await main.prepare("UPDATE maintenance_windows SET enabled = 1 WHERE id = 'w1'").run();
+  await main.prepare("UPDATE monitors SET paused = 1, pause_reason = 'maintenance', paused_until = ? WHERE id = 'm1'").bind(H + 50 * MIN).run();
+  assert.equal((await applySync(backup, payloadOf(await buildSnapshot(main, "main-1")), { target: "cloudflare", now: H + MIN })).status, 200);
+  assert.equal(await enabled(), 1);
+  const copied = (await backup.prepare("SELECT * FROM monitors WHERE copied_from = 'm1'").first<MonitorRecord>())!;
+  assert.equal(copied.pause_reason, "maintenance");
+});
+
 both("a copy waits while another copy holds the backup's lock", async (backend) => {
   const { main, backup } = sides(backend);
   await insertMonitor(main, { id: "m1", name: "Job - Example", type: "push", push_token: "push-token-main-0001" });

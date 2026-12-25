@@ -219,7 +219,9 @@ A paused monitor is not checked, and a maintenance window pauses the monitors
 it covers. Alerts for changes that happened before the pause are still sent.
 When a window ends, a push monitor keeps what it last reported during the
 window: if that differs from its state before, you get an alert. A web monitor
-is checked again and alerts on a change.
+is checked again and alerts on a change. A maintenance window you switch off on
+the Maintenance page pauses nothing; switching it off while it runs ends its
+pause the same way.
 
 ### A quiet backup
 

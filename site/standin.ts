@@ -544,6 +544,7 @@ function resolveLocal(tz: string, year: number, month: number, day: number, hour
 }
 
 function windowCurrent(w: MaintenanceWindow, now: number): { starts_at: number; ends_at: number } | null {
+  if (w.enabled === false) return null;
   if (w.mode === "once") {
     if (w.starts_at !== null && w.ends_at !== null && w.starts_at <= now && now < w.ends_at) {
       if (w._ended_at !== undefined && w._ended_at >= w.starts_at && w._ended_at < w.ends_at) return null;
@@ -597,6 +598,7 @@ function publicWindow(w: MaintenanceWindow, now: number): Complete<ApiMaintenanc
     local_start: w.local_start,
     duration_seconds: w.duration_seconds,
     timezone: w.timezone,
+    enabled: w.enabled !== false,
     current: windowCurrent(w, now),
     created_at: w.created_at,
     updated_at: w.updated_at,
@@ -710,6 +712,7 @@ function isWindow(v: unknown): v is MaintenanceWindow {
   if (!(v.current === null || (isObj(v.current) && isNum(v.current.starts_at) && isNum(v.current.ends_at)))) return false;
   if (!isNum(v.created_at) || !isNum(v.updated_at)) return false;
   if (v._ended_at !== undefined && !isNum(v._ended_at)) return false;
+  if (v.enabled !== undefined && !isBool(v.enabled)) return false;
   return true;
 }
 function isTour(v: unknown): v is TourState {
@@ -1339,6 +1342,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       local_start: mode === "repeating" && typeof body.local_start === "string" ? body.local_start : null,
       duration_seconds: mode === "repeating" && typeof body.duration_seconds === "number" ? body.duration_seconds : null,
       timezone: mode === "repeating" && typeof body.timezone === "string" ? body.timezone : null,
+      enabled: body.enabled !== false,
       current: null,
       created_at: now,
       updated_at: now,
@@ -1377,7 +1381,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
       if (typeof body.duration_seconds === "number") w.duration_seconds = body.duration_seconds;
       if (typeof body.timezone === "string") w.timezone = body.timezone;
     }
-    delete w._ended_at;
+    if (typeof body.enabled === "boolean") w.enabled = body.enabled;
+    else delete w._ended_at;
     w.updated_at = now;
     return null;
   }

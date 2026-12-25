@@ -60,6 +60,8 @@ export interface SyncWindowPayload {
   duration_seconds: number | null;
   timezone: string | null;
   early_end_at: number | null;
+  /** Sent only for a window that is switched off, so an older backup still takes a copy without one. */
+  enabled?: false;
 }
 
 export interface SkippedPayload {
@@ -99,7 +101,7 @@ const MONITOR_FIELDS = new Set([
 ]);
 const WINDOW_FIELDS = new Set([
   "id", "name", "monitor_ids", "mode", "starts_at", "ends_at", "weekdays", "local_start",
-  "duration_seconds", "timezone", "early_end_at",
+  "duration_seconds", "timezone", "early_end_at", "enabled",
 ]);
 const TOP_FIELDS = new Set(["version", "main_id", "fingerprint", "monitors", "windows", "keep", "skipped", "home_routes"]);
 const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
@@ -271,6 +273,7 @@ function windowPayload(window: MaintenanceWindow): SyncWindowPayload {
     duration_seconds: window.durationSeconds,
     timezone: window.timezone,
     early_end_at: window.earlyEndAt,
+    ...(window.enabled ? {} : { enabled: false as const }),
   };
 }
 
@@ -401,7 +404,7 @@ function parseWindow(raw: unknown, index: number): { ok: true; value: SyncWindow
     return { ok: false, code: "unsupported_field", message: `This backup does not understand the field: ${unknown} (${where}). Update the backup Canary first.` };
   }
   const bad = (field: string) => ({ ok: false as const, code: "invalid_copy", message: `${where} has an invalid field: ${field}` });
-  const { id, name, monitor_ids, mode, starts_at, ends_at, weekdays, local_start, duration_seconds, timezone, early_end_at } = raw;
+  const { id, name, monitor_ids, mode, starts_at, ends_at, weekdays, local_start, duration_seconds, timezone, early_end_at, enabled } = raw;
   if (typeof id !== "string" || id.length === 0 || id.length > 128) return bad("id");
   if (typeof name !== "string" || name.trim().length === 0 || name.length > NAME_MAX) return bad("name");
   if (monitor_ids !== null) {
@@ -410,6 +413,7 @@ function parseWindow(raw: unknown, index: number): { ok: true; value: SyncWindow
   }
   if (mode !== "once" && mode !== "repeating") return bad("mode");
   if (early_end_at !== null && !Number.isSafeInteger(early_end_at)) return bad("early_end_at");
+  if (enabled !== undefined && enabled !== false) return bad("enabled");
   if (mode === "once") {
     if (!Number.isSafeInteger(starts_at) || !Number.isSafeInteger(ends_at)) return bad("ends_at");
     if ((ends_at as number) <= (starts_at as number)) return bad("ends_at");
@@ -430,6 +434,7 @@ function parseWindow(raw: unknown, index: number): { ok: true; value: SyncWindow
       weekdays: weekdays as number[] | null, local_start: local_start as string | null,
       duration_seconds: duration_seconds as number | null, timezone: timezone as string | null,
       early_end_at: early_end_at as number | null,
+      ...(enabled === false ? { enabled } : {}),
     },
   };
 }

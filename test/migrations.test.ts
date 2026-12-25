@@ -18,6 +18,7 @@ import {
   AGENT_SCHEMA_SQL,
   DISCORD_NTFY_SCHEMA_SQL,
   BODY_CHECKS_SCHEMA_SQL,
+  MAINTENANCE_SWITCH_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
   applyMigrations,
@@ -43,6 +44,7 @@ const ALL_IDS = [
   "0012_agent",
   "0014_discord_ntfy",
   "0015_body_checks",
+  "0018_maintenance_switch",
 ];
 
 test("the migration files match the shared schema SQL", async () => {
@@ -75,6 +77,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(services.trim(), DISCORD_NTFY_SCHEMA_SQL.trim());
   const bodyChecks = await readFile(join(dir, "0015_body_checks.sql"), "utf8");
   assert.equal(bodyChecks.trim(), BODY_CHECKS_SCHEMA_SQL.trim());
+  const maintenanceSwitch = await readFile(join(dir, "0018_maintenance_switch.sql"), "utf8");
+  assert.equal(maintenanceSwitch.trim(), MAINTENANCE_SWITCH_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
     ALL_IDS,
@@ -283,6 +287,7 @@ for (const backend of ["sqlite", "d1"] as const) {
         "0012_agent",
         "0014_discord_ntfy",
         "0015_body_checks",
+        "0018_maintenance_switch",
       ]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");
@@ -369,10 +374,26 @@ test("0005 applies after 0006, as on production, which has 0006 without 0005", a
   }
 });
 
+test("0018 keeps stored windows on, also ones the previous version stores afterwards", async () => {
+  const adapter = createSqliteAdapter(":memory:");
+  try {
+    await applyMigrations(adapter, MIGRATIONS.filter((m) => m.id !== "0018_maintenance_switch"));
+    const insert = (id: string) =>
+      adapter.prepare("INSERT INTO maintenance_windows (id, name, mode, starts_at, ends_at, created_at, updated_at) VALUES (?, 'Window - Example', 'once', 1, 2, 1, 1)").bind(id).run();
+    await insert("before");
+    assert.deepEqual(await applyMigrations(adapter), ["0018_maintenance_switch"]);
+    await insert("after");
+    const rows = await adapter.prepare("SELECT enabled FROM maintenance_windows").all<{ enabled: number }>();
+    assert.deepEqual(rows.results.map((row) => row.enabled), [1, 1]);
+  } finally {
+    adapter.close();
+  }
+});
+
 test("0007 is additive: the previous version's queries keep working on a migrated database", async () => {
   const adapter = createSqliteAdapter(":memory:");
   try {
-    await applyMigrations(adapter, MIGRATIONS.filter((migration) => migration.id !== "0007_maintenance_windows" && migration.id !== "0011_sync"));
+    await applyMigrations(adapter, MIGRATIONS.filter((migration) => migration.id !== "0007_maintenance_windows" && migration.id !== "0011_sync" && migration.id !== "0018_maintenance_switch"));
     await adapter
       .prepare(
         "INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES ('m', 'Watchdog - Example', 'push', 60, 'r', 1, 1)",
@@ -382,7 +403,7 @@ test("0007 is additive: the previous version's queries keep working on a migrate
     await adapter
       .prepare("UPDATE monitors SET paused = 1, paused_until = 100 WHERE id = 'm' AND rev = 'r'")
       .run();
-    assert.deepEqual(await applyMigrations(adapter), ["0007_maintenance_windows", "0011_sync"]);
+    assert.deepEqual(await applyMigrations(adapter), ["0007_maintenance_windows", "0011_sync", "0018_maintenance_switch"]);
 
     const migrated = await adapter
       .prepare("SELECT * FROM monitors WHERE id = 'm'")

@@ -365,6 +365,16 @@ ALTER TABLE monitors ADD COLUMN notify_service TEXT;
 ALTER TABLE monitors ADD COLUMN notify_ntfy_token TEXT;
 `;
 
+/** `migrations/0018_maintenance_switch.sql`; a test asserts the two stay identical. */
+export const MAINTENANCE_SWITCH_SCHEMA_SQL = `-- Migration number: 0018
+-- The on/off switch of a maintenance window. 1 (the default, and every
+-- window stored before this) is on; 0 is off: the window pauses nothing. The
+-- previous version ignores the column, so it treats every window as on.
+-- Written only when a window is created or changed, never per check.
+
+ALTER TABLE maintenance_windows ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+`;
+
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -392,6 +402,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0012_agent", sql: AGENT_SCHEMA_SQL },
   { id: "0014_discord_ntfy", sql: DISCORD_NTFY_SCHEMA_SQL },
   { id: "0015_body_checks", sql: BODY_CHECKS_SCHEMA_SQL },
+  { id: "0018_maintenance_switch", sql: MAINTENANCE_SWITCH_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */

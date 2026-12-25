@@ -30,6 +30,7 @@ const ALLOWED_FIELDS = new Set([
   "local_start",
   "duration_seconds",
   "timezone",
+  "enabled",
 ]);
 const LOCAL_START_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -67,6 +68,7 @@ export interface WindowInput {
   localStart: string | null;
   durationSeconds: number | null;
   timezone: string | null;
+  enabled: boolean;
 }
 
 function parseName(value: unknown): ParseResult<string> {
@@ -140,6 +142,11 @@ function parseTimeZone(value: unknown): ParseResult<string> {
   return { ok: true, value: canonical };
 }
 
+function parseEnabled(value: unknown): ParseResult<boolean> {
+  if (typeof value !== "boolean") return fail("enabled must be true or false");
+  return { ok: true, value };
+}
+
 function parseTimestamp(value: unknown, label: string): ParseResult<number> {
   if (!Number.isSafeInteger(value)) return fail(`${label} must be an integer epoch time in milliseconds`);
   return { ok: true, value: value as number };
@@ -184,6 +191,7 @@ function applyWindowFields(
     apply("local_start", parseLocalStart, (value) => (next.localStart = value)),
     apply("duration_seconds", parseDuration, (value) => (next.durationSeconds = value)),
     apply("timezone", parseTimeZone, (value) => (next.timezone = value)),
+    apply("enabled", parseEnabled, (value) => (next.enabled = value)),
   ];
   const firstError = errors.find((error) => error !== null);
   if (firstError !== undefined && firstError !== null) return fail(firstError);
@@ -235,6 +243,7 @@ export function parseCreateWindowBody(body: unknown): ParseResult<WindowInput> {
     localStart: null,
     durationSeconds: null,
     timezone: null,
+    enabled: true,
   };
   return applyWindowFields(base, body);
 }
@@ -253,6 +262,7 @@ function windowInputFrom(existing: MaintenanceWindow): WindowInput {
         : `${String(existing.localStart.hour).padStart(2, "0")}:${String(existing.localStart.minute).padStart(2, "0")}`,
     durationSeconds: existing.durationSeconds,
     timezone: existing.timezone,
+    enabled: existing.enabled,
   };
 }
 
@@ -289,9 +299,9 @@ export async function insertMaintenanceWindow(
     .prepare(
       `INSERT INTO maintenance_windows (
          id, name, monitor_ids, mode, starts_at, ends_at, weekdays, local_start,
-         duration_seconds, timezone, early_end_at, created_at, updated_at
+         duration_seconds, timezone, early_end_at, created_at, updated_at, enabled
        )
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?
        WHERE (SELECT COUNT(*) FROM maintenance_windows WHERE mode = 'repeating' OR ends_at > ?) < ?
          AND (SELECT COUNT(*) FROM maintenance_windows) < ?`,
     )
@@ -308,6 +318,7 @@ export async function insertMaintenanceWindow(
       input.timezone,
       now,
       now,
+      input.enabled ? 1 : 0,
       now,
       MAX_MAINTENANCE_WINDOWS,
       MAX_STORED_MAINTENANCE_WINDOWS,
@@ -339,7 +350,7 @@ export async function updateMaintenanceWindow(
     .prepare(
       `UPDATE maintenance_windows SET
          name = ?, monitor_ids = ?, mode = ?, starts_at = ?, ends_at = ?, weekdays = ?,
-         local_start = ?, duration_seconds = ?, timezone = ?, updated_at = ?
+         local_start = ?, duration_seconds = ?, timezone = ?, enabled = ?, updated_at = ?
        WHERE id = ?
          AND (SELECT COUNT(*) FROM maintenance_windows
               WHERE id <> ? AND (mode = 'repeating' OR ends_at > ?)) < ?`,
@@ -354,6 +365,7 @@ export async function updateMaintenanceWindow(
       input.localStart,
       input.durationSeconds,
       input.timezone,
+      input.enabled ? 1 : 0,
       now,
       id,
       id,
@@ -455,6 +467,7 @@ export function maintenanceWindowView(window: MaintenanceWindow, now: number, re
         : `${String(window.localStart.hour).padStart(2, "0")}:${String(window.localStart.minute).padStart(2, "0")}`,
     duration_seconds: window.durationSeconds,
     timezone: window.timezone,
+    enabled: window.enabled,
     current: occurrence === null ? null : { starts_at: occurrence.start, ends_at: occurrence.end },
     copied: window.copiedFrom !== null,
     read_only: window.copiedFrom !== null && readOnlyCopies,
