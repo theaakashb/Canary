@@ -98,6 +98,9 @@ export interface FormValues {
 export type Remind = "off" | "1" | "3" | "6" | "12" | "24";
 export const REMIND_OPTIONS: readonly (readonly [Remind, string])[] = [["off", "Off"], ["1", "1 h"], ["3", "3 h"], ["6", "6 h"], ["12", "12 h"], ["24", "24 h"]];
 export const REMIND_HINT = "Canary repeats the alert this often until the monitor is up again.";
+/** The bulk dialog starts at the first one, which leaves each monitor's reminders alone. */
+export const BULK_REMIND_OPTIONS: readonly (readonly [Remind | "keep", string])[] = [["keep", "Leave as it is"], ...REMIND_OPTIONS];
+export const bulkRemind = (choice: Remind | "keep"): { remind_hours?: number | null } => (choice === "keep" ? {} : { remind_hours: remindHours(choice) });
 export const remindHours = (choice: Remind): number | null => (choice === "off" ? null : Number(choice));
 
 export type Field = keyof FormValues;

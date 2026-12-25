@@ -167,6 +167,9 @@ test("messages go to /message under the server's address", () => {
     ["https://g.example.com/message", "https://g.example.com/message"],
     ["https://example.com/gotify//", "https://example.com/gotify/message"],
     ["https://example.com/gotify/message/", "https://example.com/gotify/message"],
+    ["https://example.com/gotify//message//", "https://example.com/gotify/message"],
+    // Slashes inside the path are kept, however many.
+    [`https://example.com/a${"/".repeat(1900)}b/`, `https://example.com/a${"/".repeat(1900)}b/message`],
     ["https://example.com/mymessage", "https://example.com/mymessage/message"],
   ]) {
     assert.equal(gotifySendAddress(address), sent);

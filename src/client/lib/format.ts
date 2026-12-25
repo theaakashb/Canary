@@ -139,7 +139,7 @@ export function meter(used: number, allowed: number): { text: string; share: num
 export function failureText(f: ApiAlertFailure, now: number): { lead: string; text: string } {
   const at = when(f.at, now);
   return f.alerts === 0
-    ? { lead: "Reminder failed.", text: `${sentence(f.error)} Canary tried once, ${at}. The next reminder comes at its usual time.` }
+    ? { lead: "Reminder failed.", text: `${sentence(f.error)} Canary tried once, ${at}.` }
     : { lead: "Alert failed.", text: `${sentence(f.error)} Canary stopped trying ${at}. ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} not sent.` };
 }
 

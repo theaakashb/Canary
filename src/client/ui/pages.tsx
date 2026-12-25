@@ -91,7 +91,7 @@ export function AlertsPage({ data, actions }: { data: Data; actions: Actions }) 
                 return (
                   <tr key={m.id}>
                     <th scope="row">{m.name}</th>
-                    <td>{f ? <Chip down>{`${channel} · ${f.alerts === 0 ? "reminder failed" : "failed"}`}</Chip> : <Chip>{channel}</Chip>}</td>
+                    <td>{f ? <Chip down>{`${channel} · failed`}</Chip> : <Chip>{channel}</Chip>}</td>
                     <td>
                       {f ? (
                         <span class="cn-is-down">{`${failureText(f, data.now).lead} ${failureText(f, data.now).text}`}</span>

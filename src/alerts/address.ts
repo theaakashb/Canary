@@ -20,10 +20,18 @@ export function discordSendAddress(address: string): string {
   return url.href;
 }
 
+function withoutEndSlashes(path: string): string {
+  let end = path.length;
+  while (path[end - 1] === "/") end -= 1;
+  return path.slice(0, end);
+}
+
 /** Where Gotify takes messages: `/message` under the server's address, which may have a path of its own. */
 export function gotifySendAddress(address: string): string {
   const url = new URL(address);
-  url.pathname = url.pathname.replace(/\/*(\/message)?\/*$/, "/message");
+  let path = withoutEndSlashes(url.pathname);
+  if (path.endsWith("/message")) path = withoutEndSlashes(path.slice(0, -"/message".length));
+  url.pathname = `${path}/message`;
   return url.href;
 }
 

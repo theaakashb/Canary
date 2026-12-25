@@ -340,8 +340,8 @@ To hear about it when Canary itself stops or cannot deliver alerts, set
 
 1. Open the **Alerts** page. **None** means the monitor has no channel.
    **failed** shows when Canary gave up, why, and how many alerts were not
-   sent. **reminder failed** means only a reminder was lost, not a change. The
-   note stays after you fix the cause, until a later failed alert replaces it,
+   sent. If the text says **Reminder failed**, only a reminder was lost, not a
+   change. The note stays after you fix the cause, until a later failed alert replaces it,
    so check its time.
 2. [Send a test alert](#send-a-test-alert) and read the answer.
 
@@ -353,8 +353,8 @@ To hear about it when Canary itself stops or cannot deliver alerts, set
 | `Discord answered HTTP 401` or `404` | The webhook was deleted or the address is wrong. Make or copy it again. |
 | `ntfy answered HTTP 401` or `403` | The access token, and that it may publish to the topic. |
 | `ntfy answered HTTP 429` | The server's publishing limit. Canary tries again later. |
-| `Gotify answered HTTP 401` | The app token is wrong, or its application was deleted. Copy the token again, or make a new application. |
-| `Gotify answered HTTP 400` | The token may be a client token. Use one from **Apps**. |
+| `Gotify answered HTTP 401` | The app token is wrong, or its application was deleted. Copy the token again, or make a new application. Gotify 2 also answers this to a client token: use one from **Apps**. |
+| `Gotify answered HTTP 400` | In Gotify 3 the token may be a client token: use one from **Apps**. It also answers this to an `http` address when it is set to redirect to `https`: save the `https` address. |
 | `Gotify answered HTTP 404` | The server address, and its path if Gotify runs under one. |
 | `webhook answered HTTP …` | The receiver's logs. `3xx` means it redirects: save the final address. |
 | `webhook URL refused`, `ntfy URL refused` or `Gotify URL refused` | On Cloudflare the address must be public. |
@@ -384,7 +384,9 @@ the server address, without the token.
 - Gotify does not accept that. Canary gives up on the alert, and the monitor
   shows the failure.
 - The older version's edit page has no Gotify choice, and saving any change to
-  such a monitor there removes its app token.
+  such a monitor there removes its app token. The one exception is switching it
+  to ntfy with an address on the same server: the token then stays and goes to
+  that server as an ntfy token.
 - After you upgrade again, open these monitors and send a test alert. If the
   test says the app token is missing, type it again.
 

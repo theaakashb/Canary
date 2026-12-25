@@ -4,7 +4,7 @@ import { useId, useRef, useState } from "preact/hooks";
 import { isDiscordWebhook } from "../../alerts/address.ts";
 import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../../budget.ts";
 import { api, ApiError, problemText, type BulkAction, type Refusal } from "../lib/api.ts";
-import { REMIND_OPTIONS, remindHours, type FormValues, type Remind } from "../lib/form.ts";
+import { BULK_REMIND_OPTIONS, bulkRemind, type FormValues, type Remind } from "../lib/form.ts";
 import { kindName, kindOf, listing, stateLine, tone } from "../lib/monitor.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions } from "./app.tsx";
@@ -229,7 +229,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
   const [thread, setThread] = useState("");
   const [silent, setSilent] = useState(false);
   const [hook, setHook] = useState("");
-  const [remind, setRemind] = useState<Remind | "keep">("keep");
+  const [remind, setRemind] = useState<Remind | "keep">(BULK_REMIND_OPTIONS[0][0]);
   const [missing, setMissing] = useState<{ bot?: string; chat?: string; hook?: string; token?: string }>({});
   const submit = (e: Event) => {
     e.preventDefault();
@@ -241,7 +241,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           : { hook: hookProblem(channel, hook.trim()), token: channel === "gotify" && !token.trim() ? "Enter the app token." : undefined };
     setMissing(empty);
     if (Object.values(empty).some(Boolean)) return;
-    const reminders = remind === "keep" ? {} : { remind_hours: remindHours(remind) };
+    const reminders = bulkRemind(remind);
     if (channel === "none") onSave({ notify_type: null });
     else if (channel === "webhook" || channel === "discord") onSave({ notify_type: channel, notify_webhook_url: hook.trim(), ...reminders });
     else if (channel === "ntfy") onSave({ notify_type: "ntfy", notify_webhook_url: hook.trim(), notify_ntfy_token: token.trim() || null, ...reminders });
@@ -290,7 +290,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           <TextField id={`${id}-n`} label={channel === "ntfy" ? "Access token" : "App token"} type="password" mono placeholder={channel === "ntfy" ? "Optional" : undefined} value={token} onInput={setToken} problem={missing.token} />
         ) : null}
         {channel !== "none" ? (
-          <Seg<Remind | "keep"> id={`${id}-m`} label="Remind me while they are down" value={remind} options={[["keep", "Leave as it is"], ...REMIND_OPTIONS]} onChange={setRemind} hint="Canary repeats each alert this often until that monitor is up again." />
+          <Seg<Remind | "keep"> id={`${id}-m`} label="Remind me while they are down" value={remind} options={BULK_REMIND_OPTIONS} onChange={setRemind} hint="Canary repeats each alert this often until that monitor is up again." />
         ) : null}
         <Buttons busy={busy} onClose={onClose} />
       </form>
