@@ -390,6 +390,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 /* The Now column keeps its width: without the left padding the longest state line ("Maintenance · until 03:00") fits its column at 1440 px, and anything longer is clipped rather than spilling over the card. */
 .cn-table .cn-col-now { padding-left: 0; overflow: hidden; text-overflow: ellipsis; }
 .cn-w-uptime { width: 16%; }
+/* The no-data line is wider than 16% of the table; without this it pushes its figure out of line. */
+.cn-table:has(.cn-uptime-gap) .cn-w-uptime { width: 140px; }
 .cn-w-now { width: 26%; }
 .cn-tiles-group { gap: 12px; }
 .cn-tiles > li { display: flex; min-width: 0; }

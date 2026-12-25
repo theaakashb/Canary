@@ -131,6 +131,7 @@ function meteredAdapter(adapter: DbAdapter): {
 }
 
 const HISTORY_QUERY = /FROM rollup_daily WHERE day </;
+const WINDOW_HISTORY_QUERY = /COUNT\(\*\) AS days/;
 const CURRENT_QUERY = /FROM monitors ORDER BY/;
 const RECENT_QUERY = /AS monitor_id,/;
 const CLAIM_QUERY = /json_set\(value, '\$\.claimed_at'|ON CONFLICT \(key\) DO NOTHING/;
@@ -1230,4 +1231,43 @@ test("a chosen history length reads only its own days of rollups, measured on lo
     // Every stored day is 20,000 rows; a chosen length is about 50 rows a day.
     if (days !== null) assert.ok(meter.rowsRead() < 60 * days + 500, `${days}: ${meter.rowsRead()} rows`);
   }
+});
+
+both("a chosen history length ends exactly there and reads its history once", async (backend) => {
+  const env = envFor(backend);
+  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const seen = await insertMonitor(backend.adapter, { name: "A - Example" });
+  // For each length, its oldest day is up and the day before that is down.
+  for (const days of [7, 30, 90]) {
+    for (const [ago, up, down] of [[days - 1, 1000, 0], [days, 0, 1000]]) {
+      await backend.adapter
+        .prepare("INSERT INTO rollup_daily (monitor_id, day, up_ms, degraded_ms, down_ms) VALUES (?, ?, ?, 0, ?)")
+        .bind(seen.id, today - ago * DAY_MS, up, down)
+        .run();
+    }
+  }
+  await setVisibility(backend.adapter, "status");
+  for (const [days, downDays] of [[7, 0], [30, 1], [90, 2]] as const) {
+    await admin(env, "PATCH", "/api/v1/settings", { public_history_days: days });
+    const shown = (await (await getStatus(env)).json()) as { monitors: Shown[] };
+    const upDays = downDays + 1;
+    assert.equal(shown.monitors[0].uptime.down, downDays / (upDays + downDays), `${days}: shares`);
+    assert.equal(shown.monitors[0].no_data_days, days - upDays - downDays, `${days}: days without data`);
+  }
+
+  // The next rebuild keeps the history it has.
+  const meter = meteredAdapter(backend.adapter);
+  const later = Date.now() + 40_000;
+  await new PublicStatusCache({ now: () => later }).get(meter.adapter, { sharePending: false });
+  assert.equal(meter.queries(CURRENT_QUERY), 1, "rebuilt");
+  assert.equal(meter.queries(WINDOW_HISTORY_QUERY), 0, "history not read again");
+
+  // Unless it holds every-day totals, as the version before this setting writes them: those have no `days`.
+  await backend.adapter
+    .prepare("UPDATE settings SET value = json_set(value, '$.history', json(?)) WHERE key = ?")
+    .bind(JSON.stringify({ [seen.id]: { up_ms: 0, degraded_ms: 0, down_ms: 1000 } }), SNAPSHOT_KEY)
+    .run();
+  meter.reset();
+  await new PublicStatusCache({ now: () => later + 40_000 }).get(meter.adapter, { sharePending: false });
+  assert.equal(meter.queries(WINDOW_HISTORY_QUERY), 2, "history and recent totals read again");
 });
