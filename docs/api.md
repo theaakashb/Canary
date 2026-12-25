@@ -215,7 +215,7 @@ The preview shows this message with the time and reason of the monitor's last ou
 | `429` | `{"error": "daily_limit", ...}` with `Retry-After` | The day's requests are used up. Nothing is sent. |
 | `502` | `{"error": "delivery_failed", "message": ...}` | The agent refused it, did not answer within 5 seconds, or its address is not allowed. |
 | `409` | `{"error": "not_configured", ...}` | There is no address or no secret yet. Nothing is sent. |
-| `503` | `{"error": "conflict", ...}` | Another request went out at the same moment. Nothing is sent. |
+| `503` | `{"error": "conflict", ...}` | The agent's settings or its last request changed at the same moment. Nothing is sent; try again. |
 | `404` | `{"error": "not_found", ...}` | No such monitor. |
 
 A test counts towards `daily_limit`. It does not start the 15-minute wait, so an outage right after a test is still asked about.
