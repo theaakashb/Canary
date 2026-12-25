@@ -86,6 +86,8 @@ export default defineConfig(({ command }) => {
       rolldownOptions: {
         input: { site: "index.html" },
         output: {
+          // The demo is one script: it has no server to fetch a screen from later.
+          codeSplitting: false,
           entryFileNames: "assets/site-[hash].js",
           chunkFileNames: "assets/[name]-[hash].js",
           assetFileNames: (asset) =>
