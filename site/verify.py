@@ -556,7 +556,7 @@ class Checker:
             }"""
         )
         page.get_by_role("link", name="Add monitor").click()
-        self.wait_guide(page, "We filled this in")
+        self.wait_guide(page, "We filled in the rest")
         page.wait_for_timeout(600)
         self.expect(page.locator("#f-name").input_value() == "Typed first", f"{label}: the prefill replaced the typed name")
         self.expect(page.locator("#f-url").input_value() == "https://typed-first.example.com/", f"{label}: the prefill replaced the typed address")
@@ -569,6 +569,40 @@ class Checker:
         if errors:
             self.problem(f"{label}: {errors}")
         context.close()
+
+    # ------------------------------------------------------------ whose text it is
+
+    def says_who_filled(self, browser) -> None:
+        all_, rest, todo = "We filled this in for you.", "We filled in the rest for you.", "Fill in the form, then press"
+        cases = [
+            ("push link", "?type=push", [], {}, all_, all_),
+            ("webhook", "", ["Webhook"], {"#f-hook": "hook.example.com/x"}, todo, rest),
+            ("port", "", ["Port"], {"#f-host": "db.example.com", "#f-port": "99999"}, todo, rest),
+            ("gotify, then push", "", ["Gotify"], {"#f-hook": "https://gotify.example.com", "#f-gotifyToken": "invented"}, todo, rest),
+            ("webhook, then telegram", "", ["Webhook", "Telegram"], {}, all_, all_),
+        ]
+        for name, query, choices, typed, before, after in cases:
+            label = f"who filled: {name}"
+            context = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+            page = context.new_page()
+            errors, _ = self.watch(page, label)
+            page.goto(f"{self.base}#/add{query}", wait_until="networkidle")
+            self.wait_guide(page, all_)
+            for choice in choices:
+                page.locator(".cn-seg label", has_text=choice).click()
+            self.wait_guide(page, before)
+            for field, text in typed.items():
+                page.locator(field).fill(text)
+            if name == "gotify, then push":
+                page.locator(".cn-seg label", has_text="Push").click()
+            elif typed:
+                page.locator("[data-ring]").click()
+                page.locator("form.cn-form .cn-error").wait_for()
+            self.wait_guide(page, after)
+            print(f"{label}: {self.guide_text(page)!r}", flush=True)
+            if errors:
+                self.problem(f"{label}: {errors}")
+            context.close()
 
     # ------------------------------------------------------------ step 1, own monitor
 
@@ -587,6 +621,12 @@ class Checker:
             page.get_by_role("link", name="Add monitor").click()
             self.wait_guide(page, "We filled this in")
             page.wait_for_timeout(500)
+            self.expect(page.evaluate("document.activeElement.id") == "main-title", f"{label}: filling in the form moved the focus")
+            self.expect("Your browser filled this in" not in page.locator("form.cn-form").inner_text(), f"{label}: the form blames the browser for the tour's values")
+            page.locator(".cn-seg label", has_text="Webhook").click()
+            self.wait_guide(page, "Fill in the form")
+            page.locator(".cn-seg label", has_text="Telegram").click()
+            self.wait_guide(page, "We filled this in")
             self.expect(page.locator("[data-ring]").count() == 1, f"{label}: Save not ringed after joining at step 1")
             self.expect(page.get_by_role("button", name="Start the tour").count() == 0, f"{label}: Start the tour is still offered over the form")
             if kind == "push":
@@ -1283,6 +1323,7 @@ def main() -> int:
                 check.history_nav(browser)
                 check.new_tab_links(browser)
                 check.prefill_keeps_typing(browser)
+                check.says_who_filled(browser)
                 check.step1_add(browser)
                 check.off_path(browser)
                 check.reloads(browser)
