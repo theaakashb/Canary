@@ -511,7 +511,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       {push ? <HowToPush token={m.push_token} /> : null}
       {showsBadge(visibility) ? <CopyBadge id={m.id} /> : null}
 
-      {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} maintenance={m.pause_reason !== undefined} onExpired={actions.sessionExpired} /> : null}
+      {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} onRefresh={() => void actions.refresh()} maintenance={m.pause_reason !== undefined} onExpired={actions.sessionExpired} /> : null}
     </>
   );
 }

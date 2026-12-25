@@ -79,12 +79,14 @@ const CHOICES: { value: PauseChoice; word: string; note?: string }[] = [
 export const isUnknown = (error: unknown) => error instanceof ApiError && (error.status === 0 || error.status >= 500);
 
 /** Pause one or more monitors: for a set time, or until resumed. */
-export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance = false, onExpired }: {
+export function PauseDialog({ targets, onClose, onChanged, onBulk, onRefresh, maintenance = false, onExpired }: {
   targets: ApiMonitor[];
   onClose(): void;
   onChanged(changed: ApiMonitor[]): void;
   /** For several monitors: who was left as it was. Without it, they are listed in the dialog. */
   onBulk?(refused: Refusal[]): void;
+  /** Read the monitors again: it failed, but some may be paused. */
+  onRefresh(): void;
   maintenance?: boolean;
   onExpired?: () => void;
 }) {
@@ -107,6 +109,8 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance =
     }
     setFieldProblem(undefined);
     setBusy(true);
+    // An earlier batch was answered, so some are paused whatever happens to the next one.
+    let some = false;
     try {
       if (targets.length === 1 && !onBulk) {
         onChanged([await api.pause(targets[0].id, seconds ?? undefined)]);
@@ -118,6 +122,7 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance =
           const answer = await api.bulk(ids.slice(i, i + MAX_BULK_IDS), { action: "pause", duration_seconds: seconds ?? undefined });
           monitors = answer.monitors;
           refused.push(...answer.refused);
+          some = true;
         }
         onChanged(monitors.filter((m) => ids.includes(m.id)));
         if (onBulk) onBulk(refused);
@@ -131,7 +136,9 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance =
       // The session ended: offer sign-in over this dialog instead of an error; press Pause again after.
       if (error instanceof ApiError && error.status === 401) onExpired?.();
       else {
-        setUnknown(isUnknown(error));
+        some ||= isUnknown(error);
+        setUnknown(some);
+        if (some) onRefresh();
         setProblem(`${targets.length === 1 ? targets[0].name : `${targets.length} monitors`}: ${problemText(error)}`);
       }
     } finally {
@@ -151,7 +158,7 @@ export function PauseDialog({ targets, onClose, onChanged, onBulk, maintenance =
           {title}
         </h2>
         <p class="cn-soft">Checks stop and no alerts are sent. The paused time does not count toward uptime.</p>
-        {problem ? <Notice lead={unknown ? "Some may be paused. Check the list." : "Not paused."} problem alert>{problem}</Notice> : null}
+        {problem ? <Notice lead={!unknown ? "Not paused." : targets.length === 1 ? "It may be paused." : "Some may be paused. Check the list."} problem alert>{problem}</Notice> : null}
         <fieldset class="cn-field">
           <legend class="cn-field-name">For how long</legend>
           <div>

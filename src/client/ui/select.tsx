@@ -88,9 +88,15 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
   };
   const tooMany = chosen.length > MAX_BULK_IDS;
   const tooManyToDelete = cloudflare && chosen.length > CLOUDFLARE_MAX_BULK_DELETE;
+  // A new action starts without the last one's error.
+  const start = (onClick: () => void) => {
+    if (busy) return;
+    setProblem(undefined);
+    onClick();
+  };
   // While a request runs the click is refused without `disabled`, which would drop keyboard focus.
   const button = (label: string, onClick: () => void, extra = "cn-btn-outline", blocked = false) => (
-    <button type="button" class={`cn-btn ${extra}`} disabled={chosen.length === 0 || tooMany || blocked} aria-disabled={busy || undefined} onClick={() => !busy && onClick()}>
+    <button type="button" class={`cn-btn ${extra}`} disabled={chosen.length === 0 || tooMany || blocked} aria-disabled={busy || undefined} onClick={() => start(onClick)}>
       {label}
     </button>
   );
@@ -155,6 +161,7 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
           onClose={close}
           onChanged={(changed) => changed.forEach(actions.put)}
           onBulk={(refused) => show("paused", chosen.length, refused)}
+          onRefresh={() => void actions.refresh()}
           maintenance={maintenance}
           onExpired={actions.sessionExpired}
         />

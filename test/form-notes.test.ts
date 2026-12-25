@@ -14,6 +14,7 @@ const { h, render } = await import(String("preact"));
 // Computed paths: the server type check must not pull in browser code or its DOM types.
 const { EditPage } = await import(new URL("../src/client/ui/edit.tsx", import.meta.url).href);
 const { Selection } = await import(new URL("../src/client/ui/select.tsx", import.meta.url).href);
+const { PauseDialog } = await import(new URL("../src/client/ui/dialogs.tsx", import.meta.url).href);
 
 const NOTE = /^Your browser filled this in/;
 
@@ -110,4 +111,59 @@ test("in the bulk dialog the token's note goes when another service is chosen", 
   assert.equal(list.notes().length, 1);
   await list.choose("gotify");
   assert.deepEqual(list.notes(), []);
+});
+
+/** Answers every request with the next of `answers`; without one, the connection is lost. */
+function answers(t: { after(fn: () => void): void }, ...next: { status: number; body: object }[]) {
+  const real = globalThis.fetch;
+  t.after(() => void (globalThis.fetch = real));
+  globalThis.fetch = (async () => {
+    const answer = next.shift();
+    if (!answer) throw new TypeError("connection lost");
+    return Response.json(answer.body, { status: answer.status });
+  }) as typeof fetch;
+}
+const alertText = (root: El) => root.all((el) => el.attr("role") === "alert").map((el) => el.text).join(" ");
+
+test("the next bulk dialog opens without the last one's error", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const list = await openList(t);
+  answers(t);
+  await list.press("Set group");
+  await list.fire(list.root.all((el) => el.localName === "form")[0]!, "submit");
+  assert.match(alertText(list.root), /could not be reached/);
+  assert.equal(list.seen.refreshed, 1);
+  await list.press("Delete");
+  assert.match(list.root.text, /Delete 2 monitors\?/);
+  assert.equal(alertText(list.root), "");
+});
+
+async function openPause(t: { after(fn: () => void): void }, n: number) {
+  const root = new El("div");
+  const seen = { refreshed: 0 };
+  const targets = Array.from({ length: n }, (_, i) => ({ id: `m${i}`, name: `Monitor ${i}` }));
+  render(h(PauseDialog as never, { targets, onClose() {}, onChanged() {}, onRefresh: () => seen.refreshed++ }), root as never);
+  t.after(() => render(null, root as never));
+  await settle();
+  await drive(root).fire(root.all((el) => el.localName === "form")[0]!, "submit");
+  return { text: alertText(root), refreshed: seen.refreshed };
+}
+
+test("a pause that failed halfway reads the list again and says what may be paused", async (t) => {
+  const done = { status: 200, body: { monitors: [], refused: [] } };
+  const refusal = { status: 400, body: { error: "invalid_request", message: "no" } };
+  answers(t, done, { status: 500, body: {} });
+  const second = await openPause(t, 510);
+  assert.match(second.text, /^Some may be paused\. Check the list\./);
+  assert.equal(second.refreshed, 1);
+  answers(t, done, refusal);
+  const refusedLater = await openPause(t, 510);
+  assert.match(refusedLater.text, /^Some may be paused/, "the first 500 are paused, also when the rest is refused");
+  assert.equal(refusedLater.refreshed, 1);
+  answers(t, refusal);
+  const refused = await openPause(t, 510);
+  assert.match(refused.text, /^Not paused\./);
+  assert.equal(refused.refreshed, 0);
+  answers(t);
+  assert.match((await openPause(t, 1)).text, /^It may be paused\./);
 });
