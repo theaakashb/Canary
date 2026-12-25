@@ -7,7 +7,7 @@
 import { parseRoute, type Route } from "../src/client/lib/route.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import type { Standin, TourState } from "./standin.ts";
-import { advanceTour, guideView, prefillPlan, type GuideActionLabel, type GuideView } from "./tour-steps.ts";
+import { advanceTour, guideView, howFilled, prefillPlan, type Filled, type GuideActionLabel, type GuideView } from "./tour-steps.ts";
 
 const COUNT = 5;
 
@@ -40,6 +40,43 @@ function isTyping(): boolean {
   if (active.tagName !== "INPUT") return false;
   const type = (active as HTMLInputElement).type;
   return type !== "radio" && type !== "checkbox" && type !== "button" && type !== "submit" && type !== "range";
+}
+
+/** Fields Save cannot do without, for every kind and channel. */
+const NEEDED = "#f-name, #f-url, #f-host, #f-port, #f-bot, #f-chat, #f-hook, #f-gotifyToken";
+
+/**
+ * Fills in the add form's empty fields.
+ * Secret fields keep only what is entered while they have the focus, so each
+ * field gets it for its turn, and then it goes back to where the visitor was.
+ */
+export async function fillForm(form: HTMLFormElement): Promise<void> {
+  const value = (selector: string) => form.querySelector<HTMLInputElement>(selector)?.value ?? "";
+  const plan = prefillPlan({
+    name: value("#f-name"),
+    url: value("#f-url"),
+    group: value("#f-group"),
+    slow: value("#f-slow"),
+    channel: form.querySelector<HTMLInputElement>('input[name="f-channel"]:checked')?.value ?? "none",
+  });
+  const enter = (fields: Record<string, string | undefined>) => {
+    const before = document.activeElement;
+    for (const [selector, next] of Object.entries(fields)) {
+      if (next === undefined) continue;
+      const input = form.querySelector<HTMLInputElement>(selector);
+      if (input?.value !== "") continue;
+      input.focus({ preventScroll: true });
+      input.value = next;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    // Nothing had the focus, as after a reload: the title gets it, as on any new screen.
+    const back = before === document.body ? form.querySelector<HTMLElement>("#main-title") : (before as HTMLElement | null);
+    back?.focus({ preventScroll: true });
+  };
+  if (plan.telegram) form.querySelector<HTMLInputElement>('input[name="f-channel"][value="telegram"]')?.click();
+  enter({ "#f-name": plan.name, "#f-url": plan.url, "#f-slow": plan.slow });
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  enter({ "#f-bot": plan.bot, "#f-chat": plan.chat });
 }
 
 export function createTour(standin: Standin, opts: TourOptions): void {
@@ -107,7 +144,8 @@ export function createTour(standin: Standin, opts: TourOptions): void {
   let pendingDown = false;
   let pendingBack = false;
   let lastRoutePath = "";
-  let prefilled = new WeakSet<Element>();
+  /** The forms the tour has seen; false while it is filling one in. */
+  let prefilled = new WeakMap<Element, boolean>();
   const openedGroups = new Set<string>();
 
   function scheduleSync(): void {
@@ -121,7 +159,7 @@ export function createTour(standin: Standin, opts: TourOptions): void {
 
   function startOver(): void {
     standin.reset();
-    prefilled = new WeakSet();
+    prefilled = new WeakMap();
     openedGroups.clear();
     pendingDown = false;
     pendingBack = false;
@@ -269,34 +307,6 @@ export function createTour(standin: Standin, opts: TourOptions): void {
     }
   }
 
-  async function prefillForm(form: HTMLFormElement): Promise<void> {
-    const value = (selector: string) => form.querySelector<HTMLInputElement>(selector)?.value ?? "";
-    const plan = prefillPlan({
-      name: value("#f-name"),
-      url: value("#f-url"),
-      group: value("#f-group"),
-      slow: value("#f-slow"),
-      channel: form.querySelector<HTMLInputElement>('input[name="f-channel"]:checked')?.value ?? "none",
-    });
-    const setIfEmpty = (selector: string, next: string | undefined) => {
-      if (next === undefined) return;
-      const input = form.querySelector<HTMLInputElement>(selector);
-      if (!input || input.value !== "") return;
-      input.value = next;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    };
-    if (plan.telegram) form.querySelector<HTMLInputElement>('input[name="f-channel"][value="telegram"]')?.click();
-    setIfEmpty("#f-name", plan.name);
-    setIfEmpty("#f-url", plan.url);
-    setIfEmpty("#f-slow", plan.slow);
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    if (form.querySelector<HTMLInputElement>('input[name="f-channel"][value="telegram"]')?.checked) {
-      setIfEmpty("#f-bot", plan.bot);
-      setIfEmpty("#f-chat", plan.chat);
-    }
-    scheduleSync();
-  }
-
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
 
   function scrollFor(tour: TourState, route: Route, routePath: string, ring: HTMLElement | null): void {
@@ -397,11 +407,20 @@ export function createTour(standin: Standin, opts: TourOptions): void {
     }
     if (changed) standin.setTour(tour);
 
-    if (tour.step === "2b" && route.page === "add") {
+    const filling = tour.step === "2b" && route.page === "add";
+    let filled: Filled | undefined;
+    if (filling) {
       const form = app.querySelector<HTMLFormElement>("form.cn-form");
       if (form && !prefilled.has(form)) {
-        prefilled.add(form);
-        void prefillForm(form);
+        prefilled.set(form, false);
+        void fillForm(form).then(() => {
+          prefilled.set(form, true);
+          scheduleSync();
+        });
+      }
+      if (form && prefilled.get(form)) {
+        const needed = [...form.querySelectorAll<HTMLInputElement>(NEEDED)].map((input) => input.value);
+        filled = howFilled(needed, form.querySelector<HTMLInputElement>("#f-slow")?.value);
       }
     }
     if (tour.step !== "3") pendingDown = false;
@@ -425,7 +444,8 @@ export function createTour(standin: Standin, opts: TourOptions): void {
 
     maybeOpenGroup(tour, monitor);
     const ring = ringTarget(tour, route);
-    renderGuide(guideView(tour, route, monitor, monitor ? standin.getAlerts(monitor.id) : [], deletedMonitor));
+    // While the form is being filled in, the guide keeps its last words.
+    if (!filling || filled) renderGuide(guideView(tour, route, monitor, monitor ? standin.getAlerts(monitor.id) : [], deletedMonitor, filled));
     applyRing(ring);
     scrollFor(tour, route, routePath, ring);
     firstSync = false;

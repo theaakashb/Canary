@@ -16,6 +16,8 @@ const { EditPage } = await import(new URL("../src/client/ui/edit.tsx", import.me
 const { Selection } = await import(new URL("../src/client/ui/select.tsx", import.meta.url).href);
 const { PauseDialog } = await import(new URL("../src/client/ui/dialogs.tsx", import.meta.url).href);
 
+const { fillForm } = await import(new URL("../site/tour.ts", import.meta.url).href);
+
 const NOTE = /^Your browser filled this in/;
 
 function drive(root: El) {
@@ -54,7 +56,7 @@ async function openForm(t: { after(fn: () => void): void }, existing?: object) {
   render(h(EditPage as never, { kind: "pull", existing, data: { monitors: [], installation: null, now: 0 }, actions: {} }), root as never);
   t.after(() => render(null, root as never));
   await settle();
-  return drive(root);
+  return { ...drive(root), root };
 }
 
 test("removing a header row keeps the note on the rows that stay, and takes its own along", async (t) => {
@@ -204,4 +206,49 @@ test("a lost answer for one monitor speaks of one monitor", async (t) => {
   answers(t);
   await list.press("Resume");
   assert.match(alertText(list.root), /The monitor may have changed, so check the list/);
+});
+
+/** The form as the public demo's tour sees it: its selectors, a click and an event. */
+function tourForm(root: El) {
+  const as = (el: El | undefined) =>
+    el &&
+    Object.assign(el, {
+      click: () => as(el)!.dispatchEvent(new Event("change")),
+      dispatchEvent(event: Event) {
+        for (const [type, listener] of [...el.listeners]) if (type.toLowerCase() === event.type) listener.call(el, { type, currentTarget: el, target: el });
+      },
+    });
+  return {
+    querySelector(selector: string) {
+      if (selector.startsWith("#")) return as(root.all((el) => el.id === selector.slice(1))[0]) ?? null;
+      const value = /value="(\w+)"/.exec(selector)?.[1];
+      return as(root.all((el) => el.attr("name") === "f-channel" && (value ? el.value === value : el.checked))[0]) ?? null;
+    },
+  };
+}
+
+test("the demo's tour fills in every field it needs, leaves typed text alone and gives the focus back", async (t) => {
+  const form = await openForm(t);
+  const title = form.root.all((el) => el.id === "main-title")[0]!;
+  title.focus();
+  await fillForm(tourForm(form.root));
+  await settle();
+  assert.deepEqual(
+    ["Name", "Address", "Bot token", "Chat ID"].map((label) => form.field(label).value),
+    ["My site", "https://my-site.example.com/", "123456789:invented-token-for-demo", "-1000000000000"],
+  );
+  assert.deepEqual(form.notes(), []);
+  assert.equal(page.activeElement, title);
+  t.mock.method(console, "error", () => {});
+  answers(t);
+  await form.fire(form.root.all((el) => el.localName === "form")[0]!, "submit");
+  assert.deepEqual(form.root.all((el) => el.attr("aria-invalid") !== undefined).map((el) => el.id), [], "Save finds nothing missing");
+
+  const typed = await openForm(t);
+  await typed.type(typed.field("Name"), "Mine");
+  await fillForm(tourForm(typed.root));
+  await settle();
+  assert.deepEqual([typed.field("Name").value, typed.field("Address").value], ["Mine", "https://my-site.example.com/"]);
+  assert.equal(typed.root.all((el) => el.id === "f-bot").length, 0, "no channel is picked for a form the visitor started");
+  assert.equal(page.activeElement, typed.field("Name"));
 });

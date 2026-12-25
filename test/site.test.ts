@@ -14,7 +14,7 @@ import { parseRoute } from "../src/client/lib/route.ts";
 import type { ApiFigure, ApiHistory, ApiInstallation, ApiMonitor, ApiShares, ApiUptime } from "../src/client/lib/types.ts";
 import { createStandin, type MaintenanceWindow, type StorageLike } from "../site/standin.ts";
 import { boardOnly, fromHashString, hashHref, initialHash } from "../site/demo-route.ts";
-import { advanceTour, guideName, guideView, prefillPlan } from "../site/tour-steps.ts";
+import { advanceTour, guideName, guideView, howFilled, prefillPlan } from "../site/tour-steps.ts";
 import { IMPORT_PAGE_STUB, NO_WASM, readFont, siteResolveId } from "../vite.site.config.ts";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -667,6 +667,15 @@ test("tour steps follow the stand-in, including failures, recovery, pause, chann
   assert.deepEqual(advanceTour({ step: "2" }, route("/add"), undefined, null), { tour: { step: "2b" }, changed: true, deleted: false });
   assert.equal(guideView({ step: "2b" }, route("/"), undefined, []).text, "Press “Add monitor”.");
   assert.equal(guideView({ step: "2b" }, route("/add"), undefined, []).text, "We filled this in for you. Press “Save”. The demo won’t contact the address.");
+  assert.match(guideView({ step: "2b" }, route("/add"), undefined, [], false, "rest").text, /^We filled in the rest for you\. Press “Save”\./);
+  assert.match(guideView({ step: "2b" }, route("/add"), undefined, [], false, "nothing").text, /^Fill in the form, then press “Save”\./);
+  const [name, url, slow, bot, chat] = Object.values(prefillPlan({ name: "", url: "", group: "", slow: "", channel: "none" })).filter((v) => typeof v === "string");
+  assert.equal(howFilled([name, url, bot, chat], slow), "all");
+  assert.equal(howFilled([name, bot, chat]), "all", "a push monitor has no address and no slow time");
+  assert.equal(howFilled([name, url, "hook.example.com/x"], slow), "rest");
+  assert.equal(howFilled(["Mine", "https://mine.example.com/"], slow), "rest", "only the slow time is the tour's");
+  assert.equal(howFilled([name, url, ""], slow), "nothing");
+  assert.equal(howFilled(["Night job", "hook.example.com/x"]), "nothing", "all of it is the visitor's");
 
   // Save: step 3, waiting, then up.
   const created = (await env.call("POST", "/monitors", {

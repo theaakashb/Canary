@@ -9,7 +9,11 @@ import type { StoredAlert, TourState } from "./standin.ts";
 const WORDS = {
   step1: "This is Canary’s real dashboard with made-up monitors. Try adding your own.",
   step2: "Press “Add monitor”.",
-  step2b: "We filled this in for you. Press “Save”. The demo won’t contact the address.",
+  step2b: {
+    all: "We filled this in for you. Press “Save”. The demo won’t contact the address.",
+    rest: "We filled in the rest for you. Press “Save”. The demo won’t contact the address.",
+    nothing: "Fill in the form, then press “Save”. The demo won’t contact the address.",
+  },
   waiting: (name: string) => `Waiting for the first check of ${name}.`,
   up: (name: string) => `${name} is up. Take it down to see what Canary does.`,
   pausedUp: (name: string) => `${name} is paused. Take it down to see what Canary does.`,
@@ -37,6 +41,9 @@ const PREFILL = {
   bot: "123456789:invented-token-for-demo",
   chat: "-1000000000000",
 };
+
+/** How much of the add form the tour filled in. */
+export type Filled = keyof typeof WORDS.step2b;
 
 export interface PrefillInput {
   name: string;
@@ -68,6 +75,14 @@ export function prefillPlan(current: PrefillInput): PrefillPlan {
     plan.chat = PREFILL.chat;
   }
   return plan;
+}
+
+/** How much of the form is the tour's, from what its needed fields and the optional "Slow after" hold now. */
+export function howFilled(needed: readonly string[], slow = ""): Filled {
+  const texts = slow === "" ? needed : [...needed, slow];
+  const ours = texts.filter((text) => Object.values(PREFILL).includes(text)).length;
+  if (needed.includes("") || ours === 0) return "nothing";
+  return ours === texts.length ? "all" : "rest";
 }
 
 /** A monitor name as the guide shows it: shortened with an ellipsis past 40 characters. */
@@ -137,7 +152,7 @@ export function advanceTour(tour: TourState, route: Route, monitor: ApiMonitor |
 }
 
 /** The guide's words, message and button for a step, with no DOM. */
-export function guideView(tour: TourState, route: Route, monitor: ApiMonitor | undefined, alerts: readonly StoredAlert[], deleted = false): GuideView {
+export function guideView(tour: TourState, route: Route, monitor: ApiMonitor | undefined, alerts: readonly StoredAlert[], deleted = false, filled: Filled = "all"): GuideView {
   const telegram = "Telegram message";
   const alertLabel = "Alert message";
   switch (tour.step) {
@@ -147,7 +162,7 @@ export function guideView(tour: TourState, route: Route, monitor: ApiMonitor | u
       return { n: 2, text: WORDS.step2, messageLabel: telegram, skip: "skip" };
     case "2b":
       // Leaving the form shows the way back to it.
-      return { n: 2, text: route.page === "add" ? WORDS.step2b : WORDS.step2, messageLabel: telegram, skip: "skip" };
+      return { n: 2, text: route.page === "add" ? WORDS.step2b[filled] : WORDS.step2, messageLabel: telegram, skip: "skip" };
     case "3": {
       if (!monitor) return { n: 3, text: WORDS.waiting("My site"), messageLabel: telegram, skip: "skip" };
       const name = guideName(monitor.name);
