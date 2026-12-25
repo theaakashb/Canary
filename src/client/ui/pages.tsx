@@ -7,7 +7,7 @@ import { backupChoices, backupWarnings } from "../lib/backup-mode.ts";
 import { every, failureText, meter, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
-import type { ApiMeter, ApiMonitor, ApiSyncStatus, Visibility } from "../lib/types.ts";
+import type { ApiMeter, ApiMonitor, ApiSyncSkipped, ApiSyncStatus, Visibility } from "../lib/types.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
 import { NOTICE_MAX_LENGTH, type PublicNotice } from "../../public-notice.ts";
 import { localInput } from "../lib/maintenance.ts";
@@ -156,6 +156,17 @@ function Meter({ name, m }: { name: string; m: ApiMeter }) {
     </div>
   );
 }
+
+// Why a monitor was not copied: the words for the count, and after its name. Counts are listed in this order.
+const SKIPPED = new Map<ApiSyncSkipped["reason"], [total: string, each: string]>([
+  ["home", ["at home", "at home"]],
+  ["self-signed", ["with unverified certificates", "unverified certificate"]],
+  ["backup", ["is the backup itself", "this is the backup itself"]],
+  ["unknown", ["couldn't be looked up", "couldn't look up its address yet"]],
+  ["port", ["blocked by Cloudflare", "Cloudflare does not allow this connection"]],
+  ["old-backup", ["until the backup is updated", "port checks need a newer version on the backup"]],
+  ["login", ["with a login or request headers", "its login or headers are never sent"]],
+]);
 
 const LEVELS: [Visibility, string, string][] = [
   ["off", "Off", "Only you can see anything. The status page shows “not found”."],
@@ -502,29 +513,10 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
                 <>
                   <dt>Not copied</dt>
                   <dd>
-                    {[
-                      sync.skipped.filter((s) => s.reason === "home").length
-                        ? `${sync.skipped.filter((s) => s.reason === "home").length} at home`
-                        : "",
-                      sync.skipped.filter((s) => s.reason === "self-signed").length
-                        ? `${sync.skipped.filter((s) => s.reason === "self-signed").length} with unverified certificates`
-                        : "",
-                      sync.skipped.filter((s) => s.reason === "backup").length
-                        ? `${sync.skipped.filter((s) => s.reason === "backup").length} is the backup itself`
-                        : "",
-                      sync.skipped.filter((s) => s.reason === "unknown").length
-                        ? `${sync.skipped.filter((s) => s.reason === "unknown").length} couldn't be looked up`
-                        : "",
-                      sync.skipped.filter((s) => s.reason === "port").length
-                        ? `${sync.skipped.filter((s) => s.reason === "port").length} blocked by Cloudflare`
-                        : "",
-                      sync.skipped.filter((s) => s.reason === "old-backup").length
-                        ? `${sync.skipped.filter((s) => s.reason === "old-backup").length} until the backup is updated`
-                        : "",
-                      sync.skipped.filter((s) => s.reason === "login").length
-                        ? `${sync.skipped.filter((s) => s.reason === "login").length} with a login or request headers`
-                        : "",
-                    ].filter(Boolean).join(", ")}
+                    {[...SKIPPED].map(([reason, [total]]) => {
+                      const n = sync.skipped.filter((s) => s.reason === reason).length;
+                      return n ? `${n} ${total}` : "";
+                    }).filter(Boolean).join(", ")}
                   </dd>
                 </>
               ) : null}
@@ -532,23 +524,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             {sync.skipped.length > 0 ? (
               <p class="cn-hint">
                 {sync.skipped
-                  .map((s) =>
-                    `${s.name} (${
-                      s.reason === "home"
-                        ? "at home"
-                        : s.reason === "self-signed"
-                          ? "unverified certificate"
-                          : s.reason === "backup"
-                            ? "this is the backup itself"
-                            : s.reason === "port"
-                              ? "Cloudflare does not allow this connection"
-                              : s.reason === "old-backup"
-                                ? "port checks need a newer version on the backup"
-                                : s.reason === "login"
-                                  ? "its login or headers are never sent"
-                                : "couldn't look up its address yet"
-                    })`,
-                  )
+                  .map((s) => `${s.name} (${(SKIPPED.get(s.reason) ?? SKIPPED.get("unknown")!)[1]})`)
                   .join(", ")}
               </p>
             ) : null}

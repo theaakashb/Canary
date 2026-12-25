@@ -30,16 +30,6 @@ export function pct(n: number): string {
 
 export type Shares = readonly [up: number, degraded: number, down: number];
 
-/**
- * The three uptime shares in percent from time spent in each state. Null when
- * there is no time with data, so the caller shows "–" and no split.
- */
-export function sharesFromTime(up: number, degraded: number, down: number): Shares | null {
-  const total = up + degraded + down;
-  if (!(total > 0)) return null;
-  return [(up / total) * 100, (degraded / total) * 100, (down / total) * 100];
-}
-
 /** The mean of several monitors' shares, for a group or the whole list. */
 export function meanShares(list: readonly (Shares | null | undefined)[]): Shares | null {
   const known = list.filter((s): s is Shares => !!s);
@@ -87,9 +77,9 @@ export function clock(at: number): string {
   return `${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+export const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-function sameDay(a: Date, b: Date): boolean {
+export function sameDay(a: Date, b: Date): boolean {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 }
 

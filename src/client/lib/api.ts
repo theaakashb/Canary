@@ -114,7 +114,7 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
   return (await callMeta<T>(method, path, body, signal)).data;
 }
 
-interface ApiSettings {
+export interface ApiSettings {
   visibility: Visibility;
   public_refresh_seconds: PublicRefreshSeconds;
   /** Absent from a server without it (the demo), and the choice is then not shown. */

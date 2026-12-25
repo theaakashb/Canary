@@ -3,7 +3,7 @@
 // hour or day is a bar in its worst state: solid when up, striped when
 // degraded, outlined when down, and a short stub when there is no data.
 
-import { clock, duration, NBSP } from "./format.ts";
+import { clock, duration, MONTHS, NBSP } from "./format.ts";
 import type { Kind } from "./monitor.ts";
 import type { ApiFigure, ApiState, Visibility } from "./types.ts";
 
@@ -34,7 +34,6 @@ export interface HistoryView {
 }
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 function localTime(t: number): string {
   const d = new Date(t);

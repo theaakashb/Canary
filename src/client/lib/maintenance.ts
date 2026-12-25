@@ -2,7 +2,7 @@
 // wording, and the form's checks and request body. Pure, so the time zone
 // arithmetic and the refusals are tested without a browser.
 
-import { NBSP, duration } from "./format.ts";
+import { MONTHS, NBSP, clock, duration, sameDay } from "./format.ts";
 import { type Amount, type Problems, type Unit, amountSeconds, toAmount } from "./form.ts";
 import type { ApiMaintenanceWindow, ApiMonitor } from "./types.ts";
 
@@ -159,19 +159,8 @@ export function nextOccurrence(w: ApiMaintenanceWindow, now: number): Occurrence
 // ------------------------------------------------------------ wording
 
 const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
 function two(n: number): string {
   return String(n).padStart(2, "0");
-}
-
-function localClock(t: number): string {
-  const d = new Date(t);
-  return `${two(d.getHours())}:${two(d.getMinutes())}`;
-}
-
-function sameLocalDay(a: Date, b: Date): boolean {
-  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 }
 
 function dateLocal(t: number, now: number): string {
@@ -187,16 +176,16 @@ export function startPhrase(t: number, now: number): string {
   const n = new Date(now);
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
-  const clock = localClock(t);
+  const time = clock(t);
   const h = d.getHours();
   // "Tonight" is this evening (today from 18:00) or the coming night (before 06:00 tomorrow,
   // when the reader is already in the evening or night now). Tomorrow evening is "tomorrow".
-  if (sameLocalDay(d, n)) return h >= 18 || h < 6 ? `tonight ${clock}` : `today ${clock}`;
-  if (sameLocalDay(d, tomorrow)) {
+  if (sameDay(d, n)) return h >= 18 || h < 6 ? `tonight ${time}` : `today ${time}`;
+  if (sameDay(d, tomorrow)) {
     const evening = n.getHours() >= 18;
-    return h < 6 && evening ? `tonight ${clock}` : `tomorrow ${clock}`;
+    return h < 6 && evening ? `tonight ${time}` : `tomorrow ${time}`;
   }
-  return `${DAY_NAMES[d.getDay()].slice(0, 3)} ${dateLocal(t, now)} ${clock}`;
+  return `${DAY_NAMES[d.getDay()].slice(0, 3)} ${dateLocal(t, now)} ${time}`;
 }
 
 /** "today 01:00 to 03:00", "12 Jan 08:00 to 12:00", "11 Jan 23:00 to 12 Jan 01:00". */
@@ -206,10 +195,10 @@ export function rangePhrase(start: number, end: number, now: number): string {
   const n = new Date(now);
   const y = new Date(now);
   y.setDate(y.getDate() - 1);
-  const startDay = sameLocalDay(s, n) ? "today" : sameLocalDay(s, y) ? "yesterday" : dateLocal(start, now);
-  if (sameLocalDay(s, e)) return `${startDay} ${localClock(start)} to ${localClock(end)}`;
-  const endDay = sameLocalDay(e, n) ? "today" : dateLocal(end, now);
-  return `${startDay} ${localClock(start)} to ${endDay} ${localClock(end)}`;
+  const startDay = sameDay(s, n) ? "today" : sameDay(s, y) ? "yesterday" : dateLocal(start, now);
+  if (sameDay(s, e)) return `${startDay} ${clock(start)} to ${clock(end)}`;
+  const endDay = sameDay(e, n) ? "today" : dateLocal(end, now);
+  return `${startDay} ${clock(start)} to ${endDay} ${clock(end)}`;
 }
 
 function weekdayList(days: readonly number[]): string {
