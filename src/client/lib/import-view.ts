@@ -367,6 +367,9 @@ export function translateGap(gap: string): string {
 
 function skipReasonText(monitor: MonitorPreview): string {
   const reason = monitor.skipReason ?? "Not supported.";
+  if (reason.startsWith("Monitor row") || reason.startsWith("monitorList[")) return "This entry in the file could not be read.";
+  if (reason.startsWith("Monitor type could not")) return "The check type could not be read.";
+  if (reason.startsWith("maxredirects")) return "The redirect limit could not be read.";
   if (reason.startsWith("Monitor type")) return `${(monitor.sourceType || "This").toUpperCase()} checks aren't supported by the import. It brings over web, port and push monitors.`;
   if (reason.startsWith("This monitor is inverted")) return "Inverted monitors are not supported; Uptime Kuma swaps up and down for them.";
   if (reason.startsWith("Monitor has no readable name")) return "The monitor has no readable name.";
@@ -698,6 +701,9 @@ export function pushTokenChoiceNote(on: boolean): string {
 /** A short reason for a monitor that will not be imported. */
 export function shortSkipReason(monitor: MonitorPreview): string {
   const reason = monitor.skipReason ?? "Not supported.";
+  if (reason.startsWith("Monitor row") || reason.startsWith("monitorList[")) return "This entry could not be read";
+  if (reason.startsWith("Monitor type could not")) return "The check type could not be read";
+  if (reason.startsWith("maxredirects")) return "The redirect limit could not be read";
   if (reason.startsWith("Monitor type")) return `${(monitor.sourceType || "This").toUpperCase()} checks aren't supported`;
   if (reason.startsWith("This monitor is inverted")) return "Inverted checks aren't supported";
   if (reason.startsWith("Monitor has no readable name")) return "No readable name";

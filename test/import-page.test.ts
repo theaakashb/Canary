@@ -1428,6 +1428,28 @@ test("every kind of importer difference has words on the page", async () => {
   }
 });
 
+test("every reason the importer skips a monitor for has words on the page", async () => {
+  const preview = await readFile("src/import/kuma-preview.ts", "utf8");
+  const parse = await readFile("src/import/kuma-parse.ts", "utf8");
+  const found = (source: string, before: string) =>
+    [...source.matchAll(new RegExp(`${before}(\`[^\`]*\`|"[^"\\n]*")`, "g"))].map((m) => m[1]!.slice(1, -1));
+  const between = (from: string, to: string) => preview.slice(preview.indexOf(from), preview.indexOf(to));
+  // A reason passed on in a variable is read where it is written, below. A new one has to be added there too.
+  const passedOn = [...preview.matchAll(/\bskip\((?![`"])([^,)]+)/g)].map((m) => m[1]!);
+  assert.deepEqual(passedOn, ["raw.rowError", "json.problem", "target.problem"]);
+  const keywordProblems = found(between("function textProblem", "const JSONATA_WORDS"), "return ");
+  const written = [
+    found(preview, "\\bskip\\(\\s*").filter((reason) => reason !== "Keyword ${problem}"),
+    keywordProblems.map((problem) => `Keyword ${problem}`),
+    found(between("function readJsonCheck", "function applyLoginAndHeaders"), "problem: "),
+    found(parse, "rowError(?::| =)[^?\\n]*\\? "),
+  ];
+  assert.ok(written.every((reasons) => reasons.length > 0), "a source of skip reasons was not found");
+  for (const skipReason of written.flat()) {
+    assert.notEqual(shortSkipReason(bareMonitor({ action: "skip", draft: null, skipReason })), "Not supported", `skip reason without words: ${skipReason}`);
+  }
+});
+
 function bareMonitor(overrides: Partial<MonitorPreview>): MonitorPreview {
   return {
     sourceId: "m1",
