@@ -154,6 +154,17 @@ test("the API validates the new fields, keeps them exclusive and counts JSON che
   for (let i = 0; i < 3; i++) await api("POST", "/monitors", { ...base, json_path: "a", json_value: "1" });
   const over = await api("POST", "/monitors", { ...base, json_path: "a", json_value: "1" });
   assert.equal(over.body.code ?? over.body.error, "over_budget");
+
+  // A JSON check paused for good frees its place, and resuming several at once counts it again.
+  const all = await main.adapter.prepare("SELECT id FROM monitors").all<{ id: string }>();
+  const ids = all.results.map((row) => row.id);
+  const paused = await api("POST", "/monitors/bulk", { action: "pause", ids });
+  assert.equal(paused.status, 200);
+  assert.equal((await api("POST", "/monitors", { ...base, json_path: "a", json_value: "1" })).status, 201);
+  const resumed = await api("POST", "/monitors/bulk", { action: "resume", ids });
+  const refused = resumed.body.refused as { message: string }[];
+  assert.equal(refused.length, ids.length);
+  assert.match(refused[0]!.message, /keyword checks per minute/);
 });
 
 test("the settings copy carries the new fields, and only when set", async () => {
