@@ -260,16 +260,17 @@ function mayAsk(row: Candidate, now: number): boolean {
  * delivered) that the limits allow; the message names the others. The request
  * is claimed before it is sent and never repeated, so a lost answer or a
  * stopped process costs one investigation, not a second request. A claim lost
- * to another write, such as a test, is tried once more. Null when nothing was
- * asked. Never rejects.
+ * to another write, such as a test, is tried once more; `readBefore` is then
+ * the id of the request the first try read, null if there was none. Null when
+ * nothing was asked. Never rejects.
  */
 export async function askAgent(
   db: DbAdapter,
   toldDown: readonly string[],
   options: AskOptions,
-  retries = 1,
+  readBefore?: string | null,
 ): Promise<AgentOutcome | null> {
-  const { now } = options;
+  let { now } = options;
   try {
     const rawConfig = (await settingStatement(db, CONFIG_KEY).first<{ value: string }>())?.value ?? null;
     const { url, secret, enabled, daily_limit: dailyLimit } = parseConfig(rawConfig);
@@ -287,6 +288,8 @@ export async function askAgent(
     ]);
     const rawState = (stateRows.results[0] as { value: string } | undefined)?.value ?? null;
     const last = parseStored<AgentState>(rawState);
+    // A request made since the first try is recent, not from a clock that went back: the limits must count it.
+    if (readBefore !== undefined && last !== null && last.id !== readBefore) now = Math.max(now, last.at);
     const day = new Date(now).toISOString().slice(0, 10);
     const today = requestsToday(last, day);
     const lastAsked = lastAskedAt(last);
@@ -319,10 +322,10 @@ export async function askAgent(
         .bind(STATE_KEY, claimed, STATE_KEY, rawState, chosen.id, now),
     ]);
     // Nothing was written: read again, so every limit applies to what is stored now.
-    if (claims[1].meta.changes === 0) return retries > 0 ? askAgent(db, toldDown, options, retries - 1) : null;
+    if (claims[1].meta.changes === 0) return readBefore === undefined ? askAgent(db, toldDown, options, last?.id ?? null) : null;
 
     const subject = subjectOf(chosen, downRows.results);
-    const outcome = await send({ url, secret }, id, JSON.stringify(agentPayload(subject, now)), options);
+    const outcome = await send({ url, secret }, id, JSON.stringify(agentPayload(subject, now)), { ...options, now });
     if (!outcome.ok) options.log(`the agent was not reached: ${outcome.error}`);
     await storeAnswer(db, state, outcome);
     return outcome;
