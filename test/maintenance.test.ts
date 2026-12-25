@@ -179,6 +179,14 @@ both("a once window pauses through the timed pause and resumes with a fresh dead
   assert.equal(row.up_ms, 35 * SEC);
 });
 
+test("a once window is in force from its start time until just before its end", async () => {
+  await addWindow(sqlite.adapter, { name: "Edges", mode: "once", starts_at: H, ends_at: H + MIN }, H - MIN);
+  const [window] = await readMaintenanceWindows(sqlite.adapter);
+  assert.equal(activeOccurrence(window, H - 1), null);
+  assert.deepEqual(activeOccurrence(window, H), { start: H, end: H + MIN });
+  assert.equal(activeOccurrence(window, H + MIN), null);
+});
+
 both("a once window can cover only chosen monitors", async (backend) => {
   const adapter = backend.adapter;
   const covered = await insertMonitor(adapter, { id: "covered" });
