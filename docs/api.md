@@ -72,6 +72,8 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `GET` | `/api/v1/agent` | The settings of your own agent and its last answer. See [Asking your own agent](#asking-your-own-agent). |
 | `PATCH` | `/api/v1/agent` | Set any of `url`, `enabled` and `daily_limit`. |
 | `POST` | `/api/v1/agent/secret` | Make a new shared secret. Returns 201 and the secret, this once. |
+| `GET` | `/api/v1/agent/preview?monitor_id=<id>` | The message your agent would get if this monitor were down. Sends nothing. |
+| `POST` | `/api/v1/agent/test` | Send your agent that message, marked as a test. Body: `{"monitor_id": "<id>"}`. |
 | `GET` | `/api/status` | Public, read-only status endpoint. |
 | `GET` | `/api/badge/:id.svg` | Public, read-only status badge for one monitor (see [Status badge](#status-badge)). |
 
@@ -165,7 +167,7 @@ Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch 
 
 ## Asking your own agent
 
-When a monitor goes down, Canary can send one signed request to an AI agent you run. The alert goes out first. The agent posts its finding itself, for example in your chat; Canary reads only whether the request was accepted. This is off by default.
+When a monitor goes down, Canary can send one signed request to an AI agent you run. The alert goes out first. The agent posts its finding itself, for example in your chat; Canary reads only whether the request was accepted. This is off by default. You can set it up in Settings, under Your own agent, or here:
 
 ```sh
 curl -X PATCH https://canary.example.com/api/v1/agent \
@@ -178,7 +180,7 @@ curl -X PATCH https://canary.example.com/api/v1/agent \
   -d '{"enabled":true}'
 ```
 
-- `GET` returns `{"enabled", "url_origin", "secret_set", "daily_limit", "last"}`. The full address is not returned, because it can hold a token. `last` is `null` or `{"at", "ok", "error"}`; `ok` is `null` until the agent has answered.
+- `GET` returns `{"enabled", "url_origin", "secret_set", "daily_limit", "last"}`. The full address is not returned, because it can hold a token. `last` is `null` or `{"at", "ok", "error"}`; `ok` is `null` until the agent has answered. It is the last request of any kind, tests included.
 - The secret is shown only when it is made. A new one replaces the old one at once.
 - `enabled` needs an address and a secret. `"url": null` removes both and switches it off.
 - `daily_limit` is 1 to 10, counted per UTC day. Canary also asks at most once per outage, once an hour per monitor and once every 15 minutes overall. A failed request is not repeated.
@@ -203,6 +205,20 @@ The request is a `POST` in the [Standard Webhooks](https://www.standardwebhooks.
 ```
 
 It holds the reason stored when the monitor went down, the last 10 results and the names of up to 20 other monitors that are down. Web addresses, keywords, tokens and alert settings are left out. The reason is the text of that change, for example `missed push` or what a sub-check pushed, so it can say why when every result is `up`. A text that one of your own scripts pushed is sent as written, so it can contain an address.
+
+The preview shows this message with the time and reason of the monitor's last outage, whatever its state is now. A test sends the same message with `"test": true` as the first field of `data`. It needs an address and a secret, and works while asking is switched off.
+
+| Status | Body | When |
+|---|---|---|
+| `200` | `{"ok": true}` | The agent accepted the test. |
+| `429` | `{"error": "rate_limited", ...}` with `Retry-After` | The agent was sent a request in the last 30 seconds. Nothing is sent. |
+| `429` | `{"error": "daily_limit", ...}` with `Retry-After` | The day's requests are used up. Nothing is sent. |
+| `502` | `{"error": "delivery_failed", "message": ...}` | The agent refused it, did not answer within 5 seconds, or its address is not allowed. |
+| `409` | `{"error": "not_configured", ...}` | There is no address or no secret yet. Nothing is sent. |
+| `503` | `{"error": "conflict", ...}` | Another request went out at the same moment. Nothing is sent. |
+| `404` | `{"error": "not_found", ...}` | No such monitor. |
+
+A test counts towards `daily_limit`. It does not start the 15-minute wait, so an outage right after a test is still asked about.
 
 An error text can contain instructions meant for your agent. The note lowers that risk but does not remove it, so give the agent read-only access and no terminal.
 

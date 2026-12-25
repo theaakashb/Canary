@@ -173,6 +173,14 @@ export interface ApiSyncStatus {
   channel_problem?: string | null;
 }
 
+export interface ApiAgent {
+  enabled: boolean;
+  url_origin: string | null;
+  secret_set: boolean;
+  daily_limit: number;
+  last: { at: number; ok: boolean | null; error: string | null } | null;
+}
+
 export type Visibility = "off" | "status" | "details";
 
 export interface PublicMonitor {

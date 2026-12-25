@@ -9,6 +9,7 @@ import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
 import type { ApiMeter, ApiMonitor, ApiSyncStatus, Visibility } from "../lib/types.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
+import { AgentSettings } from "./agent.tsx";
 import type { Actions, Data } from "./app.tsx";
 import { Seg } from "./fields.tsx";
 import { Chip, Fig, Notice } from "./parts.tsx";
@@ -179,6 +180,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [busy, setBusy] = useState(false);
   // The fields changed on this page and not yet saved: only these are sent.
   const marked = useRef(new Set<keyof SavedSettings>());
+  // An address typed for the agent has its own button; Save says when it is still waiting.
+  const agentUnsaved = useRef(false);
   const problemBox = useRef<HTMLDivElement>(null);
   useEffect(() => problemBox.current?.focus(), [problem]);
   // A save disables the controls, which drops keyboard focus; this is where it goes back.
@@ -289,7 +292,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     } finally {
       setBusy(false);
     }
-    actions.say("Saved.");
+    actions.say(agentUnsaved.current ? "Saved, except your agent's address. Press Save address for that." : "Saved.");
   }
 
   const cloudflare = inst?.platform === "cloudflare";
@@ -384,6 +387,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
           )}
         </fieldset>
       ) : null}
+
+      <AgentSettings data={data} actions={actions} onUnsaved={(unsaved) => (agentUnsaved.current = unsaved)} />
 
       <fieldset class="cn-fieldset">
         <legend>Import from Uptime Kuma</legend>
