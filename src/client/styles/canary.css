@@ -9,7 +9,7 @@
   --page: #000000; --card: #141414; --text: #f4f4f2; --soft: #b4b4b0; --muted: #a3a39f;
   --line: #242424; --strong: #6f6f6b; --rule: rgba(128, 128, 128, 0.4); --edge: #6f6f6b;
   --dot: #6f6f6b; --gap: #2b2b2b; --veil: rgba(0, 0, 0, 0.7);
-  --degraded: #ffd400; --down: #ff6b61; --nodata: #a3a39f;
+  --degraded: #ffd400; --down: #ff6b61;
   --bird-healthy: #45d65f; --bird-healthy-wing: #c9f7c4;
   --bird-degraded: #ffd400; --bird-degraded-wing: #fff0a3;
   --bird-down: #ff3b30; --bird-down-wing: #ffb8b0;
@@ -29,7 +29,7 @@
   --page: #e6e6e2; --card: #ffffff; --text: #141414; --soft: #4a4a46; --muted: #5f5f5b;
   --line: #dcdcd8; --strong: #6b6b68; --edge: #6b6b68;
   --dot: #8a8a86; --gap: #d2d2ce; --veil: rgba(20, 20, 20, 0.45);
-  --degraded: #805b00; --down: #bf2318; --nodata: #5f5f5b;
+  --degraded: #805b00; --down: #bf2318;
   --bird-healthy: #18963a; --bird-healthy-wing: #0b5a1c;
   --bird-degraded: #a87800; --bird-degraded-wing: #6b4b00;
   --bird-down: #d92b20; --bird-down-wing: #8f1a12;
@@ -193,7 +193,6 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .cn-indent { padding-left: 26px; }
 .cn-monitor .cn-bird { width: 34px; }
 .cn-monitor .cn-chip { flex: none; }
-.cn-only-phone { display: none; }
 .cn-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cn-empty { padding: 20px 0; color: var(--soft); }
 
@@ -356,7 +355,6 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   .cn-table-rows .cn-monitor { padding-right: 8px; }
   .cn-table-rows .cn-monitor .cn-chip { display: none; }
   .cn-table-rows .cn-name { white-space: normal; }
-  .cn-only-phone { display: inline; }
   .cn-col-split { display: none; }
   .cn-table-rows tr:last-child { border-bottom: 0; }
   .cn-table-rows th, .cn-table-rows td { border: 0; }
@@ -474,7 +472,6 @@ dialog.cn-side::backdrop { background: var(--veil); }
 .cn-import-redirects { padding: 8px 0; }
 .cn-import-facts { margin: 0; }
 .cn-import-facts > * { padding: 6px 0; }
-.cn-import-notes { display: flex; flex-direction: column; gap: 4px; padding: 0 4px; }
 .cn-import-bar { position: sticky; bottom: 0; z-index: 5; padding: 12px 0 14px; border-top: 1px solid var(--line); background: var(--page); }
 .cn-import-bar-row { justify-content: flex-start; }
 .cn-import-refused-row { align-items: flex-start; justify-content: space-between; }
