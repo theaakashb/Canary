@@ -7,9 +7,10 @@
 // scheduler's limits set how many decoded bytes a check reads at most: 64 KB
 // on Cloudflare, 1 MB on Docker/Node. The scanner alone is cheap; reading the
 // body through fetch dominates the CPU cost. Cloudflare therefore also starts
-// at most 4 keyword checks a tick and the API allows at most 4 a minute. The
-// figures measured locally are in docs/SPEC.md; real CPU time on Cloudflare is
-// unmeasured.
+// at most 4 keyword checks a tick and the API allows at most 4 a minute. Bytes
+// alone do not bound that cost: each piece a server sends is a read of its own,
+// and JSON costs by its objects, so both are limited too. The figures measured
+// locally are in docs/SPEC.md; real CPU time on Cloudflare is unmeasured.
 //
 // The body is decoded as UTF-8 with streaming TextDecoder, as `fetch().text()`
 // does: a multi-byte character split across two chunks is decoded whole, and
@@ -18,6 +19,16 @@
 
 /** Longest keyword accepted, in Unicode characters (code points). */
 export const KEYWORD_MAX_LENGTH = 200;
+
+/**
+ * Pieces of a body read at most, for a byte limit: 81 for 64 KB, 1,310 for
+ * 1 MB, which leaves room for a page of that size in 1 KB chunks. In workerd a
+ * read costs 10 to 25 µs however little it returns, and joining the pieces
+ * first saves only part of that, so their number is limited.
+ */
+export function maxBodyReads(limitBytes: number): number {
+  return Math.floor(limitBytes / 800);
+}
 
 /** Whether a monitor row reads the body: a keyword or a JSON check. */
 export function hasBodyCheck(row: { keyword?: string | null; json_path?: string | null }): boolean {
@@ -32,25 +43,27 @@ export function keywordBodyLimitLabel(limitBytes: number): string {
 
 export type KeywordScanResult =
   | { found: true }
-  /** `unreadable`: the text read so far holds U+FFFD or NUL, so it was not all UTF-8 text. */
-  | { found: false; reachedLimit: boolean; unreadable?: true };
+  /** `unreadable`: the text read so far holds U+FFFD, NUL or ESC $, so it was not all UTF-8 text. */
+  | { found: false; reachedLimit: boolean; tooManyReads?: true; unreadable?: true };
 
 /**
  * Stream `body` as decoded UTF-8 text into `onText`, reading at most
- * `limitBytes` decoded bytes. Stops, cancelling the stream, as soon as
- * `onText` returns true or the limit is reached. The caller owns timeout and
- * abort handling; a read that fails (for example because the response was
+ * `limitBytes` decoded bytes in at most `maxBodyReads` pieces. Stops,
+ * cancelling the stream, as soon as `onText` returns true or a limit is
+ * reached. The caller owns timeout and abort handling; a read that fails (for example because the response was
  * aborted) rejects.
  */
 async function readBody(
   body: ReadableStream<Uint8Array> | null,
   limitBytes: number,
   onText: (text: string) => boolean,
-): Promise<{ stopped: boolean; reachedLimit: boolean }> {
+): Promise<{ stopped: boolean; reachedLimit: boolean; tooManyReads?: true }> {
   if (body === null) return { stopped: false, reachedLimit: false };
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
+  const maxReads = maxBodyReads(limitBytes);
   let total = 0;
+  let reads = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -58,6 +71,8 @@ async function readBody(
         const tail = decoder.decode();
         return { stopped: tail.length > 0 && onText(tail), reachedLimit: false };
       }
+      reads += 1;
+      if (reads > maxReads) return { stopped: false, reachedLimit: false, tooManyReads: true };
       if (value === undefined || value.length === 0) continue;
       const remaining = limitBytes - total;
       const atLimit = value.length >= remaining;
@@ -78,28 +93,38 @@ async function readBody(
 /**
  * Look for the exact, case-sensitive `keyword`, stopping at the first match.
  * Text spanning two chunks still matches: the last `keyword.length - 1` UTF-16
- * code units of each chunk are carried into the next.
+ * code units of each chunk (at least one, for `ESC $`) are carried into the next.
  */
 export async function scanBodyForKeyword(
   body: ReadableStream<Uint8Array> | null,
   keyword: string,
   limitBytes: number,
 ): Promise<KeywordScanResult> {
-  const overlap = keyword.length - 1;
+  const overlap = Math.max(keyword.length - 1, 1);
   let carry = "";
   let unreadable = false;
   const read = await readBody(body, limitBytes, (chunk) => {
     const text = carry + chunk;
     if (text.indexOf(keyword) !== -1) return true;
-    unreadable ||= /[\0\uFFFD]/.test(chunk);
-    carry = overlap > 0 ? text.slice(-overlap) : "";
+    // ESC $ switches the 7-bit ISO-2022 encodings away from ASCII.
+    unreadable ||= /[\0\uFFFD]/.test(chunk) || text.includes("\x1b$");
+    carry = text.slice(-overlap);
     return false;
   });
   if (read.stopped) return { found: true };
-  return { found: false, reachedLimit: read.reachedLimit, ...(unreadable ? { unreadable } : {}) };
+  return { found: false, reachedLimit: read.reachedLimit, ...(read.tooManyReads ? { tooManyReads: true } : {}), ...(unreadable ? { unreadable } : {}) };
 }
 
-export type JsonCheckResult = "match" | "mismatch" | "missing" | "not_json" | "too_large";
+export type JsonCheckResult = "match" | "mismatch" | "missing" | "not_json" | "too_large" | "too_many_reads" | "too_many_parts";
+
+/** Whether `text` holds `char` more than `max` times; stops counting there. */
+function holdsMoreThan(text: string, char: string, max: number): boolean {
+  let count = 0;
+  for (let at = text.indexOf(char); at !== -1; at = text.indexOf(char, at + 1)) {
+    if (++count > max) return true;
+  }
+  return false;
+}
 
 /**
  * Why `path` cannot be used, or null. Dotted keys and array indexes only
@@ -142,6 +167,9 @@ export function jsonValueMatches(found: unknown, expected: string): boolean {
 /**
  * Read the whole body, parse it as JSON and compare the value at `path`. A
  * body that reaches the limit is never parsed: a cut-off answer proves nothing.
+ * Nor is one with more than 1,024 `{` or 4,096 `[` for 64 KB (16 times that for
+ * 1 MB), brackets inside strings included: objects that all differ cost far
+ * more to parse than the same bytes of text, and lists about a quarter of that.
  */
 export async function checkJsonBody(
   body: ReadableStream<Uint8Array> | null,
@@ -155,9 +183,12 @@ export async function checkJsonBody(
     return false;
   });
   if (read.reachedLimit) return "too_large";
+  if (read.tooManyReads) return "too_many_reads";
+  const text = parts.join("");
+  if (holdsMoreThan(text, "{", limitBytes / 64) || holdsMoreThan(text, "[", limitBytes / 16)) return "too_many_parts";
   let document: unknown;
   try {
-    document = JSON.parse(parts.join(""));
+    document = JSON.parse(text);
   } catch {
     return "not_json";
   }

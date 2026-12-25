@@ -81,8 +81,13 @@ text that scripts add later is not seen.
   the page does not decode cleanly as UTF-8 text (another charset with accented
   letters, UTF-16, an encoding Canary cannot unpack), the result is `down` with
   `HTTP 200, the page could not be read as UTF-8 text`. Canary spots this by the
-  replacement character `U+FFFD` or a NUL character in the decoded page, so a
-  page that really contains one of them is `down` with this check too.
+  replacement character `U+FFFD`, a NUL character or `ESC $` (used by
+  ISO-2022-JP and ISO-2022-KR) in the decoded page, so a page that really
+  contains one of them is `down` with this check too. Two rare old encodings,
+  HZ and UTF-7, look like plain text and are not noticed.
+- On Docker / Node, a compressed page whose data stops early can pass an
+  inverted check if the server still sends a complete answer: Node reports no
+  error for it. Monitors with `ignore_tls` do notice this for `gzip`.
 - The body is read as a stream and reading stops at the first match.
   Cloudflare reads at most **64 KB** of decoded body; Docker / Node reads at
   most **1 MB**. If the limit is reached without a match, the result is `down`
@@ -90,6 +95,12 @@ text that scripts add later is not seen.
   `first 1 MB` on Docker / Node): Canary reports only what it verified and
   says how much it read. Match a text that appears early in the page, or check
   an API that answers less.
+- Canary reads a page in at most **81 pieces** on Cloudflare and 1,310 on
+  Docker / Node, because every piece costs CPU time however small it is. A
+  piece is usually one chunk as the server sent it. Pages sent in chunks of
+  1 KB or more normally fit. If a page needs more pieces, the result is `down`
+  with `HTTP 200, not checked, the answer came in too many small pieces`. Have
+  the server send larger chunks, or match a text near the top of the page.
 - Only the final response's body is read; the bodies of redirect hops are
   discarded.
 - The timeout covers the whole check, the body read included. A server that
@@ -125,8 +136,12 @@ For the answer `{"data":{"items":[{"state":"ready","count":3}]}}`:
   `JSON value not found`, `answer is not JSON`, or
   `JSON not checked, the answer is longer than the first 64 KB` (1 MB on
   Docker / Node). No message quotes the answer.
+- An answer with more than 1,024 `{` or 4,096 `[` (16 times that on
+  Docker / Node) is `down` with
+  `HTTP 200, JSON not checked, the answer holds too many objects or lists`.
+  Check an address that answers less, such as one page of a list.
 - Everything else is as for keywords: `GET` only, the status is judged first,
-  the same size limit, and the same limit on Cloudflare.
+  the same limits on size and pieces, and the same limit on Cloudflare.
 
 ### Keyword limit on Cloudflare
 
@@ -147,7 +162,7 @@ Docker / Node has no keyword budget.
 - So near a full budget, keyword checks can run late: when more than 4 fall
   due in the same minute, some wait a tick or more.
 
-The 64 KB read and these limits keep the CPU time of keyword checks small.
+The limits on what is read and on how often keep the CPU time of keyword checks small.
 Real CPU time on Cloudflare is not measured; the local measurements are in
 [SPEC.md](SPEC.md).
 
