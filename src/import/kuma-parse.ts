@@ -46,8 +46,6 @@ export interface RawMonitor {
   ignoreTls: unknown;
   upsideDown: unknown;
   maxRedirects: unknown;
-  /** Parsed accepted status codes (JSON backup), or null when the raw text is used. */
-  acceptedStatusCodes: unknown;
   /** Raw accepted status codes: JSON text (database) or an array (backup). */
   acceptedStatusCodesRaw: unknown;
   timeout: unknown;
@@ -96,6 +94,17 @@ export interface RawSnapshot {
 const SQLITE_HEADER = [
   0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
 ];
+
+/** Bytes needed to tell a SQLite database from a JSON backup. */
+export const HEADER_BYTES = SQLITE_HEADER.length;
+
+export function startsWithSqliteHeader(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < SQLITE_HEADER.length) return false;
+  for (let i = 0; i < SQLITE_HEADER.length; i++) {
+    if (bytes[i] !== SQLITE_HEADER[i]) return false;
+  }
+  return true;
+}
 
 const REQUIRED_TABLES = ["monitor", "notification", "monitor_notification", "monitor_group", "group"] as const;
 
@@ -163,11 +172,11 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function bytesToMiB(bytes: number): string {
+export function bytesToMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function toBytes(input: Uint8Array | ArrayBuffer | ArrayBufferView): Uint8Array {
+export function toBytes(input: Uint8Array | ArrayBuffer | ArrayBufferView): Uint8Array {
   if (input instanceof Uint8Array) return input;
   if (input instanceof ArrayBuffer) return new Uint8Array(input);
   return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
@@ -183,7 +192,7 @@ function checkSize(bytes: Uint8Array, limit: number, label: string, guidance: bo
   }
 }
 
-function lenientBoolean(value: unknown): boolean | null {
+export function lenientBoolean(value: unknown): boolean | null {
   if (typeof value === "boolean") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value !== 0;
   return null;
@@ -385,7 +394,6 @@ function dbMonitorRow(
     ignoreTls: row.ignore_tls ?? null,
     upsideDown: row.upside_down ?? null,
     maxRedirects: row.maxredirects ?? null,
-    acceptedStatusCodes: null,
     acceptedStatusCodesRaw: row.accepted_statuscodes_json ?? null,
     timeout: row.timeout ?? null,
     retryInterval: row.retry_interval ?? null,
@@ -431,17 +439,10 @@ function readDatabaseBytes(input: Uint8Array | ArrayBuffer | ArrayBufferView, op
   if (bytes.byteLength < 100) {
     throw new KumaImportError("invalid_file", "File is too short to be a SQLite database.");
   }
-  for (let i = 0; i < SQLITE_HEADER.length; i++) {
-    if (bytes[i] !== SQLITE_HEADER[i]) {
-      throw new KumaImportError(
-        "invalid_file",
-        "File is not a SQLite database (missing the SQLite header). Choose an Uptime Kuma kuma.db or a v1 JSON backup.",
-      );
-    }
-  }
   return bytes;
 }
 
+/** `input` starts with the SQLite header: readKumaSnapshot checks it first. */
 export async function readDatabase(
   input: Uint8Array | ArrayBuffer | ArrayBufferView,
   options: KumaImportOptions,
@@ -569,52 +570,11 @@ export async function readDatabase(
 }
 
 function backupMonitor(entry: unknown, index: number): RawMonitor {
-  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-    return {
-      id: `row:${index + 1}`,
-      rowError: `monitorList[${index}] is not an object.`,
-      name: null,
-      active: null,
-      effectiveActive: true,
-      interval: null,
-      keyword: null,
-      invertKeyword: null,
-      url: null,
-      type: null,
-      maxretries: null,
-      ignoreTls: null,
-      upsideDown: null,
-      maxRedirects: null,
-      acceptedStatusCodes: null,
-      acceptedStatusCodesRaw: null,
-      timeout: null,
-      retryInterval: null,
-      pushToken: null,
-      method: null,
-      body: null,
-      headers: null,
-      basicAuthUser: null,
-      basicAuthPass: null,
-      authMethod: null,
-      proxyId: null,
-      expiryNotification: null,
-      resendInterval: null,
-      parent: null,
-      oauthClientSecret: null,
-      tlsCa: null,
-      tlsCert: null,
-      tlsKey: null,
-      optional: {},
-      groupNames: [],
-      notificationIds: [],
-      maintenanceTitles: [],
-      underMaintenance: false,
-    };
-  }
-  const row = entry as Record<string, unknown>;
+  // Anything but an object is read as an empty row, so it is listed as skipped.
+  const isRow = typeof entry === "object" && entry !== null && !Array.isArray(entry);
+  const row = (isRow ? entry : {}) as Record<string, unknown>;
   const rawId = lenientId(row.id);
   const id = rawId ?? `row:${index + 1}`;
-  const accepted = row.accepted_statuscodes ?? row.accepted_statuscodes_json ?? null;
   const active = row.active ?? null;
   const notificationIds: string[] = [];
   const notificationList = row.notificationIDList;
@@ -634,7 +594,7 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
   const effectiveActive = lenientBoolean(active) ?? true;
   return {
     id,
-    rowError: rawId === null ? `monitorList[${index}] has no readable id.` : null,
+    rowError: rawId === null ? `monitorList[${index}] ${isRow ? "has no readable id" : "is not an object"}.` : null,
     name: row.name ?? null,
     active,
     effectiveActive,
@@ -647,8 +607,7 @@ function backupMonitor(entry: unknown, index: number): RawMonitor {
     ignoreTls: row.ignoreTls ?? row.ignore_tls ?? null,
     upsideDown: row.upsideDown ?? row.upside_down ?? null,
     maxRedirects: row.maxredirects ?? null,
-    acceptedStatusCodes: Array.isArray(accepted) ? accepted : null,
-    acceptedStatusCodesRaw: accepted,
+    acceptedStatusCodesRaw: row.accepted_statuscodes ?? row.accepted_statuscodes_json ?? null,
     timeout: row.timeout ?? null,
     retryInterval: row.retryInterval ?? row.retry_interval ?? null,
     pushToken: row.pushToken ?? row.push_token ?? null,

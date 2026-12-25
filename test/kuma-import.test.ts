@@ -7,18 +7,16 @@ import { createSqliteBackend, getAlerts, getMonitor, insertMonitor, type TestBac
 import initSqlJs from "sql.js";
 import {
   buildCreateRequests,
-  KUMA_EXPORT_GUIDANCE,
   KUMA_SHRINK_GUIDANCE,
   KumaImportError,
   MAX_DATABASE_BYTES,
-  parseKumaBackupJson,
-  parseKumaDatabase,
-  parseKumaImport,
+  readKumaSnapshot,
   type CreateMonitorRequest,
   type KumaImportOptions,
   type KumaPreview,
   type SqlJsStatic,
 } from "../src/import/kuma.ts";
+import { parseKumaBackupJson, parseKumaImport } from "./helpers/kuma.ts";
 
 let SQL: SqlJsStatic;
 let wasmBinary: Uint8Array;
@@ -437,7 +435,7 @@ function assertAllowedCreateFields(body: CreateMonitorRequest): void {
 }
 
 test("v1 database preview: changes, warnings, gaps and secret opt-in", async () => {
-  const preview = await parseKumaDatabase(createV1Database(), options());
+  const preview = await parseKumaImport(createV1Database(), options());
   assert.equal(preview.sourceFormat, "kuma-db-v1");
   assert.equal(preview.summary.total, 5);
   assert.equal(preview.summary.create, 4);
@@ -470,7 +468,6 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
   assert.equal(api.secrets.headers, true);
   assert.equal(api.secrets.telegramBotToken, true);
   assert.equal(api.secrets.pushToken, false, "leftover push token on an http monitor is ignored");
-  assert.equal(api.secrets.values, undefined);
 
   const watchdog = monitorByName(preview, "Watchdog - Example");
   assert.equal(watchdog.draft?.type, "push");
@@ -539,7 +536,7 @@ test("v1 database preview: changes, warnings, gaps and secret opt-in", async () 
 });
 
 test("v1 database with secrets opted in includes supported secrets only", async () => {
-  const preview = await parseKumaDatabase(createV1Database(), options({ includeSecrets: true }));
+  const preview = await parseKumaImport(createV1Database(), options({ includeSecrets: true }));
   const api = monitorByName(preview, "Example API");
   assert.equal(api.draft?.notify_type, "telegram");
   assert.equal(api.draft?.notify_telegram_bot_token, "telegram-secret-token-1");
@@ -548,20 +545,44 @@ test("v1 database with secrets opted in includes supported secrets only", async 
   assert.equal(api.draft?.notify_telegram_silent, true);
   assertAllowedCreateFields(api.draft!);
   assert.ok(api.gaps.some((gap) => gap.includes("Telegram custom template")));
-  assert.equal(api.secrets.values?.telegramBotToken, "telegram-secret-token-1");
-  assert.deepEqual(api.secrets.values?.basicAuth, { user: "alice", password: "secret-pass" });
-  assert.equal(api.secrets.values?.headers, '{"Authorization":"Bearer secret-header-value"}');
-  assert.ok(!JSON.stringify(api.draft).includes("secret-header-value"));
-  assert.ok(!JSON.stringify(api.draft).includes("secret-pass"));
-  assert.ok(!JSON.stringify(api.draft).includes("leftover-token-must-be-ignored"));
+  assert.equal(api.secrets.basicAuth, true);
+  assert.equal(api.secrets.headers, true);
+  // A login beside an Authorization header is refused, so neither is anywhere in the preview.
+  for (const refused of ["secret-header-value", "secret-pass", "leftover-token-must-be-ignored"]) {
+    assert.ok(!JSON.stringify(preview).includes(refused), `refused secret in the preview: ${refused}`);
+  }
 
   const watchdog = monitorByName(preview, "Watchdog - Example");
   assert.equal(watchdog.draft?.notify_type, "webhook");
   assert.equal(watchdog.draft?.notify_webhook_url, "https://hooks.example.test/secret");
-  assert.equal(watchdog.secrets.values?.pushToken, "push-token-secret-one");
   assert.equal(watchdog.draft?.push_token, "push-token-secret-one", "the old token is kept when opted in");
   assert.ok(!watchdog.gaps.some((gap) => gap.includes("push token cannot be kept")));
   assertAllowedCreateFields(watchdog.draft!);
+
+  const sent = buildCreateRequests(preview).requests;
+  for (const [name, secret] of [
+    ["Example API", "telegram-secret-token-1"],
+    ["Watchdog - Example", "https://hooks.example.test/secret"],
+    ["Watchdog - Example", "push-token-secret-one"],
+    ["watchdog - example Health", "push-token-secret-two"],
+  ] as const) {
+    assert.deepEqual(sent.filter((r) => JSON.stringify(r.body).includes(secret)).map((r) => r.body.name), [name], secret);
+    // The draft is the only place in the preview that holds it.
+    assert.ok(!JSON.stringify({ ...preview, monitors: preview.monitors.map((m) => ({ ...m, draft: null })) }).includes(secret), secret);
+  }
+});
+
+test("an opted-in login and headers reach the request", async () => {
+  const bytes = buildDatabase(false, (db) => {
+    const site = { type: "http", url: "https://api.example.test/" };
+    insertRow(db, "monitor", monitorRow({ id: 1, name: "Login", ...site, auth_method: "basic", basic_auth_user: "alice", basic_auth_pass: "secret-pass" }));
+    insertRow(db, "monitor", monitorRow({ id: 2, name: "Headers", ...site, headers: '{"Authorization":"Bearer secret-header-value"}' }));
+  });
+  const [login, headers] = buildCreateRequests(await parseKumaImport(bytes, options({ includeSecrets: true }))).requests.map((r) => r.body);
+  assert.deepEqual(login?.basic_auth, { username: "alice", password: "secret-pass" });
+  assert.equal(login?.request_headers, undefined);
+  assert.deepEqual(headers?.request_headers, [{ name: "Authorization", value: "Bearer secret-header-value" }]);
+  assert.equal(headers?.basic_auth, undefined);
 });
 
 test("an old push token that Canary cannot accept is replaced and reported", async () => {
@@ -569,14 +590,14 @@ test("an old push token that Canary cannot accept is replaced and reported", asy
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Bad Token", push_token: "bad token!" }));
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Short Token", push_token: "short" }));
   });
-  const preview = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  const preview = await parseKumaImport(bytes, options({ includeSecrets: true }));
   for (const [name, token] of [
     ["Watchdog - Bad Token", "bad token!"],
     ["Watchdog - Short Token", "short"],
   ] as [string, string][]) {
     const monitor = monitorByName(preview, name);
     assert.equal(monitor.secrets.pushToken, true);
-    assert.equal(monitor.secrets.values?.pushToken, token);
+    assert.ok(!JSON.stringify(preview).includes(token), "a refused token is not in the preview");
     assert.ok(monitor.gaps.some((gap) => gap.includes("push token cannot be kept")));
     assert.ok(!("push_token" in (monitor.draft ?? {})));
   }
@@ -584,7 +605,7 @@ test("an old push token that Canary cannot accept is replaced and reported", asy
 
 test("v2 database detected, Node target allows private targets and short intervals", async () => {
   const bytes = createV2Database();
-  const cloudflare = await parseKumaDatabase(bytes, options());
+  const cloudflare = await parseKumaImport(bytes, options());
   assert.equal(cloudflare.sourceFormat, "kuma-db-v2");
   const statusCf = monitorByName(cloudflare, "Example Status");
   assert.equal(statusCf.draft?.interval_seconds, 60);
@@ -595,7 +616,7 @@ test("v2 database detected, Node target allows private targets and short interva
   assert.ok(statusCf.warnings.some((warning) => warning.includes("10.0.0.5")));
   assert.ok(statusCf.gaps.some((gap) => gap.includes("Telegram") && gap.includes("secrets were not opted in")));
 
-  const node = await parseKumaDatabase(bytes, options({ target: "node", includeSecrets: true }));
+  const node = await parseKumaImport(bytes, options({ target: "node", includeSecrets: true }));
   const statusNode = monitorByName(node, "Example Status");
   assert.equal(statusNode.draft?.interval_seconds, 20);
   assert.ok(!statusNode.changes.some((change) => change.field === "interval_seconds"));
@@ -616,7 +637,7 @@ test("one unreadable monitor skips only that monitor (finding 1)", async () => {
     insertRow(db, "monitor", monitorRow({ id: 6, name: "Broken Interval", type: "push", interval: "soon" }));
     insertRow(db, "notification", { id: 9, name: "Unused Broken", config: "{bad", active: 1 });
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   assert.equal(preview.summary.create, 2);
   assert.equal(preview.summary.skip, 4);
   const socket = monitorByName(preview, "Socket Watch");
@@ -639,7 +660,7 @@ test("URL credentials and query values are secrets (finding 2)", async () => {
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Cred Url", type: "http", url, interval: 60 }));
   });
 
-  const plain = await parseKumaDatabase(bytes, options());
+  const plain = await parseKumaImport(bytes, options());
   const monitor = monitorByName(plain, "Cred Url");
   assert.equal(monitor.secrets.urlCredentials, true);
   assert.equal(monitor.secrets.urlQuery, true);
@@ -651,12 +672,12 @@ test("URL credentials and query values are secrets (finding 2)", async () => {
   assert.ok(!serialized.includes("hunter2"), "URL password leaked");
   assert.ok(!serialized.includes("sekrit"), "query value leaked");
 
-  const optedIn = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  const optedIn = await parseKumaImport(bytes, options({ includeSecrets: true }));
   const monitorIn = monitorByName(optedIn, "Cred Url");
   assert.equal(monitorIn.draft?.url, "https://example.test/path?api_key=sekrit&x=1", "query kept on opt-in");
   assert.ok(!monitorIn.draft?.url.includes("alice:"), "credentials are never sent: fetch rejects them");
   assert.ok(monitorIn.warnings.some((warning) => warning.includes("username and password")));
-  assert.equal(monitorIn.secrets.values?.url, url);
+  assert.ok(!JSON.stringify(optedIn).includes("hunter2"), "a password that is not imported is not in the preview");
   const requestText = JSON.stringify(buildCreateRequests(optedIn));
   assert.ok(requestText.includes("sekrit"));
   assert.ok(!requestText.includes("hunter2"));
@@ -677,7 +698,7 @@ test("error messages never quote file content (finding 2)", async () => {
     insertRow(db, "notification", { id: 1, name: "Broken", config: '{"password": oops', active: 1 });
     insertRow(db, "monitor_notification", { id: 1, monitor_id: 1, notification_id: 1 });
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const monitor = monitorByName(preview, "Linked");
   assert.ok(monitor.gaps.some((gap) => gap.includes("could not be read") && gap.includes("not valid JSON")));
   assert.ok(!JSON.stringify(preview).includes("oops"));
@@ -724,7 +745,7 @@ test("settings that change the result are listed or skipped (finding 3)", async 
       tls_ca: "ca-data",
     }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   assert.equal(monitorByName(preview, "Inverted Http").skipReason?.includes("upside_down"), true);
   assert.equal(monitorByName(preview, "Inverted Push").skipReason?.includes("upside_down"), true);
 
@@ -738,9 +759,11 @@ test("settings that change the result are listed or skipped (finding 3)", async 
   assert.ok(oauth.gaps.some((gap) => gap.includes("OAuth2 client-credentials")));
   assert.equal(oauth.secrets.oauthClientSecret, true);
   assert.ok(!JSON.stringify(preview).includes("oauth-secret-value"));
-  const oauthIn = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
-  assert.equal(monitorByName(oauthIn, "Oauth Watch").secrets.values?.oauthClientSecret, "oauth-secret-value");
-  assert.ok(!JSON.stringify(buildCreateRequests(oauthIn)).includes("oauth-secret-value"));
+  const oauthIn = await parseKumaImport(bytes, options({ includeSecrets: true }));
+  assert.equal(monitorByName(oauthIn, "Oauth Watch").secrets.oauthClientSecret, true);
+  for (const secret of ["oauth-secret-value", "ntlm-pass", "client-cert-data", "client-key-data"]) {
+    assert.ok(!JSON.stringify([oauthIn, buildCreateRequests(oauthIn)]).includes(secret), `a secret Canary cannot use is kept: ${secret}`);
+  }
 
   const mtls = monitorByName(preview, "Mtls Watch");
   assert.ok(mtls.gaps.some((gap) => gap.includes("Mutual TLS")));
@@ -751,7 +774,7 @@ test("settings that change the result are listed or skipped (finding 3)", async 
   assert.ok(proxied.gaps.some((gap) => gap.includes("Proxy (proxy_id)")));
   assert.ok(proxied.gaps.some((gap) => gap.includes("Certificate expiry alerts")));
   // Docker/Node watches this certificate itself, so there nothing is lost.
-  const onNode = monitorByName(await parseKumaDatabase(bytes, options({ target: "node" })), "Proxied Watch");
+  const onNode = monitorByName(await parseKumaImport(bytes, options({ target: "node" })), "Proxied Watch");
   assert.ok(!onNode.gaps.some((gap) => gap.includes("Certificate expiry alerts")));
   assert.ok(proxied.gaps.some((gap) => gap.includes("every 300 consecutive down checks")));
   assert.ok(proxied.gaps.some((gap) => gap.includes("tls_ca")));
@@ -773,7 +796,7 @@ test("v2-only result-changing columns are listed by name (finding 3)", async () 
     }));
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Plain V2", type: "http", url: "https://plain.example.test/" }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const extras = monitorByName(preview, "V2 Extras");
   for (const column of ["conditions", "cache_bust", "ip_family", "retry_only_on_status_code_failure", "remote_browser", "domain_expiry_notification"]) {
     assert.ok(extras.gaps.some((gap) => gap.includes(column)), `missing gap for ${column}`);
@@ -802,7 +825,7 @@ test("joining a pair keeps or lists the Health half's settings (finding 4)", asy
     insertRow(db, "monitor_notification", { id: 3, monitor_id: 4, notification_id: 1 });
   });
 
-  const solo = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  const solo = await parseKumaImport(bytes, options({ includeSecrets: true }));
   const soloPlan = buildCreateRequests(solo, { joinPairs: true });
   const soloJoined = soloPlan.requests.find((request) => request.joinedPair !== null);
   assert.ok(soloJoined, "solo pair joined");
@@ -817,7 +840,7 @@ test("joining a pair keeps or lists the Health half's settings (finding 4)", asy
   assert.equal(soloJoined.paused, false);
   assert.equal(soloJoined.joinedPair?.pausedFrom, null);
 
-  const pair = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  const pair = await parseKumaImport(bytes, options({ includeSecrets: true }));
   const pairPlan = buildCreateRequests(pair, { joinPairs: true });
   const pairJoined = pairPlan.requests.find((request) => request.joinedPair?.mainName === "Watchdog - Pair");
   assert.ok(pairJoined);
@@ -831,7 +854,7 @@ test("joining a pair keeps or lists the Health half's settings (finding 4)", asy
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Napping" }));
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Napping Health", active: 0 }));
   });
-  const pausedPreview = await parseKumaDatabase(pausedBytes, options());
+  const pausedPreview = await parseKumaImport(pausedBytes, options());
   const pausedPlan = buildCreateRequests(pausedPreview, { joinPairs: true });
   const pausedJoined = pausedPlan.requests.find((request) => request.joinedPair !== null);
   assert.ok(pausedJoined);
@@ -858,7 +881,7 @@ test("a paused group pauses its children in a database, like a backup", async ()
     insertRow(db, "monitor", monitorRow({ id: 3, name: "Awake Group", type: "group", active: 1 }));
     insertRow(db, "monitor", monitorRow({ id: 4, name: "Child Awake", type: "http", url: "https://awake.example.test/", parent: 3 }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   assert.equal(monitorByName(preview, "Child In Group").paused, true);
   assert.equal(monitorByName(preview, "Child Awake").paused, false);
   assert.ok(monitorByName(preview, "Child In Group").gaps.some((gap) => gap.includes("Monitor group membership is not imported")));
@@ -883,10 +906,10 @@ test("Cloudflare check budget warns above 40 pull checks a minute", async () => 
       insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Budget ${i}`, type: "http", url: `https://budget-${i}.example.test/`, interval: 60 }));
     }
   });
-  const cloudflare = await parseKumaDatabase(bytes, options());
+  const cloudflare = await parseKumaImport(bytes, options());
   // Uptime Kuma follows redirects by default, so each web check counts as 4.
   assert.ok(cloudflare.warnings.some((warning) => warning.includes("180 pull checks a minute")));
-  const node = await parseKumaDatabase(bytes, options({ target: "node" }));
+  const node = await parseKumaImport(bytes, options({ target: "node" }));
   assert.ok(!node.warnings.some((warning) => warning.includes("pull checks a minute")));
 });
 
@@ -909,7 +932,7 @@ test("private and local target detection covers ranges, IPv6 and local names", a
   const bytes = buildDatabase(false, (db) => {
     for (const row of rows) insertRow(db, "monitor", row);
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   hosts.forEach(([url, expected, label], index) => {
     const monitor = monitorByName(preview, `Host ${index}`);
     const warned = monitor.warnings.some((warning) => warning.includes("private or local address"));
@@ -927,7 +950,7 @@ test("name truncation, default timeout, maximum interval and Node minimum", asyn
     insertRow(db, "monitor", monitorRow({ id: 5, name: "Tiny Interval", interval: 5 }));
     insertRow(db, "monitor", monitorRow({ id: 6, name: "Node Ten", interval: 10 }));
   });
-  const cloudflare = await parseKumaDatabase(bytes, options());
+  const cloudflare = await parseKumaImport(bytes, options());
   const long = monitorByName(cloudflare, "N".repeat(200));
   assert.equal(long.draft?.name.length, 200);
   assert.ok(long.changes.some((change) => change.field === "name" && change.from === 250 && change.to === 200));
@@ -938,7 +961,7 @@ test("name truncation, default timeout, maximum interval and Node minimum", asyn
   assert.equal(huge.draft?.interval_seconds, 31_536_000);
   assert.ok(huge.changes.some((change) => change.field === "interval_seconds" && change.to === 31_536_000));
 
-  const node = await parseKumaDatabase(bytes, options({ target: "node" }));
+  const node = await parseKumaImport(bytes, options({ target: "node" }));
   const dtn = monitorByName(node, "Default Timeout Node");
   assert.equal(dtn.draft?.timeout_ms, 8000);
   assert.ok(!dtn.changes.some((change) => change.field === "timeout_ms"), "80% of a 10 s interval fits the limit");
@@ -957,7 +980,7 @@ test("pairing requires both halves to be push monitors", async () => {
     insertRow(db, "monitor", monitorRow({ id: 3, name: "Watchdog - Push" }));
     insertRow(db, "monitor", monitorRow({ id: 4, name: "Watchdog - Push Health", type: "http", url: "https://health.example.test/" }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   assert.equal(preview.pairSuggestions.length, 0);
 });
 
@@ -973,7 +996,7 @@ test("second and inactive notifications are handled per monitor", async () => {
     insertRow(db, "monitor_notification", { id: 2, monitor_id: 1, notification_id: 1 });
     insertRow(db, "monitor_notification", { id: 3, monitor_id: 2, notification_id: 4 });
   });
-  const preview = await parseKumaDatabase(db2, options({ includeSecrets: true }));
+  const preview = await parseKumaImport(db2, options({ includeSecrets: true }));
   const two = monitorByName(preview, "Two Notes");
   assert.equal(two.draft?.notify_telegram_bot_token, "first-token", "the lower notification id is mapped first");
   assert.ok(two.gaps.some((gap) => gap.includes("Additional notification")));
@@ -1053,6 +1076,19 @@ test("v1 JSON backup parses, pairs and plans requests", async () => {
   assert.deepEqual(siteRequest.body.basic_auth, { username: "bob", password: "backup-pass" });
 });
 
+test("a backup entry that is not an object is an empty monitor with its own reason", async () => {
+  const list = [{}, null, 1, "x", true, [], [{ id: 1 }]];
+  const { monitors } = await readKumaSnapshot(JSON.stringify({ monitorList: list }), options());
+  const [empty, ...others] = monitors;
+  assert.equal(empty!.rowError, "monitorList[0] has no readable id.");
+  assert.equal(others.length, 6);
+  others.forEach((monitor, i) => {
+    assert.deepEqual(monitor, { ...empty, id: `row:${i + 2}`, rowError: `monitorList[${i + 1}] is not an object.` });
+  });
+  const preview = await parseKumaImport(JSON.stringify({ monitorList: list }), options());
+  assert.ok(preview.monitors.every((monitor) => monitor.action === "skip"));
+});
+
 test("auto-detect reads both SQLite bytes and JSON text", async () => {
   const fromDb = await parseKumaImport(createV1Database(), options());
   assert.equal(fromDb.sourceFormat, "kuma-db-v1");
@@ -1063,7 +1099,7 @@ test("auto-detect reads both SQLite bytes and JSON text", async () => {
 });
 
 test("default sql.js loader is used lazily when no loader is injected", async () => {
-  const preview = await parseKumaDatabase(createV1Database(), {
+  const preview = await parseKumaImport(createV1Database(), {
     target: "node",
     sqlJsConfig: { wasmBinary },
   });
@@ -1072,21 +1108,27 @@ test("default sql.js loader is used lazily when no loader is injected", async ()
 
 test("untrusted input gives clear errors instead of crashing or hanging", async () => {
   await assert.rejects(
-    () => parseKumaDatabase(new Uint8Array([1, 2, 3]), options()),
+    () => parseKumaImport(new Uint8Array([1, 2, 3]), options()),
     (error: unknown) => error instanceof KumaImportError && error.code === "invalid_file",
   );
   await assert.rejects(
-    () => parseKumaDatabase(new Uint8Array(200), options()),
+    () => parseKumaImport(new TextEncoder().encode("SQLite format 3\0"), options()),
+    (error: unknown) => error instanceof KumaImportError && error.code === "invalid_file" && error.message.includes("too short"),
+  );
+  await assert.rejects(
+    () => parseKumaImport(new Uint8Array(200), options()),
     (error: unknown) => error instanceof KumaImportError && error.code === "invalid_file",
   );
   await assert.rejects(
-    () => parseKumaDatabase(createV1Database(), options({ maxDatabaseBytes: 10 })),
+    () => parseKumaImport(createV1Database(), options({ maxDatabaseBytes: 10 })),
     (error: unknown) =>
       error instanceof KumaImportError && error.code === "file_too_large" && error.message.includes("VACUUM"),
     "the size error says how to shrink a copy",
   );
+  const oversized = new Uint8Array(MAX_DATABASE_BYTES + 1);
+  oversized.set(new TextEncoder().encode("SQLite format 3\0"));
   await assert.rejects(
-    () => parseKumaDatabase(new Uint8Array(MAX_DATABASE_BYTES + 1), options()),
+    () => parseKumaImport(oversized, options()),
     (error: unknown) => error instanceof KumaImportError && error.code === "file_too_large" && error.message.includes("192.0 MiB"),
     "the default database limit is 192 MiB",
   );
@@ -1115,7 +1157,7 @@ test("untrusted input gives clear errors instead of crashing or hanging", async 
     db.exec("DROP TABLE monitor");
   });
   await assert.rejects(
-    () => parseKumaDatabase(missingMonitorTable, options()),
+    () => parseKumaImport(missingMonitorTable, options()),
     (error: unknown) => error instanceof KumaImportError && error.code === "missing_table" && error.message.includes("monitor"),
   );
 
@@ -1123,7 +1165,7 @@ test("untrusted input gives clear errors instead of crashing or hanging", async 
     db.exec("ALTER TABLE monitor DROP COLUMN ignore_tls");
   });
   await assert.rejects(
-    () => parseKumaDatabase(missingColumn, options()),
+    () => parseKumaImport(missingColumn, options()),
     (error: unknown) => error instanceof KumaImportError && error.code === "missing_column" && error.message.includes("ignore_tls"),
   );
 
@@ -1132,7 +1174,7 @@ test("untrusted input gives clear errors instead of crashing or hanging", async 
     db.exec("CREATE VIEW monitor AS SELECT 1 AS id");
   });
   await assert.rejects(
-    () => parseKumaDatabase(viewInsteadOfTable, options()),
+    () => parseKumaImport(viewInsteadOfTable, options()),
     (error: unknown) => error instanceof KumaImportError && error.code === "missing_table",
   );
 
@@ -1140,7 +1182,7 @@ test("untrusted input gives clear errors instead of crashing or hanging", async 
   const header = [0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00];
   corruptSqlite.set(header, 0);
   await assert.rejects(
-    () => parseKumaDatabase(corruptSqlite, options()),
+    () => parseKumaImport(corruptSqlite, options()),
     (error: unknown) => error instanceof KumaImportError && (error.code === "invalid_database" || error.code === "missing_table"),
   );
 });
@@ -1151,7 +1193,7 @@ test("ambiguous health pairs are not suggested", async () => {
     insertRow(db, "monitor", monitorRow({ id: 2, name: "watchdog - example" }));
     insertRow(db, "monitor", monitorRow({ id: 3, name: "Watchdog - Example Health" }));
   });
-  const preview = await parseKumaDatabase(db, options());
+  const preview = await parseKumaImport(db, options());
   assert.equal(preview.pairSuggestions.length, 0);
   assert.ok(preview.warnings.some((warning) => warning.includes("no pair was suggested")));
 });
@@ -1172,7 +1214,7 @@ test("push retries become Canary's grace period (re-review 1)", async () => {
     insertRow(db, "monitor", monitorRow({ id: 3, name: "No Retry Push", interval: 60, maxretries: 0, retry_interval: 20 }));
     insertRow(db, "monitor", monitorRow({ id: 4, name: "Retry Http", type: "http", url: "https://retry.example.test/", maxretries: 3, retry_interval: 20 }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const retry = monitorByName(preview, "Retry Push");
   assert.equal(retry.draft?.grace_seconds, 60, "3 retries every 20 s");
   assert.ok(retry.changes.some((change) => change.field === "grace_seconds" && change.to === 60));
@@ -1201,7 +1243,7 @@ test("retries become the number of failed checks, cut to 10 with a change that s
       insertRow(db, "monitor", monitorRow({ id: id + 1, name: `Site ${maxretries}`, type: "http", url: `https://r${maxretries}.example.test/`, maxretries }));
     }
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const got = preview.monitors.map((m) => [m.draft?.failures_for_down, m.changes.filter((c) => c.field === "failures_for_down").map((c) => [c.from, c.to])]);
   assert.deepEqual(got, [[1, []], [undefined, []], [3, []], [10, []], [10, [[11, 10]]], [10, [[1001, 10]]]]);
   assert.equal(buildCreateRequests(preview).requests.find((r) => r.body.name === "Site 2")?.body.failures_for_down, 3);
@@ -1212,7 +1254,7 @@ test("a paused main half pauses the joined monitor (re-review 2)", async () => {
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Resting", active: 0 }));
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Resting Health" }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const plan = buildCreateRequests(preview, { joinPairs: true });
   const joined = plan.requests.find((request) => request.joinedPair !== null);
   assert.ok(joined);
@@ -1224,13 +1266,13 @@ test("a paused main half pauses the joined monitor (re-review 2)", async () => {
 
 test("no message tells the user to change the live kuma.db (re-review 3)", async () => {
   const writes = /sqlite3\s+\S*kuma\.db\s+"[^"]*\b(DELETE|VACUUM|UPDATE|INSERT|DROP|ALTER)\b/i;
-  const messages: string[] = [KUMA_SHRINK_GUIDANCE, KUMA_EXPORT_GUIDANCE];
+  const messages: string[] = [KUMA_SHRINK_GUIDANCE];
   try {
-    await parseKumaDatabase(createV1Database(), options({ maxDatabaseBytes: 10 }));
+    await parseKumaImport(createV1Database(), options({ maxDatabaseBytes: 10 }));
   } catch (error) {
     messages.push(error instanceof Error ? error.message : String(error));
   }
-  const preview = await parseKumaDatabase(createV1Database(), options());
+  const preview = await parseKumaImport(createV1Database(), options());
   messages.push(...preview.warnings, ...preview.gaps);
   for (const monitor of preview.monitors) messages.push(...monitor.warnings, ...monitor.gaps, monitor.skipReason ?? "");
   for (const message of messages) {
@@ -1238,8 +1280,6 @@ test("no message tells the user to change the live kuma.db (re-review 3)", async
   }
   assert.ok(KUMA_SHRINK_GUIDANCE.includes(".backup '/tmp/kuma-copy.db'"), "the copy is made first");
   assert.ok(KUMA_SHRINK_GUIDANCE.includes("sqlite3 -readonly /app/data/kuma.db"), "the live file is opened read-only");
-  assert.ok(!KUMA_EXPORT_GUIDANCE.includes("together with any kuma.db-wal"), "the importer takes one file");
-  assert.ok(KUMA_EXPORT_GUIDANCE.includes("If Uptime Kuma is stopped, run the same command"));
   assert.ok(KUMA_SHRINK_GUIDANCE.indexOf(".backup") < KUMA_SHRINK_GUIDANCE.indexOf("DELETE"));
   assert.ok(KUMA_SHRINK_GUIDANCE.includes('sqlite3 /tmp/kuma-copy.db "DELETE FROM heartbeat; VACUUM;"'));
   assert.ok(!KUMA_SHRINK_GUIDANCE.includes("-30 days"), "all of heartbeat can go in the copy");
@@ -1278,7 +1318,7 @@ test("webhook URLs with credentials, Telegram protected content and maintenance 
     insertRow(db, "maintenance", { id: 1, title: "Weekly Patch Window", description: "" });
     insertRow(db, "monitor_maintenance", { id: 1, monitor_id: 2, maintenance_id: 1 });
   });
-  const preview = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  const preview = await parseKumaImport(bytes, options({ includeSecrets: true }));
   const hooked = monitorByName(preview, "Hooked");
   assert.equal(hooked.draft?.notify_type, undefined, "a URL fetch rejects is not sent");
   assert.ok(hooked.warnings.some((warning) => warning.includes("Cred Hook") && warning.includes("username and password")));
@@ -1302,7 +1342,7 @@ test("URL fragments are dropped and percent-encoded length is checked", async ()
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Encoded Long", type: "http", url: `https://long.example.test/${longPath}` }));
   });
   for (const includeSecrets of [false, true]) {
-    const preview = await parseKumaDatabase(bytes, options({ includeSecrets }));
+    const preview = await parseKumaImport(bytes, options({ includeSecrets }));
     const fragment = monitorByName(preview, "Fragment");
     assert.equal(fragment.draft?.url, "https://frag.example.test/page");
     assert.ok(fragment.changes.some((change) => change.field === "url" && String(change.reason).includes("fragment")));
@@ -1323,7 +1363,7 @@ test("the results and keyword budget warnings shorten the rate as the web one do
         insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Over ${i}`, url: `https://over-${i}.example.test/`, interval: i < count ? 60 : 420, maxredirects: 0, ...row }));
       }
     });
-    return (await parseKumaDatabase(bytes, options())).warnings.join("\n");
+    return (await parseKumaImport(bytes, options())).warnings.join("\n");
   };
   assert.match(await warnings(50, { type: "push" }), /would need 50\.15 results a minute/);
   assert.match(await warnings(4, { type: "keyword", keyword: "ok" }), /would run 4\.15 keyword checks a minute/);
@@ -1335,7 +1375,7 @@ test("budget warning matches the API: paused, joined halves and exact rates", as
       insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Exact ${i}`, type: "http", url: `https://exact-${i}.example.test/`, interval: 180, maxredirects: 0 }));
     }
   });
-  const exactPreview = await parseKumaDatabase(exact, options());
+  const exactPreview = await parseKumaImport(exact, options());
   // 40 a minute and one every 7 minutes is 40.142857: the warning says 40.15.
   const fraction = buildDatabase(false, (db) => {
     for (let i = 0; i < 40; i++) {
@@ -1343,7 +1383,7 @@ test("budget warning matches the API: paused, joined halves and exact rates", as
     }
     insertRow(db, "monitor", monitorRow({ id: 41, name: "Seven", type: "http", url: "https://seven.example.test/", interval: 420, maxredirects: 0 }));
   });
-  const fractionWarnings = (await parseKumaDatabase(fraction, options())).warnings;
+  const fractionWarnings = (await parseKumaImport(fraction, options())).warnings;
   assert.ok(fractionWarnings.some((warning) => warning.includes("would run 40.15 pull checks a minute")), fractionWarnings.join("\n"));
   assert.ok(!exactPreview.warnings.some((warning) => warning.includes("a minute on Cloudflare")), "exactly 40 a minute is allowed");
 
@@ -1352,7 +1392,7 @@ test("budget warning matches the API: paused, joined halves and exact rates", as
       insertRow(db, "monitor", monitorRow({ id: i + 1, name: `Paused ${i}`, type: "http", url: `https://paused-${i}.example.test/`, active: i < 5 ? 0 : 1, maxredirects: 0 }));
     }
   });
-  const pausedPreview = await parseKumaDatabase(paused, options());
+  const pausedPreview = await parseKumaImport(paused, options());
   assert.ok(!pausedPreview.warnings.some((warning) => warning.includes("pull checks a minute")), "paused monitors do not run");
   assert.ok(!buildCreateRequests(pausedPreview).warnings.some((warning) => warning.includes("pull checks a minute")));
 
@@ -1362,7 +1402,7 @@ test("budget warning matches the API: paused, joined halves and exact rates", as
       insertRow(db, "monitor", monitorRow({ id: 2 * i + 2, name: `Watchdog - P${i} Health` }));
     }
   });
-  const pairPreview = await parseKumaDatabase(pairs, options());
+  const pairPreview = await parseKumaImport(pairs, options());
   assert.ok(!pairPreview.warnings.some((warning) => warning.includes("results a minute")), "26 joined pairs are 26 monitors");
   const unjoined = buildCreateRequests(pairPreview);
   assert.ok(unjoined.warnings.some((warning) => warning.includes("This plan would need 52 results a minute")), "50-a-minute total budget");
@@ -1380,7 +1420,7 @@ test("local names, loopback and a second webhook notification", async () => {
     insertRow(db, "monitor_notification", { id: 1, monitor_id: 10, notification_id: 1 });
     insertRow(db, "monitor_notification", { id: 2, monitor_id: 10, notification_id: 2 });
   });
-  const preview = await parseKumaDatabase(bytes, options({ includeSecrets: true }));
+  const preview = await parseKumaImport(bytes, options({ includeSecrets: true }));
   for (let index = 0; index < 5; index++) {
     assert.ok(
       monitorByName(preview, `Local ${index}`).warnings.some((warning) => warning.includes("private or local address")),
@@ -1397,7 +1437,7 @@ test("oauth_audience is listed, and ignore_tls is imported on Docker/Node and on
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Audience", type: "http", url: "https://aud.example.test/", auth_method: "oauth2-cc", oauth_audience: "api://example" }));
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Self Signed", type: "http", url: "https://self.example.test/", ignore_tls: 1 }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   assert.ok(monitorByName(preview, "Audience").gaps.some((gap) => gap.includes("oauth_audience")));
   const selfSigned = monitorByName(preview, "Self Signed");
   assert.equal(selfSigned.ignoreTls, true);
@@ -1408,7 +1448,7 @@ test("oauth_audience is listed, and ignore_tls is imported on Docker/Node and on
   assertAllowedCreateFields(request!.body);
   assert.equal(buildCreateRequests(preview).requests.find((entry) => entry.body.name === "Audience")?.ignoreTls, false);
 
-  const node = await parseKumaDatabase(bytes, options({ target: "node" }));
+  const node = await parseKumaImport(bytes, options({ target: "node" }));
   const nodeSelfSigned = monitorByName(node, "Self Signed");
   assert.equal(nodeSelfSigned.draft?.ignore_tls, true);
   assert.ok(nodeSelfSigned.warnings.some((warning) => warning.includes("imported with ignore_tls")));
@@ -1427,7 +1467,7 @@ test("a joined Health half's retries extend the suggested ttl (third review, cas
     insertRow(db, "monitor", monitorRow({ id: 3, name: "Watchdog - Quick", interval: 60 }));
     insertRow(db, "monitor", monitorRow({ id: 4, name: "Watchdog - Quick Health", interval: 300, maxretries: 0 }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const slow = preview.pairSuggestions.find((pair) => pair.mainName === "Watchdog - Slow");
   assert.ok(slow);
   assert.equal(slow.healthKumaAlertAfterSeconds, 1800, "300 s interval plus 5 retries of 300 s");
@@ -1451,7 +1491,7 @@ test("explicit status=down pushes are not retried in Canary (third review, case 
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Down Health", maxretries: 1 }));
     insertRow(db, "monitor", monitorRow({ id: 3, name: "No Retries", maxretries: 0 }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const main = monitorByName(preview, "Watchdog - Down");
   assert.ok(main.warnings.some((warning) => warning.includes("alerts after at most 4 status=down pushes in a row") && warning.includes("alerts on the first status=down push")));
   const health = monitorByName(preview, "Watchdog - Down Health");
@@ -1465,7 +1505,7 @@ test("each push monitor warns that it raises no alert until its first push", asy
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Paused", active: 0 }));
     insertRow(db, "monitor", monitorRow({ id: 3, name: "Example API", type: "http", url: "https://api.example.test/health" }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const warned = (name: string) =>
     monitorByName(preview, name).warnings.some((warning) => warning.includes("no data and raises no alert") && warning.includes("first time"));
   assert.ok(warned("Watchdog - Example"));
@@ -1477,7 +1517,7 @@ test("a capped grace period does not claim the same allowance", async () => {
   const bytes = buildDatabase(false, (db) => {
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Yearly", interval: 31_536_000, maxretries: 2 }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const yearly = monitorByName(preview, "Yearly");
   assert.equal(yearly.draft?.grace_seconds, 31_536_000);
   const change = yearly.changes.find((entry) => entry.field === "grace_seconds");
@@ -1496,7 +1536,7 @@ test("maintenance on a group is listed for its children", async () => {
     insertRow(db, "maintenance", { id: 1, title: "Edge Upgrade", description: "" });
     insertRow(db, "monitor_maintenance", { id: 1, monitor_id: 1, maintenance_id: 1 });
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   assert.ok(monitorByName(preview, "Edge Child").gaps.some((gap) => gap.includes('Edge Upgrade (on group "Edge Group")')));
   assert.ok(!monitorByName(preview, "Lone Push").gaps.some((gap) => gap.includes("Maintenance")));
 });
@@ -1508,7 +1548,7 @@ test("paused monitors come first in the plan and say they are paused right away"
     }
     insertRow(db, "monitor", monitorRow({ id: 41, name: "Paused Last", type: "http", url: "https://p.example.test/", active: 0 }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const plan = buildCreateRequests(preview);
   assert.equal(plan.requests[0]?.body.name, "Paused Last");
   assert.equal(plan.requests[0]?.paused, true);
@@ -1520,13 +1560,13 @@ test("paused monitors come first in the plan and say they are paused right away"
 });
 
 test("the URL path note appears only when a pull monitor is created", async () => {
-  const withPull = await parseKumaDatabase(
+  const withPull = await parseKumaImport(
     buildDatabase(false, (db) => insertRow(db, "monitor", monitorRow({ id: 1, name: "Pull", type: "http", url: "https://p.example.test/x" }))),
     options(),
   );
   assert.ok(withPull.warnings.some((warning) => warning.startsWith("URL paths are imported as written")));
   assert.ok(buildCreateRequests(withPull).warnings.some((warning) => warning.startsWith("URL paths are imported as written")));
-  const pushOnly = await parseKumaDatabase(
+  const pushOnly = await parseKumaImport(
     buildDatabase(false, (db) => insertRow(db, "monitor", monitorRow({ id: 1, name: "Only Push" }))),
     options(),
   );
@@ -1539,7 +1579,7 @@ test("read-through wording: retries count, default timeout and a paused main hal
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Sleepy", active: 0 }));
     insertRow(db, "monitor", monitorRow({ id: 3, name: "Watchdog - Sleepy Health" }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const site = monitorByName(preview, "No Retry Site");
   assert.equal(site.draft?.failures_for_down, 1, "no retries: the first failed check alerts");
   assert.ok(site.changes.some((change) => change.field === "timeout_ms" && change.reason.includes("default timeout (80% of the 60 s interval)")));
@@ -1562,7 +1602,7 @@ test("the printed Health sender pushes work through the real push route (fourth 
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Watchdog - Disk", interval: 60 }));
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Watchdog - Disk Health", interval: 60 }));
   });
-  const preview = await parseKumaDatabase(bytes, options());
+  const preview = await parseKumaImport(bytes, options());
   const plan = buildCreateRequests(preview, { joinPairs: true });
   const joined = plan.requests.find((request) => request.joinedPair !== null);
   assert.ok(joined?.joinedPair);
@@ -1619,22 +1659,17 @@ test("the timeout limit comes from the target", async () => {
     insertRow(db, "monitor", monitorRow({ id: 1, name: "Sixteen", type: "http", url: "https://t.example.test/", timeout: 16 }));
     insertRow(db, "monitor", monitorRow({ id: 2, name: "Forty", type: "http", url: "https://f.example.test/", timeout: 40 }));
   });
-  const cf = await parseKumaDatabase(bytes, options());
+  const cf = await parseKumaImport(bytes, options());
   const cfSixteen = monitorByName(cf, "Sixteen");
   assert.equal(cfSixteen.draft?.timeout_ms, 8000);
   assert.ok(cfSixteen.changes.some((change) => change.field === "timeout_ms" && change.reason.includes("8000 ms limit on Cloudflare")));
-  const node = await parseKumaDatabase(bytes, options({ target: "node" }));
+  const node = await parseKumaImport(bytes, options({ target: "node" }));
   const nodeSixteen = monitorByName(node, "Sixteen");
   assert.equal(nodeSixteen.draft?.timeout_ms, 16000, "16 s fits Docker's 30 s limit");
   assert.ok(!nodeSixteen.changes.some((change) => change.field === "timeout_ms"));
   const nodeForty = monitorByName(node, "Forty");
   assert.equal(nodeForty.draft?.timeout_ms, 30000);
   assert.ok(nodeForty.changes.some((change) => change.reason.includes("30000 ms limit on Docker/Node")));
-});
-
-test("the export guidance warns about read-only data folders", () => {
-  assert.ok(KUMA_EXPORT_GUIDANCE.includes("still creates a kuma.db-shm file"));
-  assert.ok(KUMA_EXPORT_GUIDANCE.includes("on a read-only mount it fails and leaves an empty copy"));
 });
 
 test("docs/SPEC.md gives the joined sender both full pushes", async () => {

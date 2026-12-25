@@ -16,6 +16,7 @@ import {
 import { isPortUrl } from "../../scheduler/target.ts";
 import {
   buildCreateRequests,
+  bytesToMiB,
   importLimitsFor,
   KUMA_SHRINK_GUIDANCE,
   MAX_DATABASE_BYTES,
@@ -26,25 +27,6 @@ import {
   type MonitorPreview,
   type PlannedRequest,
 } from "../../import/kuma.ts";
-
-const SQLITE_HEADER = [
-  0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
-];
-
-/** Bytes needed to tell a SQLite database from a JSON backup. */
-export const HEADER_BYTES = SQLITE_HEADER.length;
-
-export function startsWithSqliteHeader(bytes: Uint8Array): boolean {
-  if (bytes.byteLength < SQLITE_HEADER.length) return false;
-  for (let i = 0; i < SQLITE_HEADER.length; i++) {
-    if (bytes[i] !== SQLITE_HEADER[i]) return false;
-  }
-  return true;
-}
-
-function bytesToMiB(bytes: number): string {
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-}
 
 /**
  * Check a file's size before reading it into memory. A 500 MB file is refused
@@ -148,14 +130,6 @@ export function duplicateText(key: FileMonitorKey, match: ApiMonitor): string {
     return `A monitor named "${key.name}" already exists in Canary.`;
   }
   return "A monitor with this address already exists in Canary.";
-}
-
-/** Why a single monitor in the file matches one Canary already has, if it does. */
-export function duplicateReason(monitor: MonitorPreview, existing: readonly ApiMonitor[]): string | null {
-  const key = previewKey(monitor);
-  if (key === null) return null;
-  const match = matchFileMonitors([key], existing).get(key.sourceId);
-  return match === undefined ? null : duplicateText(key, match);
 }
 
 /** Pairs whose main half is already in Canary: the Health half is not ticked and cannot be combined. */
@@ -440,22 +414,6 @@ export function matchUnknownMonitor(request: CreateMonitorRequest, candidates: r
   return candidates.find((m) => m.type === request.type && m.name.trim() === request.name.trim());
 }
 
-export function remainingCount(run: ImportRun): number {
-  return run.outcomes.filter((outcome) => outcome.status === "pending" || outcome.status === "unknown").length;
-}
-
-export function refusedCount(run: ImportRun): number {
-  return run.outcomes.filter((outcome) => outcome.status === "refused").length;
-}
-
-export function createdCount(run: ImportRun): number {
-  return run.outcomes.filter((outcome) => outcome.status === "created").length;
-}
-
-export function skippedCount(run: ImportRun): number {
-  return run.outcomes.filter((outcome) => outcome.status === "skipped").length;
-}
-
 /** Every outcome is terminal (created, refused or skipped) and the run did not stop. */
 export function allImported(run: ImportRun): boolean {
   return run.stop === undefined && run.outcomes.every((outcome) => outcome.status === "created" || outcome.status === "refused" || outcome.status === "skipped");
@@ -486,6 +444,12 @@ function errorStatus(error: unknown): number {
 
 function errorCode(error: unknown): string {
   return error instanceof ApiError ? error.code : "error";
+}
+
+function clearError(outcome: ImportOutcome): void {
+  outcome.error = undefined;
+  outcome.errorCode = undefined;
+  outcome.errorStatus = undefined;
 }
 
 function stopFor(error: unknown): ImportStop {
@@ -521,54 +485,41 @@ async function prepareRun(run: ImportRun, api: ImportApi): Promise<boolean> {
       newSinceLast.splice(newSinceLast.indexOf(match), 1);
       outcome.status = "created";
       outcome.monitor = match;
-      outcome.error = undefined;
-      outcome.errorCode = undefined;
-      outcome.errorStatus = undefined;
+      clearError(outcome);
       outcome.recovered = true;
       run.createdIds.add(match.id);
     } else {
       outcome.status = "pending";
-      outcome.error = undefined;
-      outcome.errorCode = undefined;
-      outcome.errorStatus = undefined;
+      clearError(outcome);
     }
   }
   // Then match the remaining file monitors against monitors this run did not
   // create, one Canary monitor at most once.
-  const waiting: number[] = [];
-  for (let i = 0; i < run.outcomes.length; i++) {
-    const status = run.outcomes[i]!.status;
-    if (status === "pending" || status === "refused") waiting.push(i);
-  }
-  const keys = waiting.map((i) => requestKey(run.requests[i]!));
-  const exclude = new Set([...run.baselineIds, ...run.createdIds]);
-  const matches = matchFileMonitors(keys, current, exclude);
-  for (const i of waiting) {
-    const outcome = run.outcomes[i]!;
-    const request = run.requests[i]!;
-    const key = requestKey(request);
-    const allowed = run.allowExisting.has(request.sourceIds[0] ?? "");
-    if (matches.has(key.sourceId) && !allowed) {
-      outcome.status = "skipped";
-      outcome.skipReason = "Already in Canary: another tab or import created it.";
-      outcome.error = undefined;
-      outcome.errorCode = undefined;
-      outcome.errorStatus = undefined;
-    }
-  }
+  const there = alreadyThere(run, current);
+  for (const i of waitingIndexes(run)) skipIfThere(run, i, there);
   run.seenIds = new Set(current.map((m) => m.id));
   return true;
 }
 
+function waitingIndexes(run: ImportRun): number[] {
+  return run.outcomes.flatMap(({ status }, i) => (status === "pending" || status === "refused" ? [i] : []));
+}
+
 /** The pending/refused file monitors that match monitors this run did not create. */
 function alreadyThere(run: ImportRun, current: readonly ApiMonitor[]): Map<string, ApiMonitor> {
-  const waiting: number[] = [];
-  for (let i = 0; i < run.outcomes.length; i++) {
-    const status = run.outcomes[i]!.status;
-    if (status === "pending" || status === "refused") waiting.push(i);
-  }
-  const keys = waiting.map((i) => requestKey(run.requests[i]!));
+  const keys = waitingIndexes(run).map((i) => requestKey(run.requests[i]!));
   return matchFileMonitors(keys, current, new Set([...run.baselineIds, ...run.createdIds]));
+}
+
+/** Skip a monitor another tab or import created, unless the person ticked it after seeing the mark. */
+function skipIfThere(run: ImportRun, index: number, there: ReadonlyMap<string, ApiMonitor>): boolean {
+  const outcome = run.outcomes[index]!;
+  const request = run.requests[index]!;
+  if (!there.has(requestKey(request).sourceId) || run.allowExisting.has(request.sourceIds[0] ?? "")) return false;
+  outcome.status = "skipped";
+  outcome.skipReason = "Already in Canary: another tab or import created it.";
+  clearError(outcome);
+  return true;
 }
 
 async function pauseOutcome(run: ImportRun, index: number, api: ImportApi): Promise<ImportStop | undefined> {
@@ -642,9 +593,7 @@ export async function runImport(run: ImportRun, api: ImportApi, options: RunOpti
     }
     if (outcome.status === "skipped") continue;
     outcome.status = "pending";
-    outcome.error = undefined;
-    outcome.errorCode = undefined;
-    outcome.errorStatus = undefined;
+    clearError(outcome);
     options.onUpdate?.(run);
     // Read the list again right before this create: another tab or device may
     // have created the same monitor since the run started.
@@ -656,16 +605,12 @@ export async function runImport(run: ImportRun, api: ImportApi, options: RunOpti
       options.onUpdate?.(run);
       return run;
     }
-    const key = requestKey(request);
-    const allowed = run.allowExisting.has(request.sourceIds[0] ?? "");
-    if (alreadyThere(run, current).has(key.sourceId) && !allowed) {
-      outcome.status = "skipped";
-      outcome.skipReason = "Already in Canary: another tab or import created it.";
-      run.seenIds = new Set(current.map((m) => m.id));
+    const skipped = skipIfThere(run, i, alreadyThere(run, current));
+    run.seenIds = new Set(current.map((m) => m.id));
+    if (skipped) {
       options.onUpdate?.(run);
       continue;
     }
-    run.seenIds = new Set(current.map((m) => m.id));
     try {
       const monitor = await api.create(request.body);
       outcome.status = "created";
@@ -730,9 +675,7 @@ export function skipOutcome(run: ImportRun, index: number): ImportRun {
   if (outcome !== undefined && outcome.status !== "created") {
     outcome.status = "skipped";
     outcome.skipReason = "Skipped by you.";
-    outcome.error = undefined;
-    outcome.errorCode = undefined;
-    outcome.errorStatus = undefined;
+    clearError(outcome);
   }
   return next;
 }
@@ -791,24 +734,6 @@ export function applyCorrection(body: CreateMonitorRequest, correction: Correcti
   }
   if (correction.new_push_token === true) delete next.push_token;
   return next;
-}
-
-/** One plain sentence about an outcome, used in the progress and result lists. */
-export function describeOutcome(outcome: ImportOutcome): string {
-  switch (outcome.status) {
-    case "created":
-      return outcome.recovered
-        ? `Created ${outcome.name} (found on Canary after the error; not created twice).`
-        : `Created ${outcome.name}.`;
-    case "refused":
-      return `Refused: ${outcome.name}. ${outcome.error ?? "Canary refused it."}`;
-    case "skipped":
-      return `Not imported: ${outcome.name}. ${outcome.skipReason ?? "Skipped."}`;
-    case "unknown":
-      return `Unknown: ${outcome.name}. Canary did not answer, so it is not known yet whether it was created.`;
-    case "pending":
-      return `Not tried yet: ${outcome.name}.`;
-  }
 }
 
 /** The alert destination that will be imported, without any secret. */
