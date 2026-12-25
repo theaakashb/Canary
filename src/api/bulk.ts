@@ -27,6 +27,7 @@ const ALERT_FIELDS = [
   "notify_telegram_chat_id",
   "notify_telegram_thread_id",
   "notify_telegram_silent",
+  "remind_hours",
 ] as const;
 /** What an alerts change may write: the request's fields, and the service `notify_type` is stored with. */
 const ALERT_COLUMNS = [...ALERT_FIELDS, "notify_service"] as const;

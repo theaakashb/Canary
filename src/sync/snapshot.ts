@@ -11,7 +11,7 @@ import { isValidPushToken } from "../push-token.ts";
 import { MAX_GRACE_SECONDS, MAX_INTERVAL_SECONDS, type TargetLimits } from "../api/limits.ts";
 import { KEYWORD_MAX_LENGTH, jsonPathProblem } from "../scheduler/keyword.ts";
 import { readMaintenanceWindows, type MaintenanceWindow } from "../state/maintenance.ts";
-import { listMonitorRows, webOnlyField } from "../api/monitors.ts";
+import { REMIND_HOURS, listMonitorRows, webOnlyField } from "../api/monitors.ts";
 import type { MonitorRecord } from "../state/engine.ts";
 import type { SkippedMonitor } from "./state.ts";
 
@@ -47,6 +47,8 @@ export interface SyncMonitorPayload {
   paused_until: number | null;
   pause_reason: "manual" | "maintenance" | null;
   alerts: boolean;
+  /** Sent only when set, and only to a backup that said it knows the field. */
+  remind_hours?: number;
 }
 
 export interface SyncWindowPayload {
@@ -98,7 +100,7 @@ export type ResolveHost = (hostname: string) => Promise<readonly string[]>;
 const MONITOR_FIELDS = new Set([
   "id", "name", "type", "interval_seconds", "grace_seconds", "url", "method", "expected_status",
   "timeout_ms", "latency_threshold_ms", "follow_redirects", "keyword", "keyword_inverted", "json_path", "json_value", "group", "push_token",
-  "push_limit_per_hour", "paused", "paused_until", "pause_reason", "alerts",
+  "push_limit_per_hour", "paused", "paused_until", "pause_reason", "alerts", "remind_hours",
 ]);
 const WINDOW_FIELDS = new Set([
   "id", "name", "monitor_ids", "mode", "starts_at", "ends_at", "weekdays", "local_start",
@@ -198,6 +200,8 @@ export async function buildSnapshot(
     homeRoutes?: readonly string[];
     /** Whether the backup said it knows port checks. */
     portChecks?: boolean;
+    /** The backup said it understands `remind_hours`. */
+    reminders?: boolean;
     unknownSince?: ReadonlyMap<string, number>;
     now?: number;
   } = {},
@@ -263,6 +267,7 @@ export async function buildSnapshot(
       paused_until: row.paused !== 0 ? (row.paused_until ?? null) : null,
       pause_reason: row.paused === 0 ? null : row.pause_reason === "maintenance" ? "maintenance" : "manual",
       alerts: row.notify_type !== null,
+      ...(options.reminders && row.remind_hours ? { remind_hours: row.remind_hours } : {}),
     });
   }
   monitors.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -365,7 +370,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
   const bad = (field: string) => ({ ok: false as const, code: "invalid_copy", message: `${where} has an invalid field: ${field}` });
   const { id, name, type, interval_seconds, grace_seconds, url, method, expected_status, timeout_ms,
     latency_threshold_ms, follow_redirects, keyword, group, push_token, push_limit_per_hour, paused, paused_until,
-    pause_reason, alerts, keyword_inverted, json_path, json_value } = raw;
+    pause_reason, alerts, keyword_inverted, json_path, json_value, remind_hours } = raw;
   if (typeof id !== "string" || id.length === 0 || id.length > 128) return bad("id");
   if (typeof name !== "string" || name.trim().length === 0 || name.length > NAME_MAX) return bad("name");
   if (type !== "push" && type !== "pull") return bad("type");
@@ -387,6 +392,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
   if (paused_until !== null && !Number.isSafeInteger(paused_until)) return bad("paused_until");
   if (pause_reason !== null && pause_reason !== "manual" && pause_reason !== "maintenance") return bad("pause_reason");
   if (typeof alerts !== "boolean") return bad("alerts");
+  if (remind_hours !== undefined && !REMIND_HOURS.includes(remind_hours)) return bad("remind_hours");
   if (type === "pull") {
     if (typeof url !== "string" || url.length === 0 || url.length > 2048) return bad("url");
     if (isPortUrl(url)) {
@@ -426,6 +432,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
       push_token: push_token as string | null, push_limit_per_hour: push_limit_per_hour as number,
       paused: paused as boolean, paused_until: paused_until as number | null,
       pause_reason: pause_reason as "manual" | "maintenance" | null, alerts: alerts as boolean,
+      ...(remind_hours === undefined ? {} : { remind_hours: remind_hours as number }),
     },
   };
 }

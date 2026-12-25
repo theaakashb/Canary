@@ -83,6 +83,7 @@ interface StoredMonitor {
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;
   notify_telegram_silent: boolean;
+  remind_hours?: number | null;
   interval_seconds: number;
   grace_seconds: number;
   push_limit_per_hour: number;
@@ -687,6 +688,7 @@ function isStoredMonitor(v: unknown): v is StoredMonitor {
   if (!(v.notify_type === null || isChannel(v.notify_type))) return false;
   if (!isBool(v.notify_webhook_url_set) || !isBool(v.notify_telegram_bot_token_set)) return false;
   if (!isStrOrNull(v.notify_telegram_chat_id) || !isStrOrNull(v.notify_telegram_thread_id) || !isBool(v.notify_telegram_silent)) return false;
+  if (v.remind_hours !== undefined && !isNumOrNull(v.remind_hours)) return false;
   if (!isNum(v.interval_seconds) || !isNum(v.grace_seconds) || !isNum(v.push_limit_per_hour) || !isNum(v.created_at)) return false;
   if (!Array.isArray(v.results) || v.results.length > 60 || !v.results.every(isResult)) return false;
   if (!Array.isArray(v.hours) || v.hours.length !== HOURS_SHOWN || !v.hours.every((h) => h === null || isFigure(h))) return false;
@@ -1012,6 +1014,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       notify_telegram_chat_id: m.notify_telegram_chat_id,
       notify_telegram_thread_id: m.notify_telegram_thread_id,
       notify_telegram_silent: m.notify_telegram_silent,
+      remind_hours: m.remind_hours ?? null,
       // The demo keeps no secrets, so no token is ever saved.
       notify_ntfy_token_set: false,
       paused,
@@ -1227,6 +1230,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       notify_telegram_chat_id: notify === "telegram" && typeof body.notify_telegram_chat_id === "string" ? body.notify_telegram_chat_id : null,
       notify_telegram_thread_id: notify === "telegram" && typeof body.notify_telegram_thread_id === "string" ? body.notify_telegram_thread_id : null,
       notify_telegram_silent: body.notify_telegram_silent === true,
+      remind_hours: notify !== null && typeof body.remind_hours === "number" ? body.remind_hours : null,
       interval_seconds: interval,
       grace_seconds: typeof body.grace_seconds === "number" ? body.grace_seconds : type === "push" ? 60 : 0,
       push_limit_per_hour: 120,
@@ -1313,6 +1317,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
       }
       m.notify_type = next;
     }
+    if ("remind_hours" in body) m.remind_hours = typeof body.remind_hours === "number" ? body.remind_hours : null;
+    if (m.notify_type === null) m.remind_hours = null;
     if (m.notify_type === "telegram") {
       if (typeof body.notify_telegram_bot_token === "string" && body.notify_telegram_bot_token) m.notify_telegram_bot_token_set = true;
       if (typeof body.notify_telegram_chat_id === "string") m.notify_telegram_chat_id = body.notify_telegram_chat_id;

@@ -126,6 +126,7 @@ function monitorMatches(row: MonitorRecord | undefined, target: MonitorTarget): 
     (row.json_value ?? null) === (m.json_value ?? null) &&
     (row.group_name ?? null) === m.group &&
     row.sync_alerts === (m.alerts ? 1 : 0) &&
+    (row.remind_hours ?? null) === (m.remind_hours ?? null) &&
     row.push_token === m.push_token &&
     row.push_limit_per_hour === m.push_limit_per_hour &&
     row.notify_type === c.notify_type &&
@@ -325,11 +326,11 @@ function insertMonitorStatement(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         keyword, keyword_inverted, json_path, json_value, group_name, copied_from, sync_alerts, push_token,
+         keyword, keyword_inverted, json_path, json_value, group_name, copied_from, sync_alerts, remind_hours, push_token,
          notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, paused_until, pause_reason, push_limit_per_hour, rev, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -350,6 +351,7 @@ function insertMonitorStatement(
       m.group,
       m.id,
       m.alerts ? 1 : 0,
+      m.remind_hours ?? null,
       m.push_token,
       channel.notify_type,
       channel.notify_service,
@@ -384,7 +386,7 @@ function configUpdateStatement(
       `UPDATE monitors SET
          name = ?, type = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?, latency_threshold_ms = ?,
-         follow_redirects = ?, keyword = ?, keyword_inverted = ?, json_path = ?, json_value = ?, group_name = ?, copied_from = ?, sync_alerts = ?, push_token = ?,
+         follow_redirects = ?, keyword = ?, keyword_inverted = ?, json_path = ?, json_value = ?, group_name = ?, copied_from = ?, sync_alerts = ?, remind_hours = ?, push_token = ?,
          notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -409,6 +411,7 @@ function configUpdateStatement(
       m.group,
       m.id,
       m.alerts ? 1 : 0,
+      m.remind_hours ?? null,
       m.push_token,
       channel.notify_type,
       channel.notify_service,
@@ -641,6 +644,7 @@ export async function applySync(
         current.push_token !== m.push_token ||
         current.push_limit_per_hour !== m.push_limit_per_hour ||
         current.sync_alerts !== (m.alerts ? 1 : 0) ||
+        (current.remind_hours ?? null) !== (m.remind_hours ?? null) ||
         current.copied_from !== m.id ||
         current.notify_type !== target.channel.notify_type ||
         current.notify_service !== target.channel.notify_service ||
@@ -681,6 +685,7 @@ export async function applySync(
           group_name: m.group,
           copied_from: m.id,
           sync_alerts: m.alerts ? 1 : 0,
+          remind_hours: m.remind_hours ?? null,
           push_token: m.push_token,
           notify_type: target.channel.notify_type,
           notify_service: target.channel.notify_service,

@@ -63,6 +63,8 @@ export interface ApiMonitor {
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;
   notify_telegram_silent: boolean;
+  /** Hours between reminders while down; null or absent means none. */
+  remind_hours?: number | null;
   paused: boolean;
   paused_until: number | null;
   push_limit_per_hour: number;

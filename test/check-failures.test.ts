@@ -86,6 +86,7 @@ function row(url: string, ignoreTls: boolean, timeoutMs: number): MonitorRecord 
     notify_telegram_chat_id: null,
     notify_telegram_thread_id: null,
     notify_telegram_silent: 0,
+    remind_hours: null,
     visibility: "off",
     paused: 0,
     paused_until: null,

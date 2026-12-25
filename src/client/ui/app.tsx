@@ -30,6 +30,8 @@ export interface Data extends AppData {
   /** Goes up each time someone signs in, so screens can load again what a 401 stopped. */
   signInTick: number;
   now: number;
+  /** What an open side page says after a save: it covers the page's own notice. */
+  flash?: string;
 }
 
 export interface Actions {
@@ -210,14 +212,16 @@ export function App() {
     );
   }
 
-  const full: Data = { ...data, signInTick, now };
+  const said = flash && flash.path === currentLocation().pathname ? flash.text : undefined;
+  const inSide = route.page === "monitors" && route.open !== undefined && !!data.monitors?.length;
+  const full: Data = { ...data, signInTick, now, flash: inSide ? said : undefined };
   const mood = route.page === "monitors" && data.monitors?.length && !data.error ? hero(data.monitors, now).mood : "healthy";
   const narrow = route.page === "add" || route.page === "edit" || route.page === "settings" || route.page === "maintenance-new" || route.page === "maintenance-edit";
   return (
     <div class={`cn-page${narrow ? " cn-page-narrow" : ""}`}>
       <Header here={section(route)} mood={mood} />
       <main class="cn-stack">
-        <div class="cn-live" role="status">{flash && flash.path === currentLocation().pathname ? <Notice lead={flash.text} /> : null}</div>
+        <div class="cn-live" role="status">{said && !inSide ? <Notice lead={said} /> : null}</div>
         <Screen route={route} data={full} actions={actions} />
       </main>
       {session.expired && session.auth === "in" ? (

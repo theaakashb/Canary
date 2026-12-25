@@ -7,12 +7,14 @@ import {
   hourStart,
   isEvaluationDue,
   isNoResultDue,
+  outageWindow,
   pullCheckKey,
   type EngineContext,
   type MonitorRecord,
   type MutationOutcome,
   type OperationRequest,
 } from "../state/engine.ts";
+import { restartRemindersStatement } from "../alerts/remind.ts";
 import { HOME_UNREACHABLE, effectiveTimeoutMs, runHttpCheck, tunnelAlive, type CheckResult, type FetchLike } from "./http-check.ts";
 import { runPortCheck, type ConnectLike, type PortCheckOutcome } from "./port-check.ts";
 import { isPortUrl } from "./target.ts";
@@ -63,6 +65,8 @@ export interface TickOptions {
   clock?: () => number;
   /** Whether the settings copy is on here, so a copied monitor set to alert raises one. */
   copyOn?: boolean;
+  /** Whether a backup may have alerted while this Canary was not running. */
+  hasBackup?: boolean;
 }
 
 export interface TickReport {
@@ -101,6 +105,8 @@ export interface TickReport {
   maintenanceEnded: number;
   /** Raw `sync_out` setting, read in the tick's read batch so the copy check adds no query. */
   syncOut: string | null;
+  /** Whether a monitor with reminders was already down, so `sendReminders` has something to read for. */
+  remind: boolean;
 }
 
 export interface TickPlan {
@@ -361,6 +367,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     maintenanceStarted: 0,
     maintenanceEnded: 0,
     syncOut: null,
+    remind: false,
   };
 
   const [claim, state, monitors, windowRows, syncOutRow, routesSeenRow] = await adapter.batch<Record<string, unknown>>([
@@ -394,6 +401,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     const lastRunAt = context.lastRunAt;
     report.lastRunAt = lastRunAt;
     const monitorRows = (monitors?.results ?? []) as unknown as MonitorRecord[];
+    report.remind = monitorRows.some((row) => row.remind_hours !== null && row.state === "down");
     const windows = ((windowRows?.results ?? []) as unknown as MaintenanceWindowRecord[]).map((row) =>
       parseMaintenanceWindow({ ...row }),
     );
@@ -531,6 +539,8 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     const outage = contextOutage(context, startedAt);
     const open = outage !== null && waiting.some((row) => row.evaluated_at !== null && row.evaluated_at < outage.to);
     const extraStatements = [finishStatement(adapter, startedAt, leaseId, open ? outage : null)];
+    const gap = options.hasBackup ? outageWindow(lastRunAt, startedAt) : null;
+    if (gap !== null) extraStatements.push(restartRemindersStatement(adapter, gap));
     if (lastRunAt === null || hourStart(lastRunAt) !== hourStart(startedAt)) {
       extraStatements.push(...retentionStatements(adapter, startedAt, rows.size));
       report.retention = true;

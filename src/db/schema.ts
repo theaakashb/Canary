@@ -341,6 +341,16 @@ ALTER TABLE monitors ADD COLUMN json_path TEXT;
 ALTER TABLE monitors ADD COLUMN json_value TEXT;
 `;
 
+/** `migrations/0016_down_reminders.sql`; a test asserts the two stay identical. */
+export const DOWN_REMINDERS_SCHEMA_SQL = `-- Migration number: 0016
+-- An optional reminder while a monitor stays down: every 1, 3, 6, 12 or 24
+-- hours, or NULL for none. Written only when a monitor is created or changed.
+-- When the last message went out is in alert_status.claimed_at already.
+-- Recorded by id, so it applies before or after any later migration.
+
+ALTER TABLE monitors ADD COLUMN remind_hours INTEGER;
+`;
+
 /** `migrations/0012_agent.sql`; a test asserts the two stay identical. */
 export const AGENT_SCHEMA_SQL = `-- Migration number: 0012
 -- Asking the owner's own agent about an outage.
@@ -402,6 +412,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0012_agent", sql: AGENT_SCHEMA_SQL },
   { id: "0014_discord_ntfy", sql: DISCORD_NTFY_SCHEMA_SQL },
   { id: "0015_body_checks", sql: BODY_CHECKS_SCHEMA_SQL },
+  { id: "0016_down_reminders", sql: DOWN_REMINDERS_SCHEMA_SQL },
   { id: "0018_maintenance_switch", sql: MAINTENANCE_SWITCH_SCHEMA_SQL },
 ];
 

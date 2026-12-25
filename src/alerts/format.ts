@@ -86,6 +86,10 @@ export function alertText(alert: AlertItem): string {
   return `${label}, ${formatDuration(alert.spell.ms)} after it went ${states}`;
 }
 
+function skippedLine(skipped: number): string {
+  return `(${skipped} earlier ${skipped === 1 ? "change was" : "changes were"} not sent)`;
+}
+
 function utc(ms: number): string {
   return `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
@@ -109,7 +113,7 @@ export function alertContent(
   const shown = alerts.slice(-TELEGRAM_LINES);
   // A backup's messages say so, first thing.
   const lines = [standby ? `Backup Canary: ${name}` : name];
-  if (skipped > 0) lines.push(`(${skipped} earlier ${skipped === 1 ? "change was" : "changes were"} not sent)`);
+  if (skipped > 0) lines.push(skippedLine(skipped));
   if (alerts.length > shown.length) lines.push(`(${alerts.length - shown.length} earlier changes not shown)`);
   for (const alert of shown) lines.push(`${alertText(alert)}, ${utc(alert.created_at)}`);
   if (standby?.note) lines.push(standby.note);
@@ -131,6 +135,46 @@ export function alertContent(
         text: alertText(alert),
         since_change_seconds: alert.spell ? Math.round(alert.spell.ms / 1000) : null,
       })),
+    },
+  };
+}
+
+/**
+ * A reminder that a monitor is still down. Its own `event`, so a receiver
+ * that acts on `state_change` never takes it for a new outage. `since` is null
+ * when the change to `down` is no longer stored.
+ */
+export function reminderContent(
+  monitor: { id: string; name: string },
+  since: number | null,
+  everyHours: number,
+  at: number,
+  skipped: number,
+  backup: boolean,
+): AlertContent {
+  const name = safeLine(monitor.name, NAME_LIMIT) || monitor.id;
+  // To the nearest minute: a reminder can leave a few seconds before the full hour.
+  const downMs = since === null ? null : Math.round(Math.max(0, at - since) / 60_000) * 60_000;
+  const words = downMs === null ? "still down" : `still down, ${formatDuration(downMs)} after it went down`;
+  const lines = [backup ? `Backup Canary: ${name}` : name];
+  if (skipped > 0) lines.push(skippedLine(skipped));
+  lines.push(`${words}, ${utc(at)}`);
+  return {
+    text: cutUnits(lines.join("\n"), TELEGRAM_TEXT_LIMIT),
+    payload: {
+      event: "reminder",
+      monitor: { id: monitor.id, name: monitor.name },
+      state: "down",
+      skipped,
+      ...(backup ? { backup: true, note: null } : {}),
+      alerts: [],
+      reminder: {
+        down_since: since === null ? null : new Date(since).toISOString(),
+        down_seconds: downMs === null ? null : downMs / 1000,
+        every_hours: everyHours,
+        text: words,
+      },
+      at: new Date(at).toISOString(),
     },
   };
 }

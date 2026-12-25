@@ -89,7 +89,13 @@ export interface FormValues {
   hook: string;
   ntfyToken: string;
   dropToken: boolean;
+  remind: Remind;
 }
+
+export type Remind = "off" | "1" | "3" | "6" | "12" | "24";
+export const REMIND_OPTIONS: readonly (readonly [Remind, string])[] = [["off", "Off"], ["1", "1 h"], ["3", "3 h"], ["6", "6 h"], ["12", "12 h"], ["24", "24 h"]];
+export const REMIND_HINT = "Canary repeats the alert this often until the monitor is up again.";
+export const remindHours = (choice: Remind): number | null => (choice === "off" ? null : Number(choice));
 
 export type Field = keyof FormValues;
 export type Problems = Partial<Record<Field, string>>;
@@ -124,6 +130,7 @@ export function emptyForm(kind: FormKind = "pull"): FormValues {
     hook: "",
     ntfyToken: "",
     dropToken: false,
+    remind: "off",
   };
 }
 
@@ -161,6 +168,7 @@ export function formFrom(m: ApiMonitor): FormValues {
     chat: m.notify_telegram_chat_id ?? "",
     thread: m.notify_telegram_thread_id ?? "",
     silent: m.notify_telegram_silent,
+    remind: m.remind_hours ? (String(m.remind_hours) as Remind) : "off",
   };
 }
 
@@ -278,6 +286,7 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     hook: v.hook.trim() !== initial.hook.trim(),
     ntfyToken: v.ntfyToken.trim() !== initial.ntfyToken.trim(),
     dropToken: v.dropToken !== initial.dropToken,
+    remind: v.remind !== initial.remind,
   };
 }
 
@@ -450,6 +459,9 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
       else body.notify_ntfy_token = v.ntfyToken.trim();
     }
   }
+
+  // Without a channel there is nothing to repeat, and the server turns it off.
+  if (v.channel !== "none" && (t ? t.remind : v.remind !== "off")) body.remind_hours = remindHours(v.remind);
 
   if (Object.keys(p).length) return { problems: p };
   return { body };

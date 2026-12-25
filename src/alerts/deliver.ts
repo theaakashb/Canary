@@ -130,7 +130,8 @@ interface AlertRow {
   sent_at: number | null;
 }
 
-type MonitorRow = StandbyMonitor &
+/** The monitor columns that decide where its messages go. */
+export type ChannelRow = Pick<StandbyMonitor, "copied_from"> &
   Pick<
     MonitorRecord,
     | "name"
@@ -144,6 +145,8 @@ type MonitorRow = StandbyMonitor &
     | "notify_telegram_silent"
     | "sync_alerts"
   >;
+
+type MonitorRow = StandbyMonitor & ChannelRow;
 
 interface StateRow {
   monitor_id: string;
@@ -230,7 +233,7 @@ function isRecovery(row: AlertRow): boolean {
   return row.to_state === "up" && row.from_state !== null;
 }
 
-async function runPool<T>(items: readonly T[], concurrency: number, work: (item: T) => Promise<void>): Promise<void> {
+export async function runPool<T>(items: readonly T[], concurrency: number, work: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   const runner = async (): Promise<void> => {
     while (next < items.length) {
@@ -332,6 +335,43 @@ function before(a: Queue, b: Queue): boolean {
   return dueSince(a) < dueSince(b);
 }
 
+/**
+ * Give copied monitors the channel they alert through. While the copy is on,
+ * a copied monitor alerts only when sync_alerts is 1, through the standby_for
+ * monitor's channel from these rows when it has one. With the copy off (or
+ * this is the main), its stored channel is used and sync_alerts is ignored.
+ */
+export function applyCopiedChannels(
+  monitors: Iterable<ChannelRow>,
+  copyOn: boolean,
+  mainMonitor: ChannelRow | undefined,
+): void {
+  for (const monitor of monitors) {
+    if (monitor.copied_from === null) continue;
+    if (!copiedAlertsEnabled(monitor, copyOn)) {
+      monitor.notify_type = null;
+      monitor.notify_service = null;
+      monitor.notify_ntfy_token = null;
+      monitor.notify_webhook_url = null;
+      monitor.notify_telegram_bot_token = null;
+      monitor.notify_telegram_chat_id = null;
+      monitor.notify_telegram_thread_id = null;
+      monitor.notify_telegram_silent = 0;
+      continue;
+    }
+    if (copyOn && mainMonitor !== undefined && mainMonitor.notify_type !== null) {
+      monitor.notify_type = mainMonitor.notify_type;
+      monitor.notify_service = mainMonitor.notify_service;
+      monitor.notify_ntfy_token = mainMonitor.notify_ntfy_token;
+      monitor.notify_webhook_url = mainMonitor.notify_webhook_url;
+      monitor.notify_telegram_bot_token = mainMonitor.notify_telegram_bot_token;
+      monitor.notify_telegram_chat_id = mainMonitor.notify_telegram_chat_id;
+      monitor.notify_telegram_thread_id = mainMonitor.notify_telegram_thread_id;
+      monitor.notify_telegram_silent = mainMonitor.notify_telegram_silent;
+    }
+  }
+}
+
 /** Send what is waiting. Database errors are thrown; send errors are handled and reported. */
 export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions): Promise<DeliveryReport> {
   const limits = options.limits;
@@ -406,34 +446,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     copyOn,
     receivedCopy: syncState.last_success_at !== null,
   });
-  // While the copy is on, a copied monitor alerts only when sync_alerts is 1,
-  // through the standby_for monitor's channel from these rows when it has one.
-  // With the copy off (or this is the main), its stored channel is used and
-  // sync_alerts is ignored.
-  for (const monitor of monitors.values()) {
-    if (monitor.copied_from === null) continue;
-    if (!copiedAlertsEnabled(monitor, copyOn)) {
-      monitor.notify_type = null;
-      monitor.notify_service = null;
-      monitor.notify_ntfy_token = null;
-      monitor.notify_webhook_url = null;
-      monitor.notify_telegram_bot_token = null;
-      monitor.notify_telegram_chat_id = null;
-      monitor.notify_telegram_thread_id = null;
-      monitor.notify_telegram_silent = 0;
-      continue;
-    }
-    if (copyOn && mainMonitor !== undefined && mainMonitor.notify_type !== null) {
-      monitor.notify_type = mainMonitor.notify_type;
-      monitor.notify_service = mainMonitor.notify_service;
-      monitor.notify_ntfy_token = mainMonitor.notify_ntfy_token;
-      monitor.notify_webhook_url = mainMonitor.notify_webhook_url;
-      monitor.notify_telegram_bot_token = mainMonitor.notify_telegram_bot_token;
-      monitor.notify_telegram_chat_id = mainMonitor.notify_telegram_chat_id;
-      monitor.notify_telegram_thread_id = mainMonitor.notify_telegram_thread_id;
-      monitor.notify_telegram_silent = mainMonitor.notify_telegram_silent;
-    }
-  }
+  applyCopiedChannels(monitors.values(), copyOn, mainMonitor);
   // Home checks that were not copied, and copies whose home route tells nothing now.
   const noRoute = [...monitors.values()].filter(
     (monitor) => monitor.copied_from !== null && !monitor.paused && monitor.own_state === null && HOME_NO_RESULT.has(monitor.own_message ?? ""),

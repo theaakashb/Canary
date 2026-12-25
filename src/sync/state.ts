@@ -67,6 +67,8 @@ export interface SyncOutState {
   home_routes?: string[];
   /** Whether the backup said, in its last answer, that it knows port checks. */
   port_checks?: boolean;
+  /** The backup's last answer said it understands reminders. */
+  reminders?: boolean;
   /** Set while the copy is off or misconfigured, so the first copy after it works again sends all. */
   needs_copy: boolean;
 }
@@ -250,6 +252,7 @@ export function parseSyncOut(raw: string | null | undefined): SyncOutState | nul
       unknown: parseUnknown(value.unknown),
       home_routes: parseHomeOrigins(value.home_routes),
       port_checks: value.port_checks === true,
+      reminders: value.reminders === true,
       needs_copy: value.needs_copy === true,
     };
   } catch {

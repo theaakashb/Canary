@@ -1313,6 +1313,11 @@ test("several monitors at once work against the stand-in", async () => {
   const bulk = (action: Record<string, unknown>) => env.call("POST", "/monitors/bulk", { ids, ...action });
   assert.equal((await bulk({ action: "group", group: "Moved" })).status, 200);
   assert.ok((await list()).filter((m) => ids.includes(m.id)).every((m) => m.group === "Moved"));
+  const hook = { notify_type: "webhook", notify_webhook_url: "https://hooks.example.com/x" };
+  const reminders = async (alerts: Record<string, unknown>) =>
+    ((await bulk({ action: "alerts", alerts })).data.monitors as ApiMonitor[]).filter((m) => ids.includes(m.id)).map((m) => m.remind_hours);
+  assert.deepEqual(await reminders({ ...hook, remind_hours: 6 }), ids.map(() => 6));
+  assert.deepEqual(await reminders({ notify_type: null }), ids.map(() => null));
   await bulk({ action: "delete" });
   assert.ok((await list()).every((m) => !ids.includes(m.id)));
 });

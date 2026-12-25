@@ -92,6 +92,7 @@ export function SidePage({ id, data, actions }: { id: string; data: Data; action
         if (e.clientX < r.left) close();
       }}
     >
+      <div class="cn-live" role="status">{data.flash ? <Notice lead={data.flash} /> : null}</div>
       {m ? (
         <Details m={m} data={data} actions={actions} close={close} />
       ) : (
@@ -300,6 +301,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     }
   }
 
+  const reminders: [string, string][] = m.remind_hours ? [["Reminders", `every ${m.remind_hours} h while down`]] : [];
   const facts: [string, string][] = push
     ? [
         ["Expects a push", `every ${every(m.interval_seconds)}`],
@@ -307,6 +309,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
         ["Last push", lastPush ? when(lastPush, now) : "never"],
         ["Pushes an hour", `at most ${thousands(m.push_limit_per_hour)}`],
         ["Alerts", m.notify_type ? CHANNEL[m.notify_type] : "None"],
+        ...reminders,
       ]
     : [
         ["Checks", `every ${every(m.interval_seconds)}`],
@@ -319,6 +322,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
         ...(m.json_path ? [["JSON check", `${m.json_path} is ${m.json_value}`] as [string, string]] : []),
         ...(m.ignore_tls ? [["Certificates", "unverified accepted"] as [string, string]] : []),
         ["Alerts", m.notify_type ? CHANNEL[m.notify_type] : "None"],
+        ...reminders,
       ];
 
   const showBars = bars(m);
