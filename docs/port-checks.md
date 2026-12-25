@@ -64,7 +64,8 @@ that shows "no data" because home can't be reached. It goes behind the ports
 that worked and three failing ones, but for 10 of every 29 minutes it goes before
 all ports. So once home is back, ports hold up its next check by 29 minutes at
 most, and usually not at all. That holds if the device would get a place within
-10 minutes without the ports. While home stays unreachable and its devices fill
+5 minutes without the ports. Very close to the monitor limit it can take longer.
+While home stays unreachable and its devices fill
 every place left, ports can wait those 10 minutes too.
 
 With many silent ports, port checks run late: a failing port gets its turn about

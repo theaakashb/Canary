@@ -157,8 +157,9 @@ function portTurn(row: MonitorRecord, limits: Pick<TickLimits, "maxSilentPorts">
  * On Cloudflare home checks on "no data" go before all ports for the first
  * `HOME_FIRST_MINUTES` of every `HOME_FIRST_EVERY` minutes. Web checks and
  * these are then chosen as if there were no ports, so a home check that would
- * find a place within `HOME_FIRST_MINUTES` without ports finds one within
- * `HOME_FIRST_EVERY` with them. A single minute has no such bound: monitors
+ * always find a place within 5 minutes without ports finds one within
+ * `HOME_FIRST_EVERY` with them: in this turn if 5 minutes of it are left, else
+ * in the first 5 minutes of the next. A single minute has no such bound: monitors
  * that fall due together can fill it every time. Not the age of the last
  * result: while a tunnel stays down every home check is old, and they would
  * keep ports out for good.

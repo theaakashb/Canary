@@ -388,37 +388,61 @@ test("Cloudflare: web monitors that fall due together do not keep a home device 
   assert.equal((await getMonitor(sqlite.adapter, "home0")).state, "up");
 });
 
-test("Cloudflare: in random mixes near the limit, ports add no more than the bound to any wait", () => {
+test("Cloudflare: a home device that can wait 8 minutes without ports may wait longer than 29 with them, but recovers", async () => {
+  // 36 web monitors every minute and 8 every 9 minutes leave the 4 places it needs in one minute of nine.
+  const setup = async () => {
+    await many(36, "web", web, {});
+    for (const i of [0, 1, 2, 3, 4, 5, 6, 8]) await many(1, `nine${i}-`, web, { interval_seconds: 540, own_at: H + (i - 9) * MIN, own_state: "up" });
+    await many(1, "home", home, { interval_seconds: 3600, follow_redirects: 1, own_at: H - 47 * MIN, own_state: "up" });
+  };
+  const up = (minute: number): boolean => minute < 12 || minute >= 26;
+  await setup();
+  assert.equal(nextCheck((await simulate(35, () => false, up)).get("home0"), 26), 26 + 8);
+
+  await resetBackend(sqlite.adapter);
+  await sqlite.adapter.prepare("UPDATE scheduler_state SET last_run_at = NULL").run();
+  await setup();
+  await many(1, "work", port, {});
+  assert.equal(nextCheck((await simulate(62, () => false, up)).get("home0"), 26), 26 + 35);
+  assert.equal((await getMonitor(sqlite.adapter, "home0")).state, "up");
+});
+
+test("Cloudflare: in random mixes near the limit, a home check that waits 5 minutes at most without ports waits 29 at most with them", () => {
   let seed = 53;
   const below = (n: number): number => {
     seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
     return Math.floor((seed / 2 ** 32) * n);
   };
-  const START = 60;
-  const BACK = 90;
-  const END = 270;
-  /** Plays the plans in memory: which minutes each monitor is checked in. The tunnel is down from START to BACK. */
-  const play = (rows: MonitorRecord[], offset: number): Map<string, number[]> => {
-    const ran = new Map<string, number[]>();
-    for (let minute = 0; minute < END; minute += 1) {
-      const now = H + (offset + minute) * MIN;
-      let silent = 0;
-      for (const row of planChecks(rows, now, CLOUDFLARE_LIMITS).checks) {
-        const down = row.id.startsWith("quiet") && minute >= START - 20;
-        if (row.url!.startsWith("tcp:") && silent >= CLOUDFLARE_LIMITS.maxSilentPorts) continue;
-        ran.set(row.id, [...(ran.get(row.id) ?? []), minute]);
-        if (row.id.startsWith("home") && minute >= START && minute < BACK) {
-          if (now - row.own_at! >= row.interval_seconds * 1000 + 30_000) Object.assign(row, { own_state: null, own_message: HOME_UNREACHABLE });
-          continue;
-        }
-        if (down) silent += 1;
-        Object.assign(row, { own_at: now, own_state: "up", own_message: "ok", fail_count: down ? row.fail_count + 1 : 0 });
+  const copyOf = (rows: MonitorRecord[]): MonitorRecord[] => rows.map((row) => ({ ...row }));
+  /** One minute in memory: plans it, stores the results in `rows` and gives the ids checked. */
+  const step = (rows: MonitorRecord[], minute: number, tunnel: boolean): string[] => {
+    const now = H + minute * MIN;
+    let silent = 0;
+    return planChecks(rows, now, CLOUDFLARE_LIMITS).checks.flatMap((row) => {
+      if (row.url!.startsWith("tcp:") && silent >= CLOUDFLARE_LIMITS.maxSilentPorts) return [];
+      if (row.id.startsWith("home") && !tunnel) {
+        if (now - row.own_at! >= row.interval_seconds * 1000 + 30_000) Object.assign(row, { own_state: null, own_message: HOME_UNREACHABLE });
+        return [row.id];
       }
-    }
-    return ran;
+      const down = row.id.startsWith("quiet");
+      if (down) silent += 1;
+      Object.assign(row, { own_at: now, own_state: "up", own_message: "ok", fail_count: down ? row.fail_count + 1 : 0 });
+      return [row.id];
+    });
   };
-  const seen = { homes: 0, later: 0, unbounded: 0 };
-  for (let mix = 0; mix < 250; mix += 1) {
+  /** Minutes until each home device is checked when the tunnel comes back at `from`; more than `most` counts as Infinity. */
+  const waits = (state: MonitorRecord[], from: number, most: number): Map<string, number> => {
+    const rows = copyOf(state);
+    const left = new Map(rows.filter((row) => row.id.startsWith("home")).map((row) => [row.id, Infinity]));
+    for (let wait = 0; wait <= most && [...left.values()].includes(Infinity); wait += 1) {
+      for (const id of step(rows, from + wait, true)) if (left.get(id) === Infinity) left.set(id, wait);
+    }
+    return left;
+  };
+  const DOWN = 40;
+  const FIRST = 60;
+  const seen = { met: 0, late: 0, longest: 0 };
+  for (let mix = 0; mix < 300; mix += 1) {
     const offset = below(HOME_FIRST_EVERY * 60);
     const rows: MonitorRecord[] = [];
     let load = 0;
@@ -429,34 +453,55 @@ test("Cloudflare: in random mixes near the limit, ports add no more than the bou
       load += cost;
       rows.push(row);
     };
-    for (let i = 0; i <= below(3); i += 1) add(`home${i}`, home(`home${i}`), [1, 5, 10][below(3)], below(5), { follow_redirects: below(2) });
-    for (let i = 26 + below(11); i > 0; i -= 1) add(`web${i}`, web(`web${i}`), 1, 0);
+    // Every other mix leaves the 4 places a redirecting home check needs only in some minutes of each cycle.
+    const tight = mix % 2 === 1;
+    if (tight) {
+      add("home0", home("home0"), 60, below(60), { follow_redirects: 1 });
+      for (let i = 36; i > 0; i -= 1) add(`web${i}`, web(`web${i}`), 1, 0);
+      const cycle = 2 + below(12);
+      const free = below(cycle);
+      for (let phase = 0; phase < cycle; phase += 1) if (phase !== free && below(12) > 0) add(`group${phase}`, web(`g${phase}`), cycle, phase);
+    }
+    for (let i = tight ? -1 : below(3); i >= 0; i -= 1) add(`home${i}`, home(`home${i}`), [1, 5, 10][below(3)], below(5), { follow_redirects: below(2) });
+    for (let i = tight ? 0 : 26 + below(11); i > 0; i -= 1) add(`web${i}`, web(`web${i}`), 1, 0);
     // Groups that fall due together, at intervals that divide the turn's cycle or not.
-    for (let group = 1 + below(3); group > 0; group -= 1) {
-      const interval = [2, 3, 5, 5, 7, 10, 15, 29, 30, 58, 60][below(11)];
+    for (let group = tight ? 0 : 1 + below(3); group > 0; group -= 1) {
+      const interval = [2, 3, 5, 5, 7, 9, 10, 15, 29, 30, 58, 60][below(12)];
       const phase = below(interval);
       for (let i = 1 + below(12); i > 0; i -= 1) add(`group${group}-${i}`, web(`g${i}`), interval, phase, { follow_redirects: below(8) === 0 ? 1 : 0 });
     }
-    const without = play(rows.map((row) => ({ ...row })), offset);
-    const webRows = rows.filter((row) => !row.id.startsWith("home"));
+    const without = copyOf(rows);
     for (let i = 0; i < 60; i += 1) add(`${below(3) ? "quiet" : "work"}${i}`, port(`p${i}`), [1, 5, 5, 10][below(4)], below(5));
-    const withPorts = play(rows.map((row) => ({ ...row })), offset);
-    for (const { id } of rows.filter((row) => row.id.startsWith("home"))) {
-      const alone = nextCheck(without.get(id), BACK) - BACK;
-      const wait = nextCheck(withPorts.get(id), BACK) - BACK;
-      seen.homes += 1;
-      if (wait > alone) seen.later += 1;
-      // One that starves without any ports is another matter.
-      if (alone === Infinity) seen.unbounded += 1;
-      else assert.ok(wait <= alone + HOME_FIRST_EVERY, `mix ${mix}, ${id}: ${wait} minutes, ${alone} without ports`);
+    const ports = new Set(rows.map((row) => row.id).filter((id) => /^(quiet|work)/.test(id)));
+
+    // The tunnel goes down at DOWN. From FIRST on, every minute is tried as the one in which it comes back.
+    const alone = new Map<string, number>();
+    const withPorts: Map<string, number>[] = [];
+    for (let minute = 0; minute < FIRST + 2 * HOME_FIRST_EVERY; minute += 1) {
+      const at = offset + minute;
+      if (minute >= FIRST) {
+        for (const [id, wait] of waits(without, at, 5)) alone.set(id, Math.max(alone.get(id) ?? 0, wait));
+        if (minute < FIRST + HOME_FIRST_EVERY) withPorts.push(waits(rows, at, HOME_FIRST_EVERY));
+      }
+      const onlyWeb = (ids: string[]): string[] => ids.filter((id) => /^(web|group)/.test(id));
+      const checked = step(rows, at, minute < DOWN);
+      for (const id of checked) ports.delete(id);
+      const plain = step(without, at, minute < DOWN);
+      assert.deepEqual(onlyWeb(checked), onlyWeb(plain), `mix ${mix}, minute ${minute}: ports change no web check`);
     }
-    for (const { id, interval_seconds } of webRows) {
-      assert.ok(longestGap(withPorts.get(id), END) <= Math.max(interval_seconds / 60, longestGap(without.get(id), END)) + HOME_FIRST_EVERY, `mix ${mix}, ${id}`);
+    assert.equal(ports.size, 0, `mix ${mix}: never checked: ${[...ports]}`);
+    for (const [id, most] of alone) {
+      // Waits longer than 5 minutes without ports: the bound does not cover it.
+      if (most === Infinity) continue;
+      seen.met += 1;
+      const longest = Math.max(...withPorts.map((wait) => wait.get(id)!));
+      assert.ok(longest <= HOME_FIRST_EVERY, `mix ${mix}, ${id}: ${longest} minutes, ${most} without ports`);
+      if (longest > most) seen.late += 1;
+      seen.longest = Math.max(seen.longest, longest);
     }
-    for (const { id } of rows.filter((row) => row.url!.startsWith("tcp:"))) assert.ok(withPorts.has(id), `mix ${mix}, ${id}`);
   }
   // The mixes must reach the case this is about.
-  assert.ok(seen.later > 20 && seen.unbounded < seen.homes / 20, JSON.stringify(seen));
+  assert.ok(seen.met > 100 && seen.late > 20 && seen.longest > 20, JSON.stringify(seen));
 });
 
 test("the order of a tick on Cloudflare, as in the spec's table", async () => {
