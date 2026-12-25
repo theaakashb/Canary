@@ -16,6 +16,35 @@ registerHooks({
   },
 });
 
+// Work a test waits for: effects and frames not run yet, and requests a test counts itself.
+let pending = 0;
+let moved = 0;
+export function count(by: 1 | -1): void {
+  pending += by;
+  moved++;
+}
+
+/** Until nothing is pending and nothing has moved for a moment, however long the machine stalls. */
+export async function settle(): Promise<void> {
+  let before: number;
+  do {
+    before = moved;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  } while (pending > 0 || moved !== before);
+}
+
+function nextFrame(run: () => void) {
+  count(1);
+  return setTimeout(() => {
+    run();
+    count(-1);
+  });
+}
+
+// Preact runs a drawing's effects through this hook, so `settle` sees them waiting.
+const { options } = await import(String("preact"));
+(options as { requestAnimationFrame?: typeof nextFrame }).requestAnimationFrame = nextFrame;
+
 export const page = { activeElement: null as El | null, body: null as El | null, focused: undefined as string | undefined };
 
 export class El {
@@ -103,6 +132,6 @@ Object.assign(globalThis, {
     querySelector: () => null,
   }),
   localStorage: { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => void stored.set(k, v) },
-  requestAnimationFrame: (run: () => void) => setTimeout(run, 0),
+  requestAnimationFrame: nextFrame,
   cancelAnimationFrame: clearTimeout,
 });
