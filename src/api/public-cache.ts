@@ -345,7 +345,7 @@ export class PublicStatusCache {
   #failedUntil = 0;
 
   constructor(options: { now?: () => number; dbTimeoutMs?: number; rebuildTimeoutMs?: number } = {}) {
-    this.#now = options.now ?? Date.now;
+    this.#now = options.now ?? (() => Date.now());
     this.#dbTimeoutMs = options.dbTimeoutMs ?? PUBLIC_DB_TIMEOUT_MS;
     this.#rebuildTimeoutMs = options.rebuildTimeoutMs ?? PUBLIC_REBUILD_TIMEOUT_MS;
   }

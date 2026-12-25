@@ -1228,7 +1228,9 @@ both("a chosen history length limits the shares and counts days without data", a
 
   await admin(env, "PATCH", "/api/v1/settings", { public_history_days: null });
   // A changed length shows at once on the route, not after its in-memory copy expires.
-  assert.equal("history_days" in ((await (await getStatus(env)).json()) as object), false);
+  const cleared = await getStatus(env);
+  assert.equal(cleared.status, 200);
+  assert.equal("history_days" in ((await cleared.json()) as object), false);
   assert.deepEqual((await read()).monitors, all.monitors);
 });
 
