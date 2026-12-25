@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo, Socket } from "node:net";
+import type { Socket } from "node:net";
+import { listen } from "./targets.ts";
 
 /**
  * A local stand-in for Telegram's Bot API, webhook receivers and a
@@ -109,8 +110,7 @@ export async function startFakeAlerts(): Promise<FakeAlerts> {
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
+  const port = await listen(server);
   const base = `http://127.0.0.1:${port}`;
   return {
     base,
