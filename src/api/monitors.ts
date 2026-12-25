@@ -62,6 +62,7 @@ const CREATE_FIELDS = new Set([
   "notify_telegram_thread_id",
   "notify_telegram_silent",
   "notify_ntfy_token",
+  "notify_gotify_token",
   "remind_hours",
   "push_token",
   "group",
@@ -92,6 +93,7 @@ export interface MonitorConfig {
   group_name: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_service: MonitorRecord["notify_service"];
+  /** The ntfy or Gotify token, bound to its server (`bindToken`). */
   notify_ntfy_token: string | null;
   notify_webhook_url: string | null;
   notify_telegram_bot_token: string | null;
@@ -354,10 +356,10 @@ export async function canonicalGroupName(
 }
 
 function parseNotifyType(value: unknown): ParseResult<Channel | null> {
-  if (value === null || value === "telegram" || value === "webhook" || value === "discord" || value === "ntfy") {
+  if (value === null || value === "telegram" || value === "webhook" || value === "discord" || value === "ntfy" || value === "gotify") {
     return { ok: true, value };
   }
-  return fail("notify_type must be 'telegram', 'webhook', 'discord', 'ntfy' or null");
+  return fail("notify_type must be 'telegram', 'webhook', 'discord', 'ntfy', 'gotify' or null");
 }
 
 /** The first setting of a pull monitor that means nothing on a port check, or null. */
@@ -437,6 +439,7 @@ function applyFields(
     return null;
   };
 
+  const tokens: { ntfy?: string | null; gotify?: string | null } = {};
   const errors: (string | null)[] = [
     apply("name", parseName, (value) => (config.name = value)),
     apply("type", (value) => {
@@ -460,10 +463,11 @@ function applyFields(
     apply("group", parseGroup, (value) => (config.group_name = value)),
     apply("push_limit_per_hour", (value) => parsePushLimit(value, limits), (value) => (config.push_limit_per_hour = value)),
     apply("notify_type", parseNotifyType, (value) => {
-      config.notify_type = value === "discord" || value === "ntfy" ? "webhook" : value;
-      config.notify_service = value === "discord" || value === "ntfy" ? value : null;
+      config.notify_service = value === "telegram" || value === "webhook" ? null : value;
+      config.notify_type = config.notify_service === null ? (value as "telegram" | "webhook" | null) : "webhook";
     }),
-    apply("notify_ntfy_token", (value) => parseSecret(value, "notify_ntfy_token"), (value) => (config.notify_ntfy_token = value)),
+    apply("notify_ntfy_token", (value) => parseSecret(value, "notify_ntfy_token"), (value) => (tokens.ntfy = value)),
+    apply("notify_gotify_token", (value) => parseSecret(value, "notify_gotify_token"), (value) => (tokens.gotify = value)),
     apply("notify_webhook_url", (value) => parseNullableUrl(value, "notify_webhook_url"), (value) => (config.notify_webhook_url = value)),
     apply("notify_telegram_bot_token", (value) => parseSecret(value, "notify_telegram_bot_token"), (value) => (config.notify_telegram_bot_token = value)),
     apply("notify_telegram_chat_id", (value) => parseNullableId(value, "notify_telegram_chat_id"), (value) => (config.notify_telegram_chat_id = value)),
@@ -491,20 +495,19 @@ function applyFields(
 
   // Removing the keyword removes its switch with it.
   if (config.keyword === null && !has("keyword_inverted")) config.keyword_inverted = 0;
-  // A Discord or ntfy address is only ever used as that: moving to or from
-  // either needs a new one. A saved ntfy token never follows to another server.
+  // A Discord, ntfy or Gotify address is only ever used as that: moving to or
+  // from one needs a new one. A saved token never follows to another server or service.
   const was = channelOf(base);
   const now = channelOf(config);
-  const special = (channel: Channel | null): boolean => channel === "discord" || channel === "ntfy";
-  if (was !== now && (special(was) || special(now)) && !has("notify_webhook_url")) config.notify_webhook_url = null;
-  if (has("notify_ntfy_token") && config.notify_ntfy_token !== null && now !== "ntfy") {
-    return fail("notify_ntfy_token is only for notify_type ntfy");
+  if (was !== now && (base.notify_service !== null || config.notify_service !== null) && !has("notify_webhook_url")) config.notify_webhook_url = null;
+  for (const service of ["ntfy", "gotify"] as const) {
+    if (tokens[service] && now !== service) return fail(`notify_${service}_token is only for notify_type ${service}`);
   }
   const url = config.notify_webhook_url;
-  if (has("notify_ntfy_token") && config.notify_ntfy_token !== null && url !== null) {
-    config.notify_ntfy_token = bindToken(url, config.notify_ntfy_token);
-  }
-  if (now !== "ntfy" || tokenFor(url, config.notify_ntfy_token) === null) config.notify_ntfy_token = null;
+  const token = now === "ntfy" || now === "gotify" ? tokens[now] : null;
+  if (token !== undefined) config.notify_ntfy_token = token === null || url === null ? null : bindToken(url, token);
+  if (was !== now && !token) config.notify_ntfy_token = null;
+  if (tokenFor(url, config.notify_ntfy_token) === null) config.notify_ntfy_token = null;
 
   const crossError = validateCrossFields(config);
   if (crossError !== null) return fail(crossError);
@@ -534,6 +537,9 @@ function applyFields(
  * other than http(s), and on Cloudflare a private-network or local host.
  */
 function channelSettingsError(config: MonitorConfig, limits: TargetLimits): string | null {
+  if (config.notify_service === "gotify" && config.notify_ntfy_token === null) {
+    return "notify_gotify_token is required when notify_type is gotify; a saved one is dropped when the address moves to another server, scheme or port";
+  }
   const destination = destinationOf(config);
   if (destination === null) return null;
   if ("error" in destination) return destination.error;
@@ -704,6 +710,7 @@ export interface AdminMonitor {
   notify_type: Channel | null;
   notify_webhook_url_set: boolean;
   notify_ntfy_token_set: boolean;
+  notify_gotify_token_set: boolean;
   notify_telegram_bot_token_set: boolean;
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;
@@ -735,6 +742,8 @@ export interface AdminMonitor {
 }
 
 export function adminMonitor(row: MonitorRecord): AdminMonitor {
+  const channel = channelOf(row);
+  const tokenSet = tokenFor(row.notify_webhook_url, row.notify_ntfy_token) !== null;
   return {
     id: row.id,
     name: row.name,
@@ -757,8 +766,9 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     copied: row.copied_from !== null,
     read_only: row.copied_from !== null,
     push_token: row.push_token,
-    notify_type: channelOf(row),
-    notify_ntfy_token_set: tokenFor(row.notify_webhook_url, row.notify_ntfy_token) !== null,
+    notify_type: channel,
+    notify_ntfy_token_set: channel === "ntfy" && tokenSet,
+    notify_gotify_token_set: channel === "gotify" && tokenSet,
     notify_webhook_url_set: row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
     notify_telegram_bot_token_set:
       row.notify_telegram_bot_token !== null && row.notify_telegram_bot_token.length > 0,

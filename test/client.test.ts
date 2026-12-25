@@ -50,7 +50,7 @@ import {
 } from "../src/client/lib/history.ts";
 import { ApiError, api, saveFailure, serverNow, serverSkew } from "../src/client/lib/api.ts";
 import { loadPublicStatus, readPublicAnswer, startPublicPage, type PublicPageView } from "../src/client/lib/public-status.ts";
-import { wellFormed } from "../src/client/lib/form.ts";
+import { BULK_REMIND_OPTIONS, bulkRemind, wellFormed } from "../src/client/lib/form.ts";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -71,7 +71,7 @@ import {
 } from "../src/client/lib/session.ts";
 import { shortBudgetRate } from "../src/budget.ts";
 import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds, saveProblem, toAmount, toMsAmount, addressProblem, PUSH_UNITS, TIMEOUT_UNITS } from "../src/client/lib/form.ts";
-import { ago, duration, every, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
+import { ago, duration, every, failureText, meanShares, meter, ms as msText, names, NBSP, pct, sentence, sharesFromTime, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, certificateNote, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
 import { href, onUnauthorized, parseRoute } from "../src/client/lib/route.ts";
 import type { ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
@@ -175,6 +175,11 @@ test("numbers, durations and times in Canary's words", () => {
   assert.equal(names(["A", "B", "C", "D", "E"]), "A, B and 3 others");
   assert.equal(sentence("HTTP 400"), "HTTP 400.");
   assert.equal(sentence("Done."), "Done.");
+  const failed = (alerts: number) => failureText({ at: 0, alerts, error: "webhook answered HTTP 500" }, 60_000);
+  assert.equal(failed(0).lead, "Reminder failed.");
+  assert.ok(!/not sent|next reminder/.test(failed(0).text));
+  assert.equal(failed(2).lead, "Alert failed.");
+  assert.match(failed(2).text, /2 alerts were not sent\.$/);
 });
 
 test("limits: a meter says how much is used and never fills past its end", () => {
@@ -621,6 +626,13 @@ test("keyword: sent exactly, cleared as null, validated at the field, and only s
   );
   // A full but allowed budget is not shown as over.
   assert.deepEqual(meter(4, 4), { text: "4 of 4", share: 1, over: false });
+});
+
+test("the bulk dialog starts by leaving reminders as they are", () => {
+  assert.deepEqual(BULK_REMIND_OPTIONS[0], ["keep", "Leave as it is"]);
+  assert.deepEqual(bulkRemind("keep"), {});
+  assert.deepEqual(bulkRemind("off"), { remind_hours: null });
+  assert.deepEqual(bulkRemind("6"), { remind_hours: 6 });
 });
 
 test("reminders: off unless chosen, sent only when changed, and gone with the channel", () => {

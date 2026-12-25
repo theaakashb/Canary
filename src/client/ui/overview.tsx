@@ -33,7 +33,7 @@ function Flags({ m }: { m: ApiMonitor }) {
   return (
     <>
       {m.copied ? <Chip>Copied</Chip> : null}
-      {m.alert_failure ? <Chip down>Alert failed</Chip> : null}
+      {m.alert_failure ? <Chip down>{m.alert_failure.alerts === 0 ? "Reminder failed" : "Alert failed"}</Chip> : null}
       {m.notify_type === null ? <Chip>No alerts</Chip> : null}
     </>
   );

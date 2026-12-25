@@ -146,7 +146,8 @@ export interface MonitorRecord {
   push_token: string | null;
   notify_type: "telegram" | "webhook" | null;
   /** Which webhook-style service; null is a plain webhook (migration 0014). */
-  notify_service: "discord" | "ntfy" | null;
+  notify_service: "discord" | "ntfy" | "gotify" | null;
+  /** The ntfy or Gotify token, bound to its server (`bindToken`). */
   notify_ntfy_token: string | null;
   notify_webhook_url: string | null;
   notify_telegram_bot_token: string | null;

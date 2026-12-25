@@ -1,6 +1,6 @@
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { checkTarget } from "../scheduler/target.ts";
-import { discordSendAddress, tokenFor } from "./address.ts";
+import { discordSendAddress, gotifySendAddress, tokenFor } from "./address.ts";
 import type { MonitorRecord } from "../state/engine.ts";
 import type { AlertContent } from "./format.ts";
 import { cutBytes, cutUnits, safeLine } from "./format.ts";
@@ -17,8 +17,11 @@ const DISCORD_CONTENT_LIMIT = 2000;
 const DISCORD_SUPPRESS_EMBEDS = 4;
 /** ntfy turns a longer message into an attachment. */
 const NTFY_BYTE_LIMIT = 4096;
-/** An ntfy access token goes in a header, so printable ASCII without spaces only. */
-const NTFY_TOKEN = /^[\x21-\x7e]{1,512}$/;
+/** Gotify's Android app: 8 to 10 sound and vibrate, 4 to 7 only sound. */
+const GOTIFY_DOWN_PRIORITY = 8;
+const GOTIFY_PRIORITY = 5;
+/** An ntfy or Gotify token goes in a header, so printable ASCII without spaces only. */
+const HEADER_TOKEN = /^[\x21-\x7e]{1,512}$/;
 /** A bot token: the bot's number, a colon and the secret part. Anything else could change the API path. */
 const BOT_TOKEN = /^\d{1,20}:[A-Za-z0-9_-]{20,100}$/;
 const THREAD_ID = /^\d{1,20}$/;
@@ -27,7 +30,8 @@ export type Destination =
   | { kind: "telegram"; token: string; chatId: string; threadId: number | null; silent: boolean }
   | { kind: "webhook"; url: string }
   | { kind: "discord"; url: string }
-  | { kind: "ntfy"; url: string; token: string | null };
+  | { kind: "ntfy"; url: string; token: string | null }
+  | { kind: "gotify"; url: string; token: string };
 
 export type Channel = Destination["kind"];
 
@@ -70,7 +74,7 @@ type NotifySettings = Pick<
   | "notify_telegram_silent"
 >;
 
-const LABEL = { webhook: "webhook", discord: "Discord webhook", ntfy: "ntfy" } as const;
+const LABEL = { webhook: "webhook", discord: "Discord webhook", ntfy: "ntfy", gotify: "Gotify" } as const;
 
 /**
  * Where a monitor's alerts go: null when alerts are off, or the reason its
@@ -96,9 +100,16 @@ export function destinationOf(row: NotifySettings): Destination | { error: strin
     const url = row.notify_webhook_url ?? "";
     const kind = row.notify_service ?? "webhook";
     if (url === "") return { error: `the ${LABEL[kind]} URL is missing` };
-    if (kind !== "ntfy") return { kind, url };
+    if (kind !== "ntfy" && kind !== "gotify") return { kind, url };
     const token = tokenFor(url, row.notify_ntfy_token ?? null);
-    if (token !== null && !NTFY_TOKEN.test(token)) return { error: "the ntfy access token has spaces or unusual characters" };
+    if (token !== null && !HEADER_TOKEN.test(token)) {
+      return { error: `the ${kind === "gotify" ? "Gotify app" : "ntfy access"} token has spaces or unusual characters` };
+    }
+    if (kind === "gotify") {
+      if (token === null) return { error: "the Gotify app token is missing" };
+      if (/[?#]/.test(url)) return { error: "the Gotify address must be the server's address only, without ? or #" };
+      return { kind, url, token };
+    }
     if (URL.canParse(url) && new URL(url).pathname === "/") return { error: "the ntfy address needs a topic after the server name" };
     return { kind, url, token };
   }
@@ -108,7 +119,7 @@ export function destinationOf(row: NotifySettings): Destination | { error: strin
 /** Remove every secret of the destination from text that may come back from it. */
 function scrub(text: string, destination: Destination): string {
   const secrets = destination.kind === "telegram" ? [destination.token] : [destination.url];
-  if (destination.kind === "ntfy" && destination.token !== null) secrets.push(destination.token);
+  if ("token" in destination && destination.token !== null) secrets.push(destination.token);
   let clean = text;
   for (const secret of secrets) {
     if (secret.length > 0) clean = clean.split(secret).join("[secret]");
@@ -259,6 +270,21 @@ function requestFor(
     if (destination.token !== null) headers.authorization = `Bearer ${destination.token}`;
     return { headers, body: cutBytes(content.text, NTFY_BYTE_LIMIT) };
   }
+  if (destination.kind === "gotify") {
+    // The first line is always the monitor's name. Gotify sets no length limit; the text is at most 4,096 characters.
+    const [title, ...lines] = content.text.split("\n");
+    const down = content.payload.event === "state_change" && content.payload.state === "down";
+    return {
+      headers: { "content-type": "application/json", "x-gotify-key": destination.token },
+      body: JSON.stringify({
+        title,
+        message: lines.join("\n"),
+        priority: down ? GOTIFY_DOWN_PRIORITY : GOTIFY_PRIORITY,
+        // Gotify's default too, said here so a name is never read as Markdown.
+        extras: { "client::display": { contentType: "text/plain" } },
+      }),
+    };
+  }
   const body =
     destination.kind === "discord"
       ? {
@@ -285,12 +311,14 @@ async function sendWebhook(
   content: AlertContent,
   options: SendOptions,
 ): Promise<SendOutcome> {
-  const name = { webhook: "webhook", discord: "Discord", ntfy: "ntfy" }[destination.kind];
+  const name = { webhook: "webhook", discord: "Discord", ntfy: "ntfy", gotify: "Gotify" }[destination.kind];
   const target = checkTarget(destination.url, options.allowPrivateTargets);
   if (!target.ok) return failure(0, true, `${LABEL[destination.kind]} URL refused: ${target.reason}`);
   const request = requestFor(destination, content);
   const answer = await withTimeout(options, async (signal) => {
-    const address = destination.kind === "discord" ? discordSendAddress(target.url.href) : target.url.href;
+    const { href } = target.url;
+    const address =
+      destination.kind === "discord" ? discordSendAddress(href) : destination.kind === "gotify" ? gotifySendAddress(href) : href;
     const response = await options.fetch(address, {
       method: "POST",
       // Alerts never follow redirects: each hop would be another subrequest,
@@ -311,7 +339,8 @@ async function sendWebhook(
   const { status, retryAfter } = answer.value;
   if (status >= 200 && status <= 299) return { ok: true, subrequests: 1 };
   if (status >= 300 && status <= 399) return failure(1, true, `${name} answered HTTP ${status}; redirects are not followed`);
-  return failure(1, !retryable(status), `${name} answered HTTP ${status}`, retryAfterMs(retryAfter));
+  const why = destination.kind === "gotify" && status === 401 ? ": the app token is wrong or was deleted" : "";
+  return failure(1, !retryable(status), `${name} answered HTTP ${status}${why}`, retryAfterMs(retryAfter));
 }
 
 /** Send one request with `content` to `destination`. Never throws. */

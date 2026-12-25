@@ -651,10 +651,10 @@ function isState(v: unknown): v is ApiState {
 function isStateOrNull(v: unknown): v is ApiState | null {
   return v === null || isState(v);
 }
-const isChannel = (v: unknown): v is "telegram" | "webhook" | "discord" | "ntfy" =>
-  v === "telegram" || v === "webhook" || v === "discord" || v === "ntfy";
+const isChannel = (v: unknown): v is NonNullable<ApiMonitor["notify_type"]> =>
+  v === "telegram" || usesAddress(v);
 /** The channels whose address is `notify_webhook_url`. */
-const usesAddress = (v: unknown): boolean => v === "webhook" || v === "discord" || v === "ntfy";
+const usesAddress = (v: unknown): boolean => v === "webhook" || v === "discord" || v === "ntfy" || v === "gotify";
 
 function isAlert(v: unknown): v is StoredAlert {
   if (!isObj(v)) return false;
@@ -1029,6 +1029,8 @@ export function createStandin(options: StandinOptions = {}): Standin {
       remind_hours: m.remind_hours ?? null,
       // The demo keeps no secrets, so no token is ever saved.
       notify_ntfy_token_set: false,
+      // Gotify always needs one, and the form checks it.
+      notify_gotify_token_set: m.notify_type === "gotify",
       paused,
       paused_until: active ? active.ends_at : m.manual_paused ? m.manual_paused_until : null,
       push_limit_per_hour: m.push_limit_per_hour,

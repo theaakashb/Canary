@@ -193,7 +193,7 @@ function destinationKey(destination: Destination | { error: string } | null): st
   if (destination === null || "error" in destination) return "";
   return destination.kind === "telegram"
     ? JSON.stringify(["telegram", destination.token, destination.chatId, destination.threadId])
-    : JSON.stringify([destination.kind, destination.url, ...(destination.kind === "ntfy" && destination.token !== null ? [destination.token] : [])]);
+    : JSON.stringify([destination.kind, destination.url, ...("token" in destination && destination.token !== null ? [destination.token] : [])]);
 }
 
 /**

@@ -5,7 +5,7 @@ reports from your jobs. Each monitor is `up`, `degraded` or `down`, and uptime
 is kept as those three shares, never folded into one score.
 
 **Status: early.** The dashboard, HTTP and port checks, push monitors, maintenance
-windows, Telegram, webhook, Discord and ntfy alerts, the Uptime Kuma import page and a public
+windows, Telegram, webhook, Discord, ntfy and Gotify alerts, the Uptime Kuma import page and a public
 status page work. There is no numbered release yet.
 
 ## Two targets

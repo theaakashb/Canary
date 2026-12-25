@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError, problemText } from "../lib/api.ts";
 import { saveFailure, saveSettingsForm, type SavedSettings } from "../lib/settings-save.ts";
 import { backupChoices, backupWarnings } from "../lib/backup-mode.ts";
-import { every, meter, sentence, when } from "../lib/format.ts";
+import { every, failureText, meter, when } from "../lib/format.ts";
 import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
 import type { ApiMeter, ApiMonitor, ApiSyncStatus, Visibility } from "../lib/types.ts";
@@ -17,7 +17,7 @@ import type { Actions, Data } from "./app.tsx";
 import { Seg, TextField } from "./fields.tsx";
 import { Chip, Fig, Notice } from "./parts.tsx";
 
-const CHANNEL = { telegram: "Telegram", webhook: "Webhook", discord: "Discord", ntfy: "ntfy" } as const;
+const CHANNEL = { telegram: "Telegram", webhook: "Webhook", discord: "Discord", ntfy: "ntfy", gotify: "Gotify" } as const;
 
 function rank(m: ApiMonitor): number {
   return m.alert_failure ? 0 : m.notify_type === null ? 1 : 2;
@@ -94,7 +94,7 @@ export function AlertsPage({ data, actions }: { data: Data; actions: Actions }) 
                     <td>{f ? <Chip down>{`${channel} · failed`}</Chip> : <Chip>{channel}</Chip>}</td>
                     <td>
                       {f ? (
-                        <span class="cn-is-down">{`Failed ${when(f.at, data.now)}. ${sentence(f.error)} ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} not sent.`}</span>
+                        <span class="cn-is-down">{`${failureText(f, data.now).lead} ${failureText(f, data.now).text}`}</span>
                       ) : m.notify_type === null ? (
                         <span class="cn-is-quiet">Nobody is told when this changes state.</span>
                       ) : (

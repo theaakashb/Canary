@@ -263,6 +263,24 @@ test("the signature matches an independent HMAC, keyed with the decoded secret",
   );
 });
 
+both("on a full tick a due reminder waits, so the agent is still asked about a new outage", async (adapter) => {
+  await monitor(adapter, "old");
+  await push(adapter, "old", H, "down");
+  await tick(adapter, H + SEC);
+  await adapter.prepare("UPDATE monitors SET remind_hours = 1 WHERE id = 'old'").run();
+  await switchOn(adapter);
+  fake.reset();
+  const later = H + 61 * MIN;
+  await monitor(adapter, "new");
+  await push(adapter, "new", later, "down");
+  // Room for the alert and one more request.
+  const full = await tick(adapter, later + SEC, { subrequestLimit: 2 });
+  assert.deepEqual([full.alerts?.sent, full.reminders?.sent, full.reminders?.deferred, full.subrequests], [1, 0, 1, 2]);
+  assert.deepEqual(askedNames(), ["Watchdog - new"]);
+  const next = await tick(adapter, later + MIN + SEC, { subrequestLimit: 2 });
+  assert.equal(next.reminders?.sent, 1);
+});
+
 both("a dead agent loses no alert, is not asked again, and later alerts still go", async (adapter) => {
   await switchOn(adapter);
   fake.mode("agent", "dead");

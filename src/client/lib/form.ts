@@ -83,13 +83,14 @@ export interface FormValues {
   pushEvery: Amount;
   grace: Amount;
   token: string;
-  channel: "none" | "telegram" | "webhook" | "discord" | "ntfy";
+  channel: "none" | "telegram" | "webhook" | "discord" | "ntfy" | "gotify";
   bot: string;
   chat: string;
   thread: string;
   silent: boolean;
   hook: string;
   ntfyToken: string;
+  gotifyToken: string;
   dropToken: boolean;
   remind: Remind;
 }
@@ -97,6 +98,9 @@ export interface FormValues {
 export type Remind = "off" | "1" | "3" | "6" | "12" | "24";
 export const REMIND_OPTIONS: readonly (readonly [Remind, string])[] = [["off", "Off"], ["1", "1 h"], ["3", "3 h"], ["6", "6 h"], ["12", "12 h"], ["24", "24 h"]];
 export const REMIND_HINT = "Canary repeats the alert this often until the monitor is up again.";
+/** The bulk dialog starts at the first one, which leaves each monitor's reminders alone. */
+export const BULK_REMIND_OPTIONS: readonly (readonly [Remind | "keep", string])[] = [["keep", "Leave as it is"], ...REMIND_OPTIONS];
+export const bulkRemind = (choice: Remind | "keep"): { remind_hours?: number | null } => (choice === "keep" ? {} : { remind_hours: remindHours(choice) });
 export const remindHours = (choice: Remind): number | null => (choice === "off" ? null : Number(choice));
 
 export type Field = keyof FormValues;
@@ -132,6 +136,7 @@ export function emptyForm(kind: FormKind = "pull"): FormValues {
     silent: false,
     hook: "",
     ntfyToken: "",
+    gotifyToken: "",
     dropToken: false,
     remind: "off",
   };
@@ -192,12 +197,15 @@ export function isPrivateHost(hostname: string): boolean {
   return !h.includes(".");
 }
 
+const GOTIFY_ADDRESS = "Use only the server's address, as in https://gotify.example.com. Put the token in its own field.";
+const GOTIFY_TOKEN = "Type the app token. Canary does not take a saved one along to another server.";
 const NOT_DISCORD = "This is not a Discord webhook address. Copy the webhook URL from the channel's Integrations settings; it starts with https://discord.com/api/webhooks/.";
 
-/** What a Discord or ntfy address needs beyond being a web address. */
+/** What a Discord, ntfy or Gotify address needs beyond being a web address. */
 function serviceProblem(channel: FormValues["channel"], address: string): string | undefined {
   if (channel === "discord" && !isDiscordWebhook(address)) return NOT_DISCORD;
   if (channel === "ntfy" && new URL(address).pathname === "/") return "Add the topic after the server name, as in https://ntfy.sh/your-topic.";
+  if (channel === "gotify" && /[?#]/.test(address)) return GOTIFY_ADDRESS;
   return undefined;
 }
 
@@ -290,6 +298,7 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     silent: v.silent !== initial.silent,
     hook: v.hook.trim() !== initial.hook.trim(),
     ntfyToken: v.ntfyToken.trim() !== initial.ntfyToken.trim(),
+    gotifyToken: v.gotifyToken.trim() !== initial.gotifyToken.trim(),
     dropToken: v.dropToken !== initial.dropToken,
     remind: v.remind !== initial.remind,
   };
@@ -468,6 +477,12 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
       if (/\s/.test(v.ntfyToken.trim())) p.ntfyToken = "An access token has no spaces. Copy it again from ntfy.";
       else body.notify_ntfy_token = v.ntfyToken.trim();
     }
+    if (v.channel === "gotify") {
+      const token = v.gotifyToken.trim();
+      if (/\s/.test(token)) p.gotifyToken = "An app token has no spaces. Copy it again from Gotify.";
+      else if (token) body.notify_gotify_token = token;
+      else if (channelTouched && !ctx.existing?.notify_gotify_token_set) p.gotifyToken = "Paste the token of your Gotify application.";
+    }
   }
 
   // Without a channel there is nothing to repeat, and the server turns it off.
@@ -525,6 +540,7 @@ const API_FIELD: Record<string, Field | "interval"> = {
   notify_telegram_thread_id: "thread",
   notify_webhook_url: "hook",
   notify_ntfy_token: "ntfyToken",
+  notify_gotify_token: "gotifyToken",
 };
 
 /**
@@ -638,6 +654,9 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
       else if (/at most/.test(lower)) text = "This webhook address is too long. Use 2,048 characters or fewer.";
       else text = "Type the address Canary should send alerts to.";
       break;
+    case "gotifyToken":
+      text = GOTIFY_TOKEN;
+      break;
     case "ntfyToken":
       text = "Check the access token. It has no spaces.";
       break;
@@ -711,7 +730,7 @@ export function failuresHint(v: Pick<FormValues, "kind" | "every" | "timeout" | 
 }
 
 /** The first field with a problem, in the order the form shows them. */
-export const FIELD_ORDER: Field[] = ["name", "group", "url", "host", "port", "every", "slow", "failures", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken"];
+export const FIELD_ORDER: Field[] = ["name", "group", "url", "host", "port", "every", "slow", "failures", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken", "gotifyToken"];
 
 /** Whether text is valid Unicode: no lone surrogate code units (String.prototype.isWellFormed is newer than Safari 16.4). */
 export function wellFormed(text: string): boolean {
