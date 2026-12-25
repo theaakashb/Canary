@@ -43,6 +43,13 @@ export function maxCompressedBytes(limitBytes: number): number {
 export const TOO_MANY_READS = "not checked, the answer came in too many small pieces";
 export const COMPRESSED_TOO_LONG = "not checked, the compressed answer is too long";
 
+export const SEVERAL_ENCODINGS = "not checked, the answer is compressed more than once";
+
+/** Whether a `Content-Encoding` names more than one encoding. Docker/Node does not read such a body: the limit on compressed bytes sees only the outer one. */
+export function hasSeveralEncodings(header: string | null): boolean {
+  return (header ?? "").split(",").filter((part) => !/^\s*(identity)?\s*$/i.test(part)).length > 1;
+}
+
 /** Reading the body stopped at a limit. The message is fixed text and becomes the result's. */
 export class BodyNotChecked extends Error {}
 

@@ -7,7 +7,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { createServer as createTlsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
-import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
+import { brotliCompressSync, constants, deflateSync, gzipSync } from "node:zlib";
 import { runHttpCheck, type CheckOutcome } from "../src/scheduler/http-check.ts";
 import { insecureFetch } from "../src/scheduler/insecure-fetch.ts";
 import { maxBodyReads, maxCompressedBytes } from "../src/scheduler/keyword.ts";
@@ -19,7 +19,7 @@ import { startWorkerd } from "./helpers/workerd.ts";
 
 const TOO_LONG = "HTTP 200, not checked, the compressed answer is too long";
 const PIECES = "HTTP 200, not checked, the answer came in too many small pieces";
-const BROTLI = "HTTP 200, not checked, the answer is compressed with brotli, which Canary did not ask for";
+const BROTLI = "HTTP 200, not checked, the answer arrived compressed with brotli";
 
 /** A page of `length` characters that compresses about as well as real HTML. */
 function html(length: number): string {
@@ -42,7 +42,7 @@ function dense(length: number): string {
 const SMALL = gzipSync(html(3000));
 const MIDDLE = gzipSync(html(45_000));
 /** Pages by path. A list of buffers is sent one chunk at a time. */
-const PAGES: Record<string, { encoding?: string; body: Buffer | Buffer[] }> = {
+const PAGES: Record<string, { encoding?: string; body: Buffer | Buffer[]; status?: number; slow?: true }> = {
   plain: { body: Buffer.from(html(3000)) },
   "plain-long": { body: Buffer.from(html(200_000)) },
   small: { encoding: "gzip", body: SMALL },
@@ -70,12 +70,28 @@ const PAGES: Record<string, { encoding?: string; body: Buffer | Buffer[] }> = {
   deflate: { encoding: "deflate", body: deflateSync(html(3000)) },
   identity: { encoding: "identity", body: Buffer.from(html(3000)) },
   unlabelled: { body: SMALL },
+  mixed: { encoding: "Gzip", body: SMALL },
+  comma: { encoding: "gzip,", body: SMALL },
+  "not-found": { encoding: "gzip", body: SMALL, status: 404 },
+  "no-content": { encoding: "gzip", body: [], status: 204 },
+  "not-modified": { encoding: "gzip", body: [], status: 304 },
+  slow: { encoding: "gzip", body: Array.from({ length: 12 }, (_, i) => MIDDLE.subarray(i * 1024, (i + 1) * 1024)), slow: true },
 };
 /** Data after the end of the first compressed page: other bytes, or a second page. */
 const AFTER_END: Record<string, Buffer> = {
   trailing: Buffer.concat([SMALL, Buffer.from("more")]),
   members: Buffer.concat([SMALL, gzipSync("Fatal error")]),
 };
+/** Pages whose answer stays open after the text. */
+const OPEN: Record<string, Buffer> = {
+  "open-flushed": gzipSync(html(3000), { finishFlush: constants.Z_SYNC_FLUSH }),
+  "open-short": gzipSync("Item FINISH", { finishFlush: constants.Z_SYNC_FLUSH }),
+  "open-complete": SMALL,
+  "wrong-length": SMALL,
+  "late-end": SMALL,
+};
+/** The `/late-end` answer, which ends when `/end-late` is asked for. */
+let lateEnd: ServerResponse | undefined;
 const BOMB = gzipSync(Buffer.alloc(32 * 1024 * 1024, 97));
 const BROTLI_PAGE = brotliCompressSync(html(3000));
 
@@ -98,6 +114,7 @@ const EMPTY_BLOCK = Buffer.from([0, 0, 0, 0xff, 0xff]);
 
 function serve(request: IncomingMessage, response: ServerResponse): void {
   const path = request.url!.slice(1);
+  if (path === "redirect") return void response.writeHead(302, { location: "/middle", "content-encoding": "gzip" }).end(SMALL);
   if (path === "headers") return void response.end(JSON.stringify(request.headers));
   if (path === "silent" || path === "silent-pieces") {
     response.writeHead(200, { "content-encoding": "gzip" }).write(HEADER);
@@ -106,6 +123,16 @@ function serve(request: IncomingMessage, response: ServerResponse): void {
   }
   if (path === "bomb") return void response.writeHead(200, { "content-encoding": "gzip" }).end(BOMB);
   if (AFTER_END[path]) return void response.writeHead(200, { "content-encoding": "gzip" }).end(AFTER_END[path]);
+  if (OPEN[path]) {
+    response.writeHead(200, { "content-encoding": "gzip", ...(path === "wrong-length" ? { "content-length": SMALL.length + 50 } : {}) });
+    response.write(OPEN[path]);
+    if (path === "late-end") lateEnd = response;
+    return;
+  }
+  if (path === "end-late") {
+    lateEnd?.end();
+    return void response.end();
+  }
   if (path === "reset") {
     response.writeHead(200, { "content-encoding": "gzip" }).write(MIDDLE.subarray(0, 6000), () => response.destroy());
     return;
@@ -113,10 +140,14 @@ function serve(request: IncomingMessage, response: ServerResponse): void {
   if (path === "brotli") return void response.writeHead(200, { "content-encoding": "br" }).end(BROTLI_PAGE);
   const page = PAGES[path]!;
   const chunks = Array.isArray(page.body) ? page.body : [page.body];
-  response.writeHead(200, {
+  response.writeHead(page.status ?? 200, {
     ...(page.encoding ? { "content-encoding": page.encoding } : {}),
     ...(Array.isArray(page.body) ? {} : { "content-length": page.body.length }),
   });
+  if (page.slow) {
+    const next = (i: number): void => void (i < chunks.length ? response.write(chunks[i]!, () => setTimeout(next, 3, i + 1)) : response.end());
+    return next(0);
+  }
   for (const chunk of chunks) response.write(chunk);
   response.end();
 }
@@ -199,14 +230,32 @@ const inWorkerd = async (path: string, fields: Partial<MonitorRecord>, plain = f
 test("workerd: every page gives the same result as when the runtime unpacks it", async () => {
   for (const path of [...Object.keys(PAGES), "reset"]) {
     // `Item` is near the top: a match before the data goes wrong still counts.
-    for (const fields of [FOUND, { keyword: "Item" }, CLEAN, JSON_VALUE]) {
+    for (const fields of [FOUND, { keyword: "Item" }, CLEAN, JSON_VALUE, { ...FOUND, method: "HEAD" }, { ...FOUND, expected_status: 304 }]) {
       const [now, before] = await Promise.all([inWorkerd(path, fields), inWorkerd(path, fields, true)]);
       assert.deepEqual([now.status, now.message], [before.status, before.message], `${path} ${JSON.stringify(fields)}`);
     }
   }
+  for (const plain of [false, true]) assert.equal((await inWorkerd("redirect", { ...FOUND, follow_redirects: 1 }, plain)).message, "HTTP 200");
   assert.equal((await inWorkerd("under-limit", FOUND)).message, "HTTP 200");
   assert.equal((await inWorkerd("stored", CLEAN)).message, "HTTP 200");
   assert.equal((await inWorkerd("json", JSON_VALUE)).message, "HTTP 200");
+});
+
+test("workerd: text is found while the server keeps the answer open", async () => {
+  for (const path of Object.keys(OPEN)) {
+    for (const plain of [false, true]) {
+      // Without the text in hand, the check could only end by its timeout.
+      assert.equal((await inWorkerd(path, FOUND, plain)).message, "HTTP 200", `${path} ${plain}`);
+    }
+  }
+  // An inverted check still waits for the end.
+  lateEnd = undefined;
+  let finished = false;
+  const clean = inWorkerd("late-end", CLEAN).finally(() => (finished = true));
+  while (lateEnd === undefined) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(finished, false);
+  await fetch(`${base}/end-late`);
+  assert.equal((await clean).message, "HTTP 200");
 });
 
 test("workerd: compressed data that unpacks to nothing is read up to the limit, then dropped", async () => {
@@ -237,8 +286,8 @@ test("workerd: data after the end of the compressed page is down, with or withou
   }
 });
 
-test("workerd: brotli is not asked for, and an answer in it is never up", async () => {
-  assert.equal((await inWorkerd("headers", { json_path: "accept-encoding", json_value: "gzip" })).message, "HTTP 200");
+test("workerd: an uncompressed answer is asked for, and one in brotli is never up", async () => {
+  assert.equal((await inWorkerd("headers", { json_path: "accept-encoding", json_value: "identity" })).message, "HTTP 200");
   for (const fields of [FOUND, CLEAN, JSON_VALUE]) {
     const seen = await inWorkerd("brotli", fields);
     assert.deepEqual([seen.status, seen.message, seen.bytes], ["down", BROTLI, 0]);
@@ -250,6 +299,14 @@ test("workerd: brotli is not asked for, and an answer in it is never up", async 
 test("Docker/Node: the same limit on both request paths, and ordinary pages pass", async () => {
   const check = async (origin: string, path: string, fields: Partial<MonitorRecord>): Promise<CheckOutcome> =>
     runHttpCheck(monitor(`${origin}/${path}`, { ignore_tls: origin === secureBase ? 1 : 0, timeout_ms: 30_000, ...fields }), NODE_LIMITS, { fetch: nodeFetch, insecureFetch });
+  // Against plain `fetch`; an answer in several encodings is the one difference.
+  for (const path of Object.keys(PAGES).filter((name) => name !== "stacked")) {
+    for (const fields of [FOUND, CLEAN, JSON_VALUE]) {
+      const row = monitor(`${base}/${path}`, fields);
+      const [now, before] = await Promise.all([nodeFetch, fetch].map(async (send) => (await runHttpCheck(row, NODE_LIMITS, { fetch: (input, init, options) => send(input, init, options), insecureFetch })).result!));
+      assert.deepEqual([now!.status, now!.message], [before!.status, before!.message], `${path} ${JSON.stringify(fields)}`);
+    }
+  }
   for (const origin of [base, secureBase]) {
     for (const path of ["silent", "silent-pieces"]) {
       sent.clear();
@@ -261,6 +318,12 @@ test("Docker/Node: the same limit on both request paths, and ordinary pages pass
       assert.equal((await check(origin, path, FOUND)).result!.message, "HTTP 200", `${origin}/${path}`);
       assert.equal((await check(origin, path, CLEAN)).result!.message, "HTTP 200", `${origin}/${path}`);
     }
+    for (const fields of [FOUND, CLEAN, JSON_VALUE]) {
+      const { status, message } = (await check(origin, "stacked", fields)).result!;
+      assert.deepEqual([status, message], ["down", "HTTP 200, not checked, the answer is compressed more than once"], origin);
+    }
+    assert.equal((await check(origin, "stacked", {})).result!.message, "HTTP 200");
+    assert.equal((await check(origin, "stacked", { ...FOUND, expected_status: 201 })).result!.message, "HTTP 200, expected 201");
     assert.equal((await check(origin, "bomb", CLEAN)).result!.message, "HTTP 200, only the first 1 MB could be checked for the keyword");
   }
 });

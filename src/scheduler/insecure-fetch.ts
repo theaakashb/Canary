@@ -6,7 +6,7 @@ import { Readable, Transform, pipeline } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { CONNECT_TIMEOUT_CODE } from "./failure.ts";
 import type { FetchLike } from "./http-check.ts";
-import { BodyNotChecked, COMPRESSED_TOO_LONG, compressedCounter } from "./keyword.ts";
+import { BodyNotChecked, COMPRESSED_TOO_LONG, SEVERAL_ENCODINGS, compressedCounter, hasSeveralEncodings } from "./keyword.ts";
 
 /** fetch's own limit for opening a connection, TLS handshake included. */
 export const CONNECT_TIMEOUT_MS = 10_000;
@@ -30,7 +30,8 @@ function coded(message: string, code: string): Error {
  * headers, with no body unless `options.readBody` is true (a keyword check).
  * Then the body streams through `fetch`-like decoding for gzip, deflate and
  * brotli, since `node:https` does not decode content encodings itself; any
- * other encoding is passed through as it came. `init.signal` aborts it.
+ * other encoding is passed through as it came, and a body with several
+ * encodings fails when read. `init.signal` aborts it.
  */
 function decodersFor(header: string | null): Transform[] {
   if (header === null) return [];
@@ -38,12 +39,8 @@ function decodersFor(header: string | null): Transform[] {
     .split(",")
     .map((part) => part.trim().toLowerCase())
     .filter((part) => part.length > 0 && part !== "identity");
-  // A header listing a pile of encodings would otherwise create a stream per
-  // entry; fetch refuses such an answer, so do not spend time on it here.
-  if (encodings.length > 4) return [];
   const decoders: Transform[] = [];
-  // Encodings are listed in the order they were applied, so undo them in reverse.
-  for (const encoding of encodings.reverse()) {
+  for (const encoding of encodings) {
     if (encoding === "gzip" || encoding === "x-gzip") decoders.push(createGunzip());
     else if (encoding === "deflate") decoders.push(createInflate());
     else if (encoding === "br") decoders.push(createBrotliDecompress());
@@ -63,7 +60,13 @@ function limitCompressed(limitBytes: number): Transform {
 }
 
 function streamingBody(res: IncomingMessage, headers: Headers, limitBytes: number | undefined): ReadableStream<Uint8Array> {
-  const decoders = decodersFor(headers.get("content-encoding"));
+  const encoding = headers.get("content-encoding");
+  if (hasSeveralEncodings(encoding)) {
+    const body = Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>;
+    res.destroy(new BodyNotChecked(SEVERAL_ENCODINGS));
+    return body;
+  }
+  const decoders = decodersFor(encoding);
   if (decoders.length > 0 && limitBytes !== undefined) decoders.unshift(limitCompressed(limitBytes));
   const stages: Readable[] = [res, ...decoders];
   if (decoders.length > 0) pipeline(stages, () => undefined);

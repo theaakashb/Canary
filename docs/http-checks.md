@@ -179,15 +179,18 @@ Real CPU time on Cloudflare is not measured; the local measurements are in
   `U+FFFD`. Only UTF-8 pages match letters beyond plain English ones (Workers
   can decode only UTF-8), so a page in another charset may not match its
   accented text. An inverted keyword goes `down` on such a page (see above).
-- On Cloudflare, Canary asks for `gzip` and decodes only that. A server that
-  sends `brotli` anyway makes the check `down` with `HTTP 200, not checked, the
-  answer is compressed with brotli, which Canary did not ask for`; have it
-  respect `Accept-Encoding`. A `deflate` answer may not match.
+- On Cloudflare, Canary asks for uncompressed pages. Cloudflare's network may
+  still ask your server for `gzip` or `brotli` and should unpack the answer
+  before Canary sees it. Canary unpacks `gzip` that arrives compressed anyway;
+  `brotli` that does is `down` with
+  `HTTP 200, not checked, the answer arrived compressed with brotli`. If you see
+  that, turn brotli off for the checked address. A `deflate` answer may not match.
 - A `gzip` answer with more data after its end, such as two `gzip` files joined
   together, can be `down` on Cloudflare with
   `network error: Gzip decompression failed.`
 - On Docker / Node, `gzip`, `brotli` and `deflate` are decoded, also for
-  `ignore_tls` monitors.
+  `ignore_tls` monitors. An answer compressed more than once is `down` with
+  `HTTP 200, not checked, the answer is compressed more than once`.
   On the `ignore_tls` path, `deflate` must be zlib-wrapped.
 - An empty body, a `204`, `205` or `304` answer, or a `HEAD` answer contains
   no keyword.

@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { subscribe } from "node:diagnostics_channel";
 import { TLSSocket } from "node:tls";
 import type { FetchLike } from "./http-check.ts";
-import { BodyNotChecked, COMPRESSED_TOO_LONG, compressedCounter } from "./keyword.ts";
+import { BodyNotChecked, COMPRESSED_TOO_LONG, SEVERAL_ENCODINGS, compressedCounter, hasSeveralEncodings } from "./keyword.ts";
 
 /** What a request reports to the check that made it. */
 interface Watch {
@@ -78,5 +78,7 @@ export const nodeFetch: FetchLike = async (input, init, options) => {
   const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
   const response = await caller.run({ onCertificate, onChunk }, () => fetch(input, { ...request, signal }));
   compressed = response.headers.has("content-encoding");
+  // Fails the body only: the status is still judged first.
+  if (hasSeveralEncodings(response.headers.get("content-encoding"))) controller.abort(new BodyNotChecked(SEVERAL_ENCODINGS));
   return response;
 };

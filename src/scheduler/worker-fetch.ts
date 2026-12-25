@@ -1,7 +1,7 @@
 // Cloudflare only: the request function for checks. When a check reads the
-// body, this file unpacks `gzip` itself and counts the compressed bytes. The
-// runtime would unpack it unseen, and data that unpacks to nothing would cost
-// CPU time until the monitor's timeout.
+// body and it arrives as `gzip`, this file unpacks it itself and counts the
+// compressed bytes. The runtime would unpack it unseen, and data that unpacks
+// to nothing would cost CPU time until the monitor's timeout.
 
 import type { FetchLike, FetchOptions } from "./http-check.ts";
 import { BodyNotChecked, COMPRESSED_TOO_LONG, TOO_MANY_READS, maxBodyReads, maxCompressedBytes } from "./keyword.ts";
@@ -27,13 +27,15 @@ function gunzip(body: ReadableStream<Uint8Array>, limitBytes: number): ReadableS
   // One read of the output is always waiting; `ready` says that it has an answer.
   let ready = false;
   let next: ReturnType<typeof output.read>;
+  let answered: Promise<void>;
+  let incoming: ReturnType<typeof packed.read<Uint8Array>> | undefined;
   const readOutput = (): void => {
     ready = false;
     next = output.read();
     const settled = (): void => {
       ready = true;
     };
-    next.then(settled, settled);
+    answered = next.then(settled, settled);
   };
   readOutput();
   const stop = async (reason?: unknown): Promise<void> => {
@@ -62,8 +64,15 @@ function gunzip(body: ReadableStream<Uint8Array>, limitBytes: number): ReadableS
               input.close().catch(() => undefined); // The waiting read reports it.
               continue;
             }
-            // Waiting for the network also lets output of the last write arrive.
-            const { done, value } = await packed.read(new Uint8Array(READ_BYTES));
+            // The server may send nothing more for a while, so output of the last write counts as well.
+            if (incoming === undefined) {
+              incoming = packed.read(new Uint8Array(READ_BYTES));
+              incoming.catch(() => undefined);
+            }
+            const arrived = await Promise.race([incoming, answered]);
+            if (!arrived) continue;
+            incoming = undefined;
+            const { done, value } = arrived;
             if (done) {
               ended = true;
               continue;
@@ -88,17 +97,19 @@ function gunzip(body: ReadableStream<Uint8Array>, limitBytes: number): ReadableS
 }
 
 /**
- * `send`, asking for `gzip` only when the check reads the body. Brotli is not
- * asked for, because a hundred bytes of it can unpack to 64 MB in one write; a
- * server that sends it anyway gives a body that fails when read. Any other
- * encoding stays as it came, as the runtime leaves it.
+ * `send`, asking for an uncompressed answer when the check reads the body.
+ * Cloudflare's network asks HTTPS origins for `gzip, br` all the same, and is
+ * reported to unpack the answer before the Worker sees it. What still arrives
+ * as `gzip` is unpacked here. `br` fails when read, because a hundred bytes of
+ * it can unpack to 64 MB in one write. Any other encoding stays as it came, as
+ * the runtime leaves it.
  */
 export function countingFetch(send: (input: string, init: RequestInit) => Promise<Response>): FetchLike {
   return async (input: string, init: RequestInit, options?: FetchOptions) => {
     const limitBytes = options?.bodyLimitBytes;
     if (limitBytes === undefined) return send(input, init);
     const headers = new Headers(init.headers);
-    headers.set("accept-encoding", "gzip");
+    headers.set("accept-encoding", "identity");
     const response = await send(input, { ...init, headers, encodeResponseBody: "manual" } as RequestInit);
     const encoding = response.headers.get("content-encoding");
     const packed = response.body;
@@ -110,7 +121,7 @@ export function countingFetch(send: (input: string, init: RequestInit) => Promis
             {
               async pull() {
                 await packed.cancel();
-                throw new BodyNotChecked("not checked, the answer is compressed with brotli, which Canary did not ask for");
+                throw new BodyNotChecked("not checked, the answer arrived compressed with brotli");
               },
               cancel: (reason) => packed.cancel(reason),
             },
