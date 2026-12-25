@@ -173,7 +173,8 @@ const ROUTE_ANSWERS: Record<string, string> = {
 };
 
 test("every route keeps its answer without a sign-in and without a database", async () => {
-  const routes = app.routes.filter((route) => route.method !== "ALL").map((route) => `${route.method} ${route.path}`);
+  // Middleware is registered as ALL on a path that ends in "*"; a route made with `.all()` counts.
+  const routes = app.routes.filter((route) => route.method !== "ALL" || !route.path.endsWith("*")).map((route) => `${route.method} ${route.path}`);
   const answers: Record<string, string> = {};
   for (const route of new Set([...routes, ...Object.keys(ROUTE_ANSWERS)])) {
     const [method, path] = route.split(" ");
