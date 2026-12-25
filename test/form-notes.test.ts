@@ -88,10 +88,10 @@ test("the note shows only when a fill was undone, and stays until the person typ
   assert.deepEqual(form.notes(), []);
 });
 
-async function openList(t: { after(fn: () => void): void }) {
+async function openList(t: { after(fn: () => void): void }, ids = ["one", "two"]) {
   const root = new El("div");
   const seen = { refreshed: 0 };
-  const monitors = ["one", "two"].map((id) => ({ id, name: id, type: "push", state: "up", results: [], paused: false }));
+  const monitors = ids.map((id) => ({ id, name: id, type: "push", state: "up", results: [], paused: false }));
   const actions = { put() {}, drop() {}, sessionExpired() {}, refresh: async () => void seen.refreshed++ };
   render(h(Selection as never, { monitors, shown: monitors, now: 0, actions, maintenance: false, cloudflare: false }), root as never);
   t.after(() => render(null, root as never));
@@ -197,4 +197,11 @@ test("a second try that is refused still says that the first may have paused som
     assert.match(again.text, /^Some may be paused/, `after ${first.status}`);
     assert.ok(again.refreshed >= 1);
   }
+});
+
+test("a lost answer for one monitor speaks of one monitor", async (t) => {
+  const list = await openList(t, ["one"]);
+  answers(t);
+  await list.press("Resume");
+  assert.match(alertText(list.root), /The monitor may have changed, so check the list/);
 });

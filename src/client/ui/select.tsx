@@ -74,7 +74,7 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else if (isUnknown(error)) {
         setDialog(undefined);
-        setProblem(`${problemText(error)} Some monitors may have changed, so check the list before trying again.`);
+        setProblem(`${problemText(error)} ${ids.length === 1 ? "The monitor" : "Some monitors"} may have changed, so check the list before trying again.`);
         void actions.refresh();
       } else setProblem(problemText(error));
     } finally {
