@@ -194,16 +194,11 @@ export function isAlertGap(gap: string): boolean {
     gap.startsWith("Custom Telegram server URL") ||
     gap.startsWith("Custom webhook body") ||
     gap.startsWith("Additional notification") ||
-    gap.startsWith("Only one alert channel") ||
     gap.startsWith("Certificate expiry alerts") ||
     gap.startsWith("Domain expiry alerts") ||
     gap.startsWith("Repeat alerts after every") ||
     gap.startsWith("resend_interval could not be read")
   );
-}
-
-export function isAlertWarning(warning: string): boolean {
-  return warning.startsWith("Webhook URL for notification");
 }
 
 /**
@@ -248,18 +243,6 @@ export function certificateExpiryLine(preview: KumaPreview, sourceIds: readonly 
   }
   if (count === 0) return null;
   return `${count} ${count === 1 ? "monitor" : "monitors"} won't alert when the certificate expires.`;
-}
-
-export function plainGap(gap: string): string {
-  return translateGap(gap);
-}
-
-export function plainWarning(warning: string, monitor: MonitorPreview, target: ImportTarget): string {
-  return translateWarning(warning, monitor, target);
-}
-
-export function plainSkipReason(monitor: MonitorPreview): string {
-  return skipReasonText(monitor);
 }
 
 function translateGap(gap: string): string {
@@ -346,7 +329,6 @@ function translateGap(gap: string): string {
   if (gap.startsWith("Result conditions")) return "Result conditions are not imported.";
   if (gap.startsWith("Cache busting")) return "Cache busting is not imported; the address is checked without it.";
   if (gap.startsWith("IP family preference")) return "An IP family preference is not imported.";
-  if (gap.startsWith("Retry only on status-code failure")) return "Retrying only on status-code failures is not imported.";
   if (gap.startsWith("Remote browser")) return "A remote browser is not imported; the check runs as a plain request.";
   if (gap.startsWith("OAuth2 audience")) return "An OAuth2 audience is not imported.";
   if (gap.startsWith("Domain expiry alerts")) return "Domain expiry alerts are not imported.";
