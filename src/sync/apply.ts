@@ -89,6 +89,7 @@ async function recordRefusal(
   }
 }
 
+/** Return it with `await`: a write that fails must reach the `catch` that frees the lock. */
 async function refuseCopy(
   adapter: DbAdapter,
   state: SyncInState,
@@ -478,14 +479,8 @@ export async function applySync(
       const message = newMain
         ? "A different main Canary wants to copy its settings. Confirm it on the backup Canary."
         : "The main Canary sent an empty copy. Confirm it on the backup Canary to remove the copied monitors.";
-      const next = errorState(
-        state,
-        now,
-        { code: "confirmation_required", message },
-        { main_id: payload.main_id, empty: payload.monitors.length === 0, at: now },
-      );
-      await adapter.batch([syncInStatement(adapter, next), releaseSyncLockStatement(adapter, lockId)]);
-      return refusal(409, "confirmation_required", message);
+      const pending = { main_id: payload.main_id, empty: payload.monitors.length === 0, at: now };
+      return await refuseCopy(adapter, state, now, lockId, 409, "confirmation_required", message, pending);
     }
 
     // A copy that should alert needs the backup's own channel: the Home Canary
@@ -529,19 +524,11 @@ export async function applySync(
         const owner = handMade.find((row) => row.push_token === monitor.push_token);
         const ownerName = owner === undefined ? "a monitor" : `the monitor "${safeLine(owner.name, 128)}"`;
         const message = `A copied push token is already used by ${ownerName} made on this backup. Delete that monitor first.`;
-        await adapter.batch([
-          syncInStatement(adapter, errorState(state, now, { code: "push_token_in_use", message })),
-          releaseSyncLockStatement(adapter, lockId),
-        ]);
-        return refusal(400, "push_token_in_use", message);
+        return await refuseCopy(adapter, state, now, lockId, 400, "push_token_in_use", message);
       }
       if (copiedTokens.has(monitor.push_token)) {
         const message = "Two copied push monitors share a push token. Give them different tokens on the main Canary.";
-        await adapter.batch([
-          syncInStatement(adapter, errorState(state, now, { code: "push_token_in_use", message })),
-          releaseSyncLockStatement(adapter, lockId),
-        ]);
-        return refusal(400, "push_token_in_use", message);
+        return await refuseCopy(adapter, state, now, lockId, 400, "push_token_in_use", message);
       }
       copiedTokens.add(monitor.push_token);
     }
@@ -575,12 +562,7 @@ export async function applySync(
     ];
     const budget = checkCheckBudget(budgetMonitors, limits);
     if (!budget.ok) {
-      const message = budget.message;
-      await adapter.batch([
-        syncInStatement(adapter, errorState(state, now, { code: "over_budget", message })),
-        releaseSyncLockStatement(adapter, lockId),
-      ]);
-      return refusal(400, "over_budget", message);
+      return await refuseCopy(adapter, state, now, lockId, 400, "over_budget", budget.message);
     }
 
     const targetWindows = targetWindowsFor(payload, localIdByMain, copiedWindows, keepLocalIds);
@@ -589,11 +571,7 @@ export async function applySync(
       handWindows.filter((w) => w.mode === "repeating" || (w.endsAt ?? 0) > now).length;
     if (allWindows > MAX_STORED_MAINTENANCE_WINDOWS || upcoming > MAX_MAINTENANCE_WINDOWS) {
       const message = `The backup cannot hold these maintenance windows: at most ${MAX_MAINTENANCE_WINDOWS} active or upcoming and ${MAX_STORED_MAINTENANCE_WINDOWS} stored in all.`;
-      await adapter.batch([
-        syncInStatement(adapter, errorState(state, now, { code: "over_window_limit", message })),
-        releaseSyncLockStatement(adapter, lockId),
-      ]);
-      return refusal(400, "over_window_limit", message);
+      return await refuseCopy(adapter, state, now, lockId, 400, "over_window_limit", message);
     }
 
     const targetMaintenance = targetWindows.map((target) => asMaintenanceWindow(target, now));
@@ -861,11 +839,7 @@ export async function applySync(
       copied.every((row) => wanted.has(row.copied_from ?? "") || !afterRows.has(row.id));
     if (!written) {
       const message = "The copy changed while it was being saved. It will be tried again.";
-      await adapter.batch([
-        syncInStatement(adapter, errorState(state, now, { code: "conflict", message })),
-        releaseSyncLockStatement(adapter, lockId),
-      ]);
-      return refusal(409, "conflict", message);
+      return await refuseCopy(adapter, state, now, lockId, 409, "conflict", message);
     }
     // The main has now decided about every monitor without the routes that are
     // gone, except the copies kept because their name could not be looked up:
