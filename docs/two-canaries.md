@@ -466,6 +466,10 @@ spell. While the main one is `degraded`, the backup sends at once.
 the backup pauses the same copies at the same times. A window made on the
 backup by hand is never changed or deleted by a copy.
 
+A window switched off on the main is copied as off. A backup on an older
+version does not know the switch, so while any window is off it refuses the
+whole copy, and the main shows why. Update the backup first.
+
 ## What it does not cover
 
 - Checks of hosts inside your home, unless you

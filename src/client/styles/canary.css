@@ -292,6 +292,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 /* Switch: a checkbox drawn as a switch. On shows a tick, so it does not depend on colour. */
 .cn-switch { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; cursor: pointer; }
 .cn-switch > span { display: flex; flex-direction: column; }
+.cn-window-row .cn-switch { align-items: center; gap: 10px; }
 .cn-switch small { font-size: 15px; color: var(--soft); }
 .cn-switch input { appearance: none; position: relative; flex: none; width: 52px; height: 30px; margin: 0; border: 1px solid var(--edge); border-radius: var(--radius-pill); background: transparent; cursor: pointer; }
 .cn-switch input::before { content: ""; position: absolute; top: 4px; left: 4px; width: 20px; height: 20px; border-radius: 50%; background: var(--muted); }

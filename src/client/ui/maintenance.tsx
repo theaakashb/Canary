@@ -25,7 +25,7 @@ import {
 import type { ApiMaintenanceWindow } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { DeleteDialog } from "./dialogs.tsx";
-import { Seg, TextField, UnitField } from "./fields.tsx";
+import { Seg, Switch, TextField, UnitField } from "./fields.tsx";
 import { Bird, Notice } from "./parts.tsx";
 
 const DAYS: [number, string][] = [[1, "Mon"], [2, "Tue"], [3, "Wed"], [4, "Thu"], [5, "Fri"], [6, "Sat"], [0, "Sun"]];
@@ -128,6 +128,24 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
     }
   }
 
+  async function toggle(w: ApiMaintenanceWindow, enabled: boolean) {
+    setBusy(w.id);
+    setProblem(undefined);
+    try {
+      const changed = await api.updateWindow(w.id, { enabled });
+      setWindows((list) => list?.map((x) => (x.id === changed.id ? changed : x)));
+      actions.say(`Switched ${enabled ? "on" : "off"} ${changed.name}.`);
+      // The monitors it covers are paused or resumed at once.
+      void actions.refresh();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else if (error instanceof ApiError && error.status !== 0) setProblem(windowProblem(error.code, error.message).text);
+      else setProblem(problemText(error));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
   return (
     <>
       <div class="cn-pagehead">
@@ -190,6 +208,14 @@ export function MaintenancePage({ data, actions, kind, id }: { data: Data; actio
                           </a>
                         )}
                       </>
+                    )}
+                    {readOnly || status.kind === "ended" ? null : (
+                      <Switch
+                        label={<>Enabled<span class="cn-sr">: {w.name}</span></>}
+                        checked={w.enabled !== false}
+                        busy={busy === w.id}
+                        onChange={(on) => void toggle(w, on)}
+                      />
                     )}
                   </div>
                 </div>
@@ -386,6 +412,11 @@ function WindowFormPage({ data, actions, kind, id, windows, loadProblem }: {
               {formProblem}
             </Notice>
           </div>
+        ) : null}
+        {existing?.enabled === false ? (
+          <Notice lead="This window is off.">
+            It pauses nothing, also after you save. Switch it on in the <a href="/maintenance">maintenance list</a>.
+          </Notice>
         ) : null}
         <fieldset class="cn-fieldset">
           <legend>When it runs</legend>

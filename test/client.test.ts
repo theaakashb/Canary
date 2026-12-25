@@ -964,6 +964,14 @@ test("maintenance time zones: wall-clock times resolve as the API schedules them
   assert.equal(resolveLocal("Asia/Kolkata", 2027, 1, 12, 8, 0), Date.UTC(2027, 0, 12, 2, 30));
 });
 
+test("a switched-off window reads Off, or Ended once over, and has nothing coming", () => {
+  const off = windowOf({ enabled: false });
+  assert.deepEqual(describeStatus(off, T0), { kind: "off", text: "Off" });
+  assert.equal(nextBoundary([off], T0), null);
+  const over = windowOf({ enabled: false, mode: "once", starts_at: T0 - 7_200_000, ends_at: T0 - 3_600_000 });
+  assert.equal(describeStatus(over, T0).kind, "ended");
+});
+
 test("maintenance occurrences: next start and running in the reader's time", () => {
   // Daily at 03:00 UTC, now Wednesday 10:13 UTC: the next is Thursday 03:00.
   const daily = windowOf();

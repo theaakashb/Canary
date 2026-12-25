@@ -51,6 +51,8 @@ export interface MaintenanceWindowRecord {
   timezone: string | null;
   /** When the current occurrence of a repeating window was ended early. */
   early_end_at: number | null;
+  /** 0 when switched off (migration 0018). */
+  enabled?: number;
   created_at: number;
   updated_at: number;
   /** The main Canary's window id this row is a copy of; null for a window made here (migration 0011). */
@@ -70,6 +72,8 @@ export interface MaintenanceWindow {
   durationSeconds: number | null;
   timezone: string | null;
   earlyEndAt: number | null;
+  /** False when switched off: the window then has no occurrence. */
+  enabled: boolean;
   createdAt: number;
   updatedAt: number;
   /** The main Canary's window id this row is a copy of; null for a window made here. */
@@ -124,6 +128,7 @@ export function parseMaintenanceWindow(row: MaintenanceWindowRecord): Maintenanc
     durationSeconds: row.duration_seconds ?? null,
     timezone: row.timezone ?? null,
     earlyEndAt: row.early_end_at ?? null,
+    enabled: row.enabled !== 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     copiedFrom: row.copied_from ?? null,
@@ -273,9 +278,11 @@ function isRepeatingComplete(window: MaintenanceWindow): boolean {
  * window that is `[starts_at, ends_at)`; for a repeating window it is the
  * occurrence of a chosen local weekday whose local start plus duration covers
  * `now`. An occurrence that had started before `early_end_at` (a repeating
- * window ended early) ends at `early_end_at`.
+ * window ended early) ends at `early_end_at`. A window that is switched off
+ * has none: every reader of "is this window in force" comes through here.
  */
 export function activeOccurrence(window: MaintenanceWindow, now: number): MaintenanceOccurrence | null {
+  if (!window.enabled) return null;
   if (window.mode === "once") {
     if (window.startsAt === null || window.endsAt === null) return null;
     return window.startsAt <= now && now < window.endsAt

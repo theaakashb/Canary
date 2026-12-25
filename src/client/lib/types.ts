@@ -100,6 +100,8 @@ export interface ApiMaintenanceWindow {
   local_start: string | null;
   duration_seconds: number | null;
   timezone: string | null;
+  /** False when switched off. */
+  enabled?: boolean;
   /** The occurrence active now, or null. */
   current: { starts_at: number; ends_at: number } | null;
   /** True when copied from the main Canary. */

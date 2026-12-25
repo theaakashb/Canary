@@ -217,6 +217,7 @@ function asMaintenanceWindow(target: TargetWindow, now: number): MaintenanceWind
     durationSeconds: p.duration_seconds,
     timezone: p.timezone,
     earlyEndAt: p.early_end_at,
+    enabled: p.enabled !== false,
     createdAt: target.existing?.createdAt ?? now,
     updatedAt: now,
     copiedFrom: p.id,
@@ -762,19 +763,20 @@ export async function applySync(
         localStartOf(existing) === p.local_start &&
         existing.durationSeconds === p.duration_seconds &&
         existing.timezone === p.timezone &&
-        existing.earlyEndAt === p.early_end_at;
+        existing.earlyEndAt === p.early_end_at &&
+        existing.enabled === (p.enabled !== false);
       if (existing === null) {
         statements.push(
           adapter
             .prepare(
               `INSERT INTO maintenance_windows (
                  id, name, monitor_ids, mode, starts_at, ends_at, weekdays, local_start,
-                 duration_seconds, timezone, early_end_at, created_at, updated_at, copied_from
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 duration_seconds, timezone, early_end_at, created_at, updated_at, copied_from, enabled
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .bind(
               target.localId, p.name, monitorIdsJson, p.mode, p.starts_at, p.ends_at, weekdaysJson,
-              p.local_start, p.duration_seconds, p.timezone, p.early_end_at, now, now, p.id,
+              p.local_start, p.duration_seconds, p.timezone, p.early_end_at, now, now, p.id, p.enabled === false ? 0 : 1,
             ),
         );
         changed = true;
@@ -784,12 +786,12 @@ export async function applySync(
             .prepare(
               `UPDATE maintenance_windows SET
                  name = ?, monitor_ids = ?, mode = ?, starts_at = ?, ends_at = ?, weekdays = ?,
-                 local_start = ?, duration_seconds = ?, timezone = ?, early_end_at = ?, updated_at = ?
+                 local_start = ?, duration_seconds = ?, timezone = ?, early_end_at = ?, enabled = ?, updated_at = ?
                WHERE id = ? AND copied_from IS NOT NULL`,
             )
             .bind(
               p.name, monitorIdsJson, p.mode, p.starts_at, p.ends_at, weekdaysJson,
-              p.local_start, p.duration_seconds, p.timezone, p.early_end_at, now, target.localId,
+              p.local_start, p.duration_seconds, p.timezone, p.early_end_at, p.enabled === false ? 0 : 1, now, target.localId,
             ),
         );
         changed = true;

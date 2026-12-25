@@ -229,6 +229,15 @@ test("the tour's failures and recovery make the real alert text and a ring on to
   assert.ok(uptime.uptime["24h"] && uptime.uptime["30d"]);
 });
 
+test("a switched-off window stops covering its monitors in the demo, and on covers them again", async () => {
+  const env = setup();
+  const img = async () => (await env.call("GET", "/monitors/img")).data as unknown as ApiMonitor;
+  assert.equal((await env.call("PATCH", "/maintenance-windows/w-seed", { enabled: false })).status, 200);
+  assert.equal((await img()).paused, false);
+  assert.equal((await env.call("PATCH", "/maintenance-windows/w-seed", { enabled: true })).status, 200);
+  assert.equal((await img()).pause_reason, "maintenance");
+});
+
 test("maintenance windows run, cover their monitors, end and repeat", async () => {
   const env = setup();
   const list = (await env.call("GET", "/maintenance-windows")).data.windows as MaintenanceWindow[];
