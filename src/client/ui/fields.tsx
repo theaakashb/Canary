@@ -1,6 +1,7 @@
 // Form parts: fields with a visible label, a hint and a problem line.
 
 import type { ComponentChildren } from "preact";
+import { useState } from "preact/hooks";
 import { typedByPerson, type Amount, type Unit } from "../lib/form.ts";
 
 export interface FieldProps {
@@ -10,8 +11,8 @@ export interface FieldProps {
   problem?: string;
 }
 
-function described(id: string, hint: unknown, problem?: string): string | undefined {
-  return [problem ? `${id}-e` : "", hint ? `${id}-h` : ""].filter(Boolean).join(" ") || undefined;
+function described(id: string, hint: unknown, problem?: string, undone = false): string | undefined {
+  return [undone ? `${id}-u` : "", problem ? `${id}-e` : "", hint ? `${id}-h` : ""].filter(Boolean).join(" ") || undefined;
 }
 
 function Below({ id, hint, problem }: { id: string; hint?: ComponentChildren; problem?: string }) {
@@ -31,11 +32,31 @@ function Below({ id, hint, problem }: { id: string; hint?: ComponentChildren; pr
   );
 }
 
-/** The input's text, or null after undoing a fill the person did not make. */
-export function personInput(input: HTMLInputElement, value: string): string | null {
-  if (typedByPerson(input, document.activeElement)) return input.value;
-  input.value = value;
-  return null;
+/**
+ * For a secret field: `read` gives the input's text, or null after undoing a
+ * fill the person did not make; `undone` is true from then until they type.
+ */
+export function usePersonInput(): { undone: boolean; read(input: HTMLInputElement, value: string): string | null } {
+  const [undone, setUndone] = useState(false);
+  return {
+    undone,
+    read(input, value) {
+      const typed = typedByPerson(input, document.activeElement);
+      setUndone(!typed);
+      if (typed) return input.value;
+      input.value = value;
+      return null;
+    },
+  };
+}
+
+/** Says that a fill was undone. An alert, so a screen reader reads it when it appears. */
+export function Undone({ id }: { id: string }) {
+  return (
+    <p class="cn-hint" id={`${id}-u`} role="alert">
+      Your browser filled this in, and Canary removed it: it could be your Canary sign-in. Type or paste the text instead.
+    </p>
+  );
 }
 
 export function TextField({ id, label, hint, problem, value, onInput, mono, type = "text", secret = type === "password", placeholder, list, inputMode, disabled }: FieldProps & {
@@ -50,6 +71,7 @@ export function TextField({ id, label, hint, problem, value, onInput, mono, type
   inputMode?: "numeric" | "url" | "text";
   disabled?: boolean;
 }) {
+  const { undone, read } = usePersonInput();
   // Preact's types tie `list` to some input types only; both are plain attributes here.
   const kind = { type, list } as Record<string, string | undefined>;
   return (
@@ -67,12 +89,13 @@ export function TextField({ id, label, hint, problem, value, onInput, mono, type
         autoComplete={type === "password" ? "new-password" : "off"}
         spellcheck={false}
         aria-invalid={problem ? true : undefined}
-        aria-describedby={described(id, hint, problem)}
+        aria-describedby={described(id, hint, problem, undone)}
         onInput={(e) => {
-          const text = secret ? personInput(e.currentTarget, value) : e.currentTarget.value;
+          const text = secret ? read(e.currentTarget, value) : e.currentTarget.value;
           if (text !== null) onInput(text);
         }}
       />
+      {undone ? <Undone id={id} /> : null}
       <Below id={id} hint={hint} problem={problem} />
     </div>
   );
