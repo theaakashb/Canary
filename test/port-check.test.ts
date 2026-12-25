@@ -242,7 +242,12 @@ both("Cloudflare: silent ports never take a connection from web checks or alerts
 });
 
 /** Runs `minutes` ticks on SQLite with Cloudflare's limits and gives the minutes in which each monitor was checked. */
-async function simulate(minutes: number, silent: (id: string, minute: number) => boolean, tunnelUp: (minute: number) => boolean = () => true) {
+async function simulate(
+  minutes: number,
+  silent: (id: string, minute: number) => boolean,
+  tunnelUp: (minute: number) => boolean = () => true,
+  missed: (minute: number) => boolean = () => false,
+) {
   const { adapter } = sqlite;
   const ran = new Map<string, number[]>();
   let minute = 0;
@@ -271,6 +276,7 @@ async function simulate(minutes: number, silent: (id: string, minute: number) =>
     HOME_CHECK: { fetch: async () => { throw new Error(tunnelUp(minute) ? "ProxyError: connection_refused" : "ProxyError: destination_unavailable"); } },
   });
   for (; minute < minutes; minute += 1) {
+    if (missed(minute)) continue;
     const report = await runTick(adapter, { limits: { ...CLOUDFLARE_LIMITS, maxTimeoutMs: 5 }, now: H + minute * MIN, connect, fetch, homeRoutes: routes });
     // The tunnel check is one more.
     assert.ok(report.checks <= 40 && report.subrequests <= 41);
@@ -516,6 +522,43 @@ test("Cloudflare: a home device that follows redirects is checked within its int
   for (let i = 0; i < 38; i += 1) assert.ok(longestGap(ran.get(`web${i}`), 60) <= 2, `web${i}: ${ran.get(`web${i}`)}`);
 });
 
+test("Cloudflare: a home device whose turn is always in a missed minute takes it a minute later", async () => {
+  // The first minute of each hour is missed, and an hourly check that is first in the list has its turn in it.
+  await many(38, "web", web, {});
+  await many(1, "home", home, { interval_seconds: 3600, follow_redirects: 1 });
+  const ran = await simulate(125, () => false, (minute) => minute >= 70, (minute) => minute % 60 === 0);
+  assert.equal(nextCheck(ran.get("home0"), 70), 121, `${ran.get("home0")}`);
+  assert.equal((await getMonitor(sqlite.adapter, "home0")).state, "up");
+});
+
+test("Cloudflare: turns missed in an outage of Canary do not all come at once", () => {
+  // 100 hourly devices, one turn a minute: 6.7 of the 40 checks. After an hour without ticks, 5 minutes of turns come back.
+  const base = { type: "pull", paused: 0, fail_count: 0, keyword: null, json_path: null };
+  const rows = [
+    ...Array.from({ length: 100 }, (_, i) => ({ ...base, id: `home${i}`, url: home(`home${i}`), interval_seconds: 3600, follow_redirects: 1, own_at: H - 180 * MIN, own_state: null, own_message: HOME_UNREACHABLE })),
+    ...Array.from({ length: 33 }, (_, i) => ({ ...base, id: `web${i}`, url: web(`web${i}`), interval_seconds: 60, follow_redirects: 0, own_at: H - 60 * MIN, own_state: "up", own_message: "ok" })),
+  ] as MonitorRecord[];
+  const homes = (lastRunAt: number | null) => planChecks(rows, H, CLOUDFLARE_LIMITS, lastRunAt).checks.filter((row) => row.id.startsWith("home")).length;
+  // Without turns, the 7 places that 33 web checks leave are enough for one. Places 0 and 60 have their turn at H.
+  assert.equal(homes(H - MIN), 2);
+  assert.equal(homes(H - 60 * MIN), 10);
+  // A clock set back is not a gap, and a second tick in the same minute brings no turn again.
+  assert.equal(homes(H + 60 * MIN), 2);
+  assert.equal(homes(H), 1);
+});
+
+test("Cloudflare: five waiting home checks with a keyword can share a minute, so one waits longer than its interval", () => {
+  // 14.8 of the 40 checks and 3.7 of the 4 keyword checks a minute, but 5 devices with a keyword: outside the stated condition.
+  const rows = [1, 1, 1, 2, 5].map((minutes, i) => ({ id: `home${i}`, url: home(`home${i}`), type: "pull", paused: 0, interval_seconds: minutes * 60, own_at: H - 60 * MIN, own_state: null, own_message: HOME_UNREACHABLE, fail_count: 0, follow_redirects: 1, keyword: "ok", json_path: null }) as MonitorRecord);
+  for (let i = 0; i < 25; i += 1) rows.push({ ...rows[0], id: `web${i}`, url: web(`web${i}`), own_state: "up", follow_redirects: 0, keyword: null });
+  const left = Array.from({ length: 10 }, (_, minute) => {
+    const { checks, deferred } = planChecks(rows, H + minute * MIN, CLOUDFLARE_LIMITS);
+    assert.ok(checks.filter((row) => row.keyword !== null).length <= 4);
+    return deferred.filter((row) => row.id.startsWith("home") && row.interval_seconds === 60).length;
+  });
+  assert.ok(left.includes(1), `${left}`);
+});
+
 test("Cloudflare: a home device that never comes back does not keep the ones behind it waiting", async () => {
   const add = (id: string, more: object) =>
     insertMonitor(sqlite.adapter, pull(id, `${home("home0")}/${id}`, { interval_seconds: 300, own_message: HOME_UNREACHABLE, own_at: H - 60 * MIN, ...more }));
@@ -528,7 +571,7 @@ test("Cloudflare: a home device that never comes back does not keep the ones beh
 });
 
 for (const seedStart of [71, 72, 73]) {
-  test(`Cloudflare: in random mixes up to the limit, a home check that follows redirects is tried once an interval, also for a day without the tunnel (seed ${seedStart})`, () => {
+  test(`Cloudflare: in random mixes up to the limit, a home check that follows redirects is tried once an interval, also for a day without the tunnel and with missed ticks (seed ${seedStart})`, () => {
     let seed = seedStart;
     const below = (n: number): number => {
       seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
@@ -538,16 +581,18 @@ for (const seedStart of [71, 72, 73]) {
     let waited = 0;
     for (let mix = 0; mix < 24; mix += 1) {
       const rows: MonitorRecord[] = [];
-      const load = { all: 0, body: 0, home: 0 };
+      const load = { all: 0, body: 0, home: 0, homeBody: 0 };
       const add = (id: string, url: string, seconds: number, more: Partial<MonitorRecord> = {}): void => {
         const row = { id, url, type: "pull", paused: 0, interval_seconds: seconds, own_at: H - below(seconds) * 1000, own_state: "up", own_message: "ok", fail_count: 0, follow_redirects: 0, keyword: null, json_path: null, ...more } as MonitorRecord;
         const rate = 60 / seconds;
         const cost = (row.follow_redirects ? 4 : 1) * rate;
         const redirectingHome = id.startsWith("home") && row.follow_redirects ? cost : 0;
-        // Home checks that follow redirects take half of the budget at most, as the bound in the spec says.
-        if (load.all + cost > 40 || (row.keyword !== null && load.body + rate > 4) || load.home + redirectingHome > 20) return;
+        const homeBody = redirectingHome > 0 && row.keyword !== null ? 1 : 0;
+        // The condition in the guide: home checks that follow redirects take half of the 40 at most, and at most 4 of them read the body.
+        if (load.all + cost > 40 || (row.keyword !== null && load.body + rate > 4) || load.home + redirectingHome > 20 || load.homeBody + homeBody > 4) return;
         load.all += cost;
         load.home += redirectingHome;
+        load.homeBody += homeBody;
         if (row.keyword !== null) load.body += rate;
         rows.push(row);
       };
@@ -564,12 +609,17 @@ for (const seedStart of [71, 72, 73]) {
       const day = mix % 3 === 0;
       const minutes = day ? 1440 : 300;
       const awake = new Map(rows.map((row) => [row.id, below(4) > 0]));
+      // No tick is missed, one is now and then, or the first of every hour.
+      const misses = [() => false, () => below(30) === 0, (minute: number) => minute % 60 === 0][mix % 4 === 3 ? 0 : mix % 4]!;
+      let lastRunAt: number | null = null;
       const tried = new Map<string, number>();
       const checkGap = (row: MonitorRecord, minute: number): void => {
         if (row.own_state !== null || !row.follow_redirects) return;
         const gap = minute - (tried.get(row.id) ?? -1);
         waited += gap > 1 ? 1 : 0;
-        assert.ok(gap <= minutesOf(row), `mix ${mix}, minute ${minute}, ${row.id}: ${gap} minutes, interval ${minutesOf(row)}`);
+        // A turn in a missed minute comes with the next tick.
+        const late = lastRunAt === null ? 0 : minute - 1 - (lastRunAt - H) / MIN;
+        assert.ok(gap <= minutesOf(row) + late, `mix ${mix}, minute ${minute}, ${row.id}: ${gap} minutes, interval ${minutesOf(row)}`);
       };
       const checkLate = (row: MonitorRecord, now: number, minute: number): void => {
         if (row.id.startsWith("home") || minute < 60) return;
@@ -579,7 +629,8 @@ for (const seedStart of [71, 72, 73]) {
       for (let minute = 0; minute < minutes; minute += 1) {
         const now = H + minute * MIN;
         if (!day && minute % 40 === 0) for (const id of awake.keys()) if (id !== "home1") awake.set(id, below(4) > 0);
-        const plan = planChecks(rows, now, CLOUDFLARE_LIMITS);
+        if (lastRunAt === now - MIN && misses(minute)) continue;
+        const plan = planChecks(rows, now, CLOUDFLARE_LIMITS, lastRunAt);
         assert.ok(plan.checks.length <= 40 && plan.reserved <= 40);
         let silent = 0;
         for (const row of plan.checks) {
@@ -595,6 +646,7 @@ for (const seedStart of [71, 72, 73]) {
           if (down) silent += 1;
           Object.assign(row, { own_at: now, own_state: "up", own_message: "ok", fail_count: down ? row.fail_count + 1 : 0 });
         }
+        lastRunAt = now;
       }
       for (const row of rows) {
         checkGap(row, minutes - 1);
