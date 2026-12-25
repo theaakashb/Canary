@@ -7,6 +7,7 @@ import { homeRoutes } from "./home-routes.ts";
 import { CLOUDFLARE_ALERT_LIMITS } from "./alerts/limits.ts";
 import { runScheduledTick } from "./alerts/run.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS } from "./scheduler/limits.ts";
+import { workerFetch } from "./scheduler/worker-fetch.ts";
 
 /**
  * Optional settings are not declared in `cloudflare.config.ts`, because
@@ -57,6 +58,7 @@ export default {
     await runScheduledTick(env.DB, {
       limits: CLOUDFLARE_LIMITS,
       connect,
+      fetch: workerFetch,
       homeRoutes: homeRoutes(env),
       alertLimits: CLOUDFLARE_ALERT_LIMITS,
       subrequestLimit: CLOUDFLARE_SUBREQUESTS,

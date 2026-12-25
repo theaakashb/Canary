@@ -99,9 +99,15 @@ text that scripts add later is not seen.
 - Canary reads a page in at most **81 pieces** on Cloudflare and 1,310 on
   Docker / Node, because every piece costs CPU time however small it is. A
   piece is usually one chunk as the server sent it. Pages sent in chunks of
-  1 KB or more normally fit. If a page needs more pieces, the result is `down`
+  1 KB or more normally fit. Pages that an app server streams row by row, such
+  as a Flask or Starlette generator or a Go handler that flushes after each row,
+  often need more. If a page needs more pieces, the result is `down`
   with `HTTP 200, not checked, the answer came in too many small pieces`. Have
   the server send larger chunks, or match a text near the top of the page.
+- Compressed data is limited too, to 68 KB on Cloudflare and 1,088 KB on
+  Docker / Node. A normal page inside the limits above does not reach this. One
+  that does is `down` with
+  `HTTP 200, not checked, the compressed answer is too long`.
 - Only the final response's body is read; the bodies of redirect hops are
   discarded.
 - The timeout covers the whole check, the body read included. A server that
@@ -137,8 +143,7 @@ For the answer `{"data":{"items":[{"state":"ready","count":3}]}}`:
   `JSON value not found`, `answer is not JSON`, or
   `JSON not checked, the answer is longer than the first 64 KB` (1 MB on
   Docker / Node). No message quotes the answer.
-- An answer with more than 1,024 `{` or 4,096 `[` (16 times that on
-  Docker / Node) is `down` with
+- On Cloudflare, an answer with more than 1,024 `{` or 4,096 `[` is `down` with
   `HTTP 200, JSON not checked, the answer holds too many objects or lists`.
   Check an address that answers less, such as one page of a list.
 - Everything else is as for keywords: `GET` only, the status is judged first,
@@ -174,9 +179,18 @@ Real CPU time on Cloudflare is not measured; the local measurements are in
   `U+FFFD`. Only UTF-8 pages match letters beyond plain English ones (Workers
   can decode only UTF-8), so a page in another charset may not match its
   accented text. An inverted keyword goes `down` on such a page (see above).
-- `gzip` and `brotli` answers are decoded on both request paths, including
-  `ignore_tls` monitors. Node's `fetch` also decodes `deflate`; local workerd
-  did not decode `deflate`, so a `deflate` answer may not match on Cloudflare.
+- On Cloudflare, Canary asks for uncompressed pages. Cloudflare's network may
+  still ask your server for `gzip` or `brotli` and should unpack the answer
+  before Canary sees it. Canary unpacks `gzip` that arrives compressed anyway;
+  `brotli` that does is `down` with
+  `HTTP 200, not checked, the answer arrived compressed with brotli`. If you see
+  that, turn brotli off for the checked address. A `deflate` answer may not match.
+- A `gzip` answer with more data after its end, such as two `gzip` files joined
+  together, can be `down` on Cloudflare with
+  `network error: Gzip decompression failed.`
+- On Docker / Node, `gzip`, `brotli` and `deflate` are decoded, also for
+  `ignore_tls` monitors. An answer compressed more than once is `down` with
+  `HTTP 200, not checked, the answer is compressed more than once`.
   On the `ignore_tls` path, `deflate` must be zlib-wrapped.
 - An empty body, a `204`, `205` or `304` answer, or a `HEAD` answer contains
   no keyword.
