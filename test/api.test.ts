@@ -108,6 +108,7 @@ const ROUTE_ANSWERS: Record<string, string> = {
   "GET /api/v1/monitors/:id": "401 401 503, 401 401 404",
   "PATCH /api/v1/monitors/:id": "401 401 503, 401 401 400",
   "DELETE /api/v1/monitors/:id": "401 401 503, 401 401 404",
+  "POST /api/v1/monitors/:id/check": "401 401 503, 401 401 404",
   "POST /api/v1/monitors/:id/pause": "401 401 503, 401 401 404",
   "POST /api/v1/monitors/:id/resume": "401 401 503, 401 401 404",
   "POST /api/v1/monitors/:id/test-alert": "401 401 503, 401 401 404",
