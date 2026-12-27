@@ -1705,10 +1705,13 @@ test("window edits use the stored exact end when only Starts changes; save plans
 
 test("controller: a check shows its result; one that outlives a sign-out or its monitor changes nothing", async () => {
   const fresh = monitor({ id: "m1", state: null });
+  let list = [fresh];
+  let reads = 0;
+  const settle = () => new Promise((r) => setTimeout(r, 0));
   let answer!: (m: ApiMonitor) => void;
   let refuse!: (e: unknown) => void;
   const c = new AppController({
-    monitors: async () => [fresh],
+    monitors: async () => (reads++, list),
     check: () => new Promise((resolve, reject) => void ([answer, refuse] = [resolve, reject])),
     signOut: async () => {},
     describe: () => "failed",
@@ -1716,9 +1719,23 @@ test("controller: a check shows its result; one that outlives a sign-out or its 
   await c.refresh();
   const checked = c.check("m1");
   assert.deepEqual(c.data.checking, ["m1"]);
-  answer(monitor({ id: "m1", state: "up" }));
+  list = [monitor({ id: "m1", state: "up" })];
+  answer(list[0]);
   await checked;
   assert.deepEqual([c.data.checking, c.data.monitors?.[0].state], [[], "up"]);
+  await settle();
+  assert.equal(reads, 2, "the list is read again, and the side page's changes with it");
+
+  const before = c.check("m1");
+  list = [monitor({ id: "m1", state: "up", url: "https://new.example.com/" })];
+  c.put(list[0]);
+  const shown = new Set<unknown>();
+  c.onChange = () => shown.add(c.data.monitors?.[0].url);
+  answer(monitor({ id: "m1", state: "up", url: "https://old.example.com/" }));
+  await before;
+  await settle();
+  assert.deepEqual([...shown], ["https://new.example.com/"], "an answer from before an edit is never shown");
+  c.onChange = undefined;
 
   const failed = c.check("m1");
   refuse(new ApiError(0, "offline", "x"));
@@ -1727,8 +1744,10 @@ test("controller: a check shows its result; one that outlives a sign-out or its 
 
   const deleted = c.check("m1");
   c.drop("m1");
+  list = [];
   answer(fresh);
   await deleted;
+  await settle();
   assert.deepEqual(c.data.monitors, [], "a monitor deleted meanwhile does not come back");
 
   const late = c.check("m1");

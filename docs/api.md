@@ -168,7 +168,7 @@ counts towards 4 keyword checks a minute, and at most 4 run in one tick.
 
 | Status | Body | When |
 |---|---|---|
-| `200` | the monitor | The check ran. The new result is the last one in `results`. There is no new one if Canary could not tell (a home device behind a tunnel that is down), or if the monitor was changed, paused or checked by the scheduler in the meantime. |
+| `200` | the monitor | The check ran. The new result is the last one in `results`. There is no new one if Canary could not tell (a home device behind a tunnel that is down) or if the monitor was paused in the meantime. If you change the monitor during the check, Canary checks it again with the new settings. |
 | `400` | `{"error": "invalid_request", ...}` | A push monitor: it waits for your heartbeats. |
 | `409` | `{"error": "paused", ...}` | The monitor is paused or in a maintenance window. |
 | `404` | `{"error": "not_found", ...}` | No such monitor. |

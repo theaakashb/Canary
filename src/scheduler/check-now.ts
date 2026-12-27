@@ -2,7 +2,7 @@ import { copiedRoutesGone, checkMonitor, type CheckTools } from "./tick.ts";
 import { HOME_UNREACHABLE, tunnelAlive } from "./http-check.ts";
 import { readSchedulerContext } from "./last-run.ts";
 import type { DbAdapter } from "../db/types.ts";
-import { commitOperations, pullCheckKey, type MonitorOperation, type MonitorRecord } from "../state/engine.ts";
+import { commitOperations, pullCheckKey, readMonitors, type MonitorOperation, type MonitorRecord } from "../state/engine.ts";
 import { HOME_ROUTES_SEEN_KEY } from "../sync/state.ts";
 
 /**
@@ -13,11 +13,18 @@ import { HOME_ROUTES_SEEN_KEY } from "../sync/state.ts";
  * same time only the first to end counts (`pullCheckKey`). Aborting `signal`
  * drops the check without a result.
  */
-export async function checkNow(
-  adapter: DbAdapter,
-  row: MonitorRecord,
-  tools: CheckTools & { signal?: AbortSignal; copyOn: boolean },
-): Promise<void> {
+export async function checkNow(adapter: DbAdapter, row: MonitorRecord, tools: NowTools): Promise<void> {
+  if (!(await checkOnce(adapter, row, tools))) return;
+  // Dropped, though no other check answered: an hour was closed or a setting changed meanwhile.
+  // The monitor may not be due for a day, so check it as it is now.
+  const now = (await readMonitors(adapter, [row.id])).get(row.id);
+  if (now && !now.paused && now.own_at === row.own_at) await checkOnce(adapter, now, tools);
+}
+
+type NowTools = CheckTools & { signal?: AbortSignal; copyOn: boolean };
+
+/** One check; true when its result was dropped because the monitor moved on. */
+async function checkOnce(adapter: DbAdapter, row: MonitorRecord, tools: NowTools): Promise<boolean> {
   const at = Date.now();
   const [context, seen] = await Promise.all([
     readSchedulerContext(adapter),
@@ -36,5 +43,7 @@ export async function checkNow(
         ? noResult(HOME_UNREACHABLE)
         : { kind: "pull", input: { status, message, latencyMs, at, checkedKey } };
   } else if (outcome.unclear !== undefined) operation = noResult(outcome.unclear);
-  if (operation && !tools.signal?.aborted) await commitOperations(adapter, [{ monitorId: row.id, operation }], { ...context, copyOn: tools.copyOn });
+  if (!operation || tools.signal?.aborted) return false;
+  const [committed] = await commitOperations(adapter, [{ monitorId: row.id, operation }], { ...context, copyOn: tools.copyOn });
+  return committed?.reason === "stale";
 }

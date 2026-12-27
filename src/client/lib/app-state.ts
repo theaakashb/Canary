@@ -182,17 +182,24 @@ export class AppController {
     this.setData({ monitors });
   }
 
-  /** Check a monitor now and show its result. */
+  /**
+   * Check a monitor now and show its result. The answer shows the monitor as it
+   * was then, so after any other change here only the list read behind it counts.
+   */
   async check(id: string): Promise<ApiMonitor> {
     const startedAt = this.model.epoch;
+    const changes = this.changes;
     const others = () => (this.data.checking ?? []).filter((x) => x !== id);
     this.setData({ checking: [...others(), id] });
     try {
       const checked = await this.deps.check!(id);
-      if (answerAccepted(this.model, startedAt) && this.data.monitors?.some((x) => x.id === id)) this.put(checked);
+      if (answerAccepted(this.model, startedAt) && changes === this.changes && this.data.monitors?.some((x) => x.id === id)) this.put(checked);
       return checked;
     } finally {
-      if (answerAccepted(this.model, startedAt)) this.setData({ checking: others() });
+      if (answerAccepted(this.model, startedAt)) {
+        this.setData({ checking: others() });
+        void this.refresh();
+      }
     }
   }
 

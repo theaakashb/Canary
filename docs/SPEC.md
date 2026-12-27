@@ -262,7 +262,7 @@ One tick a minute on Cloudflare (the Cron Trigger), every 10 s on Node: an in-pr
 4. **Write:** one `batch()` with every pull result, the monitors due for evaluation (push deadline, sub-check expiry, hour end, and every monitor after a gap, see `isEvaluationDue`), the new last-run time, which also releases the lease, and, in the first tick of each clock hour, the retention deletes. All use the tick's start time. A monitor that is not due is not written.
    - A tick evaluates at most 60 monitors on Cloudflare (1,000 on Node), oldest `evaluated_at` first, so its CPU time stays bounded; the rest go first on the next tick, and none starves.
    - When those include monitors still to be taken through a gap, the tick also stores the gap's window in `scheduler_state`, so they get it on later ticks after the last-run time has moved on. The last tick that closes it clears it.
-   - A pull result is dropped, and the monitor stays due, when the monitor's check settings (type, URL, method, expected status, timeout, threshold, redirects, `ignore_tls`, `basic_auth`, `request_headers`, `keyword`, `keyword_inverted`, `json_path`, `json_value`) changed during the check, when it already holds a newer result, or when anything else was recorded for it meanwhile (`evaluated_at` moved): the result of a check on request, a pause and resume, or a closed hour. So two checks at the same moment count as one failure, not two.
+   - A pull result is dropped, and the monitor stays due, when the monitor's check settings (type, URL, method, expected status, timeout, threshold, redirects, `ignore_tls`, `basic_auth`, `request_headers`, `keyword`, `keyword_inverted`, `json_path`, `json_value`) changed during the check, when it already holds a newer result, or when anything else was recorded for it meanwhile (`evaluated_at` moved): the result of a check on request, a pause and resume, or a closed hour. So two checks at the same moment count as one failure, not two. A monitor whose scheduled check was dropped is still due, unless the other check gave a result.
    - Monitors that lost their race are read again and retried (see Concurrent results).
    - If the batch fails, the tick releases the lease and the last-run time stays where it was. Finishing a tick never moves the last-run time back, and never releases or overwrites a lease or gap that a newer tick holds.
 5. **Send:** only after the write `batch()` succeeded: the stored alerts, then the self-heartbeat (see Alerts). The heartbeat follows the alerts so it can say whether they could be delivered. After it, the owner's agent may be asked about a `down` just delivered (see Asking your own agent). A tick whose write failed, or that did not get the lease, sends neither.
@@ -270,11 +270,11 @@ One tick a minute on Cloudflare (the Cron Trigger), every 10 s on Node: an in-pr
 **A check on request.** `POST /api/v1/monitors/:id/check` runs one check of one pull monitor at once and answers with the monitor (`src/scheduler/check-now.ts`). The admin page asks for it after saving a monitor, after Resume, and when someone presses "Check now", so the first result does not wait for a tick and then for the page's next refresh.
 
 - It is the same check as the tick's, with the same limits, refusals, home routes and state engine, and its result counts the same: a failure adds to the failures so far, and one after the other can make the monitor `down`.
-- It does not take the lease. If a tick checks the same monitor at that moment, the first of the two to end counts and the other is dropped. The rules for dropping a result under Write above hold for both.
+- It does not take the lease. If a tick checks the same monitor at that moment, the first of the two to end counts and the other is dropped. The rules for dropping a result under Write above hold for both. If its result is dropped and no other check gave one, for example because an hour was closed meanwhile, it checks the monitor once more: the next scheduled check may be a day away.
 - An alert is stored with the result and sent by the next tick.
 - The monitor is next due one interval after the result, at the first tick from then. On Cloudflare a 1-minute monitor can therefore go up to about 110 s until its next check, once per request.
 - Push monitors are refused (400), and so are paused ones and those in a maintenance window (409). There is no rate limit: only the admin can ask, and the page allows one check of a monitor at a time.
-- On Cloudflare it uses the subrequests of its own request, at most 5 (4 with redirects, 1 for the tunnel check), so it takes nothing from a tick.
+- On Cloudflare it uses the subrequests of its own request, at most 5 (4 with redirects, 1 for the tunnel check) and twice that when it checks once more, so it takes nothing from a tick.
 
 On Node, stopping the process stops the timer: the running tick starts no new checks, drops the ones in flight without a result, writes the rest, releases the lease and sends nothing.
 
@@ -364,7 +364,7 @@ Trade-off: past the last 60 results, there are hourly figures and state changes 
 
 **A monitor checked every minute** writes about 1,540 rows a day, measured on local D1: 1,440 monitor rows, 48 for the 24 new hourly rollups and 25 for the daily one (2 when new, then 1 per update), plus 25 when retention later deletes those rollups. A deleted row costs 1 row written on local D1, whatever its indexes.
 
-**A check on request** writes the rows a scheduled one would: 1, the hourly and daily rows of the hours it closes (5 in all for one hour, 9 for three, measured on local D1), and those of a change of state. Each save, resume or press of "Check now" is one such check, and the next scheduled one comes an interval after it. It does not mark the public status snapshot.
+**A check on request** writes the rows a scheduled one would: 1, the hourly and daily rows of the hours it closes (5 in all for one hour, 9 for three, measured on local D1), and those of a change of state. Each save, resume or press of "Check now" is one such check, and the next scheduled one comes an interval after it. It does not mark the public status snapshot. The page reads the list once more after it.
 
 **Fixed costs:**
 
