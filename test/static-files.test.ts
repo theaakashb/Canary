@@ -118,7 +118,7 @@ test("a browser that has the file gets a 304 without it, until the content chang
       }
     }
     for (const other of ['"other"', '"one,*,two"']) assert.equal((await get(path, { "If-None-Match": other })).status, 200);
-    const range = await get(path, { "If-None-Match": tag, Range: "bytes=0-0" });
+    const range = await get(path, { "If-None-Match": (await get(path)).headers.get("etag")!, Range: "bytes=0-0" });
     assert.deepEqual([range.status, range.headers.get("content-range")], [304, null]);
   }
 
@@ -134,6 +134,19 @@ test("a browser that has the file gets a 304 without it, until the content chang
   await rename(`${font}.new`, font);
   const swapped = await get("/status/fonts/Geist.woff2", { "If-None-Match": changed.headers.get("etag")! });
   assert.deepEqual([swapped.status, await swapped.text()], [200, "a new FONT"], "also with the same date and size");
+});
+
+test("an old compressed copy sent during a change by hand is not kept once the copy is new", async () => {
+  const file = join(root, "status", "app.js");
+  const { atime, mtime } = await stat(file);
+  await writeFile(file, SCRIPT.replaceAll("canary", "finch!"));
+  await utimes(file, atime, mtime);
+  const between = await get("/status/app.js", { "Accept-Encoding": "gzip" });
+  assert.equal(gunzipSync(await bytes(between)).toString(), SCRIPT, "the copy is not older than its file");
+  precompress(root);
+  const later = await get("/status/app.js", { "Accept-Encoding": "gzip", "If-None-Match": between.headers.get("etag")! });
+  assert.equal(later.status, 200);
+  assert.match(gunzipSync(await bytes(later)).toString(), /finch/);
 });
 
 test("a missing hashed file stays a 404, also for a browser that knows the page it would fall back to", async () => {

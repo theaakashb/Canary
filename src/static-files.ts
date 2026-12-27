@@ -67,10 +67,10 @@ function freshCopy(path: string, accepted: string[]): { name: string; path: stri
 const tags = new Map<string, { version: string; tag: string }>();
 
 /**
- * A file's ETag, from its content: a date alone goes backwards when an older
- * image is started again. Weak, because the copies share it. Read again only
- * when the file changed, by its inode and change time: a file put in its place
- * can have the same date and size.
+ * The ETag of the file that is sent, from its content: a date alone goes
+ * backwards when an older image is started again. Read again only when the file
+ * changed, by its inode and change time: a file put in its place can have the
+ * same date and size. Weak, so that a proxy may compress the answer.
  */
 function etag(path: string): string {
   const { ino, ctimeMs, size } = statSync(path);
@@ -96,7 +96,9 @@ export function serveFiles(options: { root: string; path?: string }): Middleware
     const headers = new Headers(response.headers);
     const compressible = COMPRESSIBLE.test(found);
     if (compressible) headers.append("Vary", "Accept-Encoding");
-    const tag = etag(found);
+    // A range counts bytes of the file itself.
+    const copy = !compressible || c.req.header("Range") ? undefined : freshCopy(found, acceptedEncodings(c.req.header("Accept-Encoding")));
+    const tag = etag(copy?.path ?? found);
     headers.set("ETag", tag);
     if (hasTag(c.req.header("If-None-Match"), tag)) {
       await response.body?.cancel();
@@ -104,8 +106,6 @@ export function serveFiles(options: { root: string; path?: string }): Middleware
       headers.delete("Content-Range");
       return new Response(null, { status: 304, headers });
     }
-    // A range counts bytes of the file itself.
-    const copy = !compressible || c.req.header("Range") ? undefined : freshCopy(found, acceptedEncodings(c.req.header("Accept-Encoding")));
     if (!copy) return new Response(response.body, { status: response.status, headers });
     headers.set("Content-Encoding", copy.name);
     headers.set("Content-Length", String(copy.size));
