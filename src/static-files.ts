@@ -1,9 +1,11 @@
 // Static files on Node: the build writes a brotli and a gzip copy beside each
 // compressible file, and the server sends one when the browser accepts it.
-// (Cloudflare compresses at its edge, so its build has no copies.)
+// (Cloudflare compresses at its edge, so its build has no copies.) A browser
+// that still has the file is told so instead of getting it again, as Cloudflare does.
 
 import { serveStatic } from "@hono/node-server/serve-static";
 import type { MiddlewareHandler } from "hono";
+import { createHash } from "node:crypto";
 import { createReadStream, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -62,16 +64,45 @@ function freshCopy(path: string, accepted: string[]): { name: string; path: stri
   return undefined;
 }
 
-/** `serveStatic`, which finds and checks the file, then the copy in its place. */
+const tags = new Map<string, { mtimeMs: number; size: number; tag: string }>();
+
+/**
+ * A file's ETag, from its content: a date alone goes backwards when an older
+ * image is started again. Weak, because the copies share it. Read again only
+ * when the file changed.
+ */
+function etag(path: string): string {
+  const { mtimeMs, size } = statSync(path);
+  const known = tags.get(path);
+  if (known?.mtimeMs === mtimeMs && known.size === size) return known.tag;
+  const tag = `W/"${createHash("sha256").update(readFileSync(path)).digest("base64url").slice(0, 22)}"`;
+  tags.set(path, { mtimeMs, size, tag });
+  return tag;
+}
+
+/** Whether an If-None-Match header names the tag; strong and weak tags compare alike here. */
+function hasTag(header: string | undefined, tag: string): boolean {
+  return (header ?? "").split(",").some((part) => part.trim() === "*" || part.trim().replace(/^W\//, "") === tag.slice(2));
+}
+
+/** `serveStatic`, which finds and checks the file, then a 304 or the copy in its place. */
 export function serveFiles(options: { root: string; path?: string }): MiddlewareHandler {
   return async (c, next) => {
     let found: string | undefined;
     const response = await serveStatic({ ...options, onFound: (path) => void (found = path) })(c, next);
-    if (!response || !found || !COMPRESSIBLE.test(found)) return response;
+    if (!response || !found) return response;
     const headers = new Headers(response.headers);
-    headers.append("Vary", "Accept-Encoding");
+    const compressible = COMPRESSIBLE.test(found);
+    if (compressible) headers.append("Vary", "Accept-Encoding");
+    const tag = etag(found);
+    headers.set("ETag", tag);
+    if (hasTag(c.req.header("If-None-Match"), tag)) {
+      await response.body?.cancel();
+      headers.delete("Content-Length");
+      return new Response(null, { status: 304, headers });
+    }
     // A range counts bytes of the file itself.
-    const copy = c.req.header("Range") ? undefined : freshCopy(found, acceptedEncodings(c.req.header("Accept-Encoding")));
+    const copy = !compressible || c.req.header("Range") ? undefined : freshCopy(found, acceptedEncodings(c.req.header("Accept-Encoding")));
     if (!copy) return new Response(response.body, { status: response.status, headers });
     headers.set("Content-Encoding", copy.name);
     headers.set("Content-Length", String(copy.size));
