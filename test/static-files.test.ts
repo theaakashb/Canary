@@ -1,6 +1,6 @@
 // Compressed static files on Node.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -117,7 +117,9 @@ test("a browser that has the file gets a 304 without it, until the content chang
         assert.equal(known.headers.get("content-length"), null);
       }
     }
-    assert.equal((await get(path, { "If-None-Match": '"other"' })).status, 200);
+    for (const other of ['"other"', '"one,*,two"']) assert.equal((await get(path, { "If-None-Match": other })).status, 200);
+    const range = await get(path, { "If-None-Match": tag, Range: "bytes=0-0" });
+    assert.deepEqual([range.status, range.headers.get("content-range")], [304, null]);
   }
 
   const font = join(root, "status", "fonts", "Geist.woff2");
@@ -126,6 +128,12 @@ test("a browser that has the file gets a 304 without it, until the content chang
   await utimes(font, new Date(0), new Date(0));
   const changed = await get("/status/fonts/Geist.woff2", { "If-None-Match": old });
   assert.deepEqual([changed.status, await changed.text()], [200, "a new font"], "also when its date is older");
+
+  await writeFile(`${font}.new`, "a new FONT");
+  await utimes(`${font}.new`, new Date(0), new Date(0));
+  await rename(`${font}.new`, font);
+  const swapped = await get("/status/fonts/Geist.woff2", { "If-None-Match": changed.headers.get("etag")! });
+  assert.deepEqual([swapped.status, await swapped.text()], [200, "a new FONT"], "also with the same date and size");
 });
 
 test("a missing hashed file stays a 404, also for a browser that knows the page it would fall back to", async () => {

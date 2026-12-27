@@ -64,25 +64,27 @@ function freshCopy(path: string, accepted: string[]): { name: string; path: stri
   return undefined;
 }
 
-const tags = new Map<string, { mtimeMs: number; size: number; tag: string }>();
+const tags = new Map<string, { version: string; tag: string }>();
 
 /**
  * A file's ETag, from its content: a date alone goes backwards when an older
  * image is started again. Weak, because the copies share it. Read again only
- * when the file changed.
+ * when the file changed, by its inode and change time: a file put in its place
+ * can have the same date and size.
  */
 function etag(path: string): string {
-  const { mtimeMs, size } = statSync(path);
+  const { ino, ctimeMs, size } = statSync(path);
+  const version = `${ino} ${ctimeMs} ${size}`;
   const known = tags.get(path);
-  if (known?.mtimeMs === mtimeMs && known.size === size) return known.tag;
+  if (known?.version === version) return known.tag;
   const tag = `W/"${createHash("sha256").update(readFileSync(path)).digest("base64url").slice(0, 22)}"`;
-  tags.set(path, { mtimeMs, size, tag });
+  tags.set(path, { version, tag });
   return tag;
 }
 
 /** Whether an If-None-Match header names the tag; strong and weak tags compare alike here. */
-function hasTag(header: string | undefined, tag: string): boolean {
-  return (header ?? "").split(",").some((part) => part.trim() === "*" || part.trim().replace(/^W\//, "") === tag.slice(2));
+function hasTag(header = "", tag: string): boolean {
+  return header.trim() === "*" || header.match(/"[^"]*"/g)?.includes(tag.slice(2)) === true;
 }
 
 /** `serveStatic`, which finds and checks the file, then a 304 or the copy in its place. */
@@ -99,6 +101,7 @@ export function serveFiles(options: { root: string; path?: string }): Middleware
     if (hasTag(c.req.header("If-None-Match"), tag)) {
       await response.body?.cancel();
       headers.delete("Content-Length");
+      headers.delete("Content-Range");
       return new Response(null, { status: 304, headers });
     }
     // A range counts bytes of the file itself.
