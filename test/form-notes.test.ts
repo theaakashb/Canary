@@ -6,13 +6,14 @@ import { test } from "node:test";
 import { El, page, settle } from "./helpers/dom.ts";
 
 // What these screens ask of an element or the page beyond the shared DOM.
-Object.assign(El.prototype, { matches: () => false, closest: () => null, hasAttribute: () => false, showModal() {}, close() {} });
-Object.assign(page, { addEventListener() {}, getElementById: () => null });
-Object.assign(globalThis, { HTMLElement: El });
+Object.assign(El.prototype, { matches: () => false, closest: () => null, hasAttribute: () => false, showModal() {}, close() {}, querySelector: () => null });
+Object.assign(page, { addEventListener() {}, getElementById: () => null, querySelectorAll: () => [], documentElement: { classList: { add() {}, remove() {} } } });
+Object.assign(globalThis, { HTMLElement: El, CSS: { escape: String } });
 
 const { h, render } = await import(String("preact"));
 // Computed paths: the server type check must not pull in browser code or its DOM types.
 const { EditPage } = await import(new URL("../src/client/ui/edit.tsx", import.meta.url).href);
+const { SidePage } = await import(new URL("../src/client/ui/side.tsx", import.meta.url).href);
 const { Selection } = await import(new URL("../src/client/ui/select.tsx", import.meta.url).href);
 const { PauseDialog } = await import(new URL("../src/client/ui/dialogs.tsx", import.meta.url).href);
 
@@ -264,4 +265,54 @@ test("the demo's tour fills in every field it needs, leaves typed text alone and
   assert.deepEqual([typed.field("Name").value, typed.field("Address").value], ["Mine", "https://my-site.example.com/"]);
   assert.equal(typed.root.all((el) => el.id === "f-bot").length, 0, "no channel is picked for a form the visitor started");
   assert.equal(page.activeElement, typed.field("Name"));
+});
+
+test("saving a web monitor checks it at once; a push monitor or a save that changed nothing does not", async (t) => {
+  const web = { id: "one", name: "Website", type: "pull", url: "https://example.com/", method: "GET", interval_seconds: 60, timeout_ms: 8000, grace_seconds: 0, paused: false, notify_type: null, results: [] };
+  const checked: string[] = [];
+  const actions = { put() {}, navigate() {}, say() {}, sessionExpired() {}, check: async (id: string) => void checked.push(id) };
+  const save = async (kind: string, existing: object | undefined, type: Record<string, string>, body: object) => {
+    const root = new El("div");
+    render(h(EditPage as never, { kind, existing, data: { monitors: [], installation: null, now: 0 }, actions }), root as never);
+    t.after(() => render(null, root as never));
+    await settle();
+    const form = drive(root);
+    for (const [label, text] of Object.entries(type)) await form.type(form.field(label), text);
+    answers(t, { status: 200, body });
+    await form.fire(root.all((el) => el.localName === "form")[0]!, "submit");
+  };
+  await save("pull", undefined, { Name: "Website", Address: "https://example.com/" }, web);
+  assert.deepEqual(checked, ["one"]);
+  await save("pull", web, {}, web);
+  await save("pull", web, { Name: "Renamed" }, { ...web, paused: true });
+  await save("push", undefined, { Name: "Backup" }, { ...web, type: "push" });
+  assert.deepEqual(checked, ["one"], "unchanged, paused or push");
+});
+
+test("the side page checks on request and says what came back", async (t) => {
+  const web = { id: "one", name: "Website", type: "pull", url: "https://example.com/", method: "GET", interval_seconds: 60, timeout_ms: 8000, grace_seconds: 0, paused: false, paused_until: null, notify_type: null, state: null, results: [], subchecks: [], days: [], fail_count: 0, failures_for_down: 2, created_at: 0 };
+  const root = new El("div");
+  t.after(() => render(null, root as never));
+  let answer: () => Promise<object> = async () => web;
+  const show = async (monitor: object, checking: string[] = []) => {
+    const actions = { put() {}, navigate() {}, say() {}, sessionExpired() {}, check: () => answer() };
+    render(h(SidePage as never, { id: "one", data: { monitors: [monitor], installation: null, now: 1000, checking }, actions }), root as never);
+    await settle();
+  };
+  const button = () => root.all((el) => el.localName === "button" && /^Check/.test(el.text))[0];
+  await show(web, ["one"]);
+  assert.match(root.text, /Checking it now\./);
+  assert.equal(button()?.text, "Checking");
+  await show(web);
+  assert.match(root.text, /Waiting for the first check\./);
+  answer = async () => ({ ...web, results: [{ at: 900, status: "down", latency_ms: 5, message: "HTTP 503" }] });
+  await drive(root).press("Check now");
+  assert.match(root.text, /Checked\. HTTP 503\./);
+  answer = async () => web;
+  await drive(root).press("Check now");
+  assert.match(root.text, /Checked, without a clear result\./);
+  await show({ ...web, fail_count: 1 });
+  assert.match(root.text, /1 of 2 failed checks\./, "a new monitor says at once that its address fails");
+  await show({ ...web, paused: true });
+  assert.equal(button(), undefined);
 });

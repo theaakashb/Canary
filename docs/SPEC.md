@@ -75,9 +75,9 @@ Both targets share the UI (Vite SPA), schema, API and state logic. Target differ
 
 `failures_for_down` (migration 0021, default 2) is how many failed checks in a row make a pull monitor `down`, 1 to 10. Push monitors do not have it: a missed deadline or a pushed `down` counts at once.
 
-- **While failures are counted** the monitor keeps the state it had, `up` or `degraded`, and the time is credited to that state. A monitor that has never had a result, or lost its state to "no data", keeps showing no data. Each failure is in the recent results. The admin page says how many failures there are so far when the number is above 2. The badge and the public status page show the kept state.
+- **While failures are counted** the monitor keeps the state it had, `up` or `degraded`, and the time is credited to that state. A monitor that has never had a result, or lost its state to "no data", keeps showing no data. Each failure is in the recent results. The admin page says how many failures there are so far when the number is above 2, and for a monitor without a state at any number, so a wrong address shows after the first check. The badge and the public status page show the kept state.
 - **The outage is dated from the failure that reaches the number**, in the event, the alert, the uptime and the message to the owner's agent. With 1 that is the first failure.
-- **No faster re-check.** Every failure is counted at the monitor's own interval, so the number adds no checks and the limits of a tick stay as they are, also when many monitors fail at once.
+- **No faster re-check.** Canary itself counts every failure at the monitor's own interval, so the number adds no checks and the limits of a tick stay as they are, also when many monitors fail at once.
 - **What resets the count:** an `up` or `degraded` result, a change of the check settings (`checkChanged`), and a pause or maintenance window. "No data" from a home route is no result and does not add to it.
 - **Exception at 2.** With the default number a pause or a window leaves the count alone, as before the number could be set: one failure before a pause and one right after it are `down`. This keeps existing monitors exactly as they were.
 - **Changing the number** keeps the count and writes no event or alert. The next result is judged by the new number. A monitor that is `down` stays `down` until a check works, also when the number is raised. If a home route loses such a monitor to "no data", it shows no data until the failures reach the new number.
@@ -267,6 +267,15 @@ One tick a minute on Cloudflare (the Cron Trigger), every 10 s on Node: an in-pr
    - If the batch fails, the tick releases the lease and the last-run time stays where it was. Finishing a tick never moves the last-run time back, and never releases or overwrites a lease or gap that a newer tick holds.
 5. **Send:** only after the write `batch()` succeeded: the stored alerts, then the self-heartbeat (see Alerts). The heartbeat follows the alerts so it can say whether they could be delivered. After it, the owner's agent may be asked about a `down` just delivered (see Asking your own agent). A tick whose write failed, or that did not get the lease, sends neither.
 
+**A check on request.** `POST /api/v1/monitors/:id/check` runs one check of one pull monitor at once and answers with the monitor (`src/scheduler/check-now.ts`). The admin page asks for it after saving a monitor, after Resume, and when someone presses "Check now", so the first result does not wait for a tick and then for the page's next refresh.
+
+- It is the same check as the tick's, with the same limits, refusals, home routes and state engine, and its result counts the same: a failure adds to the failures so far, and one after the other can make the monitor `down`.
+- It does not take the lease. If a tick checks the same monitor at that moment, the older of the two results is dropped, as is a result for settings that changed during the check.
+- An alert is stored with the result and sent by the next tick.
+- The monitor is next due one interval after the result, at the first tick from then. On Cloudflare a 1-minute monitor can therefore go up to about 110 s until its next check, once per request.
+- Push and paused monitors are refused (400 and 409). There is no rate limit: only the admin can ask, and the page allows one check of a monitor at a time.
+- On Cloudflare it uses the subrequests of its own request, at most 5 (4 with redirects, 1 for the tunnel check), so it takes nothing from a tick.
+
 On Node, stopping the process stops the timer: the running tick starts no new checks, drops the ones in flight without a result, writes the rest, releases the lease and sends nothing.
 
 **Order of a tick on Cloudflare.** Due checks take the 40 places from the top of this table, oldest result first within a row. A check left out stays due. Web checks also start before port checks.
@@ -354,6 +363,8 @@ An index entry counts as a written row. A row per heartbeat costs about 6 rows p
 Trade-off: past the last 60 results, there are hourly figures and state changes but no individual checks. For a 1-minute monitor that is one hour of per-check bars. The UI shows those, then hourly bars for 7 days, then daily bars (`GET /api/v1/monitors/:id/history`).
 
 **A monitor checked every minute** writes about 1,540 rows a day, measured on local D1: 1,440 monitor rows, 48 for the 24 new hourly rollups and 25 for the daily one (2 when new, then 1 per update), plus 25 when retention later deletes those rollups. A deleted row costs 1 row written on local D1, whatever its indexes.
+
+**A check on request** writes the same rows as a scheduled one, and the next scheduled one comes an interval later, so saving or resuming a monitor adds none. Each extra press of "Check now" writes 1 row, up to 5 when it closes an hour, and those of any change of state. It does not mark the public status snapshot, and the page reads the list once more afterwards.
 
 **Fixed costs:**
 
@@ -631,7 +642,7 @@ Measured on local D1 over a full clock hour, with a tick every minute:
 - When the token is unset, short or invalid, every `/api/v1` route refuses with 503 and the Node server logs why; the health route still answers.
 - No endpoint runs SQL or restarts anything. The admin token is never returned.
 
-**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause` and `/resume`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `POST /api/v1/monitors/bulk` (chosen monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds`, `public_history_days`, `public_notice` and `standby_for`), `GET|PATCH /api/v1/agent`, `POST /api/v1/agent/secret`, `GET /api/v1/agent/preview`, `POST /api/v1/agent/test`, `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
+**Routes:** `POST /api/v1/session` (sign-in), `DELETE /api/v1/session` (sign-out), `GET|POST /api/v1/monitors`, `GET|PATCH|DELETE /api/v1/monitors/:id`, `POST /api/v1/monitors/:id/pause`, `/resume` and `/check`, `POST /api/v1/monitors/pause` and `/resume` (all monitors), `POST /api/v1/monitors/bulk` (chosen monitors), `GET /api/v1/monitors/:id/uptime` and `/history`, `GET /api/v1/installation`, `GET|POST /api/v1/maintenance-windows`, `GET|PATCH|DELETE /api/v1/maintenance-windows/:id`, `POST /api/v1/maintenance-windows/:id/end`, `GET|PATCH /api/v1/settings` (`visibility`, `public_refresh_seconds`, `public_history_days`, `public_notice` and `standby_for`), `GET|PATCH /api/v1/agent`, `POST /api/v1/agent/secret`, `GET /api/v1/agent/preview`, `POST /api/v1/agent/test`, `POST /api/v1/sync` (authorised by `SYNC_TOKEN`), and `GET /api/v1/sync` and `POST /api/v1/sync/confirm` (admin).
 
 - Every route other than sign-in and the copy endpoint rejects a missing or wrong credential with 401. An `Authorization` header is checked as a Bearer token only.
 - Admin responses carry `Cache-Control: no-store`.

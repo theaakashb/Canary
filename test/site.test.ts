@@ -183,6 +183,22 @@ test("add, edit, pause, resume and delete work against the stand-in", async () =
   assert.equal(((await env.call("GET", "/monitors")).data.monitors as ApiMonitor[]).length, 18);
 });
 
+test("the stand-in checks a monitor on request, and leaves a check that is about to come to its own moment", async () => {
+  const env = setup();
+  const made = (await env.call("POST", "/monitors", { name: "My site", type: "pull", url: "https://my-site.example.com/", interval_seconds: 60 })).data as unknown as ApiMonitor;
+  const check = async () => (await env.call("POST", `/monitors/${made.id}/check`)).data as unknown as ApiMonitor;
+  assert.equal((await check()).state, null, "the first check comes a second after saving, as the tour shows it");
+  env.advance(1200);
+  const before = env.standin.getMonitor(made.id)!.results.length;
+  env.advance(5000);
+  const checked = await check();
+  assert.deepEqual([checked.state, checked.results.length], ["up", before + 1]);
+  await env.call("POST", `/monitors/${made.id}/pause`, {});
+  assert.equal((await env.call("POST", `/monitors/${made.id}/check`)).status, 409);
+  const push = (await env.call("POST", "/monitors", { name: "Backup", type: "push", interval_seconds: 3600 })).data;
+  assert.equal((await env.call("POST", `/monitors/${push.id as string}/check`)).status, 400);
+});
+
 test("the tour's failures and recovery make the real alert text and a ring on today", async () => {
   const env = setup();
   const created = (await env.call("POST", "/monitors", { name: "My site", type: "pull", url: "https://my-site.example.com/", interval_seconds: 60 })).data as unknown as ApiMonitor;

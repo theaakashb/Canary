@@ -44,10 +44,9 @@ export function retentionBatch(monitors: number): { hourly: number; daily: numbe
   return { hourly: 2 * monitors + 20, daily: Math.ceil(monitors / 12) + 5, events: 30 };
 }
 
-export interface TickOptions {
+/** What a target checks with: its limits and its ways to reach a monitor. */
+export interface CheckTools {
   limits: TickLimits;
-  /** The tick's start time: the evaluation time of everything in the tick. */
-  now?: number;
   fetch?: FetchLike;
   /**
    * Sends the requests of monitors with `ignore_tls`, without certificate
@@ -59,6 +58,11 @@ export interface TickOptions {
   connect?: ConnectLike;
   /** Routes to devices at home (Cloudflare only); without them nothing changes. */
   homeRoutes?: HomeRoutes;
+}
+
+export interface TickOptions extends CheckTools {
+  /** The tick's start time: the evaluation time of everything in the tick. */
+  now?: number;
   /** Aborting it stops the tick: no new checks start, running ones are dropped, the rest is written. */
   signal?: AbortSignal;
   /** Wall clock for the deadline and latencies. Defaults to `Date.now`. */
@@ -361,6 +365,41 @@ function finishStatement(
     .bind(startedAt, leaseId, pending?.from ?? null, leaseId, pending?.to ?? null, leaseId, leaseId);
 }
 
+/**
+ * The origins a copied monitor may no longer be checked at, by monitor id. A
+ * new route is remembered here, before its first check, so that a copied
+ * monitor is never sent over the public internet once the route is gone.
+ */
+export async function copiedRoutesGone(
+  adapter: DbAdapter,
+  homeRoutes: HomeRoutes | undefined,
+  seen: string | undefined,
+): Promise<(id: string) => ReadonlySet<string>> {
+  const routes = homeRoutes?.routes;
+  const stored = parseHomeRoutesSeen(seen);
+  const added = [...(routes?.keys() ?? [])].filter((origin) => !stored.origins.includes(origin));
+  const origins = [...stored.origins, ...added];
+  if (added.length > 0) {
+    await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, formatHomeRoutesSeen({ origins, held: stored.held }));
+  }
+  return (id) => {
+    const held = stored.held.filter((entry) => entry.only.includes(id)).flatMap((entry) => entry.origins);
+    return new Set([...origins, ...held].filter((origin) => !routes?.has(origin)));
+  };
+}
+
+/** One check of a pull monitor, by its address: a port or a web check. */
+export function checkMonitor(
+  row: MonitorRecord,
+  tools: CheckTools & { signal?: AbortSignal; clock?: () => number },
+  goneRoutes: ReadonlySet<string>,
+): Promise<PortCheckOutcome> {
+  const { limits, connect, insecureFetch, homeRoutes, signal, clock: now } = tools;
+  if (isPortUrl(row.url)) return runPortCheck(row, limits, { connect, signal, now });
+  const doFetch: FetchLike = tools.fetch ?? ((input, init) => fetch(input, init));
+  return runHttpCheck(row, limits, { fetch: doFetch, insecureFetch, homeRoutes, goneRoutes, signal, now });
+}
+
 /** Order for evaluations: the oldest `evaluated_at` first, so none starves under the cap. */
 function byEvaluatedAt(a: MonitorRecord, b: MonitorRecord): number {
   return (a.evaluated_at ?? 0) - (b.evaluated_at ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -388,7 +427,6 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
   const clock = options.clock ?? Date.now;
   const wallStart = clock();
   const startedAt = options.now ?? wallStart;
-  const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const leaseId = crypto.randomUUID();
   const report: TickReport = {
     ran: false,
@@ -476,19 +514,11 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
     report.due = plan.checks.length + plan.deferred.length;
     report.deferred = plan.deferred.length;
 
-    // Remember a new route before its first check, so that a copied monitor
-    // is never sent over the public internet once the route is gone.
-    const routes = options.homeRoutes?.routes;
-    const stored = parseHomeRoutesSeen((routesSeenRow?.results[0] as { value: string } | undefined)?.value);
-    const added = [...(routes?.keys() ?? [])].filter((origin) => !stored.origins.includes(origin));
-    const origins = [...stored.origins, ...added];
-    if (added.length > 0) {
-      await writeSetting(adapter, HOME_ROUTES_SEEN_KEY, formatHomeRoutesSeen({ origins, held: stored.held }));
-    }
-    const goneRoutes = (id: string) => {
-      const held = stored.held.filter((entry) => entry.only.includes(id)).flatMap((entry) => entry.origins);
-      return new Set([...origins, ...held].filter((origin) => !routes?.has(origin)));
-    };
+    const goneRoutes = await copiedRoutesGone(
+      adapter,
+      options.homeRoutes,
+      (routesSeenRow?.results[0] as { value: string } | undefined)?.value,
+    );
 
     const results = new Map<string, { result: CheckResult; key: string }>();
     /** Failures that count only if the tunnel works. */
@@ -502,16 +532,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
         return true;
       }
       report.checks += 1;
-      const outcome: PortCheckOutcome = isPortUrl(row.url)
-        ? await runPortCheck(row, limits, { connect: options.connect, signal: options.signal, now: clock })
-        : await runHttpCheck(row, limits, {
-            fetch: doFetch,
-            insecureFetch: options.insecureFetch,
-            homeRoutes: options.homeRoutes,
-            goneRoutes: goneRoutes(row.id),
-            signal: options.signal,
-            now: clock,
-          });
+      const outcome = await checkMonitor(row, { ...options, clock }, goneRoutes(row.id));
       report.subrequests += outcome.subrequests;
       if (outcome.result) {
         (outcome.needsTunnel ? doubted : results).set(row.id, { result: outcome.result, key: pullCheckKey(row) });

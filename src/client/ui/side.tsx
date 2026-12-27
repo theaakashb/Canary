@@ -258,7 +258,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   }
   // Counting failures: with 1 there is nothing to count, and at 2 the next check decides.
   const needed = m.failures_for_down ?? 2;
-  const counting = !push && needed > 2 && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
+  const checking = data.checking?.includes(m.id) === true;
+  const counting = !push && (needed > 2 || kind === "nodata") && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
   if (counting) {
     notices.push(
       <Notice key="count" lead={`${m.fail_count} of ${needed} failed checks.`}>
@@ -270,7 +271,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     // The count above says more than "Waiting for the first check".
   } else if (kind === "nodata" && !push && m.own_message) {
     notices.push(<Notice key="nd" lead={`${m.own_message}.`}>{last ? `Last result: ${when(last.at, now)}.` : "No check has worked yet."}</Notice>);
-  } else if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : "Waiting for the first check."}</Notice>);
+  } else if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : checking ? "Checking it now." : "Waiting for the first check."}</Notice>);
   if (m.alert_failure) {
     const f = failureText(m.alert_failure, now);
     notices.push(
@@ -290,13 +291,28 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   async function resume() {
     setBusy(true);
     try {
-      actions.put(await api.resume(m.id));
+      const resumed = await api.resume(m.id);
+      actions.put(resumed);
       setSaid({ ok: true, text: "Resumed." });
+      if (!push && !resumed.paused) actions.check(m.id).catch(() => undefined);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else setSaid({ ok: false, text: problemText(error) });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function check() {
+    setSaid(undefined);
+    try {
+      const checked = await actions.check(m.id);
+      const result = checked.results.at(-1);
+      // No newer result: the check could not tell, or the monitor was changed meanwhile.
+      setSaid({ ok: true, text: result && result.at !== last?.at ? `Checked. ${sentence(result.message || WORD[result.status])}` : "Checked, without a clear result." });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else setSaid({ ok: false, text: problemText(error) });
     }
   }
 
@@ -371,6 +387,11 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </div>
       {notices.slice(0, 2)}
       <div class="cn-row-actions">
+        {push || m.paused ? null : (
+          <button type="button" class="cn-btn cn-btn-outline" disabled={busy || checking} onClick={() => void check()}>
+            {checking ? "Checking" : "Check now"}
+          </button>
+        )}
         {readOnly ? null : m.paused && kind !== "maintenance" ? (
           <button type="button" class="cn-btn cn-btn-outline" disabled={busy} onClick={() => void resume()}>
             Resume

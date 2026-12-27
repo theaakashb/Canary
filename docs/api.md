@@ -55,6 +55,7 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `DELETE` | `/api/v1/monitors/:id` | Delete a monitor and its rollups, events and alerts. 204, or 404. |
 | `POST` | `/api/v1/monitors/:id/pause` | Pause one monitor. Optional `{"duration_seconds": n}` for a timed pause. |
 | `POST` | `/api/v1/monitors/:id/resume` | Resume one monitor. |
+| `POST` | `/api/v1/monitors/:id/check` | Check a web or port monitor now and return it. See [Check now](#check-now). |
 | `POST` | `/api/v1/monitors/:id/test-alert` | Send a test alert through the monitor's notification channel. See [Test alerts](#test-alerts). |
 | `GET` | `/api/v1/monitors/:id/uptime` | Uptime over 24 hours, 7 and 30 days, and the latest state changes. See [Uptime figures](#uptime-figures). |
 | `GET` | `/api/v1/monitors/:id/history` | Hourly figures for 7 days and daily figures for a year. See [Uptime figures](#uptime-figures). |
@@ -160,6 +161,19 @@ curl -X POST https://canary.example.com/api/v1/monitors \
 Add `"keyword":"ok"` to require an exact, case-sensitive text in the response
 body; `null` or `""` clears it on `PATCH`. On Cloudflare a keyword monitor
 counts towards 4 keyword checks a minute, and at most 4 run in one tick.
+
+## Check now
+
+`POST /api/v1/monitors/:id/check` checks one web or port monitor at once and answers when the check is over, so allow for the monitor's timeout. No body. The admin page uses it after you save or resume a monitor, and for its **Check now** button.
+
+| Status | Body | When |
+|---|---|---|
+| `200` | the monitor | The check ran. The new result is the last one in `results`. There is none if Canary could not tell (a home device behind a tunnel that is down) or if the monitor changed during the check. |
+| `400` | `{"error": "invalid_request", ...}` | A push monitor: it waits for your heartbeats. |
+| `409` | `{"error": "paused", ...}` | The monitor is paused. |
+| `404` | `{"error": "not_found", ...}` | No such monitor. |
+
+The result counts like any other: with the default setting, two failed checks in a row make the monitor `down`, also when you asked for both. The alert goes out with the next scheduler run, within a minute on Cloudflare and 10 seconds on Docker. The next scheduled check follows one interval later.
 
 ## Test alerts
 

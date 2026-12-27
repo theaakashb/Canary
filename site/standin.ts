@@ -1525,6 +1525,16 @@ export function createStandin(options: StandinOptions = {}): Standin {
         emit();
         return json(toApi(m, now));
       }
+      if (parts.length === 2 && parts[1] === "check" && method === "POST") {
+        if (m.type !== "pull") return fail(400, "invalid_request", "a push monitor has no check to run");
+        if (toApi(m, now).paused) return fail(409, "paused", "the monitor is paused");
+        // A check that is about to come by itself (after saving, or the tour's) is left to come.
+        if (m.next_check_at !== null && m.next_check_at > now + 1200) {
+          m.next_check_at = now;
+          tick(now);
+        }
+        return json(toApi(m, now));
+      }
       if (parts.length === 2 && parts[1] === "test-alert" && method === "POST") {
         if (m.notify_type === null) return fail(400, "not_configured", "This monitor has no channel. Add one on its edit page.");
         return json({ ok: true });

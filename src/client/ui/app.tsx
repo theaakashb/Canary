@@ -40,6 +40,8 @@ export interface Actions {
   /** Put a changed monitor into the list at once. */
   put(m: ApiMonitor): void;
   drop(id: string): void;
+  /** Check a web or port monitor now and put its result into the list. */
+  check(id: string): Promise<ApiMonitor>;
   /** A short message at the top of the next screen. */
   say(text: string): void;
   /** Signs out. Returns why it failed, or undefined when signed out. */
@@ -83,6 +85,7 @@ export function App() {
     controllerRef.current = new AppController({
       monitors: (signal) => api.monitors(signal),
       installation: () => api.installation(),
+      check: (id) => api.check(id),
       signOut: () => api.signOut(),
       describe: problemText,
     });
@@ -170,6 +173,7 @@ export function App() {
     navigate,
     put: (m) => controller.put(m),
     drop: (id) => controller.drop(id),
+    check: (id) => controller.check(id),
     // Shown on the screen that is open now, and forgotten when it changes.
     say: (text) => setFlash(text ? { text, path: currentLocation().pathname } : undefined),
     signOut: async () => {

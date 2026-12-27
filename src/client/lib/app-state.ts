@@ -28,11 +28,14 @@ export interface AppData {
   error?: ApiError;
   /** Facts and limits; null when this Canary does not report them. */
   installation?: ApiInstallation | null;
+  /** Ids of the monitors a check was asked for and has not come back. */
+  checking?: readonly string[];
 }
 
 export interface AppDeps {
   monitors(signal?: AbortSignal): Promise<ApiMonitor[]>;
   installation?(): Promise<ApiInstallation>;
+  check?(id: string): Promise<ApiMonitor>;
   signOut(): Promise<void>;
   /** The reason in the page's words for a failed sign-out. */
   describe(error: unknown): string;
@@ -168,6 +171,27 @@ export class AppController {
   put(m: ApiMonitor): void {
     const monitors = this.data.monitors?.some((x) => x.id === m.id) ? this.data.monitors.map((x) => (x.id === m.id ? m : x)) : [...(this.data.monitors ?? []), m];
     this.setData({ monitors });
+  }
+
+  /**
+   * Check a monitor now and show its result. The list is read again after it,
+   * also when the check failed: a read that was under way could otherwise put
+   * the older result back until the next refresh.
+   */
+  async check(id: string): Promise<ApiMonitor> {
+    const startedAt = this.model.epoch;
+    const others = () => (this.data.checking ?? []).filter((x) => x !== id);
+    this.setData({ checking: [...others(), id] });
+    try {
+      const checked = await this.deps.check!(id);
+      if (answerAccepted(this.model, startedAt) && this.data.monitors?.some((x) => x.id === id)) this.put(checked);
+      return checked;
+    } finally {
+      if (answerAccepted(this.model, startedAt)) {
+        this.setData({ checking: others() });
+        void this.refresh();
+      }
+    }
   }
 
   drop(id: string): void {
