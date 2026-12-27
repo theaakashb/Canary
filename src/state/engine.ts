@@ -244,10 +244,13 @@ export interface PullResultInput {
   at: number;
   latencyMs?: number | null;
   /**
-   * `pullCheckKey` of the row the check ran for. When set and the row has
-   * another by now, the result is dropped.
+   * `pullCheckKey` of the row the check ran for. When set and the row's
+   * check settings changed since, the result is dropped: it answers for the
+   * old target.
    */
   checkedKey?: string;
+  /** `own_at` of that row: another now means that a second check answered during this one. */
+  previousAt?: number | null;
 }
 
 /** Facts from outside the monitor row that an evaluation needs. */
@@ -463,11 +466,7 @@ export function contextOutage(context: EngineContext, now: number): { from: numb
   return { from: Math.min(pending.from, fresh.from), to: now };
 }
 
-/**
- * What a pull check's result depends on. It is dropped when any of this
- * changed during the check: the check settings, or the deadline. Every result
- * moves the deadline (two checks at once count as one), and so does a resume.
- */
+/** The settings a pull check's result depends on; a result is dropped when they changed during the check. */
 export function pullCheckKey(row: MonitorRecord): string {
   return JSON.stringify([
     row.type,
@@ -484,7 +483,6 @@ export function pullCheckKey(row: MonitorRecord): string {
     row.json_value ?? null,
     row.basic_auth ?? null,
     row.request_headers ?? null,
-    row.deadline_at,
   ]);
 }
 
@@ -1108,21 +1106,24 @@ function planPushDuringWindow(row: MonitorRecord, input: PushInput, context: Eng
 function planPullResult(row: MonitorRecord, input: PullResultInput, context: EngineContext): MonitorPlan {
   if (!isState(input.status)) return skip(invalidOutcome("unknown status"));
   if (row.paused) return skip(baseOutcome(row));
-  // Time that was already counted, such as an hour closed during the check, stays as it is.
-  const now = Math.max(input.at, row.evaluated_at ?? 0);
+  const now = input.at;
   // A result older than the stored one (a tick that outlived its lease), or
-  // for a row that moved on since, says nothing about the monitor as it is now.
+  // for a target since edited, says nothing about the monitor as it is now.
   const changed = input.checkedKey !== undefined && input.checkedKey !== pullCheckKey(row);
-  if (changed || (row.own_at !== null && input.at < row.own_at)) {
+  if (changed || (row.own_at !== null && now < row.own_at)) {
     return skip({ ...baseOutcome(row), ok: false, reason: "stale" });
   }
   const message = truncateMessage(input.message);
 
   const draft = createDraft(row);
   advance(draft, now, context);
+  // Time counted during the check, such as an hour that was closed, stays as it is.
+  const countsFrom = draft.row.evaluated_at ?? now;
   const previous = draft.row.state;
 
-  const failCount = input.status === "down" ? row.fail_count + 1 : 0;
+  // Two checks at the same time that both failed are one failure.
+  const counted = row.fail_count > 0 && input.previousAt !== undefined && input.previousAt !== row.own_at;
+  const failCount = input.status === "down" ? row.fail_count + (counted ? 0 : 1) : 0;
   const ownState = pullOwnState(draft.row.own_state, input.status, failCount, row.failures_for_down);
   const kept = input.status === "down" && ownState !== "down";
 
@@ -1139,7 +1140,7 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
   const reason = changeMessage(draft, previous, message || input.status);
-  recordStateChange(draft, previous, next, reason, now, now, context);
+  recordStateChange(draft, previous, next, reason, countsFrom, countsFrom, context);
   return { kind: "write", write: draft };
 }
 
@@ -1162,7 +1163,7 @@ export function isNoResultDue(row: MonitorRecord, now: number, message: string):
  */
 function planNoResult(row: MonitorRecord, operation: Extract<MonitorOperation, { kind: "no_result" }>, context: EngineContext): MonitorPlan {
   const { at, message, checkedKey } = operation;
-  if (checkedKey !== pullCheckKey(row) || !isNoResultDue(row, at, message)) return skip(baseOutcome(row));
+  if (checkedKey !== pullCheckKey(row) || at < (row.own_at ?? 0) || !isNoResultDue(row, at, message)) return skip(baseOutcome(row));
   const draft = createDraft(row);
   advance(draft, at, context);
   if (row.own_state !== "down") draft.row.fail_count = 0;
@@ -1379,7 +1380,7 @@ export function planOperation(
   if (plan.kind === "write") {
     plan.write.row.rev = crypto.randomUUID();
     plan.write.row.updated_at = operationTime(operation);
-    if (plan.write.row.state === "up" && row.state !== "up") plan.write.row.up_since = operationTime(operation);
+    if (plan.write.row.state === "up" && row.state !== "up") plan.write.row.up_since = plan.write.row.evaluated_at;
   }
   return plan;
 }

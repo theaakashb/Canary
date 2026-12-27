@@ -10,8 +10,9 @@ import { HOME_ROUTES_SEEN_KEY } from "../sync/state.ts";
  * tick's own, and its result goes through the state engine like any other:
  * it counts towards `failures_for_down` and an alert it causes is stored for
  * the next tick to send. No lease is needed: of this check and a tick's at the
- * same time only the first to end counts (`pullCheckKey`). Nothing is stored
- * when `signal` aborts or when a home route cannot tell; only a tick says "no data".
+ * same time the later one decides, and two failures count as one. Nothing is
+ * stored when `signal` aborts or when a home route cannot tell; only a tick
+ * says "no data".
  */
 export async function checkNow(
   adapter: DbAdapter,
@@ -30,6 +31,6 @@ export async function checkNow(
   if (needsTunnel && !(probe && (await tunnelAlive(probe)))) return;
   if (tools.signal?.aborted) return;
   const { status, message, latencyMs } = result;
-  const input = { status, message, latencyMs, at, checkedKey: pullCheckKey(row) };
+  const input = { status, message, latencyMs, at, checkedKey: pullCheckKey(row), previousAt: row.own_at };
   await commitOperations(adapter, [{ monitorId: row.id, operation: { kind: "pull", input } }], { ...context, copyOn: tools.copyOn });
 }
