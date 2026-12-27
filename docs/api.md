@@ -168,9 +168,9 @@ counts towards 4 keyword checks a minute, and at most 4 run in one tick.
 
 | Status | Body | When |
 |---|---|---|
-| `200` | the monitor | The check ran. The new result is the last one in `results`. There is none if Canary could not tell (a home device behind a tunnel that is down) or if the monitor changed during the check. |
+| `200` | the monitor | The check ran. The new result is the last one in `results`. There is no new one if Canary could not tell (a home device behind a tunnel that is down), or if the monitor was changed, paused or checked by the scheduler in the meantime. |
 | `400` | `{"error": "invalid_request", ...}` | A push monitor: it waits for your heartbeats. |
-| `409` | `{"error": "paused", ...}` | The monitor is paused. |
+| `409` | `{"error": "paused", ...}` | The monitor is paused or in a maintenance window. |
 | `404` | `{"error": "not_found", ...}` | No such monitor. |
 
 The result counts like any other: with the default setting, two failed checks in a row make the monitor `down`, also when you asked for both. The alert goes out with the next scheduler run, within a minute on Cloudflare and 10 seconds on Docker. The next scheduled check follows one interval later.

@@ -730,7 +730,10 @@ async function checkMonitorNow(c: Context<ApiEnv>): Promise<Response> {
   const row = await getMonitorRow(c.env.DB!, id);
   if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
   if (row.type !== "pull") return errorResponse(c, 400, "invalid_request", "a push monitor has no check to run");
-  if (row.paused !== 0) return errorResponse(c, 409, "paused", "the monitor is paused");
+  // A window that has begun counts from now, also before a tick has paused its monitors.
+  if (row.paused !== 0 || activeMaintenanceFor(await readMaintenanceWindows(c.env.DB!), id, Date.now()) !== null) {
+    return errorResponse(c, 409, "paused", "the monitor is paused");
+  }
   const tools = await c.env.CHECK_TOOLS?.();
   if (tools === undefined) return errorResponse(c, 503, "unavailable", "this server cannot run checks");
   await checkNow(c.env.DB!, row, { ...tools, signal: c.req.raw.signal, copyOn: copyReadOnly(c) });

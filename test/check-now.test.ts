@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import { CLOUDFLARE_LIMITS, NODE_LIMITS } from "../src/scheduler/limits.ts";
+import { checkNow } from "../src/scheduler/check-now.ts";
+import { commitOperations } from "../src/state/engine.ts";
 import { HOME_UNREACHABLE, ROUTE_GONE, type FetchLike } from "../src/scheduler/http-check.ts";
 import { isCheckDue, runTick, type CheckTools } from "../src/scheduler/tick.ts";
 import { ADMIN_TOKEN, adminRequest, envFor, resetBothAndCaches } from "./helpers/api.ts";
@@ -72,6 +74,71 @@ both("a result for an address changed during the check is dropped", async (backe
   assert.deepEqual([status, body.url, body.state, body.fail_count, body.results], [200, "https://example.org/", null, 0, []]);
 });
 
+/** A held request: the check waits until `release` gives its status. */
+function held(): { fetch: FetchLike; asked: Promise<void>; release: (status: number) => void } {
+  let release!: (status: number) => void;
+  let ask!: () => void;
+  const asked = new Promise<void>((resolve) => (ask = resolve));
+  const status = new Promise<number>((resolve) => (release = resolve));
+  return { fetch: async () => (ask(), new Response(null, { status: await status })), asked, release };
+}
+
+both("a scheduler's check and a requested one at the same time count as one, whichever starts or ends first", async (backend) => {
+  for (const tickStartsFirst of [true, false]) {
+    for (const tickEndsFirst of [true, false]) {
+      await backend.adapter.prepare("DELETE FROM monitors").run();
+      await backend.adapter.prepare("DELETE FROM scheduler_state").run();
+      await insertMonitor(backend.adapter, PULL);
+      const [ticks, asks] = [held(), held()];
+      const starts = [() => runTick(backend.adapter, { limits: NODE_LIMITS, fetch: ticks.fetch }), () => check(backend, asks.fetch)];
+      const order = tickStartsFirst ? [0, 1] : [1, 0];
+      const running: Promise<unknown>[] = [];
+      for (const i of order) {
+        running[i] = starts[i]();
+        await [ticks, asks][i].asked;
+        await new Promise((resolve) => setTimeout(resolve, 3));
+      }
+      for (const i of tickEndsFirst ? [0, 1] : [1, 0]) {
+        [ticks, asks][i].release(503);
+        await running[i];
+      }
+      const row = await getMonitor(backend.adapter, "m");
+      const label = `tick starts first ${tickStartsFirst}, ends first ${tickEndsFirst}`;
+      assert.deepEqual([row.fail_count, row.state, JSON.parse(row.results).length], [1, null, 1], label);
+      assert.equal((await getAlerts(backend.adapter, "m")).length, 0, label);
+    }
+  }
+});
+
+both("a check from before a pause, or from before its hour was closed, is dropped", async (backend) => {
+  await insertMonitor(backend.adapter, { ...PULL, failures_for_down: 1 });
+  await check(backend, answer(200));
+  const act = async (between: () => Promise<unknown>) => {
+    const old = held();
+    const running = check(backend, old.fetch);
+    await old.asked;
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    await between();
+    old.release(503);
+    assert.equal((await running).body.state, "up");
+    assert.equal((await getAlerts(backend.adapter, "m")).filter((a) => a.to_state === "down").length, 0);
+  };
+  await act(async () => {
+    for (const action of ["pause", "resume"]) assert.equal((await adminRequest(envFor(backend), "POST", `/api/v1/monitors/m/${action}`)).status, 200);
+    assert.equal((await check(backend, answer(200))).body.state, "up");
+  });
+  const nextHour = (Math.floor(Date.now() / 3_600_000) + 1) * 3_600_000;
+  await act(() => commitOperations(backend.adapter, [{ monitorId: "m", operation: { kind: "evaluate", at: nextHour + 1000 } }], { lastRunAt: nextHour }));
+});
+
+both("no check during a maintenance window, also before a tick has paused the monitor", async (backend) => {
+  await insertMonitor(backend.adapter, PULL);
+  const window = await adminRequest(envFor(backend), "POST", "/api/v1/maintenance-windows", { name: "Works", monitor_ids: ["m"], mode: "once", starts_at: Date.now() - 60_000, ends_at: Date.now() + 3_600_000 });
+  assert.equal(window.status, 201, await window.clone().text());
+  await backend.adapter.prepare("UPDATE monitors SET paused = 0, pause_reason = NULL").run();
+  assert.deepEqual([(await check(backend, never)).status, (await check(backend, never)).body.error], [409, "paused"]);
+});
+
 test("on D1 a check writes the monitor's row and nothing more", async () => {
   await insertMonitor(d1.adapter, PULL);
   await check(d1, answer(200));
@@ -95,6 +162,14 @@ test("home routes: a dead tunnel gives no verdict, and a copied monitor whose ro
   const env = { SYNC_TOKEN };
   const down = await check(d1, never, { homeRoutes: { routes: new Map([[HOME, unreachable]]), check: unreachable } }, env);
   assert.deepEqual([down.status, down.body.state, down.body.own_message], [200, null, HOME_UNREACHABLE]);
+  const controller = new AbortController();
+  const aborting: FetchLike = async () => {
+    controller.abort();
+    throw new Error("ProxyError: connection_refused"); // What a tunnel that works answers.
+  };
+  const row = await getMonitor(d1.adapter, "m");
+  await checkNow(d1.adapter, row, { limits: CLOUDFLARE_LIMITS, homeRoutes: { routes: new Map([[HOME, unreachable]]), check: aborting }, signal: controller.signal, copyOn: true });
+  assert.equal((await getMonitor(d1.adapter, "m")).rev, row.rev, "nothing is stored once the request was given up");
   // The check above remembered the route, though no tick has run.
   const gone = await check(d1, never, { limits: { ...CLOUDFLARE_LIMITS, allowPrivateTargets: true } }, env);
   assert.deepEqual([gone.body.state, gone.body.own_message], [null, ROUTE_GONE]);

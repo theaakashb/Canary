@@ -9,8 +9,8 @@ import { HOME_ROUTES_SEEN_KEY } from "../sync/state.ts";
  * Check one pull monitor now instead of at its next tick. The check is the
  * tick's own, and its result goes through the state engine like any other:
  * it counts towards `failures_for_down` and an alert it causes is stored for
- * the next tick to send. No lease is needed: whichever of this check and a
- * tick's started first is dropped as stale if it ends last. Aborting `signal`
+ * the next tick to send. No lease is needed: of this check and a tick's at the
+ * same time only the first to end counts (`pullCheckKey`). Aborting `signal`
  * drops the check without a result.
  */
 export async function checkNow(
@@ -36,5 +36,5 @@ export async function checkNow(
         ? noResult(HOME_UNREACHABLE)
         : { kind: "pull", input: { status, message, latencyMs, at, checkedKey } };
   } else if (outcome.unclear !== undefined) operation = noResult(outcome.unclear);
-  if (operation) await commitOperations(adapter, [{ monitorId: row.id, operation }], { ...context, copyOn: tools.copyOn });
+  if (operation && !tools.signal?.aborted) await commitOperations(adapter, [{ monitorId: row.id, operation }], { ...context, copyOn: tools.copyOn });
 }

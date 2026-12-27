@@ -46,6 +46,8 @@ export class AppController {
   data: AppData = {};
   private busy = false;
   private queued = false;
+  /** Counts what was put into or taken out of the list here. */
+  private changes = 0;
   private seq = 0;
   private controller?: AbortController;
   private route: Route = { page: "monitors" };
@@ -96,6 +98,7 @@ export class AppController {
     this.busy = true;
     const id = ++this.seq;
     const startedAt = this.model.epoch;
+    const changes = this.changes;
     const controller = new AbortController();
     this.controller = controller;
     try {
@@ -103,6 +106,11 @@ export class AppController {
       // A slow answer that arrives after signing out must never bring the list back.
       if (!answerAccepted(this.model, startedAt)) return;
       this.applySession(refreshSucceeded());
+      // A list read before a monitor was changed here would undo the change on screen: read again.
+      if (changes !== this.changes) {
+        this.queued = true;
+        return;
+      }
       this.data = { ...this.data, monitors, updatedAt: Date.now(), error: undefined };
       this.notify();
     } catch (error) {
@@ -170,14 +178,11 @@ export class AppController {
 
   put(m: ApiMonitor): void {
     const monitors = this.data.monitors?.some((x) => x.id === m.id) ? this.data.monitors.map((x) => (x.id === m.id ? m : x)) : [...(this.data.monitors ?? []), m];
+    this.changes++;
     this.setData({ monitors });
   }
 
-  /**
-   * Check a monitor now and show its result. The list is read again after it,
-   * also when the check failed: a read that was under way could otherwise put
-   * the older result back until the next refresh.
-   */
+  /** Check a monitor now and show its result. */
   async check(id: string): Promise<ApiMonitor> {
     const startedAt = this.model.epoch;
     const others = () => (this.data.checking ?? []).filter((x) => x !== id);
@@ -187,14 +192,12 @@ export class AppController {
       if (answerAccepted(this.model, startedAt) && this.data.monitors?.some((x) => x.id === id)) this.put(checked);
       return checked;
     } finally {
-      if (answerAccepted(this.model, startedAt)) {
-        this.setData({ checking: others() });
-        void this.refresh();
-      }
+      if (answerAccepted(this.model, startedAt)) this.setData({ checking: others() });
     }
   }
 
   drop(id: string): void {
+    this.changes++;
     this.setData({ monitors: this.data.monitors?.filter((x) => x.id !== id) });
   }
 }

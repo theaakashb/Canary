@@ -1703,14 +1703,12 @@ test("window edits use the stored exact end when only Starts changes; save plans
   assert.equal(describeStatus(soon, T0 + 3_600_001).text, "Ended");
 });
 
-test("controller: a check shows its result and reads the list again; one that outlives a sign-out or its monitor changes nothing", async () => {
+test("controller: a check shows its result; one that outlives a sign-out or its monitor changes nothing", async () => {
   const fresh = monitor({ id: "m1", state: null });
-  let list = [fresh];
-  let reads = 0;
   let answer!: (m: ApiMonitor) => void;
   let refuse!: (e: unknown) => void;
   const c = new AppController({
-    monitors: async () => (reads++, list),
+    monitors: async () => [fresh],
     check: () => new Promise((resolve, reject) => void ([answer, refuse] = [resolve, reject])),
     signOut: async () => {},
     describe: () => "failed",
@@ -1718,19 +1716,15 @@ test("controller: a check shows its result and reads the list again; one that ou
   await c.refresh();
   const checked = c.check("m1");
   assert.deepEqual(c.data.checking, ["m1"]);
-  list = [monitor({ id: "m1", state: "up", name: "Read again" })];
   answer(monitor({ id: "m1", state: "up" }));
   await checked;
   assert.deepEqual([c.data.checking, c.data.monitors?.[0].state], [[], "up"]);
-  await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual([reads, c.data.monitors?.[0].name], [2, "Read again"]);
 
   const failed = c.check("m1");
   refuse(new ApiError(0, "offline", "x"));
   await assert.rejects(failed);
   assert.deepEqual([c.data.checking, c.data.monitors?.length], [[], 1], "a failed check leaves the list");
 
-  list = [];
   const deleted = c.check("m1");
   c.drop("m1");
   answer(fresh);
@@ -1742,6 +1736,33 @@ test("controller: a check shows its result and reads the list again; one that ou
   answer(fresh);
   await late;
   assert.deepEqual(c.data, {}, "nothing from before a sign-out");
+});
+
+test("controller: a list read before a monitor was added, checked or deleted here is read again, never shown", async () => {
+  const reads: ((list: ApiMonitor[]) => void)[] = [];
+  const failures: ((e: unknown) => void)[] = [];
+  const c = new AppController({
+    monitors: () => new Promise((resolve, reject) => void (reads.push(resolve), failures.push(reject))),
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  void c.refresh();
+  c.put(monitor({ id: "new", state: "up" }));
+  reads[0]([]);
+  await settle();
+  assert.deepEqual([c.data.monitors?.map((m) => m.id), reads.length], [["new"], 2]);
+  failures[1](new ApiError(0, "offline", "x"));
+  await settle();
+  assert.deepEqual(c.data.monitors?.map((m) => m.id), ["new"], "also when the second read fails");
+  void c.refresh();
+  c.drop("new");
+  reads[2]([monitor({ id: "new" })]);
+  await settle();
+  assert.equal(c.data.monitors?.length, 0);
+  reads[3]([monitor({ id: "other" })]);
+  await settle();
+  assert.deepEqual([c.data.monitors?.map((m) => m.id), reads.length], [["other"], 4]);
 });
 
 test("controller: a cancelled request is not an error, a good read clears the error, and an old request cannot release the new one", async () => {

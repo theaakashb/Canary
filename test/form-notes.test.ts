@@ -286,7 +286,8 @@ test("saving a web monitor checks it at once; a push monitor or a save that chan
   await save("pull", web, {}, web);
   await save("pull", web, { Name: "Renamed" }, { ...web, paused: true });
   await save("push", undefined, { Name: "Backup" }, { ...web, type: "push" });
-  assert.deepEqual(checked, ["one"], "unchanged, paused or push");
+  await save("pull", web, { Name: "Renamed" }, { ...web, maintenance: { id: "w", name: "Works", ends_at: 1 } });
+  assert.deepEqual(checked, ["one"], "unchanged, paused, push or in a maintenance window");
 });
 
 test("the side page checks on request and says what came back", async (t) => {
@@ -311,8 +312,13 @@ test("the side page checks on request and says what came back", async (t) => {
   answer = async () => web;
   await drive(root).press("Check now");
   assert.match(root.text, /Checked, without a clear result\./);
-  await show({ ...web, fail_count: 1 });
-  assert.match(root.text, /1 of 2 failed checks\./, "a new monitor says at once that its address fails");
-  await show({ ...web, paused: true });
-  assert.equal(button(), undefined);
+  const failed = { fail_count: 1, results: [{ at: 900, status: "down", latency_ms: 5, message: "connection refused" }] };
+  for (const state of [null, "up"]) {
+    await show({ ...web, ...failed, state });
+    assert.match(root.text, /1 of 2 failed checks\..*connection refused/s, "says at once that a new or changed address fails, and why");
+  }
+  for (const stopped of [{ paused: true }, { maintenance: { id: "w", name: "Works", ends_at: 5000 } }]) {
+    await show({ ...web, ...stopped });
+    assert.equal(button(), undefined);
+  }
 });

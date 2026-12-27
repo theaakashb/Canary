@@ -244,9 +244,8 @@ export interface PullResultInput {
   at: number;
   latencyMs?: number | null;
   /**
-   * `pullCheckKey` of the row the check ran for. When set and the row's
-   * check settings changed since, the result is dropped: it answers for the
-   * old target.
+   * `pullCheckKey` of the row the check ran for. When set and the row has
+   * another by now, the result is dropped.
    */
   checkedKey?: string;
 }
@@ -464,7 +463,12 @@ export function contextOutage(context: EngineContext, now: number): { from: numb
   return { from: Math.min(pending.from, fresh.from), to: now };
 }
 
-/** The settings a pull check's result depends on; a result is dropped when they changed during the check. */
+/**
+ * What a pull check's result depends on: the check settings, and how far the
+ * monitor was evaluated. A result is dropped when either changed during the
+ * check. The second covers another check's result (two at once count as one),
+ * a pause and resume, and an hour closed meanwhile.
+ */
 export function pullCheckKey(row: MonitorRecord): string {
   return JSON.stringify([
     row.type,
@@ -481,6 +485,7 @@ export function pullCheckKey(row: MonitorRecord): string {
     row.json_value ?? null,
     row.basic_auth ?? null,
     row.request_headers ?? null,
+    row.evaluated_at,
   ]);
 }
 
@@ -1106,7 +1111,7 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
   if (row.paused) return skip(baseOutcome(row));
   const now = input.at;
   // A result older than the stored one (a tick that outlived its lease), or
-  // for a target since edited, says nothing about the monitor as it is now.
+  // for a row that moved on since, says nothing about the monitor as it is now.
   const changed = input.checkedKey !== undefined && input.checkedKey !== pullCheckKey(row);
   if (changed || (row.own_at !== null && now < row.own_at)) {
     return skip({ ...baseOutcome(row), ok: false, reason: "stale" });

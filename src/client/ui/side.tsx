@@ -256,10 +256,9 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </Notice>,
     );
   }
-  // Counting failures: with 1 there is nothing to count, and at 2 the next check decides.
   const needed = m.failures_for_down ?? 2;
   const checking = data.checking?.includes(m.id) === true;
-  const counting = !push && (needed > 2 || kind === "nodata") && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
+  const counting = !push && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
   if (counting) {
     notices.push(
       <Notice key="count" lead={`${m.fail_count} of ${needed} failed checks.`}>
@@ -387,7 +386,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </div>
       {notices.slice(0, 2)}
       <div class="cn-row-actions">
-        {push || m.paused ? null : (
+        {push || m.paused || m.maintenance ? null : (
           <button type="button" class="cn-btn cn-btn-outline" disabled={busy || checking} onClick={() => void check()}>
             {checking ? "Checking" : "Check now"}
           </button>
