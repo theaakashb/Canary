@@ -28,7 +28,7 @@ export interface AppData {
   error?: ApiError;
   /** Facts and limits; null when this Canary does not report them. */
   installation?: ApiInstallation | null;
-  /** Ids of the monitors a check was asked for and has not come back. */
+  /** The monitor id of each check that was asked for and has not come back. */
   checking?: readonly string[];
 }
 
@@ -189,15 +189,16 @@ export class AppController {
   async check(id: string): Promise<ApiMonitor> {
     const startedAt = this.model.epoch;
     const changes = this.changes;
-    const others = () => (this.data.checking ?? []).filter((x) => x !== id);
-    this.setData({ checking: [...others(), id] });
+    this.setData({ checking: [...(this.data.checking ?? []), id] });
     try {
       const checked = await this.deps.check!(id);
       if (answerAccepted(this.model, startedAt) && changes === this.changes && this.data.monitors?.some((x) => x.id === id)) this.put(checked);
       return checked;
     } finally {
       if (answerAccepted(this.model, startedAt)) {
-        this.setData({ checking: others() });
+        const checking = [...(this.data.checking ?? [])];
+        checking.splice(checking.indexOf(id), 1);
+        this.setData({ checking });
         void this.refresh();
       }
     }

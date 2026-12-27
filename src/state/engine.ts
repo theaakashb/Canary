@@ -464,10 +464,9 @@ export function contextOutage(context: EngineContext, now: number): { from: numb
 }
 
 /**
- * What a pull check's result depends on: the check settings, and how far the
- * monitor was evaluated. A result is dropped when either changed during the
- * check. The second covers another check's result (two at once count as one),
- * a pause and resume, and an hour closed meanwhile.
+ * What a pull check's result depends on. It is dropped when any of this
+ * changed during the check: the check settings, or the deadline. Every result
+ * moves the deadline (two checks at once count as one), and so does a resume.
  */
 export function pullCheckKey(row: MonitorRecord): string {
   return JSON.stringify([
@@ -485,7 +484,7 @@ export function pullCheckKey(row: MonitorRecord): string {
     row.json_value ?? null,
     row.basic_auth ?? null,
     row.request_headers ?? null,
-    row.evaluated_at,
+    row.deadline_at,
   ]);
 }
 
@@ -1109,11 +1108,12 @@ function planPushDuringWindow(row: MonitorRecord, input: PushInput, context: Eng
 function planPullResult(row: MonitorRecord, input: PullResultInput, context: EngineContext): MonitorPlan {
   if (!isState(input.status)) return skip(invalidOutcome("unknown status"));
   if (row.paused) return skip(baseOutcome(row));
-  const now = input.at;
+  // Time that was already counted, such as an hour closed during the check, stays as it is.
+  const now = Math.max(input.at, row.evaluated_at ?? 0);
   // A result older than the stored one (a tick that outlived its lease), or
   // for a row that moved on since, says nothing about the monitor as it is now.
   const changed = input.checkedKey !== undefined && input.checkedKey !== pullCheckKey(row);
-  if (changed || (row.own_at !== null && now < row.own_at)) {
+  if (changed || (row.own_at !== null && input.at < row.own_at)) {
     return skip({ ...baseOutcome(row), ok: false, reason: "stale" });
   }
   const message = truncateMessage(input.message);

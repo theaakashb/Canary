@@ -3,8 +3,9 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import { CLOUDFLARE_LIMITS, NODE_LIMITS } from "../src/scheduler/limits.ts";
+import { commitOperations } from "../src/state/engine.ts";
 import { checkNow } from "../src/scheduler/check-now.ts";
-import { HOME_UNREACHABLE, ROUTE_GONE, type FetchLike } from "../src/scheduler/http-check.ts";
+import type { FetchLike } from "../src/scheduler/http-check.ts";
 import { isCheckDue, runTick, type CheckTools } from "../src/scheduler/tick.ts";
 import { ADMIN_TOKEN, adminRequest, envFor, resetBothAndCaches } from "./helpers/api.ts";
 import { d1, getAlerts, getMonitor, insertMonitor, recordingAdapter, sqlite, useBackends, type TestBackend } from "./helpers/backends.ts";
@@ -38,7 +39,8 @@ both("a new monitor has its first result in the answer, and is next due one inte
   const row = await getMonitor(backend.adapter, "m");
   assert.equal(isCheckDue(row, row.own_at! + 40_000, NODE_LIMITS), false);
   assert.equal(isCheckDue(row, row.own_at! + 60_000, NODE_LIMITS), true);
-  await runTick(backend.adapter, { limits: NODE_LIMITS, fetch: never });
+  await runTick(backend.adapter, { limits: NODE_LIMITS, fetch: answer(503) });
+  assert.equal((await getMonitor(backend.adapter, "m")).fail_count, 0, "a tick right after it checks nothing");
 });
 
 both("failed checks count like the scheduler's, and the alert is stored for the next tick", async (backend) => {
@@ -63,20 +65,16 @@ both("only an unpaused web or port monitor can be checked, by an admin, where ch
   assert.equal((await check(backend, never)).status, 400);
 });
 
-both("an address changed during the check: the old one's result is dropped and the new one is checked", async (backend) => {
+both("a result for an address changed during the check is dropped", async (backend) => {
   await insertMonitor(backend.adapter, { ...PULL, failures_for_down: 1 });
-  const asked: string[] = [];
-  const { status, body } = await check(backend, async (input) => {
-    asked.push(String(input));
-    if (asked.length > 1) return new Response(null, { status: 200 });
+  const { status, body } = await check(backend, async () => {
     const changed = await adminRequest(envFor(backend), "PATCH", "/api/v1/monitors/m", { url: "https://example.org/" });
     assert.equal(changed.status, 200);
     return new Response(null, { status: 503 });
   });
-  assert.deepEqual(asked, ["https://example.com/", "https://example.org/"]);
-  assert.deepEqual([status, body.url, body.state, (body.results as unknown[]).length], [200, "https://example.org/", "up", 1]);
-  assert.equal((await getAlerts(backend.adapter, "m")).length, 0);
+  assert.deepEqual([status, body.url, body.state, body.fail_count, body.results], [200, "https://example.org/", null, 0, []]);
 });
+
 /** A held request: the check waits until `release` gives its status. */
 function held(): { fetch: FetchLike; asked: Promise<void>; release: (status: number) => void } {
   let release!: (status: number) => void;
@@ -113,7 +111,7 @@ both("a scheduler's check and a requested one at the same time count as one, whi
   }
 });
 
-both("a check from before a pause is dropped", async (backend) => {
+both("a check from before a pause is dropped, also when nothing was checked since", async (backend) => {
   await insertMonitor(backend.adapter, { ...PULL, failures_for_down: 1 });
   await check(backend, answer(200));
   const old = held();
@@ -121,13 +119,13 @@ both("a check from before a pause is dropped", async (backend) => {
   await old.asked;
   await new Promise((resolve) => setTimeout(resolve, 3));
   for (const action of ["pause", "resume"]) assert.equal((await adminRequest(envFor(backend), "POST", `/api/v1/monitors/m/${action}`)).status, 200);
-  assert.equal((await check(backend, answer(200))).body.state, "up");
   old.release(503);
-  assert.equal((await running).body.state, "up");
+  const { body } = await running;
+  assert.deepEqual([body.state, body.fail_count, (body.results as unknown[]).length], ["up", 0, 1]);
   assert.equal((await getAlerts(backend.adapter, "m")).filter((a) => a.to_state === "down").length, 0);
 });
 
-both("an hour closed during a check of a daily monitor: it is checked again at once, not a day later", async (backend) => {
+both("an hour closed during a check: the result counts from then on, and the closed hour stays as it was", async (backend) => {
   const real = Date.now;
   const hour = (Math.floor(real() / 3_600_000) + 1) * 3_600_000;
   let now = hour - 24_000;
@@ -138,19 +136,17 @@ both("an hour closed during a check of a daily monitor: it is checked again at o
     now = hour - 4000;
     assert.equal((await adminRequest(envFor(backend), "PATCH", "/api/v1/monitors/m", { url: "https://example.org/" })).status, 200);
     now += 5;
-    const asked: number[] = [];
     const { body } = await check(backend, async () => {
-      asked.push(now);
-      if (asked.length === 1) {
-        now = hour + 1000;
-        await runTick(backend.adapter, { limits: NODE_LIMITS, fetch: never });
-        now = hour + 2000;
-      }
+      now = hour + 1000;
+      await runTick(backend.adapter, { limits: NODE_LIMITS, fetch: never });
+      now = hour + 2000;
       return new Response(null, { status: 503 });
     });
-    assert.deepEqual([asked, body.state, (body.results as { at: number }[]).map((r) => r.at)], [[hour - 3995, hour + 2000], "down", [hour - 24_000, hour + 2000]]);
-    const closed = await backend.adapter.prepare("SELECT up_ms, down_ms FROM rollup_hourly WHERE monitor_id = 'm'").first();
-    assert.deepEqual({ ...closed }, { up_ms: 24_000, down_ms: 0 }, "the closed hour stays as it was counted");
+    assert.deepEqual([body.state, (body.results as { at: number }[]).map((r) => r.at)], ["down", [hour - 24_000, hour + 1000]]);
+    now = hour + 11_000;
+    await commitOperations(backend.adapter, [{ monitorId: "m", operation: { kind: "evaluate", at: hour + 3_600_000 } }], { lastRunAt: hour + 3_590_000 });
+    const hours = await backend.adapter.prepare("SELECT up_ms, down_ms FROM rollup_hourly WHERE monitor_id = 'm' ORDER BY hour").all();
+    assert.deepEqual(hours.results.map((r) => ({ ...r })), [{ up_ms: 24_000, down_ms: 0 }, { up_ms: 1000, down_ms: 3_599_000 }]);
   } finally {
     Date.now = real;
   }
@@ -162,6 +158,21 @@ both("no check during a maintenance window, also before a tick has paused the mo
   assert.equal(window.status, 201, await window.clone().text());
   await backend.adapter.prepare("UPDATE monitors SET paused = 0, pause_reason = NULL").run();
   assert.deepEqual([(await check(backend, never)).status, (await check(backend, never)).body.error], [409, "paused"]);
+});
+
+test("a requested check that cannot tell does not cost a scheduled one its result", async () => {
+  const at = Date.now() - 120_000;
+  await insertMonitor(d1.adapter, { ...PULL, url: `${HOME}/`, copied_from: "main", failures_for_down: 1, state: "down", own_state: "down", own_at: at, evaluated_at: at, fail_count: 1 });
+  const ticks = held();
+  const unreachable: FetchLike = async () => {
+    throw new Error("ProxyError: destination_unavailable");
+  };
+  const tick = runTick(d1.adapter, { limits: CLOUDFLARE_LIMITS, homeRoutes: { routes: new Map([[HOME, ticks.fetch]]), check: unreachable } });
+  await ticks.asked;
+  await check(d1, never, { homeRoutes: { routes: new Map([[HOME, unreachable]]), check: unreachable } }, { SYNC_TOKEN });
+  ticks.release(200);
+  await tick;
+  assert.equal((await getMonitor(d1.adapter, "m")).state, "up");
 });
 
 test("on D1 a check writes the monitor's row and nothing more", async () => {
@@ -186,7 +197,7 @@ test("home routes: a dead tunnel gives no verdict, and a copied monitor whose ro
   await insertMonitor(d1.adapter, { ...PULL, url: `${HOME}/`, copied_from: "main", failures_for_down: 1 });
   const env = { SYNC_TOKEN };
   const down = await check(d1, never, { homeRoutes: { routes: new Map([[HOME, unreachable]]), check: unreachable } }, env);
-  assert.deepEqual([down.status, down.body.state, down.body.own_message], [200, null, HOME_UNREACHABLE]);
+  assert.deepEqual([down.status, down.body.state, down.body.own_message, down.body.results], [200, null, null, []]);
   const controller = new AbortController();
   const aborting: FetchLike = async () => {
     controller.abort();
@@ -197,5 +208,5 @@ test("home routes: a dead tunnel gives no verdict, and a copied monitor whose ro
   assert.equal((await getMonitor(d1.adapter, "m")).rev, row.rev, "nothing is stored once the request was given up");
   // The check above remembered the route, though no tick has run.
   const gone = await check(d1, never, { limits: { ...CLOUDFLARE_LIMITS, allowPrivateTargets: true } }, env);
-  assert.deepEqual([gone.body.state, gone.body.own_message], [null, ROUTE_GONE]);
+  assert.deepEqual([gone.body.state, gone.body.results], [null, []]);
 });

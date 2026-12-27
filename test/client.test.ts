@@ -1737,6 +1737,15 @@ test("controller: a check shows its result; one that outlives a sign-out or its 
   assert.deepEqual([...shown], ["https://new.example.com/"], "an answer from before an edit is never shown");
   c.onChange = undefined;
 
+  const [first, answerFirst] = [c.check("m1"), answer];
+  const second = c.check("m1");
+  answerFirst(list[0]);
+  await first;
+  assert.deepEqual(c.data.checking, ["m1"], "the second check is still out");
+  answer(list[0]);
+  await second;
+  assert.deepEqual(c.data.checking, []);
+
   const failed = c.check("m1");
   refuse(new ApiError(0, "offline", "x"));
   await assert.rejects(failed);
