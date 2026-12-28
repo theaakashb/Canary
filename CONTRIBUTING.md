@@ -85,12 +85,14 @@ version tag is pushed.
 
 The workflow stops before it publishes if the tag does not match
 `package.json`, is not on `main`, is older than another version tag, was
-deleted or moved in the meantime, or already has a release. Never move or
-reuse a tag that was published: people rely on a version staying the same.
+deleted or moved in the meantime, or already has a release. GitHub refuses to
+delete or move a version tag, because people rely on a version staying the
+same. If a release cannot be finished, publish the next version instead.
 
 GitHub may create a new package as private. If the step "Anyone can pull it"
 fails on the first release, make the package public in its settings, then
-choose "Re-run failed jobs" on that run.
+choose "Re-run failed jobs" on that run. Do it within 7 days: after that the
+checked images are gone, and only "Re-run all jobs" builds them again.
 
 A pull request that changes the image or this workflow runs all of it except
 the last job, which publishes.

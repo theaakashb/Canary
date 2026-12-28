@@ -13,7 +13,7 @@ form="v$number\.$number\.$number"
 version=$(node -p 'require("./package.json").version')
 [ "$tag" = "v$version" ] || refuse "the tag is $tag, but package.json says $version"
 git merge-base --is-ancestor HEAD origin/main || refuse "the commit of $tag is not on main"
-newest=$(git tag --list --sort=-v:refname | grep -Ex -m1 "$form")
+newest=$(git tag --list --sort=-v:refname | grep -Ex "$form" | sed -n 1p)
 [ "$tag" = "$newest" ] || refuse "$newest is newer than $tag"
 # The last line is the commit, also for an annotated tag.
 remote=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n1 | cut -f1)

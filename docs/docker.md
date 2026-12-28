@@ -387,8 +387,8 @@ You need Git, and enough memory for the build; how much is not measured.
    build: .
    ```
 
-3. Follow [section 2](#2-start-canary) here. `docker compose up -d` builds the
-   image the first time.
+3. Follow [section 2](#2-start-canary) here, but start Canary with
+   `docker compose up -d --build`, which builds the image first.
 
 ### Update an image you built
 
