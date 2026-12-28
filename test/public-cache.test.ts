@@ -104,7 +104,7 @@ function meteredAdapter(adapter: DbAdapter): {
 
 const HISTORY_QUERY = /FROM rollup_daily WHERE day </;
 const WINDOW_HISTORY_QUERY = /COUNT\(\*\) AS days/;
-const CURRENT_QUERY = /FROM monitors ORDER BY/;
+const CURRENT_QUERY = /FROM monitors WHERE on_public_page = 1 ORDER BY/;
 const RECENT_QUERY = /AS monitor_id,/;
 const CLAIM_QUERY = /json_set\(value, '\$\.claimed_at'|ON CONFLICT \(key\) DO NOTHING/;
 
@@ -414,7 +414,7 @@ both("a failed read is not cached, holds the isolate back briefly, then recovers
   let reads = 0;
   const flaky: DbAdapter = {
     prepare(query: string): DbStatement {
-      if (query.includes("FROM monitors ORDER BY")) {
+      if (query.includes("FROM monitors WHERE on_public_page = 1 ORDER BY")) {
         reads += 1;
         if (failing) {
           const statement: DbStatement = {
@@ -883,7 +883,7 @@ both("a changed refresh setting applies at once, and turning the page off takes 
 
   // Changing the setting back to 60 applies at once in this isolate and in another.
   const changed = await admin(env, "PATCH", "/api/v1/settings", { public_refresh_seconds: 60, public_history_days: null });
-  assert.deepEqual(await changed.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null, public_notice: null });
+  assert.deepEqual(await changed.json(), { visibility: "status", standby_for: null, public_refresh_seconds: 60, public_history_days: null, public_title: null, public_notice: null });
   started = Date.now();
   const after = await getStatus(env);
   assertMaxAge(after, 60, started);

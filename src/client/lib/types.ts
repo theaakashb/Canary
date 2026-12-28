@@ -59,6 +59,8 @@ export interface ApiMonitor {
   json_value?: string | null;
   /** Failed checks in a row until down; null for a push monitor. */
   failures_for_down?: number | null;
+  /** Shown on the public status page while that is on. */
+  on_public_page?: boolean;
   fail_count?: number;
   push_token: string | null;
   notify_type: "telegram" | "webhook" | "discord" | "slack" | "ntfy" | "gotify" | null;

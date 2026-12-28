@@ -63,6 +63,19 @@ export function setPublicHistoryDaysStatement(db: DbAdapter, value: PublicHistor
   return setSettingStatement(db, PUBLIC_HISTORY_KEY, String(value));
 }
 
+/** The name of the public status page; an absent row means none. */
+export const PUBLIC_TITLE_KEY = "public_title";
+
+export async function getPublicTitle(db: DbAdapter): Promise<string | null> {
+  const row = await db.prepare("SELECT value FROM settings WHERE key = ?").bind(PUBLIC_TITLE_KEY).first<{ value: string }>();
+  return row?.value ?? null;
+}
+
+export function setPublicTitleStatement(db: DbAdapter, value: string | null): DbStatement {
+  if (value === null) return db.prepare("DELETE FROM settings WHERE key = ?").bind(PUBLIC_TITLE_KEY);
+  return setSettingStatement(db, PUBLIC_TITLE_KEY, value);
+}
+
 /** The announcement on the public status page; an absent row means none. */
 export const PUBLIC_NOTICE_KEY = "public_notice";
 

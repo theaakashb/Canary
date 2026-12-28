@@ -68,8 +68,8 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `PATCH` | `/api/v1/maintenance-windows/:id` | Change the fields given; others are kept. |
 | `DELETE` | `/api/v1/maintenance-windows/:id` | Delete a maintenance window. 204, or 404. |
 | `POST` | `/api/v1/maintenance-windows/:id/end` | End the window's current occurrence early. 409 `not_active` when none is active. |
-| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900, "public_history_days": 7 \| 30 \| 90 \| null, "public_notice": {"text", "level", "ends_at"} \| null}`. |
-| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds`, `public_history_days`, `public_notice` and `standby_for`. |
+| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900, "public_history_days": 7 \| 30 \| 90 \| null, "public_title": "<text>" \| null, "public_notice": {"text", "level", "ends_at"} \| null}`. |
+| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds`, `public_history_days`, `public_title`, `public_notice` and `standby_for`. |
 | `GET` | `/api/v1/agent` | The settings of your own agent and its last answer. See [Asking your own agent](#asking-your-own-agent). |
 | `PATCH` | `/api/v1/agent` | Set any of `url`, `enabled` and `daily_limit`. |
 | `POST` | `/api/v1/agent/secret` | Make a new shared secret. Returns 201 and the secret, this once. |
@@ -117,6 +117,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `remind_hours` | `null` | `1`, `3`, `6`, `12` or `24`: send a [reminder](alerts.md#get-a-reminder-while-a-monitor-is-down) this often while the monitor stays down. `null` sends none. Needs a `notify_type`, and goes back to `null` when that is cleared. |
 | `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
 | `group` | `null` | Optional group name for the admin list; `null` or empty is no group. Never public. See [Groups](#groups). |
+| `on_public_page` | `true` | Boolean. `false` hides the monitor from the public page and turns off its badge. See [Choose the monitors](#choose-the-monitors). |
 
 Monitor answers also include `pause_reason`: `"manual"`, `"maintenance"` or `null` (unpaused), and `maintenance`: `null`, or `{"id", "name", "ends_at"}` for the active maintenance window covering the monitor.
 
@@ -320,6 +321,7 @@ Changing `interval_seconds` or `grace_seconds` first credits the time so far und
 | `"pause"` | `duration_seconds`, optional | Pauses them. A timed pause leaves an open-ended pause as it is. |
 | `"resume"` | | Resumes them. |
 | `"group"` | `group`, a name or `null` | Sets or removes their group. |
+| `"public"` | `on_public_page`, `true` or `false` | Shows them on the public page, or hides them. |
 | `"alerts"` | `alerts`, an object with `notify_type` and any other `notify_*` field or `remind_hours` | Changes their alert settings as `PATCH` would. |
 | `"delete"` | | Deletes them with their rollups, events and alerts. At most 50 on Cloudflare. |
 
@@ -421,6 +423,41 @@ curl https://canary.example.com/api/status
 Which paths the network gate opens to outsiders is in
 [Public status page](access.md#public-status-page).
 
+### Choose the monitors
+
+Every monitor is on the public page unless you hide it. Set `on_public_page` to `false` on a monitor, or switch off "Show on the public page" when you edit it. For several at once, use "Select" in the list, or the bulk action `"public"`. Settings says how many monitors the page shows, also while the page is off.
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/monitors/<id> \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"on_public_page":false}'
+```
+
+A hidden monitor is in no answer that works without signing in. The page and `/api/status` leave out its name, state, sub-checks and maintenance, and do not count it. Its badge answers the same 404 as an id that does not exist. Checks and alerts go on as before.
+
+Canary stops sending the monitor as soon as the change is saved, whatever the refresh setting is. Older answers can still be around for a short time:
+
+- On Cloudflare, another server instance can send the answer it holds in memory for up to 5 seconds.
+- A browser, or a shared cache between it and Canary, can keep an answer or a badge for what is left of its `max-age`, which is at most the refresh setting (1, 5 or 15 minutes). Canary asks CDNs not to keep badges, but not every shared cache reads that header. A cache that cannot reach Canary when that time is over may use its old copy for longer.
+- A page that is already open shows the monitor until its next successful refresh. A page in a background tab waits until someone returns to it.
+- Canary cannot take back a copy that somebody saved, or one held by a proxy that ignores the cache headers.
+
+A backup Canary gets the choice with the settings copy. See [Two Canaries](two-canaries.md#what-the-backup-shows-in-public).
+
+### Page title
+
+`public_title` is the heading of the public page and the name of its browser tab: plain text, up to 80 characters. `null` or empty text removes it, and the page says "Status" as before. Settings has the same field, as Page title.
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"public_title":"Example services"}'
+```
+
+While a title is set and the page is on, `GET /api/status` adds `title`. The browser tab says "Status" until the page has loaded its first answer. The settings copy does not send the title to a backup.
+
 ### History length
 
 `public_history_days` sets how many days the uptime figures on the public page cover: `7`, `30` or `90`. The default is `null`, every stored day, which is at most a year. Any other value is refused with 400. Settings has the same choice, as Uptime history.
@@ -458,7 +495,7 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
   -d '{"public_refresh_seconds":300}'
 ```
 
-Call the setting R. The answer comes from one stored snapshot for the whole deployment, whatever the query string. It is rebuilt once it is R / 2 old (30 seconds at the default), and `Cache-Control: public, max-age=N` gives the browser what is left of R. So an answer is at most R + 5 seconds old (65, 305 or 905 seconds), counting the stored snapshot and the browser's cache together, and 5 seconds allowed for overlapping requests.
+Call the setting R. The answer comes from one stored snapshot for the whole deployment, whatever the query string. It is rebuilt once it is R / 2 old (30 seconds at the default), and `Cache-Control: public, max-age=N` gives the browser what is left of R. So an answer that is still fresh is at most R + 5 seconds old (65, 305 or 905 seconds), counting the stored snapshot and the browser's cache together, and 5 seconds allowed for overlapping requests.
 
 **An open page:**
 
@@ -494,7 +531,8 @@ A page alone asks every R. When other visitors keep the stored answer fresh, a p
 - It follows the public visibility setting like `/api/status`: with visibility `off` it answers the same 404 as an unknown id.
 - Its headers forbid scripts and framing, and the name is escaped.
 - It is built from the same stored snapshot as `/api/status`, with the same cache time, so a badge is never older than the public page would be.
-- Only the browser keeps it: a shared cache or CDN in front of Canary must not. After public status is switched off, the server answers 404 at once, and a browser keeps an earlier badge for at most what was left of its `max-age`.
+- A browser keeps it for what is left of its `max-age`. Canary asks CDNs not to keep it (`CDN-Cache-Control: no-store`), but a shared cache that does not read this header can keep it as long as a browser does.
+- After public status is switched off, Canary answers 404 as soon as the change is saved. On Cloudflare, another server instance can still send the badge it holds in memory for up to 5 seconds. A browser or a shared cache can keep an earlier badge for what was left of its `max-age`, or longer while it cannot reach Canary.
 - When no answer young enough is available, or the snapshot cannot be read or rebuilt, the badge answers 200 with a small grey badge that says "unknown", carries no monitor name, and is never cached. A page embedding it then shows no broken image. Unlike `/api/status`, a badge does not answer 503.
 - Badges recover by themselves once the database works again.
 
