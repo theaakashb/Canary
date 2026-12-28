@@ -68,8 +68,8 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `PATCH` | `/api/v1/maintenance-windows/:id` | Change the fields given; others are kept. |
 | `DELETE` | `/api/v1/maintenance-windows/:id` | Delete a maintenance window. 204, or 404. |
 | `POST` | `/api/v1/maintenance-windows/:id/end` | End the window's current occurrence early. 409 `not_active` when none is active. |
-| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900, "public_history_days": 7 \| 30 \| 90 \| null, "public_notice": {"text", "level", "ends_at"} \| null}`. |
-| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds`, `public_history_days`, `public_notice` and `standby_for`. |
+| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900, "public_history_days": 7 \| 30 \| 90 \| null, "public_title": "<text>" \| null, "public_notice": {"text", "level", "ends_at"} \| null}`. |
+| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds`, `public_history_days`, `public_title`, `public_notice` and `standby_for`. |
 | `GET` | `/api/v1/agent` | The settings of your own agent and its last answer. See [Asking your own agent](#asking-your-own-agent). |
 | `PATCH` | `/api/v1/agent` | Set any of `url`, `enabled` and `daily_limit`. |
 | `POST` | `/api/v1/agent/secret` | Make a new shared secret. Returns 201 and the secret, this once. |
@@ -117,6 +117,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `remind_hours` | `null` | `1`, `3`, `6`, `12` or `24`: send a [reminder](alerts.md#get-a-reminder-while-a-monitor-is-down) this often while the monitor stays down. `null` sends none. Needs a `notify_type`, and goes back to `null` when that is cleared. |
 | `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
 | `group` | `null` | Optional group name for the admin list; `null` or empty is no group. Never public. See [Groups](#groups). |
+| `on_public_page` | `true` | Boolean. `false` hides the monitor from the public page and turns off its badge. See [Choose the monitors](#choose-the-monitors). |
 
 Monitor answers also include `pause_reason`: `"manual"`, `"maintenance"` or `null` (unpaused), and `maintenance`: `null`, or `{"id", "name", "ends_at"}` for the active maintenance window covering the monitor.
 
@@ -320,6 +321,7 @@ Changing `interval_seconds` or `grace_seconds` first credits the time so far und
 | `"pause"` | `duration_seconds`, optional | Pauses them. A timed pause leaves an open-ended pause as it is. |
 | `"resume"` | | Resumes them. |
 | `"group"` | `group`, a name or `null` | Sets or removes their group. |
+| `"public"` | `on_public_page`, `true` or `false` | Shows them on the public page, or hides them. |
 | `"alerts"` | `alerts`, an object with `notify_type` and any other `notify_*` field or `remind_hours` | Changes their alert settings as `PATCH` would. |
 | `"delete"` | | Deletes them with their rollups, events and alerts. At most 50 on Cloudflare. |
 
@@ -420,6 +422,41 @@ curl https://canary.example.com/api/status
 
 Which paths the network gate opens to outsiders is in
 [Public status page](access.md#public-status-page).
+
+### Choose the monitors
+
+Every monitor is on the public page unless you hide it. Set `on_public_page` to `false` on a monitor, or switch off "Show on the public page" when you edit it. For several at once, use "Select" in the list, or the bulk action `"public"`. Settings says how many monitors the page shows, also while the page is off.
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/monitors/<id> \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"on_public_page":false}'
+```
+
+A hidden monitor is in no answer that works without signing in. The page and `/api/status` leave out its name, state, sub-checks and maintenance, and do not count it. Its badge answers the same 404 as an id that does not exist. Checks and alerts go on as before.
+
+Canary stops sending the monitor as soon as the change is saved, whatever the refresh setting is. Older answers can still be around for a short time:
+
+- On Cloudflare, another server instance can send the answer it holds in memory for up to 5 seconds.
+- A browser can keep an answer or a badge for what is left of its `max-age`, which is at most the refresh setting (1, 5 or 15 minutes).
+- A page that is already open shows the monitor until its next refresh. A page in a background tab waits until someone returns to it.
+- Canary cannot take back a copy that somebody saved, or one held by a proxy that ignores the cache headers.
+
+A backup Canary gets the choice with the settings copy. See [Two Canaries](two-canaries.md#what-the-backup-shows-in-public).
+
+### Page title
+
+`public_title` is the heading of the public page and the name of its browser tab: plain text, up to 80 characters. `null` or empty text removes it, and the page says "Status" as before. Settings has the same field, as Page title.
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"public_title":"Example services"}'
+```
+
+While a title is set and the page is on, `GET /api/status` adds `title`. The browser tab says "Status" until the page has loaded its first answer. The settings copy does not send the title to a backup.
 
 ### History length
 

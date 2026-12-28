@@ -100,6 +100,11 @@ Before rolling back, check what the older version would read wrongly:
   and port monitor go down after 2 failed checks. A monitor set to 1 alerts one
   check later. A monitor set to 3 or more goes down and alerts sooner. Your
   numbers stay in the database and apply again on a newer version.
+- **Without migration `0022`:** that version shows every monitor on the public
+  page, also the ones you hid. Turn the public page off before you go back. If
+  the older one is the backup, turn off its page: the main Canary learns of the
+  older version only at its next copy, which can take a day. Your choices stay
+  in the database and apply again on a newer version.
 - **Without Discord, ntfy, Gotify or reminders:** see
   [Going back to an older version](alerts.md#going-back-to-an-older-version).
 
