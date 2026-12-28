@@ -167,7 +167,6 @@ const SKIPPED = new Map<ApiSyncSkipped["reason"], [total: string, each: string]>
   ["port", ["blocked by Cloudflare", "Cloudflare does not allow this connection"]],
   ["old-backup", ["until the backup is updated", "port checks need a newer version on the backup"]],
   ["login", ["with a login or request headers", "its login or headers are never sent"]],
-  ["hidden", ["hidden from the public page, until the backup is updated", "hidden from the public page, and the backup's version would show it"]],
 ]);
 
 const LEVELS: [Visibility, string, string][] = [

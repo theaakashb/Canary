@@ -513,17 +513,13 @@ own title. The copy carries which monitors are hidden, so a monitor you hide on
 the main Canary is hidden on the backup after the next copy. That usually takes
 a minute.
 
-A backup on an older version cannot hide a monitor. The main Canary then stops
-copying the hidden ones, and lists them in Settings. The backup deletes the
-copies it had, together with their history, and does not watch those monitors.
-After you update the backup, they come back hidden within a day. Settings may
-say for a minute that a copy failed, because the updated backup asks for the
-hidden monitors first. Update the backup before you hide a monitor, and nothing
-is deleted.
+Update the backup before you hide a monitor. A backup on an older version
+refuses every copy while a copied monitor is hidden, and keeps what it has.
+Settings on the main Canary then says to update the backup. Until you do, the
+backup's own public page still shows the monitor if that page is on.
 
-If you hide every monitor and the backup is on an older version, the copy is
-empty. The backup asks you to confirm an empty copy and shows its old copies
-until you do. Confirm it, update the backup, or turn off its public page.
+If the main Canary is the older one, the backup hides each monitor it copies for
+the first time. They appear within a day after you update the main Canary.
 
 ## What it does not cover
 

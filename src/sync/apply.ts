@@ -59,6 +59,8 @@ export interface SyncApplyOptions {
   now: number;
   /** Origins this backup has home routes for. */
   homeRoutes?: readonly string[];
+  /** The main Canary knows `on_public_page`, so a monitor sent without it is shown. */
+  publicChoice?: boolean;
 }
 
 export interface SyncApplyResult {
@@ -148,9 +150,9 @@ function monitorMatches(row: MonitorRecord | undefined, target: MonitorTarget): 
   return configOk && pauseOk;
 }
 
-/** A main Canary that does not send the choice says nothing about it: a copy keeps its own, and a new one is shown. */
+/** Without a word about the choice a copy keeps its own, and a new one is hidden until the main Canary says it is shown. */
 function publicPageOf({ payload, existing }: MonitorTarget): number {
-  return payload.on_public_page === undefined ? (existing?.on_public_page ?? 1) : Number(payload.on_public_page);
+  return Number(payload.on_public_page ?? existing?.on_public_page ?? 0);
 }
 
 function sameIds(a: readonly string[] | null, b: readonly string[] | null): boolean {
@@ -439,6 +441,7 @@ export async function applySync(
     return refusal(400, parsed.code, parsed.message);
   }
   const payload = parsed.value;
+  if (options.publicChoice) for (const entry of [...payload.monitors, ...payload.keep]) entry.on_public_page ??= true;
   const lockId = await acquireSyncLock(adapter, now);
   if (lockId === null) {
     return refusal(409, "busy", "A copy is already being applied. Try again shortly.");

@@ -32,11 +32,11 @@ export const SYNC_DAILY_MS = 24 * 60 * 60 * 1000;
 export const SYNC_STALE_MS = 2 * 24 * 60 * 60 * 1000;
 
 /**
- * Sent with a copy that leaves hidden monitors out for a backup that once
- * refused `on_public_page`. A backup that has been updated since refuses such a
- * copy, which would delete theirs. An older one does not look at headers.
+ * Says that this Canary knows `on_public_page`, so a monitor sent without it is
+ * shown. Not in the body, because an older backup refuses fields it does not
+ * know. Without the header a backup never shows a monitor it does not show yet.
  */
-export const HIDDEN_LEFT_OUT_HEADER = "canary-hidden-left-out";
+export const PUBLIC_CHOICE_HEADER = "canary-public-choice";
 
 export interface SyncOptions {
   token?: string;
@@ -119,7 +119,6 @@ export async function prepareSync(
     homeRoutes: state?.home_routes,
     portChecks: state?.port_checks,
     reminders: state?.reminders,
-    publicChoice: state?.public_choice,
     unknownSince,
     now: options.now,
   });
@@ -205,7 +204,7 @@ export async function runPreparedSync(
   const base = prepared.state ?? emptySyncOut(prepared.mainId);
   const firstAttempt = base.first_attempt_at ?? now;
   const unknown = snapshot.keep.map((entry) => ({ id: entry.id, name: entry.name, since: entry.since }));
-  const failed = async (error: SyncError, known: Pick<SyncOutState, "home_routes" | "port_checks" | "reminders" | "public_choice"> = {}): Promise<SyncOutState> => {
+  const failed = async (error: SyncError, known: Pick<SyncOutState, "home_routes" | "port_checks" | "reminders"> = {}): Promise<SyncOutState> => {
     const secrets = [options.token];
     const safe = { code: error.code.slice(0, 80), message: redactSecrets(error.message, secrets).slice(0, 500) };
     const next: SyncOutState = {
@@ -232,7 +231,7 @@ export async function runPreparedSync(
         authorization: `Bearer ${options.token}`,
         "content-type": "application/json",
         "user-agent": "Canary uptime monitor",
-        ...(snapshot.unsent.some((entry) => entry.reason === "hidden") ? { [HIDDEN_LEFT_OUT_HEADER]: "1" } : {}),
+        [PUBLIC_CHOICE_HEADER]: "1",
       },
       body: JSON.stringify(payload),
     });
@@ -249,16 +248,12 @@ export async function runPreparedSync(
       // (any more), also one put back to a version that does not know the
       // field; any other failure says nothing about them. The same goes for
       // port checks and reminders.
-      const answer = (parsedBody ?? {}) as { home_routes?: unknown; port_checks?: unknown; reminders?: unknown; public_choice?: unknown };
+      const answer = (parsedBody ?? {}) as { home_routes?: unknown; port_checks?: unknown; reminders?: unknown };
       const told = answer.home_routes !== undefined || error.code === "invalid_copy" || error.code === "unsupported_field";
-      // Only a refusal of this field shows that the backup does not know the choice: a hidden monitor is
-      // then left out, which deletes its copy there, so nothing less may lead to that.
-      const refused = error.code === "unsupported_field" && /field: on_public_page\b/.test(error.message);
-      const publicChoice = answer.public_choice === true ? true : refused ? false : base.public_choice;
-      return await failed(error, {
-        ...(told ? { home_routes: parseHomeOrigins(answer.home_routes), port_checks: answer.port_checks === true, reminders: answer.reminders === true } : {}),
-        public_choice: publicChoice,
-      });
+      return await failed(
+        error,
+        told ? { home_routes: parseHomeOrigins(answer.home_routes), port_checks: answer.port_checks === true, reminders: answer.reminders === true } : {},
+      );
     }
     if (typeof parsedBody !== "object" || parsedBody === null || (parsedBody as { ok?: unknown }).ok !== true) {
       return await failed({ code: "bad_response", message: "The backup gave an answer this Canary does not understand." });
@@ -285,8 +280,6 @@ export async function runPreparedSync(
       home_routes: parseHomeOrigins(record.home_routes),
       port_checks: record.port_checks === true,
       reminders: record.reminders === true,
-      // An older backup takes a copy without the field and says nothing: a refusal it gave before still counts.
-      public_choice: record.public_choice === true ? true : base.public_choice === false ? false : undefined,
       needs_copy: false,
     };
     await syncOutStatement(adapter, next).run();

@@ -7,7 +7,7 @@ import type { DbAdapter } from "../db/types.ts";
 import { getStandbyFor } from "./settings.ts";
 import { resetPublicStatusCache } from "./public-cache.ts";
 import { applySync } from "../sync/apply.ts";
-import { HIDDEN_LEFT_OUT_HEADER, syncStale } from "../sync/client.ts";
+import { PUBLIC_CHOICE_HEADER, syncStale } from "../sync/client.ts";
 import { authorizeSyncRequest, checkSyncToken, syncTokenProblemMessage } from "../sync/token.ts";
 import { checkSyncUrl, hasSyncUrl, syncUrlProblemMessage } from "../sync/url.ts";
 import { copyIsOn } from "../sync/active.ts";
@@ -56,14 +56,16 @@ export async function syncCopyHandler(c: Context<ApiEnv>, now = Date.now()): Pro
     return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
   }
   const homeRoutes = homeRouteOrigins(c.env);
-  const result =
-    c.req.header(HIDDEN_LEFT_OUT_HEADER) === undefined
-      ? await applySync(c.env.DB, body, { target: c.env.TARGET ?? "cloudflare", now, homeRoutes })
-      : { status: 409, body: { ok: false, error: "hidden_left_out", message: "This backup can hide monitors now. The next copy, in a minute, brings the hidden ones too." } };
+  const result = await applySync(c.env.DB, body, {
+    target: c.env.TARGET ?? "cloudflare",
+    now,
+    homeRoutes,
+    publicChoice: c.req.header(PUBLIC_CHOICE_HEADER) !== undefined,
+  });
   if (result.status === 200) resetPublicStatusCache();
   // In refusals too, so the main Canary learns why a home monitor no longer fits,
-  // and that port checks, `remind_hours` and `on_public_page` do.
-  return c.json({ ...result.body, port_checks: true, reminders: true, public_choice: true, ...(homeRoutes.length > 0 ? { home_routes: homeRoutes } : {}) }, result.status as 200, NO_STORE);
+  // and that port checks and `remind_hours` do.
+  return c.json({ ...result.body, port_checks: true, reminders: true, ...(homeRoutes.length > 0 ? { home_routes: homeRoutes } : {}) }, result.status as 200, NO_STORE);
 }
 
 export interface SyncStatus {

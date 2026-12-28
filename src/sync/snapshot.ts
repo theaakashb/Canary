@@ -45,11 +45,7 @@ export interface SyncMonitorPayload {
   json_value?: string;
   /** Sent only when it is not the default, for the same reason. */
   failures_for_down?: number;
-  /**
-   * Whether the public page shows it. Sent for every monitor to a backup that
-   * said it knows the field, and before that only for a hidden one. Absent
-   * means "not told": the backup keeps what its copy has.
-   */
+  /** Sent only as `false`, for the same reason. What its absence means depends on `PUBLIC_CHOICE_HEADER`. */
   on_public_page?: boolean;
   group: string | null;
   push_token: string | null;
@@ -215,8 +211,6 @@ export async function buildSnapshot(
     portChecks?: boolean;
     /** The backup said it understands `remind_hours`. */
     reminders?: boolean;
-    /** The backup said it understands `on_public_page` (true), or refused it (false). */
-    publicChoice?: boolean;
     unknownSince?: ReadonlyMap<string, number>;
     now?: number;
   } = {},
@@ -250,13 +244,7 @@ export async function buildSnapshot(
       unsent.push({ name: row.name, reason: "login" });
       continue;
     }
-    const hidden = row.on_public_page === 0;
-    // A backup that refused the field would show the monitor, so it does not get it, and deletes a copy it has.
-    if (hidden && options.publicChoice === false && (check === "copy" || check === "keep")) {
-      unsent.push({ name: row.name, reason: "hidden" });
-      continue;
-    }
-    const choice = hidden || options.publicChoice === true ? { on_public_page: !hidden } : {};
+    const choice = row.on_public_page === 0 ? { on_public_page: false } : {};
     if (check === "keep") {
       keep.push({
         id: row.id,
@@ -354,8 +342,7 @@ export function payloadOf(snapshot: BuiltSnapshot): SyncPayload {
 
 /** SHA-256 in hex over the canonical snapshot fields (without the fingerprint itself). */
 export async function fingerprintOf(value: Omit<SyncPayload, "fingerprint"> & { unsent?: SkippedMonitor[] }): Promise<string> {
-  // A shown monitor counts the same with and without the field: learning that the backup knows it is no change to copy.
-  const bytes = new TextEncoder().encode(JSON.stringify(value, (key, field) => (key === "on_public_page" && field === true ? undefined : field)));
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
