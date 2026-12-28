@@ -10,7 +10,7 @@ import { alertContent, reminderContent, testContent } from "../src/alerts/format
 import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS, type AlertLimits } from "../src/alerts/limits.ts";
 import { nodeMail } from "../src/alerts/node-mail.ts";
 import { runScheduledTick } from "../src/alerts/run.ts";
-import { limitConnections, mailMessage, type MailConnect, type MailSocket } from "../src/alerts/smtp.ts";
+import { mailMessage, type MailConnect, type MailSocket } from "../src/alerts/smtp.ts";
 import { applyBulk, parseBulkBody } from "../src/api/bulk.ts";
 import { limitsFor } from "../src/api/limits.ts";
 import { adminMonitor, listMonitorRows, parseCreateBody, parseUpdateBody } from "../src/api/monitors.ts";
@@ -23,7 +23,7 @@ import type { DbAdapter } from "../src/db/types.ts";
 import { CLOUDFLARE_LIMITS } from "../src/scheduler/limits.ts";
 import { applyPush, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
 import { syncCopiedChannels } from "../src/sync/channel.ts";
-import { getMonitor, insertMonitor, resetBackend, resetScheduler, d1, sqlite, useBackends, bothAdapters as both } from "./helpers/backends.ts";
+import { getMonitor, insertMonitor, recordingAdapter, resetBackend, resetScheduler, d1, sqlite, useBackends, bothAdapters as both } from "./helpers/backends.ts";
 import { startFakeMail, type FakeMail } from "./helpers/fake-mail.ts";
 import { makeCertificate } from "./helpers/tls.ts";
 import { startWorkerd } from "./helpers/workerd.ts";
@@ -56,7 +56,7 @@ before(async () => {
        const { mail, port, password, text } = await request.json();
        const stop = new AbortController();
        const timer = setTimeout(() => stop.abort(), 10000);
-       const socket = workerMail(connect)({ hostname: mail.host, port, encrypted: mail.port === 465 }, stop.signal);
+       const socket = workerMail(connect)({ hostname: mail.host, port, encrypted: mail.port === 465 });
        try {
          await sendMail(socket, mail, password, mailMessage(mail, { subject: "S", text }, "id", new Date(0)), stop.signal);
          return Response.json({ ok: true });
@@ -97,7 +97,7 @@ const push = (adapter: DbAdapter, id: string, at: number, status: MonitorState) 
 const quiet = () => undefined;
 const error = (outcome: Awaited<ReturnType<typeof send>>): string => (outcome.ok ? "" : outcome.error);
 /** Port 465 cannot be opened in a test, so the connection goes to the fake server's port instead. */
-const to = (port: number): MailConnect => (address, signal) => nodeMail({ ...address, port }, signal);
+const to = (port: number): MailConnect => (address) => nodeMail({ ...address, port });
 
 test("STARTTLS: the message arrives, and nothing but EHLO and STARTTLS goes unencrypted", async () => {
   assert.deepEqual(await send(), { ok: true, subrequests: 1 });
@@ -344,12 +344,12 @@ both("silent mail servers take at most 2 connections of a Cloudflare tick, and o
   });
   assert.equal(connections, 2);
   assert.deepEqual(asked, ["hooks.example.com", "beat.example.com"]);
-  assert.deepEqual([report.alerts?.retrying, report.alerts?.deferred], [2, 4], "without a connection there was no attempt");
+  assert.deepEqual([report.alerts?.retrying, report.alerts?.deferred], [2, 4], "four were never claimed");
   assert.equal(report.subrequests, 4);
 });
 
-/** A mail server that takes everything at once, without a network. `took` gets each recipient. */
-function readyMail(took: (to: string) => void): MailSocket {
+/** A mail server that answers at once, without a network. `took` gets each recipient; `refuse` is its answer to all of them. */
+function readyMail(took: (to: string) => void, refuse?: string): MailSocket {
   const answers = ["220 hello"];
   let message = false;
   return {
@@ -358,132 +358,188 @@ function readyMail(took: (to: string) => void): MailSocket {
     read: async () => new TextEncoder().encode(`${answers.shift()}\r\n`),
     async write(bytes) {
       const text = new TextDecoder().decode(bytes);
-      if (text.startsWith("RCPT")) took(/<(.*)>/.exec(text)![1]);
+      if (text.startsWith("RCPT") && refuse === undefined) took(/<(.*)>/.exec(text)![1]);
       const verb = message ? "message" : text.split(/\s/)[0];
       message = verb === "DATA";
-      answers.push({ EHLO: "250-hello\r\n250-STARTTLS\r\n250 AUTH PLAIN", STARTTLS: "220 go", AUTH: "235 in", DATA: "354 go on" }[verb] ?? "250 ok");
+      answers.push({ EHLO: "250-hello\r\n250-STARTTLS\r\n250 AUTH PLAIN", STARTTLS: "220 go", AUTH: "235 in", DATA: "354 go on", RCPT: refuse }[verb] ?? "250 ok");
     },
     startTls: async () => undefined,
     close: async () => undefined,
   };
 }
 
-/** Ticks under Cloudflare's limits, where a host `silent…` or in `silent` never answers. */
-function cloudflareTicks(adapter: DbAdapter) {
+/**
+ * Ticks under Cloudflare's limits. A host `silent…` or in `silent` never
+ * answers, one that starts with `refuses` refuses every recipient, and one
+ * that starts with `hangs` takes the message and never closes.
+ */
+function cloudflareTicks(adapter: DbAdapter, timeoutMs = 100) {
   const got: string[] = [];
   const tried: string[] = [];
   const silent = new Set<string>();
-  const webhooks = { open: 0, most: 0 };
-  const tick = (now: number) =>
-    runScheduledTick(adapter, {
+  const connections = { open: 0, most: 0 };
+  const tick = (now: number) => {
+    // A new invocation: what the last one left open is gone.
+    connections.open = 0;
+    return runScheduledTick(adapter, {
       limits: CLOUDFLARE_LIMITS,
-      alertLimits: { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs: 100 },
+      alertLimits: { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs },
       subrequestLimit: 50,
       now,
       log: quiet,
       connectMail: ({ hostname }) => {
         tried.push(hostname);
-        return hostname.startsWith("silent") || silent.has(hostname) ? silentMail() : readyMail((to) => got.push(to));
+        connections.most = Math.max(connections.most, (connections.open += 1));
+        if (hostname.startsWith("silent") || silent.has(hostname)) return silentMail();
+        const socket = readyMail((to) => got.push(to), hostname.startsWith("refuses") ? "550 no" : undefined);
+        if (hostname.startsWith("hangs")) return { ...socket, close: silentMail().close };
+        return {
+          ...socket,
+          close: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            connections.open -= 1;
+          },
+        };
       },
       fetch: async (url) => {
-        webhooks.most = Math.max(webhooks.most, (webhooks.open += 1));
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        webhooks.open -= 1;
         got.push(new URL(url).pathname);
         return new Response("ok");
       },
     });
-  return { got, tried, silent, webhooks, tick };
+  };
+  return { got, tried, silent, connections, tick };
 }
 const mailStatus = (adapter: DbAdapter, id: string) =>
-  adapter.prepare("SELECT attempts, tried_upto, next_attempt_at, dest, claimed_at, skipped, error FROM alert_status WHERE monitor_id = ?").bind(id).first<Record<string, unknown>>();
-
-both("a silent mail server uses up no attempt of another one, which is sent to in the next tick", async (adapter) => {
-  for (const [id, host, to] of [["s1", "silent.example.com", "a@example.com"], ["s2", "silent.example.com", "b@example.com"], ["good", "mail.example.com", "you@example.com"]]) {
-    await insertMonitor(adapter, { id, ...stored({ ...MAIL, host, to }) });
-    for (let i = 0; i < (id === "good" ? 12 : 1); i += 1) await push(adapter, id, H - (12 - i) * 1000, i % 2 === 0 ? "down" : "up");
+  adapter.prepare("SELECT attempts, tried_upto, error FROM alert_status WHERE monitor_id = ?").bind(id).first<Record<string, unknown>>();
+/** `count` monitors that went down at `at`, each with its own server and recipient. */
+async function downByMail(adapter: DbAdapter, name: string, count: number, at: number, more: Partial<MonitorRecord> = {}): Promise<void> {
+  for (let i = 0; i < count; i += 1) {
+    await insertMonitor(adapter, { id: `${name}${i}`, ...stored({ ...MAIL, host: `${name}${i}.example.com`, to: `${name}${i}@example.com` }), ...more });
+    await push(adapter, `${name}${i}`, at, "down");
   }
-  const { got, tried, tick } = cloudflareTicks(adapter);
-  // Its newest alerts are the youngest, so the silent ones take both connections.
-  const first = await tick(H);
-  assert.deepEqual([tried.splice(0), got, first.alerts?.deferred], [["silent.example.com", "silent.example.com"], [], 1]);
-  assert.deepEqual({ ...(await mailStatus(adapter, "good")) }, { attempts: 0, tried_upto: null, next_attempt_at: 0, dest: null, claimed_at: null, skipped: 2, error: null });
-  await tick(H + MIN);
-  assert.equal(tried[0], "mail.example.com", "the one that waited is first");
-  assert.deepEqual(got, ["you@example.com"]);
-  assert.equal((await mailStatus(adapter, "good"))?.error, null);
-  for (const minute of [3, 7, 15]) await tick(H + minute * MIN);
-  assert.deepEqual([(await mailStatus(adapter, "good"))?.error, (await mailStatus(adapter, "s1"))?.error], [null, "no answer within 0.1 seconds"]);
+}
+
+both("9 emails to healthy servers go in one tick, 2 connections at a time", async (adapter) => {
+  await downByMail(adapter, "good", 10, H);
+  const { got, connections, tick } = cloudflareTicks(adapter);
+  const { alerts } = await tick(H);
+  assert.deepEqual([alerts?.sent, alerts?.deferred, got.length], [9, 1, 9]);
+  assert.equal(connections.most, 2);
+  assert.equal(await mailStatus(adapter, "good9"), null, "the tenth was not claimed");
 });
 
-both("many silent mail servers: other channels keep their sends, and a waiting retry keeps its attempts and gets its turn", async (adapter) => {
-  const { got, tried, silent, webhooks, tick } = cloudflareTicks(adapter);
-  await insertMonitor(adapter, { id: "good", ...stored(MAIL) });
-  await push(adapter, "good", H, "down");
+both("an overdue email goes in the first tick it is due, however many fresh ones there are", async (adapter) => {
+  const { got, silent, connections, tick } = cloudflareTicks(adapter);
+  await insertMonitor(adapter, { id: "late", ...stored(MAIL) });
+  await push(adapter, "late", H, "down");
   silent.add(MAIL.host);
   await tick(H);
   silent.delete(MAIL.host);
-  const failedOnce = await mailStatus(adapter, "good");
-  assert.equal(failedOnce?.attempts, 1);
-  for (let i = 0; i < 10; i += 1) {
-    await insertMonitor(adapter, { id: `s${i}`, ...stored({ ...MAIL, host: `silent${i}.example.com` }) });
-    await push(adapter, `s${i}`, H + 1000, "down");
+  await downByMail(adapter, "good", 9, H);
+  let lateAt: number | null = null;
+  for (let minute = 1; minute <= 30; minute += 1) {
+    if (minute > 1) for (let i = 0; i < 9; i += 1) await push(adapter, `good${i}`, H + minute * MIN, minute % 2 === 0 ? "up" : "down");
+    got.length = 0;
+    await tick(H + minute * MIN);
+    if (got.includes(MAIL.to)) lateAt ??= minute;
+    assert.equal(got.length, 9, "the fresh ones still get every other send");
   }
-  for (let i = 0; i < 9; i += 1) {
-    await insertMonitor(adapter, { id: `h${i}`, notify_type: "webhook", notify_webhook_url: `https://hooks.example.com/${i}` });
-    await push(adapter, `h${i}`, H + 2000, "down");
-  }
-  await tick(H + MIN);
-  assert.equal(got.length, 7, "7 of the 9 sends are left to the webhooks");
-  assert.equal(webhooks.most, 5, "and all 5 places, because the emails go after them");
-  await tick(H + 2 * MIN);
-  assert.equal(got.length, 9);
-  assert.deepEqual({ ...(await mailStatus(adapter, "good")) }, { ...failedOnce });
-  // Two first sends a tick to the 10 silent ones, then the retry that is due longest.
-  for (let minute = 3; minute <= 6; minute += 1) await tick(H + minute * MIN);
-  assert.equal(got.at(-1), "you@example.com");
-  assert.equal(got.length, 10);
-  assert.equal((await mailStatus(adapter, "good"))?.error, null);
-  assert.ok(tried.length <= 1 + 5 * 2 + 3, tried.join());
+  assert.equal(lateAt, 1);
+  assert.equal(connections.most, 2);
 });
 
-both("a reminder that got no connection is no failure and goes in a later tick", async (adapter) => {
-  await insertMonitor(adapter, { id: "good", ...stored(MAIL), remind_hours: 1 });
-  await push(adapter, "good", H, "down");
+both("after a silent mail server no further connection is opened in the tick, not even for a reminder", async (adapter) => {
   const { got, tried, tick } = cloudflareTicks(adapter);
+  await downByMail(adapter, "good", 3, H, { remind_hours: 1 });
+  await insertMonitor(adapter, { id: "hook", notify_type: "webhook", notify_webhook_url: "https://hooks.example.com/x", remind_hours: 1 });
+  await push(adapter, "hook", H, "down");
   await tick(H);
-  assert.deepEqual(got.splice(0), ["you@example.com"]);
+  assert.equal(got.splice(0).length, 4);
   const later = H + 61 * MIN;
-  for (const id of ["s1", "s2"]) {
-    await insertMonitor(adapter, { id, ...stored({ ...MAIL, host: `silent-${id}.example.com` }) });
-    await push(adapter, id, later, "down");
-  }
+  await downByMail(adapter, "silent", 1, later);
+  await downByMail(adapter, "fresh", 3, later);
   tried.length = 0;
   const report = await tick(later);
-  assert.deepEqual([tried.length, report.reminders?.failed, report.reminders?.deferred], [2, 0, 1]);
-  assert.deepEqual([(await mailStatus(adapter, "good"))?.error, (await mailStatus(adapter, "good"))?.claimed_at], [null, H]);
-  // The silent ones wait for their second attempt until minute 1, so nothing is in the way here.
+  assert.deepEqual(tried, ["silent0.example.com", "fresh0.example.com"]);
+  assert.deepEqual(got.splice(0), ["fresh0@example.com", "/x"]);
+  assert.deepEqual([report.alerts?.retrying, report.alerts?.deferred, report.reminders?.sent, report.reminders?.failed, report.reminders?.deferred], [1, 2, 1, 0, 3]);
+  assert.equal(await mailStatus(adapter, "fresh1"), null, "what was not sent was not claimed");
+  // The silent one waits for its second attempt now. Reminders get 2 connections a tick.
   await tick(later + MIN / 2);
-  assert.deepEqual(got, ["you@example.com"]);
+  assert.deepEqual(got.splice(0).sort(), ["fresh1@example.com", "fresh2@example.com", "good0@example.com", "good1@example.com"]);
+  await tick(later + MIN / 2 + 1000);
+  assert.deepEqual(got, ["good2@example.com"]);
 });
 
-test("a place is free again once its connection is gone, and one that cannot be opened takes none", async () => {
-  let open = 0;
-  let most = 0;
-  const connect = limitConnections(async ({ port }) => {
-    if (port === 1) throw new Error("no");
-    most = Math.max(most, (open += 1));
-    return { ...silentMail(), close: async () => void (open -= 1) };
-  }, 2);
-  const { signal } = new AbortController();
-  const address = { hostname: "mail.example.com", port: 587, encrypted: false };
-  for (let i = 0; i < 3; i += 1) await assert.rejects(async () => connect({ ...address, port: 1 }, signal));
-  await Promise.all(Array.from({ length: 7 }, async () => {
-    const socket = await connect(address, signal);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    await socket.close();
-  }));
-  assert.deepEqual([open, most], [0, 2]);
+both("a refused recipient does not stop the emails after it, and a connection that does not close does", async (adapter) => {
+  await downByMail(adapter, "refuses", 2, H);
+  await downByMail(adapter, "hangs", 1, H + 1);
+  await downByMail(adapter, "good", 2, H + 2);
+  const { got, connections, tick } = cloudflareTicks(adapter);
+  const { alerts } = await tick(H + MIN);
+  assert.deepEqual([alerts?.gaveUp, alerts?.sent, alerts?.deferred], [2, 2, 1], "the message that was taken counts as sent");
+  assert.deepEqual(got, ["hangs0@example.com", "good0@example.com"]);
+  assert.equal(connections.most, 2);
+});
+
+both("when a later wave cannot be claimed, the emails already sent are recorded", async (adapter) => {
+  await downByMail(adapter, "good", 4, H);
+  let claims = 0;
+  const failing: DbAdapter = {
+    prepare: (query) => adapter.prepare(query),
+    batch: async <T,>(statements: Parameters<DbAdapter["batch"]>[0]) => {
+      // The two reads come first, then a claim for each wave.
+      claims += 1;
+      if (claims === 3) throw new Error("D1_ERROR: made up");
+      return adapter.batch<T>(statements);
+    },
+  };
+  const got: string[] = [];
+  const deliver = (db: DbAdapter, now: number) =>
+    deliverAlerts(db, { limits: { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs: 1000 }, now, log: quiet, connectMail: () => readyMail((to) => got.push(to)) });
+  const report = await deliver(failing, H);
+  assert.deepEqual([report.sent, report.deferred], [2, 2]);
+  await deliver(adapter, H + 1000);
+  assert.deepEqual(got.sort(), [0, 1, 2, 3].map((i) => `good${i}@example.com`));
+});
+
+both("50 emails to 50 silent servers cost 8 rows each, however long they wait for their turn", async (adapter, backend) => {
+  const { adapter: counted, rowsWritten, reset } = recordingAdapter(adapter);
+  const { tried, tick } = cloudflareTicks(counted, 2);
+  let gaveUp = 0;
+  /** Three hours of whole ticks, and the rows they write. */
+  const hours = async (from: number): Promise<number> => {
+    reset();
+    for (let minute = 0; minute < 180; minute += 1) gaveUp += (await tick(from + minute * MIN)).alerts?.gaveUp ?? 0;
+    return rowsWritten();
+  };
+  // An hour of history first, so that both periods close three hours of the same day.
+  const start = H + 61 * MIN;
+  for (let i = 0; i < 50; i += 1) {
+    await insertMonitor(adapter, { id: `m${i}`, interval_seconds: 86_400, ...stored({ ...MAIL, host: `silent${i}.example.com` }) });
+    await push(adapter, `m${i}`, H, "up");
+  }
+  await tick(start - MIN);
+  for (let i = 0; i < 50; i += 1) await push(adapter, `m${i}`, start, "down");
+  const wave = await hours(start);
+  assert.deepEqual([gaveUp, tried.length], [50, 250], "5 attempts each");
+  const idle = await hours(start + 180 * MIN);
+  assert.equal(tried.length, 250);
+  // 5 claims, 1 more for the first, the give-up and the alert's delete, as docs/SPEC.md says.
+  if (backend === "d1") assert.equal(wave - idle, 50 * 8);
+});
+
+both("silent mail servers leave the other channels their sends", async (adapter) => {
+  await downByMail(adapter, "silent", 10, H);
+  for (let i = 0; i < 9; i += 1) {
+    await insertMonitor(adapter, { id: `h${i}`, notify_type: "webhook", notify_webhook_url: `https://hooks.example.com/${i}` });
+    await push(adapter, `h${i}`, H + 1000, "down");
+  }
+  const { got, tick } = cloudflareTicks(adapter);
+  await tick(H + MIN);
+  assert.equal(got.length, 7);
+  await tick(H + 2 * MIN);
+  assert.equal(got.length, 9);
 });
 
 both("the test alert works through the API, and a private address is refused on Cloudflare", async (adapter, backend) => {

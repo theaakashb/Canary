@@ -23,9 +23,9 @@ function devServer(): boolean {
 }
 
 /** For the test alert. Loaded when used, for the reason given in `scheduled`. */
-const connectMail: MailConnect = async (address, signal) => {
+const connectMail: MailConnect = async (address) => {
   const { connect } = await import("cloudflare:sockets");
-  return workerMail(connect)(address, signal);
+  return workerMail(connect)(address);
 };
 
 export default {

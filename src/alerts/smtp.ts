@@ -19,52 +19,7 @@ export interface MailSocket {
 }
 
 /** `encrypted` means from the start; otherwise `startTls` follows. An IPv6 `hostname` is in brackets. */
-export type MailConnect = (
-  address: { hostname: string; port: number; encrypted: boolean },
-  signal: AbortSignal,
-) => MailSocket | Promise<MailSocket>;
-
-/**
- * At most `max` connections at once. A place is free again when its connection
- * is gone, so on a Worker a silent mail server keeps one until the tick ends
- * and can never take those of the other alerts and the heartbeat.
- */
-export function limitConnections(connect: MailConnect, max: number): MailConnect {
-  let open = 0;
-  const waiting = new Set<() => void>();
-  const free = (): void => {
-    open -= 1;
-    waiting.values().next().value?.();
-  };
-  return async (address, signal) => {
-    while (open >= max) {
-      await new Promise<void>((resolve, reject) => {
-        const next = (): void => {
-          waiting.delete(next);
-          resolve();
-        };
-        waiting.add(next);
-        signal.addEventListener("abort", () => {
-          waiting.delete(next);
-          reject(new Error("stopped"));
-        }, { once: true });
-      });
-    }
-    open += 1;
-    try {
-      const socket = await connect(address, signal);
-      const close = (): Promise<unknown> => {
-        const gone = socket.close();
-        gone.then(free, free);
-        return gone;
-      };
-      return { ...socket, close };
-    } catch (error) {
-      free();
-      throw error;
-    }
-  };
-}
+export type MailConnect = (address: { hostname: string; port: number; encrypted: boolean }) => MailSocket | Promise<MailSocket>;
 
 const encoder = new TextEncoder();
 

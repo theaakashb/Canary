@@ -51,7 +51,7 @@ export function channelOf(row: Pick<MonitorRecord, "notify_type" | "notify_servi
 }
 
 export type SendOutcome =
-  | { ok: true; subrequests: number }
+  | { ok: true; subrequests: number; open?: true }
   | {
       ok: false;
       subrequests: number;
@@ -61,8 +61,8 @@ export type SendOutcome =
       error: string;
       /** How long the destination asked us to wait, when it did. */
       retryAfterMs?: number;
-      /** No connection came free, so nothing was tried: not a failure of the destination. */
-      waited?: true;
+      /** An email's connection that was not closed in time. */
+      open?: true;
     };
 
 export interface SendOptions {
@@ -380,8 +380,8 @@ async function sendWebhook(
 }
 
 /**
- * One email. Waiting for a free connection has its own time limit, so that a
- * message is never cut off half sent because others were slow. An answer lost
+ * One email. After an answer that settles it, the connection is closed within
+ * the same time limit, so the next one can take its place. An answer lost
  * after the message is tried again: a second email is better than none, and
  * both carry the same Message-ID.
  */
@@ -394,31 +394,29 @@ async function sendEmail(destination: Extract<Destination, { kind: "email" }>, c
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([mail.to, content.payload])));
   const id = Array.from(new Uint8Array(digest).subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
   const message = mailMessage(mail, content, id, new Date());
-  const opening = await withTimeout(options, async (signal) =>
-    connectMail({ hostname: mail.host, port: mail.port, encrypted: mail.port === SMTPS_PORT }, signal),
-  );
-  if ("error" in opening) {
-    // Opening does not wait for the server, so only a wait for a free connection can end this way.
-    if (opening.timedOut || options.signal?.aborted) return { ok: false, subrequests: 0, permanent: false, error: "no free connection to send an email", waited: true };
-    return failure(0, false, opening.error);
-  }
-  const socket = opening.value;
-  try {
-    const answer = await withTimeout(options, (signal) =>
-      sendMail(socket, mail, destination.token, message, signal).then(
-        () => null,
-        (error: unknown) => {
-          if (signal.aborted || !(error instanceof MailError)) throw error;
-          return error;
-        },
-      ),
-    );
-    if ("error" in answer) return failure(1, false, answer.error);
-    return answer.value === null ? { ok: true, subrequests: 1 } : failure(1, answer.value.permanent, answer.value.message);
-  } finally {
-    // Not awaited: a Worker's close() waits for a connection that is still being opened.
-    socket.close().catch(() => undefined);
-  }
+  const settled: { outcome?: SendOutcome } = {};
+  const work = await withTimeout(options, async (signal) => {
+    const socket = await connectMail({ hostname: mail.host, port: mail.port, encrypted: mail.port === SMTPS_PORT });
+    let closed: Promise<unknown> | undefined;
+    try {
+      await sendMail(socket, mail, destination.token, message, signal);
+      settled.outcome = { ok: true, subrequests: 1 };
+    } catch (error) {
+      if (signal.aborted || !(error instanceof MailError)) throw error;
+      settled.outcome = failure(1, error.permanent, error.message);
+      // Not awaited: a Worker's close() waits for a connection that is still being opened.
+      if (!error.permanent) return;
+    } finally {
+      closed = socket.close().catch(() => undefined);
+    }
+    await new Promise<unknown>((resolve, reject) => {
+      if (signal.aborted) reject(new Error("stopped"));
+      signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+      void closed.then(resolve);
+    });
+  });
+  if (settled.outcome === undefined) return failure(1, false, "error" in work ? work.error : "unexpected error while sending");
+  return "error" in work ? { ...settled.outcome, open: true } : settled.outcome;
 }
 
 /** Send one request with `content` to `destination`. Never throws. */

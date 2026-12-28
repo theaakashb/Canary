@@ -326,6 +326,9 @@ still down, 3 h after it went down, 2026-12-25 21:00 UTC
   change was not sent.
 - If you turn this on for a monitor that has been down longer than the time you
   chose, the first reminder arrives within minutes.
+- On Cloudflare Canary sends at most 2 email reminders a minute, so when 50 are
+  due at once the last one can come 25 minutes late, or later while mail
+  servers do not answer.
 - [Your own agent](agents.md) is not asked again by a reminder.
 
 ## Send a test alert

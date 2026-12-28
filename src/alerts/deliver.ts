@@ -58,8 +58,14 @@ import { copiedAlertsEnabled } from "../sync/active.ts";
  * on a destination where some batch is waiting after a failure, get at most
  * one send per destination a tick (an untried queue before a retry), at
  * least `RETRY_SHARE` sends when they are due, and any the first group
- * leaves. Emails beyond the connections they may have come after all of
- * these; one that got no connection has its claim taken back.
+ * leaves.
+ *
+ * Emails go in waves of at most `mailConnections`, the first one together
+ * with all other channels, and each wave is claimed right before it is sent.
+ * One place in the first wave is kept for a due retry. After an email that
+ * failed for now no further wave is sent, because a silent server's
+ * connection can stay open until the tick ends. Emails beyond the first wave
+ * only take sends that nothing else needs.
  *
  * Backup mode (`standby_for`, see `standby.ts`) holds queues before any of
  * this: a held queue is not claimed, so it uses no attempt, no send and no
@@ -110,6 +116,8 @@ export interface DeliveryReport {
   compacted: number;
   /** Queues that were due but left for a later tick. */
   deferred: number;
+  /** An email failed for now, so no further connection to a mail server may be opened in this tick. */
+  mailStopped: boolean;
   /** Queues another sender had already claimed. */
   lostClaims: number;
   /** Backup mode: queues held this tick, alerts deleted because the main Canary reported them, and queues waiting in the dark. */
@@ -183,7 +191,7 @@ interface Queue {
 
 /**
  * How long a claim may still be sending: longer than a tick's sends and its
- * result write on either target (10 s and 40 s of timeouts), and shorter than
+ * result write on either target (30 s and 40 s of timeouts), and shorter than
  * the shortest hold, so a batch that may still be in flight is never brought
  * forward for another sender.
  */
@@ -249,12 +257,12 @@ export async function runPool<T>(items: readonly T[], concurrency: number, work:
 }
 
 /**
- * Emails beyond the connections they can have go last, so that one that may
- * only wait never takes the send of another alert. `ready` counts those before them.
+ * Emails beyond the connections they can have at once go last, so that they
+ * only take sends no other alert needs. `ready` counts what is before them.
  */
-export function emailsLast<T extends { destination: Destination | { error: string } | null }>(items: readonly T[], connections: number): { ordered: T[]; ready: number; emails: number } {
-  const ready: T[] = [];
-  const last: T[] = [];
+function emailsLast(items: readonly Queue[], connections: number): { ordered: Queue[]; ready: number; emails: number } {
+  const ready: Queue[] = [];
+  const last: Queue[] = [];
   let emails = 0;
   for (const item of items) {
     const email = isEmail(item);
@@ -265,35 +273,8 @@ export function emailsLast<T extends { destination: Destination | { error: strin
   return { ordered: [...ready, ...last], ready: ready.length, emails };
 }
 
-/** The order of sending: emails after the rest, so that one waiting for a connection holds up nobody else. */
-export function othersFirst<T extends { destination: Destination | { error: string } | null }>(items: readonly T[]): T[] {
-  return [...items.filter((item) => !isEmail(item)), ...items.filter(isEmail)];
-}
-
-function isEmail(item: { destination: Destination | { error: string } | null }): boolean {
+export function isEmail(item: { destination: Destination | { error: string } | null }): boolean {
   return item.destination !== null && "kind" in item.destination && item.destination.kind === "email";
-}
-
-/**
- * Take back the claim of a send that never got a connection: it was no
- * attempt, and its place in the order stays. Trimmed alerts are counted here,
- * so the monitor still costs 2 rows a tick.
- */
-function unclaimStatements(adapter: DbAdapter, queue: Queue, now: number): DbStatement[] {
-  const { state } = queue;
-  const id = queue.monitor.id;
-  const trimTo = queue.older > 0 ? queue.trimTo : 0;
-  const statements = [
-    adapter
-      .prepare(
-        `UPDATE alert_status SET attempts = ?, next_attempt_at = ?, tried_upto = ?, dest = ?, claimed_at = ?,
-           skipped = skipped + (SELECT COUNT(*) FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?)
-         WHERE monitor_id = ? AND attempts = ? AND claimed_at = ?`,
-      )
-      .bind(state?.attempts ?? 0, state?.next_attempt_at ?? 0, state?.tried_upto ?? null, state?.dest ?? null, state?.claimed_at ?? null, id, trimTo, id, queue.attempts + 1, now),
-  ];
-  if (trimTo > 0) statements.push(adapter.prepare("DELETE FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?").bind(id, trimTo));
-  return statements;
 }
 
 /** What the result batch does for one monitor. */
@@ -442,6 +423,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     disabled: 0,
     compacted: 0,
     deferred: 0,
+    mailStopped: false,
     lostClaims: 0,
     held: 0,
     heldDropped: 0,
@@ -707,106 +689,122 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   }
   const retries = [...perDestination.values()].sort((a, b) => dueSince(a) - dueSince(b));
   // First sends first, but retries keep a small share when they are due.
-  const fresh = emailsLast(first, limits.mailConnections);
+  const fresh = emailsLast(first, limits.mailConnections - (retries.some(isEmail) ? 1 : 0));
   const again = emailsLast(retries, limits.mailConnections - fresh.emails);
   const retrySlots = Math.min(again.ready, RETRY_SHARE, maxSends);
-  // The emails that may only wait get what everything else leaves.
+  // The emails of later waves get what everything else leaves.
   const freshTaken = fresh.ordered.slice(0, Math.min(fresh.ready, maxSends - retrySlots));
   const againTaken = again.ordered.slice(0, Math.min(again.ready, maxSends - freshTaken.length));
   const spare = [...fresh.ordered.slice(freshTaken.length), ...again.ordered.slice(againTaken.length)];
   const chosen = [...freshTaken, ...againTaken, ...spare.slice(0, maxSends - freshTaken.length - againTaken.length)];
-  report.deferred += first.length + retries.length - chosen.length;
+  const emails = chosen.filter(isEmail);
+  const waves = [[...chosen.filter((queue) => !isEmail(queue)), ...emails.splice(0, limits.mailConnections)]];
+  while (emails.length > 0) waves.push(emails.splice(0, limits.mailConnections));
 
-  // Claim the chosen queues, and read the spells their recoveries end, in one batch.
-  const statements: DbStatement[] = [];
-  for (const queue of chosen) {
-    const attempts = queue.attempts + 1;
-    const tried = queue.open ? queue.state!.tried_upto : queue.lastId;
-    const hold = now + RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)];
-    statements.push(
-      adapter
-        .prepare(
-          `INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at)
-           SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
-             -- Its oldest alert is still waiting: another sender that ended
-             -- this batch meanwhile left the same state values behind.
-             AND EXISTS (SELECT 1 FROM alerts WHERE id = ? AND sent_at IS NULL)
-           ON CONFLICT (monitor_id) DO UPDATE SET
-             attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
-             tried_upto = excluded.tried_upto, dest = excluded.dest, claimed_at = excluded.claimed_at
-           WHERE alert_status.attempts IS ? AND alert_status.tried_upto IS ? AND alert_status.next_attempt_at IS ?`,
-        )
-        .bind(
-          queue.monitor.id,
-          attempts,
-          hold,
-          tried,
-          queue.digest,
-          now,
-          queue.monitor.id,
-          queue.rows[0].id,
-          queue.state?.attempts ?? 0,
-          queue.state?.tried_upto ?? null,
-          queue.state?.next_attempt_at ?? 0,
-        ),
-    );
-  }
-  const recoveries = chosen.flatMap((queue) => queue.rows.filter(isRecovery));
-  for (const alert of recoveries) statements.push(spellStatement(adapter, alert));
-  const results = statements.length > 0 ? await adapter.batch<Record<string, unknown>>(statements) : [];
-  const spells = new Map<number, AlertItem["spell"]>();
-  recoveries.forEach((alert, index) => {
-    const row = results[chosen.length + index]?.results[0] as { start: number | null; states: string | null } | undefined;
-    if (!row || row.start === null || row.start === undefined) return;
-    const found = (row.states ?? "").split(",").filter((state): state is MonitorState => state === "down" || state === "degraded");
-    spells.set(alert.id, { ms: alert.created_at - row.start, states: found.length > 0 ? found : ["down"] });
-  });
-  const claimed = chosen.filter((queue, index) => {
-    const won = (results[index]?.meta.changes ?? 0) === 1;
-    if (!won) report.lostClaims += 1;
-    return won;
-  });
-
+  /** The queues of the waves that went out, and those of them that were claimed. */
+  const taken = new Set<Queue>();
+  const claimed: Queue[] = [];
   const outcomes = new Map<Queue, SendOutcome>();
   const notes = new Map<Queue, NoteKind | null>();
-  await runPool(othersFirst(claimed), limits.concurrency, async (queue) => {
-    const items: AlertItem[] = queue.rows.map((row) => ({
-      id: row.id,
-      from_state: row.from_state,
-      to_state: row.to_state,
-      created_at: row.created_at,
-      spell: spells.get(row.id) ?? null,
-    }));
-    const skipped = (queue.state?.skipped ?? 0) + queue.older;
-    const note =
-      view !== null && queue.monitor.id === view.mainId
-        ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting, unwatched, hold, pendingConfirm)
-        : null;
-    notes.set(queue, note?.kind ?? null);
-    const standby = view === null ? null : { note: note?.text ?? null };
-    const content = alertContent({ id: queue.monitor.id, name: queue.monitor.name }, items, skipped, standby);
-    const outcome = await sendToDestination(queue.destination as Destination, content, {
-      fetch: doFetch,
-      connectMail: options.connectMail,
-      timeoutMs: limits.timeoutMs,
-      allowPrivateTargets: limits.allowPrivateTargets,
-      telegramApi: options.telegramApi,
-      signal: options.signal,
+  /** Claim one wave and send it. */
+  const sendWave = async (wave: Queue[]): Promise<void> => {
+    // Claim its queues, and read the spells their recoveries end, in one batch.
+    const statements: DbStatement[] = [];
+    for (const queue of wave) {
+      const attempts = queue.attempts + 1;
+      const tried = queue.open ? queue.state!.tried_upto : queue.lastId;
+      const hold = now + RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)];
+      statements.push(
+        adapter
+          .prepare(
+            `INSERT INTO alert_status (monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at)
+             SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
+               -- Its oldest alert is still waiting: another sender that ended
+               -- this batch meanwhile left the same state values behind.
+               AND EXISTS (SELECT 1 FROM alerts WHERE id = ? AND sent_at IS NULL)
+             ON CONFLICT (monitor_id) DO UPDATE SET
+               attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
+               tried_upto = excluded.tried_upto, dest = excluded.dest, claimed_at = excluded.claimed_at
+             WHERE alert_status.attempts IS ? AND alert_status.tried_upto IS ? AND alert_status.next_attempt_at IS ?`,
+          )
+          .bind(
+            queue.monitor.id,
+            attempts,
+            hold,
+            tried,
+            queue.digest,
+            now,
+            queue.monitor.id,
+            queue.rows[0].id,
+            queue.state?.attempts ?? 0,
+            queue.state?.tried_upto ?? null,
+            queue.state?.next_attempt_at ?? 0,
+          ),
+      );
+    }
+    const recoveries = wave.flatMap((queue) => queue.rows.filter(isRecovery));
+    for (const alert of recoveries) statements.push(spellStatement(adapter, alert));
+    const results = statements.length > 0 ? await adapter.batch<Record<string, unknown>>(statements) : [];
+    const spells = new Map<number, AlertItem["spell"]>();
+    recoveries.forEach((alert, index) => {
+      const row = results[wave.length + index]?.results[0] as { start: number | null; states: string | null } | undefined;
+      if (!row || row.start === null || row.start === undefined) return;
+      const found = (row.states ?? "").split(",").filter((state): state is MonitorState => state === "down" || state === "degraded");
+      spells.set(alert.id, { ms: alert.created_at - row.start, states: found.length > 0 ? found : ["down"] });
     });
-    report.subrequests += outcome.subrequests;
-    outcomes.set(queue, outcome);
-  });
+    const won = wave.filter((queue, index) => {
+      const changed = (results[index]?.meta.changes ?? 0) === 1;
+      if (!changed) report.lostClaims += 1;
+      return changed;
+    });
+    for (const queue of wave) taken.add(queue);
+    claimed.push(...won);
+    await runPool(won, limits.concurrency, async (queue) => {
+      const items: AlertItem[] = queue.rows.map((row) => ({
+        id: row.id,
+        from_state: row.from_state,
+        to_state: row.to_state,
+        created_at: row.created_at,
+        spell: spells.get(row.id) ?? null,
+      }));
+      const skipped = (queue.state?.skipped ?? 0) + queue.older;
+      const note =
+        view !== null && queue.monitor.id === view.mainId
+          ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting, unwatched, hold, pendingConfirm)
+          : null;
+      notes.set(queue, note?.kind ?? null);
+      const standby = view === null ? null : { note: note?.text ?? null };
+      const content = alertContent({ id: queue.monitor.id, name: queue.monitor.name }, items, skipped, standby);
+      const outcome = await sendToDestination(queue.destination as Destination, content, {
+        fetch: doFetch,
+        connectMail: options.connectMail,
+        timeoutMs: limits.timeoutMs,
+        allowPrivateTargets: limits.allowPrivateTargets,
+        telegramApi: options.telegramApi,
+        signal: options.signal,
+      });
+      report.subrequests += outcome.subrequests;
+      outcomes.set(queue, outcome);
+      if (isEmail(queue) && (outcome.open || (!outcome.ok && !outcome.permanent))) report.mailStopped = true;
+    });
+  };
+  for (const wave of waves) {
+    try {
+      await sendWave(wave);
+    } catch (error) {
+      if (taken.size === 0) throw error;
+      // What the waves before did is still recorded, or it would be sent again.
+      log(`further emails were left for the next tick: ${error instanceof Error ? error.message : String(error)}`);
+      break;
+    }
+    if (report.mailStopped || options.signal?.aborted) break;
+  }
+  report.deferred += first.length + retries.length - taken.size;
 
   const answered = new Set<string>();
   for (const queue of claimed) {
     const outcome = outcomes.get(queue);
     if (!outcome) continue;
-    if (!outcome.ok && outcome.waited) {
-      report.deferred += 1;
-      finishes.delete(queue);
-      finish.push(...unclaimStatements(adapter, queue, now));
-      continue;
-    }
     const attempt = queue.attempts + 1;
     queue.attempts = attempt;
     queue.open = true;
@@ -836,9 +834,8 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   // Their attempts are kept, so each still has at most `MAX_ATTEMPTS` sends.
   // Not a batch that may still be in flight for another sender: its claim
   // must be at least `SEND_WINDOW_MS` old.
-  const chosenSet = new Set(chosen);
   for (const queue of queues) {
-    if (chosenSet.has(queue) || !queue.open || !answered.has(queue.key) || queue.state!.dest !== queue.digest) continue;
+    if (taken.has(queue) || !queue.open || !answered.has(queue.key) || queue.state!.dest !== queue.digest) continue;
     const state = queue.state!;
     if (state.next_attempt_at > 0 && now - (state.claimed_at ?? 0) >= SEND_WINDOW_MS) finishOf(queue).bringForward = true;
   }

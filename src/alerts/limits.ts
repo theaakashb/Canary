@@ -6,7 +6,7 @@ export interface AlertLimits {
   maxSends: number;
   /** Alert requests open at once. */
   concurrency: number;
-  /** Connections to mail servers open at once, inside `concurrency`. */
+  /** Emails sent at once, inside `concurrency`: one connection each. */
   mailConnections: number;
   /** Each alert, heartbeat and test request is aborted after this long. */
   timeoutMs: number;
@@ -31,8 +31,8 @@ export const MAX_ATTEMPTS = 5;
  * How long after the start of attempt N (1-based) the next one may start.
  * The claim before a send moves `next_attempt_at` this far ahead, so the
  * shortest entry is also how long a claim holds at least: it must outlast
- * all the sends of a tick, ⌈maxSends / concurrency⌉ × timeoutMs (10 s on
- * Cloudflare, or 20 s with email, and 40 s on Node), plus the write that follows, so a later tick
+ * all the sends of a tick (30 s on Cloudflare and 40 s on Node at most, see
+ * the limits below), plus the write that follows, so a later tick
  * never sends a group that is still being sent. Attempts 1 to 5 then start
  * at 0, 1, 3, 7 and 15 minutes; the last entry only holds the fifth claim.
  */
@@ -65,8 +65,8 @@ export const TEST_ALERT_INTERVAL_MS = 30_000;
  *
  * An open connection to a mail server counts for as long as it lasts, and a
  * silent one cannot be given up before the tick ends. 3 silent ports and 2
- * silent mail servers leave 1 connection for the rest. An email waits at most
- * 5 s for its connection and then has 5 s, so 9 of them take ⌈9 / 5⌉ × 10 s = 20 s.
+ * silent mail servers leave 1 connection for the rest. The first wave takes
+ * ⌈9 / 5⌉ × 5 s = 10 s at most, and 9 emails go in 5 waves: 10 s + 4 × 5 s = 30 s.
  */
 export const CLOUDFLARE_ALERT_LIMITS: AlertLimits = {
   maxSends: CLOUDFLARE_RESERVED_SUBREQUESTS - 1,
@@ -79,12 +79,13 @@ export const CLOUDFLARE_ALERT_LIMITS: AlertLimits = {
 /**
  * Docker / local: no subrequest limit, but a tick still sends a bounded
  * number so a backlog cannot hold up the next tick for long: ⌈50 / 16⌉ × 10 s
- * = 40 s at most, inside the claim's 60 s.
+ * = 40 s at most, inside the claim's 60 s. A closed connection is gone at
+ * once here, so `concurrency` is limit enough and all emails go in one wave.
  */
 export const NODE_ALERT_LIMITS: AlertLimits = {
   maxSends: 50,
   concurrency: 16,
-  mailConnections: 16,
+  mailConnections: 50,
   timeoutMs: 10_000,
   allowPrivateTargets: true,
 };
