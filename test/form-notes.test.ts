@@ -6,15 +6,17 @@ import { test } from "node:test";
 import { El, page, settle } from "./helpers/dom.ts";
 
 // What these screens ask of an element or the page beyond the shared DOM.
-Object.assign(El.prototype, { matches: () => false, closest: () => null, hasAttribute: () => false, showModal() {}, close() {} });
-Object.assign(page, { addEventListener() {}, getElementById: () => null });
-Object.assign(globalThis, { HTMLElement: El });
+Object.assign(El.prototype, { matches: () => false, closest: () => null, hasAttribute: () => false, showModal() {}, close() {}, querySelector: () => null });
+Object.assign(page, { addEventListener() {}, getElementById: () => null, querySelectorAll: () => [], documentElement: { classList: { add() {}, remove() {} } } });
+Object.assign(globalThis, { HTMLElement: El, CSS: { escape: String } });
 
 const { h, render } = await import(String("preact"));
 // Computed paths: the server type check must not pull in browser code or its DOM types.
 const { EditPage } = await import(new URL("../src/client/ui/edit.tsx", import.meta.url).href);
+const { SidePage } = await import(new URL("../src/client/ui/side.tsx", import.meta.url).href);
 const { Selection } = await import(new URL("../src/client/ui/select.tsx", import.meta.url).href);
 const { PauseDialog } = await import(new URL("../src/client/ui/dialogs.tsx", import.meta.url).href);
+const { ApiError } = await import(new URL("../src/client/lib/api.ts", import.meta.url).href);
 
 const { fillForm } = await import(new URL("../site/tour.ts", import.meta.url).href);
 
@@ -264,6 +266,79 @@ test("the demo's tour fills in every field it needs, leaves typed text alone and
   assert.deepEqual([typed.field("Name").value, typed.field("Address").value], ["Mine", "https://my-site.example.com/"]);
   assert.equal(typed.root.all((el) => el.id === "f-bot").length, 0, "no channel is picked for a form the visitor started");
   assert.equal(page.activeElement, typed.field("Name"));
+});
+
+test("saving a web monitor checks it at once; a push monitor or a save that changed nothing does not", async (t) => {
+  const web = { id: "one", name: "Website", type: "pull", url: "https://example.com/", method: "GET", interval_seconds: 60, timeout_ms: 8000, grace_seconds: 0, paused: false, notify_type: null, results: [] };
+  const checked: string[] = [];
+  const actions = { put() {}, navigate() {}, say() {}, sessionExpired() {}, check: async (id: string) => void checked.push(id) };
+  const save = async (kind: string, existing: object | undefined, type: Record<string, string>, body: object) => {
+    const root = new El("div");
+    render(h(EditPage as never, { kind, existing, data: { monitors: [], installation: null, now: 0 }, actions }), root as never);
+    t.after(() => render(null, root as never));
+    await settle();
+    const form = drive(root);
+    for (const [label, text] of Object.entries(type)) await form.type(form.field(label), text);
+    answers(t, { status: 200, body });
+    await form.fire(root.all((el) => el.localName === "form")[0]!, "submit");
+  };
+  await save("pull", undefined, { Name: "Website", Address: "https://example.com/" }, web);
+  assert.deepEqual(checked, ["one"]);
+  await save("pull", web, {}, web);
+  await save("pull", web, { Name: "Renamed" }, { ...web, paused: true });
+  await save("push", undefined, { Name: "Backup" }, { ...web, type: "push" });
+  await save("pull", web, { Name: "Renamed" }, { ...web, maintenance: { id: "w", name: "Works", ends_at: 1 } });
+  assert.deepEqual(checked, ["one"], "unchanged, paused, push or in a maintenance window");
+});
+
+test("the side page checks on request and says what came back", async (t) => {
+  const web = { id: "one", name: "Website", type: "pull", url: "https://example.com/", method: "GET", interval_seconds: 60, timeout_ms: 8000, grace_seconds: 0, paused: false, paused_until: null, notify_type: null, state: null, results: [], subchecks: [], days: [], fail_count: 0, failures_for_down: 2, created_at: 0, rev: "r1" };
+  const root = new El("div");
+  t.after(() => render(null, root as never));
+  let answer: () => Promise<object> = async () => ({ result: null, monitor: web });
+  const show = async (monitor: object, more: object = {}) => {
+    const actions = { put() {}, navigate() {}, say() {}, sessionExpired() {}, check: () => answer() };
+    render(h(SidePage as never, { id: "one", data: { monitors: [monitor], installation: null, now: 1000, ...more }, actions }), root as never);
+    await settle();
+  };
+  const button = () => root.all((el) => el.localName === "button" && /^Check/.test(el.text))[0];
+  await show(web, { checking: ["one"] });
+  assert.match(root.text, /Checking it now\./);
+  assert.equal(button()?.text, "Checking");
+  await show(web);
+  assert.match(root.text, /Waiting for the first scheduled check\./);
+  await drive(root).press("Check now");
+  assert.match(root.text, /Checked, without a clear result\./);
+  answer = async () => ({ result: { at: 900, status: "up", message: "HTTP 200", latency_ms: 5 }, monitor: web });
+  await drive(root).press("Check now");
+  assert.match(root.text, /Checked\. HTTP 200\./);
+  await show({ ...web, url: "https://example.org/", rev: "r2" });
+  assert.doesNotMatch(root.text, /Checked/, "a success says nothing about another address either");
+  await show(web);
+  const result = { at: 900, status: "down", latency_ms: 5, message: "connection refused" };
+  answer = async () => ({ result, monitor: web });
+  await drive(root).press("Check now");
+  assert.doesNotMatch(root.text, /Checked/);
+  const failed = { one: { rev: "r1", result } };
+  await show(web, { failed });
+  assert.match(root.text, /This check failed: connection refused\. Only scheduled checks can mark the monitor as down\./);
+  await show({ ...web, state: "down" }, { failed });
+  assert.doesNotMatch(root.text, /Only scheduled checks/);
+  await show({ ...web, url: "https://example.org/", rev: "r2" }, { failed });
+  assert.doesNotMatch(root.text, /This check failed/, "it says nothing about what the monitor is now");
+  await show(web, { failed: { other: failed.one } });
+  assert.doesNotMatch(root.text, /This check failed/);
+  answer = async () => Promise.reject(new ApiError(409, "paused", "the monitor is paused"));
+  await drive(root).press("Check now");
+  assert.match(root.text, /That did not work\./);
+  await show({ ...web, rev: "r2" });
+  assert.doesNotMatch(root.text, /That did not work\./, "a refused check says nothing about what the monitor is now");
+  await show({ ...web, rev: undefined });
+  assert.match(root.text, /Website/, "the page also opens with an answer from before this version");
+  for (const stopped of [{ paused: true }, { maintenance: { id: "w", name: "Works", ends_at: 5000 } }]) {
+    await show({ ...web, ...stopped });
+    assert.equal(button(), undefined);
+  }
 });
 
 test("several monitors are hidden from the public page in one request", async (t) => {

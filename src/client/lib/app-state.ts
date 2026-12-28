@@ -18,7 +18,7 @@ import {
   type SessionModel,
   type SessionState,
 } from "./session.ts";
-import type { ApiInstallation, ApiMonitor } from "./types.ts";
+import type { ApiCheck, ApiInstallation, ApiMonitor, ApiResult } from "./types.ts";
 
 export interface AppData {
   monitors?: ApiMonitor[];
@@ -28,11 +28,19 @@ export interface AppData {
   error?: ApiError;
   /** Facts and limits; null when this Canary does not report them. */
   installation?: ApiInstallation | null;
+  /** The monitor id of each check that was asked for and has not come back. */
+  checking?: readonly string[];
+  /**
+   * By monitor id, the last check that was asked for, if it failed: nothing is
+   * stored about it. It counts while the monitor is as it was then (`rev`).
+   */
+  failed?: Readonly<Record<string, { rev: string; result: ApiResult } | undefined>>;
 }
 
 export interface AppDeps {
   monitors(signal?: AbortSignal): Promise<ApiMonitor[]>;
   installation?(): Promise<ApiInstallation>;
+  check?(id: string): Promise<ApiCheck>;
   signOut(): Promise<void>;
   /** The reason in the page's words for a failed sign-out. */
   describe(error: unknown): string;
@@ -43,7 +51,11 @@ export class AppController {
   data: AppData = {};
   private busy = false;
   private queued = false;
+  /** Counts what was put into or taken out of the list here. */
+  private changes = 0;
   private seq = 0;
+  /** By monitor id, how many checks were asked for: an older one that comes back late says nothing about the last. */
+  private readonly asked: Record<string, number> = {};
   private controller?: AbortController;
   private route: Route = { page: "monitors" };
   onChange?: () => void;
@@ -93,6 +105,7 @@ export class AppController {
     this.busy = true;
     const id = ++this.seq;
     const startedAt = this.model.epoch;
+    const changes = this.changes;
     const controller = new AbortController();
     this.controller = controller;
     try {
@@ -100,6 +113,11 @@ export class AppController {
       // A slow answer that arrives after signing out must never bring the list back.
       if (!answerAccepted(this.model, startedAt)) return;
       this.applySession(refreshSucceeded());
+      // A list read before a monitor was changed here would undo the change on screen: read again.
+      if (changes !== this.changes) {
+        this.queued = true;
+        return;
+      }
       this.data = { ...this.data, monitors, updatedAt: Date.now(), error: undefined };
       this.notify();
     } catch (error) {
@@ -167,10 +185,41 @@ export class AppController {
 
   put(m: ApiMonitor): void {
     const monitors = this.data.monitors?.some((x) => x.id === m.id) ? this.data.monitors.map((x) => (x.id === m.id ? m : x)) : [...(this.data.monitors ?? []), m];
+    this.changes++;
     this.setData({ monitors });
   }
 
+  /**
+   * Check a monitor now and show its result. The answer is newer than what was
+   * shown when it was asked for. If the page shows something else by now,
+   * nobody can tell which is newer, and only the list read behind it counts.
+   */
+  async check(id: string): Promise<ApiCheck> {
+    const startedAt = this.model.epoch;
+    const shownRev = () => this.data.monitors?.find((x) => x.id === id)?.rev;
+    const before = shownRev();
+    const turn = (this.asked[id] = (this.asked[id] ?? 0) + 1);
+    this.setData({ checking: [...(this.data.checking ?? []), id], failed: { ...this.data.failed, [id]: undefined } });
+    try {
+      const checked = await this.deps.check!(id);
+      const { result, monitor } = checked;
+      if (answerAccepted(this.model, startedAt)) {
+        if (before !== undefined && shownRev() === before) this.put(monitor);
+        if (result?.status === "down" && this.asked[id] === turn) this.setData({ failed: { ...this.data.failed, [id]: { rev: monitor.rev, result } } });
+      }
+      return checked;
+    } finally {
+      if (answerAccepted(this.model, startedAt)) {
+        const checking = [...(this.data.checking ?? [])];
+        checking.splice(checking.indexOf(id), 1);
+        this.setData({ checking });
+        void this.refresh();
+      }
+    }
+  }
+
   drop(id: string): void {
+    this.changes++;
     this.setData({ monitors: this.data.monitors?.filter((x) => x.id !== id) });
   }
 }

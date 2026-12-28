@@ -7,6 +7,7 @@ import { homeRoutes } from "./home-routes.ts";
 import { CLOUDFLARE_ALERT_LIMITS } from "./alerts/limits.ts";
 import { runScheduledTick } from "./alerts/run.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS } from "./scheduler/limits.ts";
+import type { CheckTools } from "./scheduler/tick.ts";
 import { workerFetch } from "./scheduler/worker-fetch.ts";
 
 /**
@@ -15,6 +16,12 @@ import { workerFetch } from "./scheduler/worker-fetch.ts";
  * set on the Worker is still bound, and kept across deploys.
  */
 type OptionalEnv = { HEARTBEAT_URL?: string; SYNC_TOKEN?: string; SYNC_URL?: string };
+
+async function checkTools(env: Env): Promise<CheckTools> {
+  // Loaded here because the tests load this file in Node, which has no such module.
+  const { connect } = await import("cloudflare:sockets");
+  return { limits: CLOUDFLARE_LIMITS, connect, fetch: workerFetch, homeRoutes: homeRoutes(env) };
+}
 
 function devServer(): boolean {
   return (import.meta as { env?: { DEV?: boolean } }).env?.DEV === true;
@@ -28,7 +35,7 @@ export default {
     if (refused) return refused;
     const { pathname } = new URL(request.url);
     if (pathname === "/api" || pathname.startsWith("/api/")) {
-      return app.fetch(request, env, ctx);
+      return app.fetch(request, { ...env, CHECK_TOOLS: () => checkTools(env) }, ctx);
     }
     const asset = await env.ASSETS.fetch(request);
     // A hashed file that is missing (or that the asset store answers with the
@@ -53,13 +60,8 @@ export default {
     return devServer() ? asset : withPageHeaders(asset, pathname);
   },
   async scheduled(_controller, env): Promise<void> {
-    // Loaded here because the tests load this file in Node, which has no such module.
-    const { connect } = await import("cloudflare:sockets");
     await runScheduledTick(env.DB, {
-      limits: CLOUDFLARE_LIMITS,
-      connect,
-      fetch: workerFetch,
-      homeRoutes: homeRoutes(env),
+      ...(await checkTools(env)),
       alertLimits: CLOUDFLARE_ALERT_LIMITS,
       subrequestLimit: CLOUDFLARE_SUBREQUESTS,
       heartbeatUrl: (env as OptionalEnv).HEARTBEAT_URL,

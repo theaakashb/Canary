@@ -11,6 +11,7 @@ import type {
   ApiHistory,
   ApiInstallation,
   ApiMaintenanceWindow,
+  ApiCheck,
   ApiMonitor,
   ApiResult,
   ApiShares,
@@ -982,6 +983,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       results: m.results,
       deadline_at: m.type === "push" && m.own_at !== null ? m.own_at + (m.interval_seconds + m.grace_seconds) * 1000 : null,
       created_at: m.created_at,
+      rev: [m.url, m.own_at, paused].join(),
       alert_failure: m.alert_failure,
       group: m.group,
       days_start: dayStart(now) - (DAYS_SHOWN - 1) * DAY_MS,
@@ -1529,6 +1531,18 @@ export function createStandin(options: StandinOptions = {}): Standin {
         save();
         emit();
         return json(toApi(m, now));
+      }
+      if (parts.length === 2 && parts[1] === "check" && method === "POST") {
+        if (m.type !== "pull") return fail(400, "invalid_request", "a push monitor has no check to run");
+        if (toApi(m, now).paused) return fail(409, "paused", "the monitor is paused");
+        // As in Canary, a failure is said and not counted.
+        if (m.forced_down) return json({ result: { at: now, status: "down", message: isPortUrl(m.url) ? "connection refused" : "HTTP 503", latency_ms: null }, monitor: toApi(m, now) } satisfies ApiCheck);
+        // A check that is about to come by itself (after saving, or the tour's) is left to come.
+        if (m.next_check_at !== null && m.next_check_at > now + 1200) {
+          m.next_check_at = now;
+          tick(now);
+        }
+        return json({ result: { at: now, status: "up", message: "", latency_ms: null }, monitor: toApi(m, now) } satisfies ApiCheck);
       }
       if (parts.length === 2 && parts[1] === "test-alert" && method === "POST") {
         if (m.notify_type === null) return fail(400, "not_configured", "This monitor has no channel. Add one on its edit page.");
