@@ -101,9 +101,9 @@ Before rolling back, check what the older version would read wrongly:
   check later. A monitor set to 3 or more goes down and alerts sooner. Your
   numbers stay in the database and apply again on a newer version.
 - **Without migration `0022`:** that version shows every monitor on its public
-  page, also the ones you hid. Turn that page off before you go back, on the main
-  Canary and on the backup alike. Your choices stay in the database and apply
-  again on a newer version.
+  page, also the ones you hid. Turn the page off before you go back, on the main
+  Canary and on the backup, and leave both off until both are on a newer version
+  again. Your choices stay in the database and apply again then.
 - **Without Discord, Slack, ntfy, Gotify or reminders:** see
   [Going back to an older version](alerts.md#going-back-to-an-older-version).
 

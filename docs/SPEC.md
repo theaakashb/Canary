@@ -785,9 +785,9 @@ The inverted switch and JSON check are sent only when set, so a backup on an old
 - The count of home checks is stored on the backup and added to the message sent when the main Canary goes silent (`N checks at home aren't being watched`). The count includes copied checks whose home route gives no result at that moment, for example because the tunnel is down.
 - Windows are copied with their fields and early end. Their monitor ids are mapped to the backup's copied monitors. A window covering all monitors covers every copied monitor and never a hand-made one, and a window left covering none is not copied.
 
-**Unknown names.** A name that cannot be looked up (the resolver fails or returns no addresses) is neither home nor public: its monitor is named in `keep`, with no address or settings.
+**Unknown names.** A name that cannot be looked up (the resolver fails or returns no addresses) is neither home nor public: its monitor is named in `keep`, with no address and no setting except `on_public_page` when it is hidden (see The public page above).
 
-- The backup leaves its existing copy exactly as it is, still watched and alerting, and lists it as "couldn't look up its address yet" only if it has no copy.
+- The backup leaves its existing copy as it is apart from that choice, still watched and alerting, and lists it as "couldn't look up its address yet" only if it has no copy.
 - A monitor deleted on the main is in neither `monitors` nor `keep`, and is deleted.
 - Each `keep` entry carries `since`, when its name first could not be looked up; both dashboards name the copies kept that way and since when.
 - The next copy (a change, or the daily one) tries again, and one retry an hour runs while `keep` is non-empty and the sole reason is an unknown name. After a failed hourly retry the next attempt is a minute later, like any other failure.
