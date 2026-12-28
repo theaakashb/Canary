@@ -76,7 +76,7 @@ Both targets share the UI (Vite SPA), schema, API and state logic. Target differ
 
 `failures_for_down` (migration 0021, default 2) is how many failed checks in a row make a pull monitor `down`, 1 to 10. Push monitors do not have it: a missed deadline or a pushed `down` counts at once.
 
-- **While failures are counted** the monitor keeps the state it had, `up` or `degraded`, and the time is credited to that state. A monitor that has never had a result, or lost its state to "no data", keeps showing no data. Each failure is in the recent results. The admin page says how many failures there are so far when the number is above 2. The badge and the public status page show the kept state.
+- **While failures are counted** the monitor keeps the state it had, `up` or `degraded`, and the time is credited to that state. A monitor that has never had a result, or lost its state to "no data", keeps showing no data. Each failure is in the recent results. The admin page says how many failures there are so far when the number is above 2, or 2 for a monitor that shows no data. The badge and the public status page show the kept state.
 - **The outage is dated from the failure that reaches the number**, in the event, the alert, the uptime and the message to the owner's agent. With 1 that is the first failure.
 - **No faster re-check.** Every failure is counted at the monitor's own interval, so the number adds no checks and the limits of a tick stay as they are, also when many monitors fail at once.
 - **What resets the count:** an `up` or `degraded` result, a change of the check settings (`checkChanged`), and a pause or maintenance window. "No data" from a home route is no result and does not add to it.

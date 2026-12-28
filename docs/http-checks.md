@@ -70,8 +70,9 @@ takes to show with the number and interval you typed.
 - With **1**, the first failed check makes the monitor `down` and sends the
   alert. A hiccup of a few seconds can do that too.
 - With **2 or more**, the monitor keeps its state while Canary counts, and
-  sends nothing. The failed checks are in its recent results. Above 2, the
-  monitor's page also shows the count, such as "2 of 5 failed checks".
+  sends nothing. The failed checks are in its recent results. Above 2, or when
+  it shows no data yet, the monitor's page also shows the count, such as "2 of
+  5 failed checks".
 - The outage starts at the failed check that reaches the number. The time
   before it counts as up.
 - Canary does not check more often after a failure. At one check a minute, 5
