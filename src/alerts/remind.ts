@@ -3,7 +3,7 @@ import { HOUR_MS, type MonitorRecord, type MonitorState } from "../state/engine.
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { parseSyncIn } from "../sync/state.ts";
 import { destinationOf, sendToDestination, type Destination } from "./channels.ts";
-import { applyCopiedChannels, runPool, type ChannelRow } from "./deliver.ts";
+import { applyCopiedChannels, emailsLast, othersFirst, runPool, type ChannelRow } from "./deliver.ts";
 import { reminderContent } from "./format.ts";
 import { MAX_ATTEMPTS, type AlertLimits } from "./limits.ts";
 import type { MailConnect } from "./smtp.ts";
@@ -190,7 +190,7 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
     if (at - DUE_SLACK_MS <= now) due.push({ row, hours: row.remind_hours, at, destination });
   }
   due.sort((a, b) => a.at - b.at || (a.row.id < b.row.id ? -1 : 1));
-  const chosen = due.slice(0, Math.max(0, options.maxSends));
+  const chosen = emailsLast(due, options.limits.mailConnections).ordered.slice(0, Math.max(0, options.maxSends));
   report.deferred = due.length - chosen.length;
   if (chosen.length === 0) return report;
 
@@ -210,7 +210,7 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
   const claimed = chosen.filter((_, index) => (claims[index]?.meta.changes ?? 0) === 1);
 
   const finish: DbStatement[] = [];
-  await runPool(claimed, options.limits.concurrency, async ({ row, hours, destination }) => {
+  await runPool(othersFirst(claimed), options.limits.concurrency, async ({ row, hours, destination }) => {
     const skipped = row.skipped ?? 0;
     let error: string | null = null;
     if ("error" in destination) error = destination.error;
@@ -224,6 +224,12 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
         signal: options.signal,
       });
       report.subrequests += outcome.subrequests;
+      if (!outcome.ok && outcome.waited) {
+        // It was never tried, so it is due again in the next tick.
+        report.deferred += 1;
+        finish.push(adapter.prepare("UPDATE alert_status SET claimed_at = ? WHERE monitor_id = ? AND claimed_at = ?").bind(row.claimed_at, row.id, now));
+        return;
+      }
       if (!outcome.ok) error = outcome.error;
     }
     if (error !== null) {

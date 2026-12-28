@@ -61,6 +61,8 @@ export type SendOutcome =
       error: string;
       /** How long the destination asked us to wait, when it did. */
       retryAfterMs?: number;
+      /** No connection came free, so nothing was tried: not a failure of the destination. */
+      waited?: true;
     };
 
 export interface SendOptions {
@@ -395,7 +397,11 @@ async function sendEmail(destination: Extract<Destination, { kind: "email" }>, c
   const opening = await withTimeout(options, async (signal) =>
     connectMail({ hostname: mail.host, port: mail.port, encrypted: mail.port === SMTPS_PORT }, signal),
   );
-  if ("error" in opening) return failure(0, false, opening.timedOut ? "other mail servers did not answer and held every connection" : opening.error);
+  if ("error" in opening) {
+    // Opening does not wait for the server, so only a wait for a free connection can end this way.
+    if (opening.timedOut || options.signal?.aborted) return { ok: false, subrequests: 0, permanent: false, error: "no free connection to send an email", waited: true };
+    return failure(0, false, opening.error);
+  }
   const socket = opening.value;
   try {
     const answer = await withTimeout(options, (signal) =>

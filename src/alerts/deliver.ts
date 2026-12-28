@@ -58,7 +58,8 @@ import { copiedAlertsEnabled } from "../sync/active.ts";
  * on a destination where some batch is waiting after a failure, get at most
  * one send per destination a tick (an untried queue before a retry), at
  * least `RETRY_SHARE` sends when they are due, and any the first group
- * leaves.
+ * leaves. Emails beyond the connections they may have come after all of
+ * these; one that got no connection has its claim taken back.
  *
  * Backup mode (`standby_for`, see `standby.ts`) holds queues before any of
  * this: a held queue is not claimed, so it uses no attempt, no send and no
@@ -245,6 +246,54 @@ export async function runPool<T>(items: readonly T[], concurrency: number, work:
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, runner));
+}
+
+/**
+ * Emails beyond the connections they can have go last, so that one that may
+ * only wait never takes the send of another alert. `ready` counts those before them.
+ */
+export function emailsLast<T extends { destination: Destination | { error: string } | null }>(items: readonly T[], connections: number): { ordered: T[]; ready: number; emails: number } {
+  const ready: T[] = [];
+  const last: T[] = [];
+  let emails = 0;
+  for (const item of items) {
+    const email = isEmail(item);
+    if (email && emails >= connections) last.push(item);
+    else ready.push(item);
+    if (email && emails < connections) emails += 1;
+  }
+  return { ordered: [...ready, ...last], ready: ready.length, emails };
+}
+
+/** The order of sending: emails after the rest, so that one waiting for a connection holds up nobody else. */
+export function othersFirst<T extends { destination: Destination | { error: string } | null }>(items: readonly T[]): T[] {
+  return [...items.filter((item) => !isEmail(item)), ...items.filter(isEmail)];
+}
+
+function isEmail(item: { destination: Destination | { error: string } | null }): boolean {
+  return item.destination !== null && "kind" in item.destination && item.destination.kind === "email";
+}
+
+/**
+ * Take back the claim of a send that never got a connection: it was no
+ * attempt, and its place in the order stays. Trimmed alerts are counted here,
+ * so the monitor still costs 2 rows a tick.
+ */
+function unclaimStatements(adapter: DbAdapter, queue: Queue, now: number): DbStatement[] {
+  const { state } = queue;
+  const id = queue.monitor.id;
+  const trimTo = queue.older > 0 ? queue.trimTo : 0;
+  const statements = [
+    adapter
+      .prepare(
+        `UPDATE alert_status SET attempts = ?, next_attempt_at = ?, tried_upto = ?, dest = ?, claimed_at = ?,
+           skipped = skipped + (SELECT COUNT(*) FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?)
+         WHERE monitor_id = ? AND attempts = ? AND claimed_at = ?`,
+      )
+      .bind(state?.attempts ?? 0, state?.next_attempt_at ?? 0, state?.tried_upto ?? null, state?.dest ?? null, state?.claimed_at ?? null, id, trimTo, id, queue.attempts + 1, now),
+  ];
+  if (trimTo > 0) statements.push(adapter.prepare("DELETE FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?").bind(id, trimTo));
+  return statements;
 }
 
 /** What the result batch does for one monitor. */
@@ -658,10 +707,14 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   }
   const retries = [...perDestination.values()].sort((a, b) => dueSince(a) - dueSince(b));
   // First sends first, but retries keep a small share when they are due.
-  const retrySlots = Math.min(retries.length, RETRY_SHARE, maxSends);
-  const firstTaken = first.slice(0, maxSends - retrySlots);
-  const retriesTaken = retries.slice(0, maxSends - firstTaken.length);
-  const chosen = [...firstTaken, ...first.slice(firstTaken.length, maxSends - retriesTaken.length), ...retriesTaken];
+  const fresh = emailsLast(first, limits.mailConnections);
+  const again = emailsLast(retries, limits.mailConnections - fresh.emails);
+  const retrySlots = Math.min(again.ready, RETRY_SHARE, maxSends);
+  // The emails that may only wait get what everything else leaves.
+  const freshTaken = fresh.ordered.slice(0, Math.min(fresh.ready, maxSends - retrySlots));
+  const againTaken = again.ordered.slice(0, Math.min(again.ready, maxSends - freshTaken.length));
+  const spare = [...fresh.ordered.slice(freshTaken.length), ...again.ordered.slice(againTaken.length)];
+  const chosen = [...freshTaken, ...againTaken, ...spare.slice(0, maxSends - freshTaken.length - againTaken.length)];
   report.deferred += first.length + retries.length - chosen.length;
 
   // Claim the chosen queues, and read the spells their recoveries end, in one batch.
@@ -716,7 +769,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
 
   const outcomes = new Map<Queue, SendOutcome>();
   const notes = new Map<Queue, NoteKind | null>();
-  await runPool(claimed, limits.concurrency, async (queue) => {
+  await runPool(othersFirst(claimed), limits.concurrency, async (queue) => {
     const items: AlertItem[] = queue.rows.map((row) => ({
       id: row.id,
       from_state: row.from_state,
@@ -748,6 +801,12 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   for (const queue of claimed) {
     const outcome = outcomes.get(queue);
     if (!outcome) continue;
+    if (!outcome.ok && outcome.waited) {
+      report.deferred += 1;
+      finishes.delete(queue);
+      finish.push(...unclaimStatements(adapter, queue, now));
+      continue;
+    }
     const attempt = queue.attempts + 1;
     queue.attempts = attempt;
     queue.open = true;
