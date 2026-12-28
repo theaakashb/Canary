@@ -106,6 +106,52 @@ secrets (`HEARTBEAT_URL` after the first deploy), and do not declare them in
 To have another Canary watch this one and take over its alerts, see
 [Two Canaries](two-canaries.md).
 
+## Optional: run the checks near your database
+
+Cloudflare starts the every-minute job on any quiet machine in the world. Far
+from your database, every database call makes a long trip. So does every check
+of a device at home through a tunnel, and its response time then shows the trip
+as well. You can give Cloudflare a region to run Canary in.
+
+1. In the dashboard, open your D1 database `canary` and look up where it is.
+   Pick a region close to it from the list of
+   [AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-regions-availability-zones.html),
+   [Google Cloud](https://cloud.google.com/compute/docs/regions-zones) or
+   [Azure](https://learn.microsoft.com/en-us/azure/reliability/regions-list).
+   You need no account there.
+2. In the Worker, under **Settings** > **Builds**, add the build variable
+   `PLACEMENT_REGION`, for example `aws:us-east-1`.
+3. Retry the last build on `main`.
+4. Check the answer's headers from an allowed network:
+
+   ```sh
+   curl -sI https://canary.example.com/api/health | grep -i cf-placement
+   ```
+
+   `remote-` or `local-` and an airport code name the place that answered. The
+   build checks only the form of the region, not whether it exists. If the
+   header is missing, or the airport is not near your region, check the
+   spelling.
+   Then compare the response times of your monitors with those of the day
+   before.
+
+Things to know:
+
+- The whole Worker moves, because Cloudflare has no setting for the job alone.
+  Visitors far from the region wait for the trip there on every request, files
+  of the page included. Pages that read the database save its trips in return.
+- Cloudflare puts the `cf-placement` header on every answer, so anyone who can
+  open your public status page can see the region.
+- Response times of public sites change too, because they are now measured from
+  the region.
+- Before each tick Canary calls itself once to see whether it answers. It cannot
+  tell from which place. If that first call fails, the tick runs where
+  Cloudflare started it, and the Worker's log says so. If the second call, which starts the tick, fails, Canary cannot tell
+  whether the tick ran. It does not try again, so that minute's checks can be
+  lost. The next minute runs as usual.
+
+To switch it off, delete the build variable and retry the build.
+
 ## Next steps
 
 Create your first monitors: see [First steps with the API](first-steps.md).
