@@ -119,7 +119,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `paused` | `false` | On `PATCH` only; pauses or resumes through the engine. |
 | `group` | `null` | Optional group name for the admin list; `null` or empty is no group. Never public. See [Groups](#groups). |
 
-Monitor answers also include `pause_reason`: `"manual"`, `"maintenance"` or `null` (unpaused), and `maintenance`: `null`, or `{"id", "name", "ends_at"}` for the active maintenance window covering the monitor.
+Monitor answers also include `rev`, a text that changes when a result, a pause or an edit of the monitor is stored. It is read-only, and only good for comparing whether two answers show the same state. They also include `pause_reason`: `"manual"`, `"maintenance"` or `null` (unpaused), and `maintenance`: `null`, or `{"id", "name", "ends_at"}` for the active maintenance window covering the monitor.
 
 Unknown fields are refused with 400.
 

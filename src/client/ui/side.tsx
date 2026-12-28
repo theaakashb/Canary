@@ -290,7 +290,9 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   }
 
   const asked = data.failed?.[m.id];
-  const failed = asked?.rev === m.rev ? asked.result : undefined;
+  const failed = asked && asked.rev === m.rev ? asked.result : undefined;
+  // What a check said counts until the monitor changes; other messages stay.
+  const news = said && (said.rev ?? m.rev) === m.rev ? said : undefined;
 
   async function resume() {
     setBusy(true);
@@ -315,7 +317,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       if (result?.status !== "down") setSaid({ ok: true, text: result ? `Checked. ${sentence(result.message || WORD[result.status])}` : "Checked, without a clear result.", rev: monitor.rev });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
-      else setSaid({ ok: false, text: problemText(error) });
+      else setSaid({ ok: false, text: problemText(error), rev: m.rev });
     }
   }
 
@@ -414,14 +416,14 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
         </button>
       </div>
       <div class="cn-live" role="status">
-        {said?.ok && (said.rev ?? m.rev) === m.rev ? <Notice lead={said.text} /> : null}
+        {news?.ok ? <Notice lead={news.text} /> : null}
         {failed ? (
           <Notice lead={`This check failed: ${sentence(failed.message)}`} problem>
             {kind === "down" ? "" : "Only scheduled checks can mark the monitor as down."}
           </Notice>
         ) : null}
       </div>
-      {said && !said.ok ? <Notice lead="That did not work." problem alert>{said.text}</Notice> : null}
+      {news && !news.ok ? <Notice lead="That did not work." problem alert>{news.text}</Notice> : null}
 
       <section class="cn-section">
         <h3 class="cn-caption">

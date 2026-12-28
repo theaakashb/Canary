@@ -1776,6 +1776,19 @@ test("controller: a check shows its result; one that outlives a sign-out or its 
   list = [list[0]];
   await settle();
 
+  // The address is changed while a check is out, and the check after the save fails first.
+  const old = list[0];
+  const [slow, resolveSlow] = [c.check("m1"), resolveCheck];
+  list = [{ ...old, rev: "r9" }];
+  c.put(list[0]);
+  const last = c.check("m1");
+  answer(list[0], "down");
+  await last;
+  resolveSlow({ result: { at: 4, status: "down", message: "HTTP 502", latency_ms: null }, monitor: old });
+  await slow;
+  await settle();
+  assert.deepEqual([c.data.failed?.m1?.rev, c.data.failed?.m1?.result.message], ["r9", "HTTP 503"], "a late answer does not replace the failure of the last check");
+
   const failed = c.check("m1");
   refuse(new ApiError(0, "offline", "x"));
   await assert.rejects(failed);

@@ -54,6 +54,8 @@ export class AppController {
   /** Counts what was put into or taken out of the list here. */
   private changes = 0;
   private seq = 0;
+  /** By monitor id, how many checks were asked for: an older one that comes back late says nothing about the last. */
+  private readonly asked: Record<string, number> = {};
   private controller?: AbortController;
   private route: Route = { page: "monitors" };
   onChange?: () => void;
@@ -196,13 +198,14 @@ export class AppController {
     const startedAt = this.model.epoch;
     const shownRev = () => this.data.monitors?.find((x) => x.id === id)?.rev;
     const before = shownRev();
+    const turn = (this.asked[id] = (this.asked[id] ?? 0) + 1);
     this.setData({ checking: [...(this.data.checking ?? []), id], failed: { ...this.data.failed, [id]: undefined } });
     try {
       const checked = await this.deps.check!(id);
       const { result, monitor } = checked;
       if (answerAccepted(this.model, startedAt)) {
         if (before !== undefined && shownRev() === before) this.put(monitor);
-        if (result?.status === "down") this.setData({ failed: { ...this.data.failed, [id]: { rev: monitor.rev, result } } });
+        if (result?.status === "down" && this.asked[id] === turn) this.setData({ failed: { ...this.data.failed, [id]: { rev: monitor.rev, result } } });
       }
       return checked;
     } finally {

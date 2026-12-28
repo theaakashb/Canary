@@ -16,6 +16,7 @@ const { EditPage } = await import(new URL("../src/client/ui/edit.tsx", import.me
 const { SidePage } = await import(new URL("../src/client/ui/side.tsx", import.meta.url).href);
 const { Selection } = await import(new URL("../src/client/ui/select.tsx", import.meta.url).href);
 const { PauseDialog } = await import(new URL("../src/client/ui/dialogs.tsx", import.meta.url).href);
+const { ApiError } = await import(new URL("../src/client/lib/api.ts", import.meta.url).href);
 
 const { fillForm } = await import(new URL("../site/tour.ts", import.meta.url).href);
 
@@ -327,6 +328,13 @@ test("the side page checks on request and says what came back", async (t) => {
   assert.doesNotMatch(root.text, /This check failed/, "it says nothing about what the monitor is now");
   await show(web, { failed: { other: failed.one } });
   assert.doesNotMatch(root.text, /This check failed/);
+  answer = async () => Promise.reject(new ApiError(409, "paused", "the monitor is paused"));
+  await drive(root).press("Check now");
+  assert.match(root.text, /That did not work\./);
+  await show({ ...web, rev: "r2" });
+  assert.doesNotMatch(root.text, /That did not work\./, "a refused check says nothing about what the monitor is now");
+  await show({ ...web, rev: undefined });
+  assert.match(root.text, /Website/, "the page also opens with an answer from before this version");
   for (const stopped of [{ paused: true }, { maintenance: { id: "w", name: "Works", ends_at: 5000 } }]) {
     await show({ ...web, ...stopped });
     assert.equal(button(), undefined);
