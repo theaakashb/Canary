@@ -6,80 +6,87 @@ in a local folder. You need Docker with Compose, and no Node on the host.
 Canary does not manage HTTPS certificates. To reach it from outside your
 network, put a reverse proxy in front; see [HTTPS](#https).
 
-**Not tested with Docker yet.** The Docker and Compose commands on this page
-come from the `Dockerfile` and from the checks that build and start the image;
-nobody has run the whole page on a real Docker host. The backup tool is
-tested on real databases, and the checks run its backup and restore in the
-image.
+**What was tried, and what was not.** Before an image is published, GitHub's
+machines start it once on 64-bit Intel/AMD and once on 64-bit ARM. They check
+its health and its pages, back up and restore a database, and start it with
+the Compose file of this guide. Nobody has run the whole page on a real Docker
+host yet, the update steps included, and these checks do not cover a Raspberry
+Pi.
 
-## 1. Get the image
-
-Clone the repository and build the image on the machine that will run it:
+## Try it with one command
 
 ```sh
-git clone https://github.com/theaakashb/Canary.git
-cd Canary
-docker build -t canary .
+docker run -d --name canary --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 -v canary-data:/data \
+  -e ADMIN_TOKEN="$(openssl rand -hex 32)" \
+  ghcr.io/theaakashb/canary:0.1.0
 ```
 
-How much memory the build needs is not measured.
+Open http://127.0.0.1:3000 on the same machine and sign in with the admin
+token. The command made a random one; this prints it, so keep a copy in your
+password manager:
 
-### A machine with little memory
+```sh
+docker exec canary printenv ADMIN_TOKEN
+```
 
-Build the image on another machine, copy it over, and load it. The base
-images exist for 64-bit Intel/AMD (`amd64`) and 64-bit ARM (`arm64`), such as
-a Raspberry Pi 4 or 5 running a 64-bit system; 32-bit ARM is not supported.
-Only `amd64` has been built and run so far: `arm64` is untested.
+The data is in the Docker volume `canary-data` and stays there when you remove
+the container. The rest of this guide uses Compose and a normal folder instead,
+and its backup and update commands are written for that. If you want to keep
+Canary, go on with section 1. Remove this container first, because both would
+use port 3000. This also deletes everything you set up in it:
 
-1. On the machine that builds, get the code:
+```sh
+docker rm -f canary && docker volume rm canary-data
+```
 
-   ```sh
-   git clone https://github.com/theaakashb/Canary.git
-   cd Canary
-   ```
+## 1. Get the Compose file
 
-2. Run the one block that matches the machine that will run Canary. For a
-   64-bit ARM board:
+Make a folder for Canary and download the Compose file into it:
 
-   ```sh
-   docker buildx build --platform linux/arm64 -t canary --load .
-   docker save canary | gzip > canary-image.tar.gz
-   ```
+```sh
+mkdir canary
+cd canary
+curl -fsSL -o compose.yaml https://raw.githubusercontent.com/theaakashb/Canary/v0.1.0/compose.example.yml
+```
 
-   For an Intel/AMD machine:
+It names the image `ghcr.io/theaakashb/canary` and its version. Docker
+downloads the image in the next section, and nothing is built on your machine.
+The image exists for 64-bit Intel/AMD (`amd64`) and 64-bit ARM (`arm64`), such
+as a Raspberry Pi 4 or 5 with a 64-bit system. 32-bit ARM is not supported.
 
-   ```sh
-   docker buildx build --platform linux/amd64 -t canary --load .
-   docker save canary | gzip > canary-image.tar.gz
-   ```
+How much memory Canary needs while it runs is not measured.
 
-   Building for another CPU type runs under emulation and is slower. If the
-   build says the platform is not supported, set up emulation as described in
-   Docker's
-   [multi-platform build](https://docs.docker.com/build/building/multi-platform/)
-   documentation.
+| Tag | What you get |
+|---|---|
+| `0.1.0` | This version |
+| `0.1` | The newest 0.1 version |
+| `latest` | The newest version |
 
-3. Make a new folder on the machine that will run Canary and copy
-   `canary-image.tar.gz` and `compose.example.yml` into it. Then, in that
-   folder:
+This guide names the full version, so Canary changes only when you change the
+number. All versions are on the
+[Releases](https://github.com/theaakashb/Canary/releases) page.
 
-   ```sh
-   gunzip -c canary-image.tar.gz | docker load
-   ```
+You can also [build the image yourself](#build-the-image-yourself).
 
-4. Follow section 2 in that folder. Do not run `docker compose build` or
-   `docker compose up --build` there: Compose uses the loaded `canary` image.
+### Check where the image came from
 
-How much memory Canary needs at run time is not measured.
+The release workflow signs a record for each image: the repository, the commit
+and the workflow that made it. To check it you need the
+[GitHub CLI](https://cli.github.com/), signed in with `gh auth login`:
+
+```sh
+gh attestation verify oci://ghcr.io/theaakashb/canary:0.1.0 --repo theaakashb/Canary
+```
+
+It ends with an error if the image does not come from this repository.
 
 ## 2. Start Canary
 
-In the repository folder (or the folder with the copied files), create the
-Compose file, the data folder, and a `.env` file that only you can read, with
-a new random admin token in it:
+In that folder, create the data folder and a `.env` file that only you can
+read, with a new random admin token in it:
 
 ```sh
-cp compose.example.yml compose.yaml
 mkdir -p canary-data
 touch .env
 chmod 600 .env
@@ -268,71 +275,48 @@ Read errors usually mean the card or disk is failing: copy
 
 ## Update
 
-Back up first, and keep the current image under a second name so you can go
-back. The `&&` stops everything if the backup fails:
+1. Read the notes of the new version on the
+   [Releases](https://github.com/theaakashb/Canary/releases) page, and write
+   down the version you have now. It is in the `image:` line of `compose.yaml`.
+2. Back up. Go on only if this worked:
 
-```sh
-docker compose exec canary node dist-node/backup.js backup \
-  && docker tag canary canary:before-update \
-  && git pull \
-  && docker compose build \
-  && docker compose up -d
-```
+   ```sh
+   docker compose exec canary node dist-node/backup.js backup
+   ```
 
-Run it once per update: a second run would give the new image the name
-`canary:before-update`. Database migrations run by themselves when the new
-container starts, and an older image may not work with a migrated database. To
-go back, restore the backup made before the update, then start the old image:
+3. In `compose.yaml`, change the version in the `image:` line to the new one.
+4. Download it and start it:
 
-```sh
-docker compose stop canary \
-  && docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db \
-  && docker tag canary:before-update canary \
-  && docker compose up -d --force-recreate
-```
+   ```sh
+   docker compose pull && docker compose up -d
+   ```
 
-On a machine that loads the image from elsewhere, tag the current image the
-same way, load the new image, and run `docker compose up -d` without `build`.
+   If the version does not exist, the download fails and the old container
+   keeps running.
 
-### An image older than the backup tool
+Database migrations run by themselves when the new container starts, and an
+older version may not work with a migrated database.
 
-If the first command of the update says `Cannot find module`, your image is
-older than the backup tool, and nothing else ran. Copy the data folder while
-Canary is stopped instead, then run the rest of the update:
+### Go back to the version before
 
-```sh
-test ! -e canary-data-before-update \
-  && docker compose stop canary \
-  && sudo cp -a canary-data canary-data-before-update \
-  && docker tag canary canary:before-update \
-  && git pull \
-  && docker compose build \
-  && docker compose up -d
-```
+This needs the backup from step 2 of the update. What Canary recorded after
+that backup is not in it.
 
-It does nothing if `canary-data-before-update` already exists: move or rename
-that folder first. If a later step fails, `docker compose up -d` starts Canary
-again.
+1. Stop Canary and restore the backup. Replace `canary-20260101-120000.db` with
+   the name of yours:
 
-To go back from that copy, put it in place of the data folder, then start the
-old image:
+   ```sh
+   docker compose stop canary \
+     && docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db
+   ```
 
-```sh
-test -e canary-data-before-update && test ! -e canary-data-after-update \
-  && docker compose stop canary \
-  && sudo mv canary-data canary-data-after-update \
-  && sudo mv canary-data-before-update canary-data \
-  && docker tag canary:before-update canary \
-  && docker compose up -d --force-recreate \
-  || echo "Stopped before the end. Nothing was deleted; see the Docker guide."
-```
+2. In `compose.yaml`, change the version in the `image:` line back to the old
+   one.
+3. Start it:
 
-If it stops after the first `mv`, pasting it again does nothing more, because
-`canary-data-after-update` now exists, and Canary stays stopped. Both data
-folders are intact: the data from after the update is in
-`canary-data-after-update`, and the copy from before it is in
-`canary-data-before-update`, or already in `canary-data` if the second `mv`
-ran. Run the remaining steps one at a time, from the one that failed.
+   ```sh
+   docker compose up -d
+   ```
 
 ## HTTPS
 
@@ -383,6 +367,105 @@ host that can connect to the published port, so keep the port on `127.0.0.1`.
 Never trust a whole range such as `172.16.0.0/12`: every container on the host
 would be trusted too. If you recreate the Compose network
 (`docker compose down`), repeat steps 2 to 4, because the gateway can change.
+
+## Build the image yourself
+
+You need Git, and enough memory for the build; how much is not measured.
+
+1. Get the code. Work in this folder from then on:
+
+   ```sh
+   git clone https://github.com/theaakashb/Canary.git
+   cd Canary
+   cp compose.example.yml compose.yaml
+   ```
+
+2. In `compose.yaml`, put these two lines in place of the `image:` line:
+
+   ```yaml
+   image: canary
+   build: .
+   ```
+
+3. Follow [section 2](#2-start-canary) here, but start Canary with
+   `docker compose up -d --build`, which builds the image first.
+
+### Update an image you built
+
+Back up first, and keep the current image under a second name so you can go
+back. The `&&` stops everything if the backup fails:
+
+```sh
+docker compose exec canary node dist-node/backup.js backup \
+  && docker tag canary canary:before-update \
+  && git pull \
+  && docker compose build \
+  && docker compose up -d
+```
+
+Run it once per update: a second run would give the new image the name
+`canary:before-update`. To go back, restore the backup made before the update,
+then start the old image:
+
+```sh
+docker compose stop canary \
+  && docker compose run --rm canary node dist-node/backup.js restore canary-20260101-120000.db \
+  && docker tag canary:before-update canary \
+  && docker compose up -d --force-recreate
+```
+
+### Change to the published image
+
+Your data folder and `.env` stay as they are. Back up, then replace the lines
+`image: canary` and `build: .` in `compose.yaml` with this one, and run
+`docker compose pull && docker compose up -d`:
+
+```yaml
+image: ghcr.io/theaakashb/canary:0.1.0
+```
+
+The published version must not be older than the code you built from, because an
+older version may not work with your database.
+
+### An image older than the backup tool
+
+If the backup says `Cannot find module`, you built your image before the backup
+tool existed, and nothing else ran. Copy the data folder while
+Canary is stopped instead, then run the rest of the update:
+
+```sh
+test ! -e canary-data-before-update \
+  && docker compose stop canary \
+  && sudo cp -a canary-data canary-data-before-update \
+  && docker tag canary canary:before-update \
+  && git pull \
+  && docker compose build \
+  && docker compose up -d
+```
+
+It does nothing if `canary-data-before-update` already exists: move or rename
+that folder first. If a later step fails, `docker compose up -d` starts Canary
+again.
+
+To go back from that copy, put it in place of the data folder, then start the
+old image:
+
+```sh
+test -e canary-data-before-update && test ! -e canary-data-after-update \
+  && docker compose stop canary \
+  && sudo mv canary-data canary-data-after-update \
+  && sudo mv canary-data-before-update canary-data \
+  && docker tag canary:before-update canary \
+  && docker compose up -d --force-recreate \
+  || echo "Stopped before the end. Nothing was deleted; see the Docker guide."
+```
+
+If it stops after the first `mv`, pasting it again does nothing more, because
+`canary-data-after-update` now exists, and Canary stays stopped. Both data
+folders are intact: the data from after the update is in
+`canary-data-after-update`, and the copy from before it is in
+`canary-data-before-update`, or already in `canary-data` if the second `mv`
+ran. Run the remaining steps one at a time, from the one that failed.
 
 ## Self-signed certificates
 
