@@ -22,7 +22,7 @@ Open **Import from Uptime Kuma** from Settings, or from the empty monitors page.
 | Retries | Failed checks in a row until down; the extra wait of a push monitor |
 | Resend notification if down | Reminder every 1, 3, 6, 12 or 24 hours |
 | Basic login and request headers | [Login and request headers](http-checks.md#pages-behind-a-login), if you include them |
-| Telegram, webhook, Discord, ntfy and Gotify notifications | The monitor's alert channel, one per monitor |
+| Telegram, webhook, Discord, Slack, ntfy and Gotify notifications | The monitor's alert channel, one per monitor |
 
 Every other monitor type and alert service is left out and listed with the reason.
 
@@ -84,11 +84,12 @@ The list has three groups: **Needs a look**, **Ready**, and **Can't be imported*
 
 The page offers two choices, and only when the file has something for them.
 
-**Include alert channels** copies Telegram, webhook, Discord, ntfy and Gotify alerts from the file. The preview shows each destination that will be imported: the Telegram chat ID (and topic, if set), or the server's name and whether a token is set. It never shows a token, a webhook address or an ntfy topic.
+**Include alert channels** copies Telegram, webhook, Discord, Slack, ntfy and Gotify alerts from the file. The preview shows each destination that will be imported: the Telegram chat ID (and topic, if set), or the server's name and whether a token is set. It never shows a token, a webhook address or an ntfy topic.
 
 - Canary has one alert channel per monitor. When Uptime Kuma has several on one monitor, the first supported one is imported and the row sits under Needs a look with a short note such as "1 of 2 alert channels imported"; Details name the channel that was left out.
 - Only channels linked to a monitor count. A notification that is only marked **Default enabled** in Uptime Kuma is for monitors added later, so it adds nothing.
 - **Discord:** a channel that posts to a thread or starts forum posts is left out. The bot name, the text before each message, the message format and silent messages are not imported.
+- **Slack:** the webhook address comes over if it is one that Slack's [incoming webhooks](alerts.md#set-up-slack) use. The channel name, the bot name, the icon, rich messages, the message template and the @channel mention are not imported, and Details name the ones the channel used. Canary's message does not name the monitor's group. Slack posts to the channel the webhook was made for, so send a test alert if Uptime Kuma named another one.
 - **ntfy:** an access token comes over; a channel with a user name and password is left out. Canary sends with ntfy's normal priority, where Uptime Kuma sends a high one, so a phone may stay quieter. The icon, phone calls and templates are not imported.
 - **Gotify:** Canary sends priority 8 for down and 5 for the rest. Another priority in Uptime Kuma is not imported.
 - On Cloudflare, an ntfy or Gotify server on a private address is left out. Canary always checks an alert server's certificate, so a self-signed server refuses alerts; the file cannot show this, so send a test alert after the import.

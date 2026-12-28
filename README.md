@@ -5,7 +5,7 @@ reports from your jobs. Each monitor is `up`, `degraded` or `down`, and uptime
 is kept as those three shares, never folded into one score.
 
 **Status: early.** The dashboard, HTTP and port checks, push monitors, maintenance
-windows, Telegram, webhook, Discord, ntfy and Gotify alerts, the Uptime Kuma import page and a public
+windows, Telegram, webhook, Discord, Slack, ntfy and Gotify alerts, the Uptime Kuma import page and a public
 status page work. Numbered versions are on the
 [Releases](https://github.com/theaakashb/Canary/releases) page.
 
@@ -28,8 +28,8 @@ follow [Running with Docker](docs/docker.md).
 - **Import your monitors.** Canary reads your `kuma.db` (version 1 or 2) or a
   version 1 JSON backup in the browser and shows what it can take over before
   it creates anything. Web, keyword, JSON, port and push monitors come over,
-  with their Telegram, webhook, Discord, ntfy and Gotify alerts if you choose
-  so. Push monitors can keep their tokens. The history does not come over. See
+  with their Telegram, webhook, Discord, Slack, ntfy and Gotify alerts if you
+  choose so. Push monitors can keep their tokens. The history does not come over. See
   [Importing from Uptime Kuma](docs/import.md).
 - **Use the API.** You can create, change, pause and delete monitors with one
   admin token. See [API](docs/api.md).

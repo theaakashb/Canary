@@ -125,6 +125,7 @@ async function stored(backend: TestBackend): Promise<Map<string, Row>> {
 }
 
 const DISCORD = "https://discord.com/api/webhooks/123456789/synthetic_Discord-secret";
+const SLACK = "https://hooks.slack.com/services/T0/B0/syntheticSlack";
 const ALERTS: Row[] = [
   { type: "discord", discordWebhookUrl: DISCORD },
   { type: "ntfy", ntfyserverurl: "https://ntfy.example.test/", ntfytopic: "synthetic-topic", ntfyPriority: 5, ntfyAuthenticationMethod: "accessToken", ntfyaccesstoken: "tk_synthetic_ntfy" },
@@ -373,6 +374,14 @@ test("alert channels Canary cannot use as they are say why, without quoting the 
     [{ type: "discord" }, /address is missing/],
     [{ type: "discord", discordWebhookUrl: ["HOSTILE"] }, /could not be read/],
     [{ type: "discord", discordWebhookUrl: DISCORD, discordPrefixMessage: "HOSTILE" }, /without the text before/],
+    [{ type: "slack", slackwebhookURL: "https://hooks.slack.com/triggers/T0/1/HOSTILE" }, /not a Slack webhook/],
+    [{ type: "slack" }, /address is missing/],
+    [
+      { type: "slack", slackwebhookURL: SLACK, slackchannel: "#HOSTILE", slackusername: "HOSTILE", slackiconemo: ":HOSTILE:", slackrichmessage: true, slackchannelnotify: true },
+      /without the channel name \(.*\), the bot name, the icon, the rich message, the @channel mention\.$/,
+    ],
+    // With a template, Uptime Kuma sends that and no rich message.
+    [{ type: "slack", slackwebhookURL: SLACK, slackrichmessage: true, slackUseTemplate: true, slackTemplate: "HOSTILE" }, /imported without the message template\.$/],
     [{ ...ntfy, ntfyAuthenticationMethod: "usernamePassword", ntfyusername: "HOSTILE", ntfypassword: "HOSTILE" }, /user name and password/],
     [{ ...ntfy, ntfytopic: "a/../HOSTILE" }, /not valid/],
     [{ ...ntfy, ntfyserverurl: "http://192.168.1.9" }, /private or local/],
