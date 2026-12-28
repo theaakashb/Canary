@@ -72,6 +72,7 @@ export interface FormValues {
   every: Amount;
   slow: Amount;
   failures: string;
+  shown: boolean;
   method: string;
   expected: string;
   timeout: Amount;
@@ -132,6 +133,7 @@ export function emptyForm(kind: FormKind = "pull"): FormValues {
     every: { n: "1", unit: "minutes" },
     slow: { n: "", unit: "milliseconds" },
     failures: String(DEFAULT_FAILURES_FOR_DOWN),
+    shown: true,
     method: "GET",
     expected: "",
     timeout: { n: "8", unit: "seconds" },
@@ -197,6 +199,7 @@ export function formFrom(m: ApiMonitor): FormValues {
     every: m.type === "pull" ? toAmount(m.interval_seconds, EVERY_UNITS) : base.every,
     slow: m.latency_threshold_ms === null ? base.slow : toMsAmount(m.latency_threshold_ms),
     failures: String(m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN),
+    shown: m.on_public_page ?? true,
     method: m.method,
     expected: m.expected_status === null ? "" : String(m.expected_status),
     timeout: toMsAmount(m.timeout_ms),
@@ -419,6 +422,7 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     mailFrom: v.mailFrom.trim() !== initial.mailFrom.trim(),
     mailTo: v.mailTo.trim() !== initial.mailTo.trim(),
     remind: v.remind !== initial.remind,
+    shown: v.shown !== initial.shown,
   };
 }
 
@@ -464,6 +468,7 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
     if (Array.from(group).length > 64) p.group = "Use 64 characters or fewer.";
     else body.group = group || null;
   }
+  if (edit ? send("shown") : !v.shown) body.on_public_page = v.shown;
   if (!edit) body.type = v.kind === "push" ? "push" : "pull";
 
   if (v.kind === "port" && (send("host") || send("port"))) {

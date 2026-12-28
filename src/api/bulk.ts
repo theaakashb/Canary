@@ -8,6 +8,7 @@ import { activeMaintenanceByMonitor, maintenancePause, readMaintenanceWindows } 
 import { clearSentStateForRevStatement } from "../alerts/status.ts";
 import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../budget.ts";
 import { checkCheckBudget, type TargetLimits } from "./limits.ts";
+import { hideFromPublicSnapshotStatement } from "./public-snapshot.ts";
 import {
   canonicalGroupName,
   deleteMonitorRows,
@@ -43,6 +44,7 @@ export type BulkRequest = { ids: string[] } & (
   | { action: "pause"; durationSeconds: number | null }
   | { action: "resume" }
   | { action: "group"; group: string | null }
+  | { action: "public"; show: boolean }
   | { action: "alerts"; alerts: Record<string, unknown> }
   | { action: "delete" }
 );
@@ -65,9 +67,9 @@ export function parseBulkBody(body: unknown, target: TargetLimits["target"]): Pa
   const fail = (message: string) => ({ ok: false as const, message });
   if (!isRecord(body)) return fail("request body must be a JSON object");
   const { action, ids } = body;
-  const extra = { pause: "duration_seconds", resume: null, group: "group", alerts: "alerts", delete: null };
+  const extra = { pause: "duration_seconds", resume: null, group: "group", public: "on_public_page", alerts: "alerts", delete: null };
   if (typeof action !== "string" || !Object.hasOwn(extra, action)) {
-    return fail("action must be 'pause', 'resume', 'group', 'alerts' or 'delete'");
+    return fail("action must be 'pause', 'resume', 'group', 'public', 'alerts' or 'delete'");
   }
   const own = extra[action as keyof typeof extra];
   const unknown = Object.keys(body).find((key) => key !== "action" && key !== "ids" && key !== own);
@@ -95,6 +97,10 @@ export function parseBulkBody(body: unknown, target: TargetLimits["target"]): Pa
     if (!Object.hasOwn(body, "group")) return fail("group is required; null removes it");
     const group = parseGroup(body.group);
     return group.ok ? { ok: true, value: { action, ids: unique, group: group.value } } : group;
+  }
+  if (action === "public") {
+    if (typeof body.on_public_page !== "boolean") return fail("on_public_page must be a boolean");
+    return { ok: true, value: { action, ids: unique, show: body.on_public_page } };
   }
   if (action === "alerts") {
     const alerts = body.alerts;
@@ -198,6 +204,15 @@ export async function applyBulk(
         .prepare("UPDATE monitors SET group_name = ?, rev = ?, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))")
         .bind(group, crypto.randomUUID(), now, JSON.stringify(ids))
         .run();
+    }
+  } else if (request.action === "public") {
+    if (targets.length) {
+      await db.batch([
+        db
+          .prepare("UPDATE monitors SET on_public_page = ?, rev = ?, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))")
+          .bind(request.show ? 1 : 0, crypto.randomUUID(), now, JSON.stringify(targets.map((row) => row.id))),
+        ...(request.show ? [] : [hideFromPublicSnapshotStatement(db)]),
+      ]);
     }
   } else {
     await writeAlerts(db, request.alerts, targets, { limits, now, refuse, refused });

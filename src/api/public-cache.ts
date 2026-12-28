@@ -34,6 +34,11 @@
 // as fresh. A rebuild is stored only if `change_seq` has not moved since its
 // read, so a change made while it runs is never lost.
 //
+// Hiding a monitor (`on_public_page` 0) takes it out of the stored answer in the
+// same batch (public-snapshot.ts), so it is gone from every answer read after
+// that, not only once a rebuild has run. An answer without `choice` was stored by
+// a version that shows every monitor; it is cleaned before it is used.
+//
 // In-flight work: on Node, concurrent requests share one pending read. On
 // Workers a pending read belongs to the request that started it, so it is
 // never awaited by another request; a read is one row, so each request does
@@ -56,9 +61,10 @@ import {
   type PublicStatusResponse,
   type RollupTotals,
 } from "./public.ts";
+import { SNAPSHOT_KEY, repairPublicSnapshotStatement } from "./public-snapshot.ts";
 import type { PublicHistoryDays } from "../public-history.ts";
 import type { PublicNotice } from "../public-notice.ts";
-import { getPublicHistoryDays, getPublicNotice, getPublicRefreshSeconds, getVisibility, type Visibility } from "./settings.ts";
+import { getPublicHistoryDays, getPublicNotice, getPublicRefreshSeconds, getPublicTitle, getVisibility, type Visibility } from "./settings.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../public-refresh.ts";
 
 /** Total staleness allowed at the default 60 s: server copy plus browser `max-age`. */
@@ -101,7 +107,7 @@ export const PUBLIC_REBUILD_TIMEOUT_MS = 10_000;
  */
 export const PUBLIC_CLOCK_TOLERANCE_MS = PUBLIC_DB_TIMEOUT_MS + 2_000;
 
-export const SNAPSHOT_KEY = "public_snapshot";
+export { SNAPSHOT_KEY };
 
 /**
  * Time since `at`. A date up to `PUBLIC_CLOCK_TOLERANCE_MS` ahead counts as
@@ -139,6 +145,10 @@ export interface StoredSnapshot {
   recent_built_at: number;
   recent: Record<string, RollupTotals>;
   monitors: PublicMonitor[];
+  /** 1 when stored by a version that leaves hidden monitors out. */
+  choice?: 1;
+  /** The page's name, or null. */
+  title?: string | null;
   /** The announcement as last read, ended or not: each answer checks its end time. */
   notice?: PublicNotice | null;
 }
@@ -190,11 +200,15 @@ interface Read {
 }
 
 async function readSnapshot(db: DbAdapter, now: number): Promise<Read> {
-  const result = await db
-    .prepare("SELECT value FROM settings WHERE key = ?")
-    .bind(SNAPSHOT_KEY)
-    .all<{ value: string }>();
-  return { stored: parseStored(result.results[0]?.value), readAt: now };
+  const select = () => db.prepare("SELECT value FROM settings WHERE key = ?").bind(SNAPSHOT_KEY);
+  const result = await select().all<{ value: string }>();
+  let stored = parseStored(result.results[0]?.value);
+  if (stored !== null && stored.choice === undefined) {
+    // One transaction: an old version still running could store its answer again between the two.
+    const [, repaired] = await db.batch<{ value: string }>([repairPublicSnapshotStatement(db), select()]);
+    stored = parseStored(repaired.results[0]?.value);
+  }
+  return { stored, readAt: now };
 }
 
 const EMPTY_SNAPSHOT: StoredSnapshot = {
@@ -209,6 +223,7 @@ const EMPTY_SNAPSHOT: StoredSnapshot = {
   recent_built_at: 0,
   recent: {},
   monitors: [],
+  choice: 1,
 };
 
 /**
@@ -263,6 +278,7 @@ async function rebuild(
       visibility,
       refresh_seconds: refreshSeconds,
       monitors: [],
+      title: null,
       notice: null,
     };
   } else {
@@ -314,6 +330,8 @@ async function rebuild(
       recent_built_at: recentFresh ? base.recent_built_at : now,
       recent,
       monitors: await loadPublicMonitors(db, now, window, history, recent),
+      choice: 1,
+      title: await getPublicTitle(db),
       notice: await getPublicNotice(db),
     };
   }
@@ -405,6 +423,7 @@ export class PublicStatusCache {
       stored.built_at,
       stored.monitors_window ?? null,
     );
+    if (stored.title) payload.title = stored.title;
     // The clock, not the snapshot's age, decides whether the announcement has ended.
     const notice = stored.notice;
     if (notice && (notice.ends_at === null || this.#now() < notice.ends_at)) payload.notice = notice;

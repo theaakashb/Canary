@@ -283,3 +283,18 @@ test("a refused Save in the bulk dialog moves to the first wrong field, on every
   await list.type(list.field("Mail port"), "25");
   assert.equal(await save(), "mailPort");
 });
+
+test("several monitors are hidden from the public page in one request", async (t) => {
+  const list = await openList(t);
+  const real = globalThis.fetch;
+  t.after(() => void (globalThis.fetch = real));
+  const sent: unknown[] = [];
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)));
+    return Response.json({ monitors: [], refused: [] });
+  }) as typeof fetch;
+  await list.press("Set public page");
+  await list.choose("hide");
+  await list.fire(list.root.all((el) => el.localName === "form")[0]!, "submit");
+  assert.deepEqual(sent, [{ action: "public", ids: ["one", "two"], on_public_page: false }]);
+});

@@ -57,8 +57,8 @@ import { copiedAlertsEnabled } from "../sync/active.ts";
  * destination that is not failing, go first, oldest alert first. The rest,
  * on a destination where some batch is waiting after a failure, get at most
  * one send per destination a tick (an untried queue before a retry, for
- * email the one ready longest), at least `RETRY_SHARE` sends when they are due, and any the first group
- * leaves.
+ * email the one ready longest), at least `RETRY_SHARE` sends when they are
+ * due, and any the first group leaves.
  *
  * Emails go in waves of at most `mailConnections`, the first one together
  * with all other channels, and each wave is claimed right before it is sent.

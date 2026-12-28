@@ -7,7 +7,7 @@ import type { DbAdapter } from "../db/types.ts";
 import { getStandbyFor } from "./settings.ts";
 import { resetPublicStatusCache } from "./public-cache.ts";
 import { applySync } from "../sync/apply.ts";
-import { syncStale } from "../sync/client.ts";
+import { PUBLIC_CHOICE_HEADER, syncStale } from "../sync/client.ts";
 import { authorizeSyncRequest, checkSyncToken, syncTokenProblemMessage } from "../sync/token.ts";
 import { checkSyncUrl, hasSyncUrl, syncUrlProblemMessage } from "../sync/url.ts";
 import { copyIsOn } from "../sync/active.ts";
@@ -60,6 +60,7 @@ export async function syncCopyHandler(c: Context<ApiEnv>, now = Date.now()): Pro
     target: c.env.TARGET ?? "cloudflare",
     now,
     homeRoutes,
+    publicChoice: c.req.header(PUBLIC_CHOICE_HEADER) !== undefined,
   });
   if (result.status === 200) resetPublicStatusCache();
   // In refusals too, so the main Canary learns why a home monitor no longer fits,

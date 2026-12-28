@@ -161,7 +161,14 @@ This uses the site from walkthrough 2, in the "Up" state.
    "Saved."
 3. Reload the private window. The monitors are listed. The site's address, the
    push message and the push token appear neither there nor in `/api/status`.
-4. Choose "Off" and press "Save". The private window is back to step 1 after a
+4. Edit `Website - Example`, switch off "Show on the public page" and press
+   "Save". Reload the private window: that monitor is gone, there and in
+   `/api/status`. Settings says how many monitors the page shows. Switch it on
+   again.
+5. In Settings, type `Example <b>status</b>` as the page title and press "Save".
+   After a reload the private window shows that text, tags included, as the
+   heading and in the browser tab. Empty the field and save.
+6. Choose "Off" and press "Save". The private window is back to step 1 after a
    reload.
 
 ## What to put in the pull request

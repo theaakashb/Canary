@@ -28,7 +28,7 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
   cloudflare: boolean;
 }) {
   const [ticked, setTicked] = useState<Set<string>>(new Set());
-  const [dialog, setDialog] = useState<"pause" | "group" | "alerts" | "delete">();
+  const [dialog, setDialog] = useState<"pause" | "group" | "public" | "alerts" | "delete">();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
   const [result, setResult] = useState<{ text: string; refused: Refusal[] }>();
@@ -119,6 +119,7 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
           {button("Pause", () => setDialog("pause"))}
           {button("Resume", () => void run({ action: "resume" }, "resumed or already running"))}
           {button("Set group", () => setDialog("group"))}
+          {button("Set public page", () => setDialog("public"))}
           {button("Set alerts", () => setDialog("alerts"))}
           {button("Delete", () => setDialog("delete"), "cn-btn-danger", tooManyToDelete)}
         </div>
@@ -170,6 +171,9 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
       {dialog === "group" ? (
         <GroupDialog n={chosen.length} names={groupNames} busy={busy} problem={problem} onClose={close} onSave={(group) => void run({ action: "group", group }, "updated")} />
       ) : null}
+      {dialog === "public" ? (
+        <PublicDialog n={chosen.length} busy={busy} problem={problem} onClose={close} onSave={(show) => void run({ action: "public", on_public_page: show }, "updated")} />
+      ) : null}
       {dialog === "alerts" ? (
         <AlertsDialog n={chosen.length} busy={busy} problem={problem} onClose={close} cloudflare={cloudflare} onSave={(alerts) => void run({ action: "alerts", alerts }, "updated")} />
       ) : null}
@@ -213,6 +217,21 @@ function GroupDialog({ n, names, busy, problem, onClose, onSave }: { n: number; 
         <datalist id={`${id}-l`}>
           {names.map((name) => <option key={name} value={name} />)}
         </datalist>
+        <Buttons busy={busy} onClose={onClose} />
+      </form>
+    </Modal>
+  );
+}
+
+function PublicDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: boolean; problem?: string; onClose(): void; onSave(show: boolean): void }) {
+  const id = useId();
+  const [choice, setChoice] = useState<"show" | "hide">("show");
+  return (
+    <Modal titleId={`${id}-t`} onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); onSave(choice === "show"); }}>
+        <h2 class="cn-h2" id={`${id}-t`}>Show {count(n)} on the public page?</h2>
+        {problem ? <Notice lead="Not saved." problem alert>{problem}</Notice> : null}
+        <Seg<"show" | "hide"> id={`${id}-p`} label="" ariaLabel="Public page" value={choice} options={[["show", "Show"], ["hide", "Hide"]]} onChange={setChoice} hint="Counts only while the public status page is on. A hidden monitor has no badge either." />
         <Buttons busy={busy} onClose={onClose} />
       </form>
     </Modal>
