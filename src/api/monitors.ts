@@ -535,11 +535,9 @@ function applyFields(
       const checked = checkMail({ ...(saved ?? NO_MAIL_SETTINGS), ...mail }, limits.target === "node");
       if (!checked.ok) return fail(`notify_email_${checked.field} ${checked.reason}`);
       config.notify_webhook_url = mailUrl(checked.mail);
-      if (checked.mail.user === "") {
-        if (tokens.email) return fail("notify_email_user is required with notify_email_password");
-        config.notify_ntfy_token = null;
-      }
+      if (checked.mail.user === "") config.notify_ntfy_token = null;
     }
+    if (tokens.email && parseMailUrl(config.notify_webhook_url)?.user === "") return fail("notify_email_user is required with notify_email_password");
   } else if (Object.keys(mail).length > 0) return fail(`${MAIL_FIELDS.find(has)} is only for notify_type email`);
   const url = config.notify_webhook_url;
   const token = now === "ntfy" || now === "gotify" || now === "email" ? tokens[now] : null;
