@@ -104,7 +104,7 @@ Before rolling back, check what the older version would read wrongly:
   page, also the ones you hid. Turn the page off before you go back, on the main
   Canary and on the backup, and leave both off until both are on a newer version
   again. Your choices stay in the database and apply again then.
-- **Without Discord, Slack, ntfy, Gotify or reminders:** see
+- **Without Discord, Slack, ntfy, Gotify, email or reminders:** see
   [Going back to an older version](alerts.md#going-back-to-an-older-version).
 
 If two production builds overlap, the slower one can fail with

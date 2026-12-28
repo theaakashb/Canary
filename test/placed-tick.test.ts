@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { convertV4MiniflareOptions, Miniflare, type Request as MfRequest, Response as MfResponse } from "miniflare";
 import { build } from "vite";
+import { mailUrl } from "../src/alerts/address.ts";
 import { signTickCall } from "../src/api/auth.ts";
 import { applyMigrations } from "../src/db/schema.ts";
 import { insertMonitor } from "./helpers/backends.ts";
@@ -281,4 +282,16 @@ describe("placed tick", { concurrency: 4 }, () => {
     assert.equal(port!.own_state, "down");
     assert.doesNotMatch(String(port!.own_message), /not supported/);
   });
+
+  for (const self of [undefined, "direct"] as const) {
+    test(`a tick can open a mail connection, ${self ? "placed" : "not placed"}`, async () => {
+      const { cron, db } = await canary({ self, siteDown: true });
+      const settings = mailUrl({ host: "mail.example.invalid", port: 587, user: "", from: "canary@example.com", to: "you@example.com" });
+      await insertMonitor(db, { type: "pull", url: "https://site.example.com/", state: "up", own_state: "up", fail_count: 1, notify_type: "webhook", notify_service: "email", notify_webhook_url: settings });
+      assert.equal((await cron()).outcome, "ok");
+      // The name does not exist, so the alert waits for its next try. Without a way to connect it would be given up.
+      const waiting = await db.prepare("SELECT attempts FROM alert_status WHERE next_attempt_at > 0").all();
+      assert.deepEqual(waiting.results, [{ attempts: 1 }]);
+    });
+  }
 });

@@ -3,9 +3,10 @@ import { HOUR_MS, type MonitorRecord, type MonitorState } from "../state/engine.
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { parseSyncIn } from "../sync/state.ts";
 import { destinationOf, sendToDestination, type Destination } from "./channels.ts";
-import { applyCopiedChannels, runPool, type ChannelRow } from "./deliver.ts";
+import { applyCopiedChannels, isEmail, runPool, type ChannelRow } from "./deliver.ts";
 import { reminderContent } from "./format.ts";
 import { MAX_ATTEMPTS, type AlertLimits } from "./limits.ts";
+import type { MailConnect } from "./smtp.ts";
 import { backupHold, darkAnnounced, holdDecision, standbyView, type StandbyMonitor } from "./standby.ts";
 
 /*
@@ -29,9 +30,12 @@ export interface ReminderOptions {
   limits: AlertLimits;
   /** What the tick's alerts left of their cap. */
   maxSends: number;
+  /** An alert's email failed for now, so no reminder goes by email in this tick. */
+  mailStopped?: boolean;
   /** The tick's start, so the times between reminders do not drift. */
   now: number;
   fetch: FetchLike;
+  connectMail?: MailConnect;
   signal?: AbortSignal;
   telegramApi?: string;
   log: (message: string) => void;
@@ -188,7 +192,8 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
     if (at - DUE_SLACK_MS <= now) due.push({ row, hours: row.remind_hours, at, destination });
   }
   due.sort((a, b) => a.at - b.at || (a.row.id < b.row.id ? -1 : 1));
-  const chosen = due.slice(0, Math.max(0, options.maxSends));
+  let places = options.mailStopped ? 0 : options.limits.mailConnections;
+  const chosen = due.filter((item) => !isEmail(item) || places-- > 0).slice(0, Math.max(0, options.maxSends));
   report.deferred = due.length - chosen.length;
   if (chosen.length === 0) return report;
 
@@ -215,6 +220,7 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
     else {
       const outcome = await sendToDestination(destination, reminderContent(row, row.since, hours, now, skipped, view !== null), {
         fetch: options.fetch,
+        connectMail: options.connectMail,
         timeoutMs: options.limits.timeoutMs,
         allowPrivateTargets: options.limits.allowPrivateTargets,
         telegramApi: options.telegramApi,
