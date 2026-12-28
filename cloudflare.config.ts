@@ -15,8 +15,6 @@ function homeRouteBindings(isPreview: boolean) {
   };
 }
 
-const NAME = "canary";
-
 /**
  * The cloud region the build variable PLACEMENT_REGION names. The Worker then
  * runs near it, and the cron job calls the Worker itself, because Cloudflare
@@ -31,13 +29,14 @@ function placement(isPreview: boolean) {
   }
   return {
     config: { placement: { region } },
-    env: { SELF: bindings.worker({ worker: NAME }) },
+    // This Worker itself: the same as `name` below.
+    env: { SELF: bindings.worker({ worker: "canary" }) },
   };
 }
 
 export default defineConfig(({ isPreview }) => ({
   worker: {
-    name: NAME,
+    name: "canary",
     compatibilityDate: "2026-12-22",
     entrypoint,
     // Previews get no Cron Trigger (cf previews deploy refuses one), so a

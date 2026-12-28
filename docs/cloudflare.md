@@ -128,7 +128,10 @@ as well. You can give Cloudflare a region to run Canary in.
    curl -sI https://canary.example.com/api/health | grep -i cf-placement
    ```
 
-   `remote-` or `local-` and an airport code name the place that answered.
+   `remote-` or `local-` and an airport code name the place that answered. The
+   build checks only the form of the region, not whether it exists. If the
+   header is missing, or the airport is not near your region, check the
+   spelling.
    Then compare the response times of your monitors with those of the day
    before.
 
@@ -141,8 +144,11 @@ Things to know:
   open your public status page can see the region.
 - Response times of public sites change too, because they are now measured from
   the region.
-- If the Worker cannot reach itself there, the job runs where Cloudflare
-  started it, and the Worker's log says so.
+- Before each tick Canary asks whether it answers in the region. If that first
+  call fails, the tick runs where Cloudflare started it, and the Worker's log
+  says so. If the second call, which starts the tick, fails, Canary cannot tell
+  whether the tick ran. It does not try again, so that minute's checks can be
+  lost. The next minute runs as usual.
 
 To switch it off, delete the build variable and retry the build.
 

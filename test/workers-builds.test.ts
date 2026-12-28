@@ -359,8 +359,14 @@ test("PLACEMENT_REGION: setting, changing and removing it deploys over a dashboa
     ["first time", [], {}, "aws:us-east-1", null],
     ["set before", [self], placed, "aws:us-east-1", null],
     ["taken out", [self], placed, "", null],
-    ["another binding", [self, other], placed, "aws:us-east-1", /besides the placement: "OTHER"\./],
+    ["another binding", [self, other], placed, "aws:us-east-1", /besides the placement: "OTHER"/],
     ["a variable", [self, { name: "EXTRA", type: "plain_text", text: "x" }], placed, "", /besides the placement: EXTRA\./],
+    // A binding somebody made by hand under the same name is not this build's to replace.
+    ["another SELF, no region", [{ ...self, service: "another-worker" }], {}, "", /- +service: "another-worker"/],
+    ["another SELF, a region", [{ ...self, service: "another-worker" }], {}, "aws:us-east-1", /besides the placement: services\./],
+    ["another SELF beside a binding to itself", [{ ...self, service: "another-worker" }, { ...other, service: "canary" }], {}, "", /besides the placement: .*"OTHER"/],
+    ["SELF to a named entrypoint", [{ ...self, entrypoint: "Admin" }], placed, "", /besides the placement: services\./],
+    ["Smart placement by hand, then a region", [], { placement_mode: "smart" }, "aws:us-east-1", /besides the placement: placement\./],
     ["a placement by hand", [], { placement_mode: "smart" }, "", /- +mode: "smart"/],
   ];
   for (const [name, live, script, region, stops] of cases) {
