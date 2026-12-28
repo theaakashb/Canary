@@ -214,7 +214,7 @@ test("a name adds no header, recipient or end of the message, and other letters 
 
   // The names are cleaned before they get here; the message does not rely on it.
   const raw = mailMessage(MAIL, { subject: "a\r\nBcc: b@example.com", text: "a\r\n.\r\nQUIT" }, "id", new Date(H));
-  assert.match(raw, /\r\nSubject: a  Bcc: b@example\.com\r\n/);
+  assert.match(raw, /\r\nSubject: a {2}Bcc: b@example\.com\r\n/);
   assert.equal(raw.indexOf("\r\n.\r\n"), -1);
 
   mail.reset();
