@@ -4,12 +4,13 @@ import { useId, useRef, useState } from "preact/hooks";
 import { isDiscordWebhook, isSlackWebhook } from "../../alerts/address.ts";
 import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../../budget.ts";
 import { api, ApiError, problemText, type BulkAction, type Refusal } from "../lib/api.ts";
-import { BULK_REMIND_OPTIONS, bulkRemind, SLACK_HINT, type FormValues, type Remind } from "../lib/form.ts";
+import { BULK_REMIND_OPTIONS, bulkRemind, mailBody, NO_MAIL, SLACK_HINT, type FormValues, type MailValues, type Problems, type Remind } from "../lib/form.ts";
 import { kindName, kindOf, listing, stateLine, tone } from "../lib/monitor.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions } from "./app.tsx";
 import { DeleteDialog, isUnknown, Modal, PauseDialog } from "./dialogs.tsx";
 import { Seg, Switch, TextField } from "./fields.tsx";
+import { MailFields } from "./mail.tsx";
 import { Chip, Notice } from "./parts.tsx";
 
 const count = (n: number) => `${n} monitor${n === 1 ? "" : "s"}`;
@@ -170,7 +171,7 @@ export function Selection({ monitors, shown, now, actions, maintenance, cloudfla
         <GroupDialog n={chosen.length} names={groupNames} busy={busy} problem={problem} onClose={close} onSave={(group) => void run({ action: "group", group }, "updated")} />
       ) : null}
       {dialog === "alerts" ? (
-        <AlertsDialog n={chosen.length} busy={busy} problem={problem} onClose={close} onSave={(alerts) => void run({ action: "alerts", alerts }, "updated")} />
+        <AlertsDialog n={chosen.length} busy={busy} problem={problem} onClose={close} cloudflare={cloudflare} onSave={(alerts) => void run({ action: "alerts", alerts }, "updated")} />
       ) : null}
       {dialog === "delete" ? (
         <DeleteDialog
@@ -228,7 +229,7 @@ function hookProblem(channel: keyof typeof HOOK_LABEL, address: string): string 
   return undefined;
 }
 
-function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: boolean; problem?: string; onClose(): void; onSave(alerts: Record<string, unknown>): void }) {
+function AlertsDialog({ n, busy, problem, cloudflare, onClose, onSave }: { n: number; busy: boolean; problem?: string; cloudflare: boolean; onClose(): void; onSave(alerts: Record<string, unknown>): void }) {
   const id = useId();
   const [channel, setChannel] = useState<BulkChannel>("none");
   const [token, setToken] = useState("");
@@ -237,10 +238,19 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
   const [thread, setThread] = useState("");
   const [silent, setSilent] = useState(false);
   const [hook, setHook] = useState("");
+  const [mail, setMail] = useState<MailValues>(NO_MAIL);
+  const [mailProblems, setMailProblems] = useState<Problems>({});
   const [remind, setRemind] = useState<Remind | "keep">(BULK_REMIND_OPTIONS[0][0]);
   const [missing, setMissing] = useState<{ bot?: string; chat?: string; hook?: string; token?: string }>({});
   const submit = (e: Event) => {
     e.preventDefault();
+    if (channel === "email") {
+      const built = mailBody(mail, { platform: cloudflare ? "cloudflare" : "node" });
+      setMailProblems("problems" in built ? built.problems : {});
+      // Without a sign-in there is no password to keep.
+      if ("body" in built) onSave({ notify_type: "email", notify_email_password: null, ...built.body, ...bulkRemind(remind) });
+      return;
+    }
     const empty =
       channel === "telegram"
         ? { bot: bot.trim() ? undefined : "Enter the bot token.", chat: chat.trim() ? undefined : "Enter the chat ID." }
@@ -275,12 +285,14 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           id={`${id}-c`}
           label="Tell me through"
           value={channel}
-          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["slack", "Slack"], ["ntfy", "ntfy"], ["gotify", "Gotify"]]}
+          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["slack", "Slack"], ["ntfy", "ntfy"], ["gotify", "Gotify"], ["email", "Email"]]}
           onChange={(next) => {
             setChannel(next);
             setHook("");
             setToken("");
             setMissing({});
+            setMail(NO_MAIL);
+            setMailProblems({});
           }}
           hint={channel === "none" ? "Nobody is told when these monitors change state." : undefined}
         />
@@ -292,7 +304,12 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
             <Switch label="Send silently" note="The message arrives without a sound." checked={silent} onChange={setSilent} />
           </div>
         ) : null}
-        {channel !== "none" && channel !== "telegram" ? (
+        {channel === "email" ? (
+          <div class="cn-stack">
+            <MailFields id={id} value={mail} problems={mailProblems} onInput={(field, text) => setMail((old) => ({ ...old, [field]: text }))} />
+          </div>
+        ) : null}
+        {channel !== "none" && channel !== "telegram" && channel !== "email" ? (
           <TextField id={`${id}-w`} label={HOOK_LABEL[channel]} type="password" mono value={hook} onInput={setHook} problem={missing.hook} hint={channel === "slack" ? SLACK_HINT : undefined} />
         ) : null}
         {channel === "ntfy" || channel === "gotify" ? (

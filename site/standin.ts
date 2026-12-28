@@ -586,7 +586,7 @@ function isStateOrNull(v: unknown): v is ApiState | null {
   return v === null || isState(v);
 }
 const isChannel = (v: unknown): v is NonNullable<ApiMonitor["notify_type"]> =>
-  v === "telegram" || usesAddress(v);
+  v === "telegram" || v === "email" || usesAddress(v);
 /** The channels whose address is `notify_webhook_url`. */
 const usesAddress = (v: unknown): boolean => v === "webhook" || v === "discord" || v === "slack" || v === "ntfy" || v === "gotify";
 
@@ -965,6 +965,13 @@ export function createStandin(options: StandinOptions = {}): Standin {
       notify_ntfy_token_set: false,
       // Gotify always needs one, and the form checks it.
       notify_gotify_token_set: m.notify_type === "gotify",
+      // Nor an email address: the demo shows the fields empty again.
+      notify_email_password_set: false,
+      notify_email_host: null,
+      notify_email_port: null,
+      notify_email_user: null,
+      notify_email_from: null,
+      notify_email_to: null,
       notify_server_mark: null,
       basic_auth_set: false,
       request_header_names: [],

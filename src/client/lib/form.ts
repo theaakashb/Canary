@@ -7,7 +7,7 @@
 // longer allows (after moving to Cloudflare, say) blocks saving only when the
 // person changes that field.
 
-import { isDiscordWebhook, isSlackWebhook } from "../../alerts/address.ts";
+import { checkMail, isDiscordWebhook, isMailSecret, isSlackWebhook, type MailSettings } from "../../alerts/address.ts";
 import { shortBudgetRate } from "../../budget.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../../scheduler/limits.ts";
 import { parseLogin, parseRequestHeaders, type HeaderPair } from "../../scheduler/request-headers.ts";
@@ -88,7 +88,7 @@ export interface FormValues {
   pushEvery: Amount;
   grace: Amount;
   token: string;
-  channel: "none" | "telegram" | "webhook" | "discord" | "slack" | "ntfy" | "gotify";
+  channel: "none" | "telegram" | "webhook" | "discord" | "slack" | "ntfy" | "gotify" | "email";
   bot: string;
   chat: string;
   thread: string;
@@ -97,6 +97,12 @@ export interface FormValues {
   ntfyToken: string;
   gotifyToken: string;
   dropToken: boolean;
+  mailHost: string;
+  mailPort: string;
+  mailUser: string;
+  mailPass: string;
+  mailFrom: string;
+  mailTo: string;
   remind: Remind;
 }
 
@@ -107,6 +113,10 @@ export const REMIND_HINT = "Canary repeats the alert this often until the monito
 export const BULK_REMIND_OPTIONS: readonly (readonly [Remind | "keep", string])[] = [["keep", "Leave as it is"], ...REMIND_OPTIONS];
 export const bulkRemind = (choice: Remind | "keep"): { remind_hours?: number | null } => (choice === "keep" ? {} : { remind_hours: remindHours(choice) });
 export const remindHours = (choice: Remind): number | null => (choice === "off" ? null : Number(choice));
+
+/** The email fields, the same in the form and in the bulk dialog. */
+export type MailValues = Pick<FormValues, "mailHost" | "mailPort" | "mailUser" | "mailPass" | "mailFrom" | "mailTo">;
+export const NO_MAIL: MailValues = { mailHost: "", mailPort: "587", mailUser: "", mailPass: "", mailFrom: "", mailTo: "" };
 
 export type Field = keyof FormValues;
 export type Problems = Partial<Record<Field, string>>;
@@ -147,6 +157,7 @@ export function emptyForm(kind: FormKind = "pull"): FormValues {
     ntfyToken: "",
     gotifyToken: "",
     dropToken: false,
+    ...NO_MAIL,
     remind: "off",
   };
 }
@@ -157,12 +168,22 @@ export const TIMEOUT_UNITS: Unit[] = ["milliseconds", "seconds"];
 export const PUSH_UNITS: Unit[] = ["seconds", "minutes", "hours", "days"];
 export const GRACE_UNITS: Unit[] = ["seconds", "minutes", "hours", "days"];
 
-/** The form as a monitor opens it, showing every stored value exactly. */
-/** Another channel starts without the address and token typed for the last one, so neither can reach the wrong service. */
-export function withChannel(values: FormValues, channel: FormValues["channel"]): FormValues {
-  return { ...values, channel, hook: "", ntfyToken: "", gotifyToken: "" };
+/**
+ * Another channel starts without what was typed for the last one, so no address, password or token can reach
+ * the wrong service. Back on the saved email channel, its settings show again as `initial` has them.
+ */
+export function withChannel(values: FormValues, channel: FormValues["channel"], initial?: FormValues): FormValues {
+  const { mailHost, mailPort, mailUser, mailPass, mailFrom, mailTo } = channel === initial?.channel ? initial : emptyForm();
+  return { ...values, channel, hook: "", ntfyToken: "", gotifyToken: "", mailHost, mailPort, mailUser, mailPass, mailFrom, mailTo };
 }
 
+const CHANNEL_FIELDS: readonly string[] = ["bot", "chat", "thread", "hook", "ntfyToken", "gotifyToken", ...Object.keys(NO_MAIL)];
+/** The problems left when another channel is chosen: one about the last channel's address would be about the wrong field. */
+export function withoutChannelProblems(problems: Problems): Problems {
+  return Object.fromEntries(Object.entries(problems).filter(([field]) => !CHANNEL_FIELDS.includes(field)));
+}
+
+/** The form as a monitor opens it, showing every stored value exactly. */
 export function formFrom(m: ApiMonitor): FormValues {
   const base = emptyForm(isPortUrl(m.url) ? "port" : m.type);
   const [, host = "", port = ""] = isPortUrl(m.url) ? (/^tcp:\/\/(.*):(\d+)$/.exec(m.url) ?? []) : [];
@@ -192,6 +213,15 @@ export function formFrom(m: ApiMonitor): FormValues {
     chat: m.notify_telegram_chat_id ?? "",
     thread: m.notify_telegram_thread_id ?? "",
     silent: m.notify_telegram_silent,
+    ...(m.notify_type === "email"
+      ? {
+          mailHost: m.notify_email_host ?? "",
+          mailPort: String(m.notify_email_port ?? NO_MAIL.mailPort),
+          mailUser: m.notify_email_user ?? "",
+          mailFrom: m.notify_email_from ?? "",
+          mailTo: m.notify_email_to ?? "",
+        }
+      : {}),
     remind: m.remind_hours ? (String(m.remind_hours) as Remind) : "off",
   };
 }
@@ -262,6 +292,49 @@ function portAddress(v: Pick<FormValues, "host" | "port">, platform?: ApiInstall
 const PRIVATE_HOST = "Cloudflare cannot reach addresses on a private network. Use a public address, or run Canary on Docker.";
 const PORT_25 = "Cloudflare blocks port 25. Use another port, or run Canary on Docker.";
 const CLOUDFLARE_HOST = "This address belongs to Cloudflare, which blocks port checks to itself. Use a web monitor instead.";
+
+const MAIL_FIELD = { host: "mailHost", port: "mailPort", user: "mailUser", from: "mailFrom", to: "mailTo" } as const;
+const MAIL_EXAMPLE: MailSettings = { host: "mail.example.com", port: 587, user: "", from: "canary@example.com", to: "you@example.com" };
+const MAIL_PASSWORD = "Type the password. Canary does not take a saved one along to another server or port.";
+
+/** A refusal of `checkMail`, in the page's words. */
+function mailProblem(field: keyof MailSettings, reason: string): string {
+  if (field === "port") return /cannot be 25/.test(reason) ? "Port 25 is for mail between servers, and Cloudflare blocks it. Use 465 or 587." : "Use a port from 1 to 65535.";
+  if (field === "user") return "Use at most 254 characters, without line breaks.";
+  if (field === "host") {
+    if (/private-network/.test(reason)) return PRIVATE_HOST;
+    if (/its own addresses/.test(reason)) return "This address belongs to Cloudflare, which does not let Canary connect to it. Use your mail server's own address.";
+    return /required/.test(reason) ? "Type the name of your mail server." : "Type only a host name or an IP address, without https:// or a port.";
+  }
+  return `Type one email address, such as ${MAIL_EXAMPLE[field]}.`;
+}
+
+/**
+ * The email part of a request, or the problems with it. `send` says which fields go along: an edit leaves out
+ * what nobody touched. A typed password always goes with its server, so it cannot reach another one.
+ */
+export function mailBody(
+  v: MailValues,
+  { platform, passwordSaved = false, send = () => true }: { platform?: ApiInstallation["platform"]; passwordSaved?: boolean; send?: (field: Field) => boolean },
+): { problems: Problems } | { body: Record<string, unknown> } {
+  const p: Problems = {};
+  const body: Record<string, unknown> = {};
+  const typed: MailSettings = { host: v.mailHost.trim(), port: whole(v.mailPort) ?? 0, user: v.mailUser.trim(), from: v.mailFrom.trim(), to: v.mailTo.trim() };
+  for (const field of ["host", "port", "user", "from", "to"] as const) {
+    if (!send(MAIL_FIELD[field]) && !(v.mailPass !== "" && (field === "host" || field === "port"))) continue;
+    // Each one alone, so every problem shows at once.
+    const checked = checkMail({ ...MAIL_EXAMPLE, [field]: typed[field] }, platform !== "cloudflare");
+    if (checked.ok) body[`notify_email_${field}`] = field === "user" ? typed.user || null : typed[field];
+    else p[MAIL_FIELD[field]] = mailProblem(field, checked.reason);
+  }
+  if (v.mailPass !== "") {
+    if (typed.user === "") p.mailUser = "Type the user name too.";
+    else if (!isMailSecret(v.mailPass)) p.mailPass = "Remove control characters from the password.";
+    else if (v.mailPass.length > 512) p.mailPass = "Use 512 characters or fewer.";
+    else body.notify_email_password = v.mailPass;
+  } else if (typed.user !== "" && !passwordSaved && (send("mailHost") || send("mailPort") || send("mailUser"))) p.mailPass = MAIL_PASSWORD;
+  return Object.keys(p).length ? { problems: p } : { body };
+}
 
 const TOKEN = /^[A-Za-z0-9_-]{10,32}$/;
 const BOT_TOKEN = /^\d+:[A-Za-z0-9_-]{20,100}$/;
@@ -339,6 +412,12 @@ export function touchedFields(v: FormValues, initial: FormValues): Record<Field,
     ntfyToken: v.ntfyToken.trim() !== initial.ntfyToken.trim(),
     gotifyToken: v.gotifyToken.trim() !== initial.gotifyToken.trim(),
     dropToken: v.dropToken !== initial.dropToken,
+    mailHost: v.mailHost.trim() !== initial.mailHost.trim(),
+    mailPort: v.mailPort.trim() !== initial.mailPort.trim(),
+    mailUser: v.mailUser.trim() !== initial.mailUser.trim(),
+    mailPass: v.mailPass !== initial.mailPass,
+    mailFrom: v.mailFrom.trim() !== initial.mailFrom.trim(),
+    mailTo: v.mailTo.trim() !== initial.mailTo.trim(),
     remind: v.remind !== initial.remind,
   };
 }
@@ -526,6 +605,15 @@ export function buildBody(v: FormValues, ctx: Context): { problems: Problems } |
       else body.notify_telegram_thread_id = v.thread.trim() || null;
     }
     if (channelTouched || !t || t.silent) body.notify_telegram_silent = v.silent;
+  } else if (v.channel === "email") {
+    if (channelTouched) body.notify_type = "email";
+    const mail = mailBody(v, {
+      platform: inst?.platform,
+      passwordSaved: !channelTouched && ctx.existing?.notify_type === "email" && ctx.existing.notify_email_password_set && !t?.mailHost && !t?.mailPort,
+      send: (field) => channelTouched || send(field),
+    });
+    if ("problems" in mail) Object.assign(p, mail.problems);
+    else Object.assign(body, mail.body);
   } else {
     if (channelTouched) body.notify_type = v.channel;
     const saved = ctx.existing?.notify_type === v.channel && ctx.existing.notify_webhook_url_set;
@@ -613,6 +701,12 @@ const API_FIELD: Record<string, Field | "interval"> = {
   notify_webhook_url: "hook",
   notify_ntfy_token: "ntfyToken",
   notify_gotify_token: "gotifyToken",
+  notify_email_host: "mailHost",
+  notify_email_port: "mailPort",
+  notify_email_user: "mailUser",
+  notify_email_password: "mailPass",
+  notify_email_from: "mailFrom",
+  notify_email_to: "mailTo",
 };
 
 /**
@@ -730,6 +824,16 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
       else if (/at most/.test(lower)) text = "This webhook address is too long. Use 2,048 characters or fewer.";
       else text = "Type the address Canary should send alerts to.";
       break;
+    case "mailHost":
+    case "mailPort":
+    case "mailUser":
+    case "mailFrom":
+    case "mailTo":
+      text = mailProblem(named![1].slice("notify_email_".length) as keyof MailSettings, message);
+      break;
+    case "mailPass":
+      text = MAIL_PASSWORD;
+      break;
     case "gotifyToken":
       text = GOTIFY_TOKEN;
       break;
@@ -821,7 +925,7 @@ export function failuresHint(v: Pick<FormValues, "kind" | "every" | "timeout" | 
 }
 
 /** The first field with a problem, in the order the form shows them. */
-export const FIELD_ORDER: Field[] = ["name", "group", "url", "host", "port", "every", "slow", "failures", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "user", "pass", "headers", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken", "gotifyToken"];
+export const FIELD_ORDER: Field[] = ["name", "group", "url", "host", "port", "every", "slow", "failures", "expected", "timeout", "keyword", "jsonPath", "jsonValue", "user", "pass", "headers", "pushEvery", "grace", "token", "bot", "chat", "thread", "hook", "ntfyToken", "gotifyToken", "mailHost", "mailPort", "mailUser", "mailPass", "mailFrom", "mailTo"];
 
 /** Whether text is valid Unicode: no lone surrogate code units (String.prototype.isWellFormed is newer than Safari 16.4). */
 export function wellFormed(text: string): boolean {

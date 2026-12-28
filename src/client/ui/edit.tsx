@@ -24,12 +24,14 @@ import {
   type FormValues,
   type Problems,
   withChannel,
+  withoutChannelProblems,
 } from "../lib/form.ts";
 import { MAX_REQUEST_HEADERS } from "../../scheduler/request-headers.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions, Data } from "./app.tsx";
 import { DeleteDialog } from "./dialogs.tsx";
 import { Seg, Switch, TextField, UnitField, Undone, usePersonInput } from "./fields.tsx";
+import { MailFields } from "./mail.tsx";
 import { Notice } from "./parts.tsx";
 import { HowToPush } from "./side.tsx";
 
@@ -444,8 +446,11 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
           id="f-channel"
           label="Tell me through"
           value={v.channel}
-          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["slack", "Slack"], ["ntfy", "ntfy"], ["gotify", "Gotify"]]}
-          onChange={(x) => setV((old) => withChannel(old, x))}
+          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["slack", "Slack"], ["ntfy", "ntfy"], ["gotify", "Gotify"], ["email", "Email"]]}
+          onChange={(x) => {
+            setV((old) => withChannel(old, x, initial));
+            setProblems(withoutChannelProblems);
+          }}
           hint={v.channel === "none" ? "Nobody is told when this monitor changes state." : undefined}
         />
         {v.channel === "telegram" ? (
@@ -458,7 +463,12 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
             <Switch label="Send silently" note="The message arrives without a sound." checked={v.silent} onChange={(x) => set("silent", x)} />
           </div>
         ) : null}
-        {v.channel !== "none" && v.channel !== "telegram" ? (
+        {v.channel === "email" ? (
+          <div class="cn-stack">
+            <MailFields id="f" value={v} problems={p} passwordPlaceholder={existing?.notify_type === "email" && existing.notify_email_password_set ? SAVED : undefined} onInput={(field, x) => set(field, x)} />
+          </div>
+        ) : null}
+        {v.channel !== "none" && v.channel !== "telegram" && v.channel !== "email" ? (
           <div class="cn-stack">
             <TextField
               id="f-hook"

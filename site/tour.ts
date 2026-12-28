@@ -43,7 +43,7 @@ function isTyping(): boolean {
 }
 
 /** Fields Save cannot do without, for every kind and channel. */
-const NEEDED = "#f-name, #f-url, #f-host, #f-port, #f-bot, #f-chat, #f-hook, #f-gotifyToken";
+const NEEDED = "#f-name, #f-url, #f-host, #f-port, #f-bot, #f-chat, #f-hook, #f-gotifyToken, #f-mailHost, #f-mailFrom, #f-mailTo";
 
 /**
  * Fills in the add form's empty fields.
