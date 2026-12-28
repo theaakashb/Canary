@@ -11,6 +11,7 @@ import {
   PUSH_UNITS,
   REMIND_HINT,
   REMIND_OPTIONS,
+  SLACK_HINT,
   SLOW_UNITS,
   TIMEOUT_UNITS,
   addressMoved,
@@ -22,6 +23,7 @@ import {
   type FormKind,
   type FormValues,
   type Problems,
+  withChannel,
 } from "../lib/form.ts";
 import { MAX_REQUEST_HEADERS } from "../../scheduler/request-headers.ts";
 import type { ApiMonitor } from "../lib/types.ts";
@@ -36,6 +38,7 @@ const SAVED = "Saved. Type a new one to replace it.";
 const HOOK = {
   webhook: { label: "Webhook address", hint: "Canary sends a JSON message here each time the state changes. It never shows a saved address again." },
   discord: { label: "Discord webhook address", hint: "In Discord, open the channel settings, then Integrations, then Webhooks, and copy the webhook URL. Canary never shows a saved address again." },
+  slack: { label: "Slack webhook address", hint: SLACK_HINT },
   ntfy: { label: "Topic address", hint: "The server and your topic, as in https://ntfy.sh/your-topic. Anyone who knows the topic on a public server can read it, so pick one that is hard to guess. Canary never shows a saved address again." },
   gotify: { label: "Server address", hint: "Your Gotify server, as in https://gotify.example.com. Canary never shows a saved address again." },
 } as const;
@@ -443,8 +446,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
           id="f-channel"
           label="Tell me through"
           value={v.channel}
-          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["ntfy", "ntfy"], ["gotify", "Gotify"]]}
-          onChange={(x) => set("channel", x)}
+          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["slack", "Slack"], ["ntfy", "ntfy"], ["gotify", "Gotify"]]}
+          onChange={(x) => setV((old) => withChannel(old, x))}
           hint={v.channel === "none" ? "Nobody is told when this monitor changes state." : undefined}
         />
         {v.channel === "telegram" ? (

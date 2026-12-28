@@ -30,7 +30,7 @@ import {
 } from "./kuma-types.ts";
 import { lenientBoolean, type RawMonitor, type RawNotification, type RawSnapshot } from "./kuma-parse.ts";
 import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
-import { HEADER_TOKEN, isDiscordWebhook } from "../alerts/address.ts";
+import { HEADER_TOKEN, isDiscordWebhook, isSlackWebhook } from "../alerts/address.ts";
 import { budgetRate, shortBudgetRate } from "../budget.ts";
 import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
@@ -290,18 +290,19 @@ function notificationLabel(notification: RawNotification): string {
     : `id ${notification.id}`;
 }
 
-type AlertService = "discord" | "ntfy" | "gotify";
+type AlertService = "discord" | "slack" | "ntfy" | "gotify";
 
 /**
- * A Discord, ntfy or Gotify channel as Canary's form takes it, or the reason
+ * A Discord, Slack, ntfy or Gotify channel as Canary's form takes it, or the reason
  * it cannot be used, which never quotes the address or the token. `lost` names
  * the settings Canary has no equivalent for. Field names: Uptime Kuma's
- * server/notification-providers/{discord,ntfy,gotify}.js at 1.23.16 and 2.5.13.
+ * server/notification-providers/{discord,slack,ntfy,gotify}.js at 1.23.16 and 2.5.13.
  */
 function readAlertService(
   service: AlertService,
   config: Record<string, unknown>,
   allowPrivate: boolean,
+  format: RawSnapshot["sourceFormat"],
 ): { url: string; token: string | null; lost: string[] } | { problem: string } {
   let unreadable = false;
   const text = (key: string): string => {
@@ -323,6 +324,15 @@ function readAlertService(
     if (text("discordPrefixMessage") !== "") lost.push("the text before each message");
     if ((format !== "" && format !== "normal") || on("discordUseMessageTemplate")) lost.push("the message format");
     if (on("discordSuppressNotifications")) lost.push("silent messages");
+  } else if (service === "slack") {
+    url = text("slackwebhookURL");
+    if (text("slackchannel") !== "") lost.push("the channel name (Slack posts to the webhook's own channel)");
+    if (text("slackusername") !== "") lost.push("the bot name");
+    if (text("slackiconemo") !== "") lost.push("the icon");
+    // Uptime Kuma 1 has no switch for this and always sends rich messages. Version 2 sends the template instead, if there is one.
+    if (on("slackUseTemplate")) lost.push("the message template");
+    else if (on("slackrichmessage") || format !== "kuma-db-v2") lost.push("the rich message");
+    if (on("slackchannelnotify")) lost.push("the @channel mention");
   } else if (service === "ntfy") {
     const server = withoutEndSlashes(text("ntfyserverurl"));
     const topic = text("ntfytopic");
@@ -353,6 +363,7 @@ function readAlertService(
   if (!target.ok) return { problem: "its address holds a user name and password" };
   if (!checkTarget(url, allowPrivate).ok) return { problem: "Cloudflare cannot reach its private or local address" };
   if (service === "discord" && !isDiscordWebhook(url)) return { problem: "its address is not a Discord webhook address" };
+  if (service === "slack" && !isSlackWebhook(url)) return { problem: "its address is not a Slack webhook address" };
   // What the API refuses too, so a channel offered here is not refused later.
   if (service === "gotify" && token === "") return { problem: "its app token is missing" };
   if (service === "gotify" && /[?#]/.test(url)) return { problem: "its address is not valid" };
@@ -431,9 +442,9 @@ function applyNotifications(
       continue;
     }
     const provider = (typeField.value ?? "").trim().toLowerCase();
-    if (provider === "discord" || provider === "ntfy" || provider === "gotify") {
+    if (provider === "discord" || provider === "slack" || provider === "ntfy" || provider === "gotify") {
       secrets.alertChannel = true;
-      const read = readAlertService(provider, config, allowPrivate);
+      const read = readAlertService(provider, config, allowPrivate, snapshot.sourceFormat);
       if ("problem" in read) {
         gaps.push(`Alert channel "${label}" was not imported: ${read.problem}.`);
       } else if (!includeSecrets) {

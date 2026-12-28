@@ -69,7 +69,7 @@ function usageText(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1);
 }
 
-const NEW_ADDRESS = { webhook: "New webhook address", discord: "New Discord webhook address", ntfy: "New topic address", gotify: "New server address" };
+const NEW_ADDRESS = { webhook: "New webhook address", discord: "New Discord webhook address", slack: "New Slack webhook address", ntfy: "New topic address", gotify: "New server address" };
 
 function refusalText(outcome: ImportOutcome): string {
   const message = outcome.error ?? "Canary refused it.";

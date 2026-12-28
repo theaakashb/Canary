@@ -1304,7 +1304,7 @@ test("the page says how many monitors will have no alerts, and keeps risky ones 
     httpBackup(3, "Auth Site", { basic_auth_user: "user", basic_auth_pass: "pass" }),
     httpBackup(4, "Header Site", { headers: JSON.stringify({ Authorization: "Bearer x" }) }),
   ], {}, [
-    { id: 1, name: "Discord", config: JSON.stringify({ type: "slack", slackwebhookURL: "https://slack.example.test/hook" }), active: 1 },
+    { id: 1, name: "Discord", config: JSON.stringify({ type: "teams", webhookUrl: "https://teams.example.test/hook" }), active: 1 },
   ]);
   const views = buildMonitorViews(preview, {
     target: "cloudflare",
@@ -2052,7 +2052,7 @@ test("a second alert channel, an unsupported service or an inactive channel is o
   const notifications = [
     { id: 1, name: "Main Telegram", config: JSON.stringify({ type: "telegram", telegramBotToken: "100200300:synthetic-bot-token-ok", telegramChatID: "100200300" }), active: 1 },
     { id: 2, name: "Second Hook", config: JSON.stringify({ type: "webhook", webhookURL: "https://hooks.example.test/second" }), active: 1 },
-    { id: 3, name: "Discord", config: JSON.stringify({ type: "slack", slackwebhookURL: "https://slack.example.test/hook" }), active: 1 },
+    { id: 3, name: "Discord", config: JSON.stringify({ type: "teams", webhookUrl: "https://teams.example.test/hook" }), active: 1 },
     { id: 4, name: "Off Hook", config: JSON.stringify({ type: "webhook", webhookURL: "https://hooks.example.test/off" }), active: 0 },
   ];
   const preview = backupPreview(
@@ -2093,7 +2093,7 @@ test("a second alert channel, an unsupported service or an inactive channel is o
   const named = backupPreview(
     [pushBackup(1, "Named Channel", { notificationIDList: { "1": true } })],
     { includeSecrets: true },
-    [{ id: 1, name: "Proxy alerts", config: JSON.stringify({ type: "slack", slackwebhookURL: "https://slack.example.test/x" }), active: 1 }],
+    [{ id: 1, name: "Proxy alerts", config: JSON.stringify({ type: "teams", webhookUrl: "https://teams.example.test/x" }), active: 1 }],
   );
   const namedView = buildMonitorViews(named, {
     target: "cloudflare",

@@ -2,8 +2,10 @@
 # See docs/docker.md.
 services:
   canary:
-    image: canary
-    build: .
+    image: ghcr.io/theaakashb/canary:0.1.0
+    # To build the image yourself, put these two lines in place of the one above:
+    # image: canary
+    # build: .
     restart: unless-stopped
     ports:
       # Loopback only. To reach Canary from other devices on your LAN, read
