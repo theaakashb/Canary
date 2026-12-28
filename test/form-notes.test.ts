@@ -351,6 +351,14 @@ test("the side page checks on request and says what came back", async (t) => {
   assert.match(root.text, /That did not work\./);
   await show({ ...web, rev: "r2" });
   assert.doesNotMatch(root.text, /That did not work\./, "a refused check says nothing about what the monitor is now");
+  answer = async () => Promise.reject(new ApiError(0, "network", "no contact"));
+  await show(web);
+  await drive(root).press("Check now");
+  await show({ ...web, rev: "r2" });
+  assert.match(root.text, /That did not work\. Canary could not be reached\./, "a lost answer is said, also when the list was read meanwhile");
+  await show({ ...web, rev: "r3", fail_count: 1, results: [{ at: 900, status: "down", latency_ms: 5, message: "HTTP 503, expected 2xx" }] });
+  assert.match(root.text, /1 of 2 failed checks\. Down after 2 in a row\. Last check: HTTP 503, expected 2xx\./);
+  assert.doesNotMatch(root.text, /Waiting for the first/, "the first scheduled check has run");
   await show({ ...web, rev: undefined });
   assert.match(root.text, /Website/, "the page also opens with an answer from before this version");
   for (const stopped of [{ paused: true }, { maintenance: { id: "w", name: "Works", ends_at: 5000 } }]) {
