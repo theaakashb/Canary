@@ -340,6 +340,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
         ...reminders,
       ];
 
+  if (m.on_public_page === false) facts.push(["Public page", "hidden"]);
+
   const showBars = bars(m);
   const periods = extra.state === "ok" ? ([["24 hours", extra.value.uptime["24h"]], ["7 days", extra.value.uptime["7d"]], ["30 days", extra.value.uptime["30d"]]] as const) : undefined;
 
@@ -509,7 +511,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </section>
 
       {push ? <HowToPush token={m.push_token} /> : null}
-      {showsBadge(visibility) ? <CopyBadge id={m.id} /> : null}
+      {showsBadge(visibility) && m.on_public_page !== false ? <CopyBadge id={m.id} /> : null}
 
       {pausing ? <PauseDialog targets={[m]} onClose={() => setPausing(false)} onChanged={(list) => list.forEach(actions.put)} onRefresh={() => void actions.refresh()} maintenance={m.pause_reason !== undefined} onExpired={actions.sessionExpired} /> : null}
     </>

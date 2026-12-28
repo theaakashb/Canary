@@ -9,6 +9,7 @@ import * as prefs from "../lib/prefs.ts";
 import { routeNotice } from "../lib/router.ts";
 import type { ApiMeter, ApiMonitor, ApiSyncSkipped, ApiSyncStatus, Visibility } from "../lib/types.ts";
 import { refreshSecondsOf, type PublicRefreshSeconds } from "../../public-refresh.ts";
+import { TITLE_MAX_LENGTH } from "../../public-title.ts";
 import { NOTICE_MAX_LENGTH, type PublicNotice } from "../../public-notice.ts";
 import { localInput } from "../lib/maintenance.ts";
 import { historyDaysOf, type PublicHistoryDays } from "../../public-history.ts";
@@ -166,11 +167,12 @@ const SKIPPED = new Map<ApiSyncSkipped["reason"], [total: string, each: string]>
   ["port", ["blocked by Cloudflare", "Cloudflare does not allow this connection"]],
   ["old-backup", ["until the backup is updated", "port checks need a newer version on the backup"]],
   ["login", ["with a login or request headers", "its login or headers are never sent"]],
+  ["hidden", ["hidden from the public page, until the backup is updated", "hidden from the public page, and the backup's version would show it"]],
 ]);
 
 const LEVELS: [Visibility, string, string][] = [
   ["off", "Off", "Only you can see anything. The status page shows “not found”."],
-  ["status", "State and uptime", "Anyone with the link sees each monitor’s name, state and uptime."],
+  ["status", "State and uptime", "Anyone with the link sees the name, state and uptime of every shown monitor."],
   ["details", "State, uptime and details", "Also shows messages and the names of sub-checks."],
 ];
 
@@ -180,11 +182,20 @@ const REFRESH: [PublicRefreshSeconds, string][] = [
   [900, "Every 15 minutes"],
 ];
 
+/** How many monitors the page shows, said before it is switched on. */
+function publicCount(shown: number, all: number): string {
+  if (all === 0) return "There are no monitors to show yet.";
+  const how = "To change that, use “Show on the public page” on a monitor's edit page, or Select in the list for several at once.";
+  return `When it is on, the page shows ${shown < all ? `${shown} of ${all} monitors` : all === 1 ? "your one monitor" : `all ${all} monitors`}. ${how}`;
+}
+
 export function SettingsPage({ data, actions }: { data: Data; actions: Actions }) {
   const [saved, setSaved] = useState<Visibility>();
   const [vis, setVis] = useState<Visibility>();
   const [refresh, setRefresh] = useState<PublicRefreshSeconds>();
   const [history, setHistory] = useState<PublicHistoryDays | null>(null);
+  // undefined: not offered.
+  const [title, setTitle] = useState<string>();
   // The announcement as typed; `ends` is a datetime-local value in this device's time zone. undefined: not offered.
   const [notice, setNotice] = useState<{ text: string; level: PublicNotice["level"]; ends: string; saved: number | null }>();
   // undefined: not loaded; null: off.
@@ -223,6 +234,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     if (!marked.current.has("visibility")) setVis(s.visibility);
     if (!marked.current.has("public_refresh_seconds")) setRefresh(refreshSecondsOf(s.public_refresh_seconds));
     if (!marked.current.has("public_history_days")) setHistory(historyDaysOf(s.public_history_days));
+    if (!marked.current.has("public_title") && s.public_title !== undefined) setTitle(s.public_title ?? "");
     if (!marked.current.has("public_notice") && s.public_notice !== undefined) {
       const n = s.public_notice;
       setNotice({ text: n?.text ?? "", level: n?.level ?? "info", ends: n?.ends_at ? localInput(n.ends_at) : "", saved: n?.ends_at ?? null });
@@ -314,7 +326,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     const had = document.activeElement as HTMLElement | null;
     setBusy(true);
     try {
-      const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, public_history_days: history, standby_for: backup, public_notice: noticeValue() }, marked.current);
+      const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, public_history_days: history, standby_for: backup, public_title: title, public_notice: noticeValue() }, marked.current);
       // The settings copy's warning about this monitor is read with the next refresh.
       if (marked.current.has("standby_for")) void actions.refresh();
       marked.current.clear();
@@ -335,6 +347,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   }
 
   const cloudflare = inst?.platform === "cloudflare";
+  const shown = data.monitors!.filter((m) => m.on_public_page !== false).length;
   const choices = backup === undefined ? [] : backupChoices(data.monitors!, backup);
   return (
     <form class="cn-form" onSubmit={(e) => void save(e)}>
@@ -371,6 +384,21 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
             ))}
             {refresh !== undefined ? (
               <div class="cn-stack">
+                <p class="cn-hint">{publicCount(shown, data.monitors!.length)}</p>
+                {title !== undefined ? (
+                  <TextField
+                    id="public-title"
+                    label="Page title (optional)"
+                    value={title}
+                    maxLength={TITLE_MAX_LENGTH}
+                    disabled={busy}
+                    onInput={(text) => {
+                      marked.current.add("public_title");
+                      setTitle(text);
+                    }}
+                    hint={`The heading of the status page and the name of its browser tab. Plain text, up to ${TITLE_MAX_LENGTH} characters. Empty shows “Status”.`}
+                  />
+                ) : null}
                 <Seg
                   id="refresh"
                   label="Refresh"

@@ -82,6 +82,7 @@ interface StoredMonitor {
   json_path?: string | null;
   json_value?: string | null;
   failures_for_down?: number;
+  on_public_page?: boolean;
   push_token: string | null;
   notify_type: ApiMonitor["notify_type"];
   notify_webhook_url_set: boolean;
@@ -647,6 +648,7 @@ function isStoredMonitor(v: unknown): v is StoredMonitor {
   if (!Array.isArray(v.scripted) || !v.scripted.every((s) => isObj(s) && isNum(s.at) && isState(s.status))) return false;
   if (!isNumOrNull(v.next_check_at) || !Array.isArray(v.alerts) || v.alerts.length > 20 || !v.alerts.every(isAlert)) return false;
   if (v.failures_for_down !== undefined && !isFailures(v.failures_for_down)) return false;
+  if (v.on_public_page !== undefined && !isBool(v.on_public_page)) return false;
   if (!isNumOrNull(v.last_credit_at) || !isNumOrNull(v.down_since)) return false;
   return true;
 }
@@ -952,6 +954,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       json_path: m.json_path ?? null,
       json_value: m.json_value ?? null,
       failures_for_down: m.type === "push" ? null : (m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN),
+      on_public_page: m.on_public_page ?? true,
       fail_count: failedInARow(m),
       push_token: m.push_token,
       notify_type: m.notify_type,
@@ -1145,6 +1148,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       json_path: jsonPath,
       json_value: jsonValue,
       failures_for_down: failures,
+      on_public_page: body.on_public_page !== false,
       push_token: type === "push" ? (typeof body.push_token === "string" && body.push_token ? body.push_token : `demo-new-${id}-token`) : null,
       notify_type: notify,
       notify_webhook_url_set: usesAddress(notify) && typeof body.notify_webhook_url === "string" && body.notify_webhook_url !== "",
@@ -1250,6 +1254,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
     if (usesAddress(m.notify_type) && typeof body.notify_webhook_url === "string" && body.notify_webhook_url) {
       m.notify_webhook_url_set = true;
     }
+    if (typeof body.on_public_page === "boolean") m.on_public_page = body.on_public_page;
     if ("failures_for_down" in body) {
       if (!isFailures(body.failures_for_down)) return apiFailure(400, "invalid_request", FAILURES_REFUSED);
       m.failures_for_down = body.failures_for_down;
@@ -1339,7 +1344,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
           ? post("/pause", { duration_seconds: body.duration_seconds })
           : body.action === "resume"
             ? post("/resume")
-            : request(path, { method: "PATCH", body: JSON.stringify(body.action === "group" ? { group: body.group } : body.alerts) }));
+            : request(path, { method: "PATCH", body: JSON.stringify(body.action === "group" ? { group: body.group } : body.action === "public" ? { on_public_page: body.on_public_page } : body.alerts) }));
       if (!answer.ok) refused.push({ id, name: api?.name ?? null, message: ((await answer.json()) as { message: string }).message });
     }
     const list = await request("/api/v1/monitors", { method: "GET" });

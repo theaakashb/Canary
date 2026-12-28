@@ -23,6 +23,7 @@ interface Settings {
   visibility: string;
   public_refresh_seconds: number;
   standby_for?: string | null;
+  public_title?: string | null;
   public_notice?: { text: string; level: string; ends_at: number | null } | null;
 }
 type Outcome = "ok" | "refused" | "lost" | "signed-out" | "held";
@@ -480,4 +481,20 @@ test("the announcement: a change to its text or level keeps the saved end time, 
     await page.save();
     assert.deepEqual(page.server.sent.at(-1), { public_notice: null });
   }, { public_notice: { text: "First words", level: "info", ends_at } });
+});
+
+test("the page title: loaded, sent alone when it changed, and not offered by a server without it", async () => {
+  await onPage(async (page) => {
+    const field = page.byId("public-title")!;
+    assert.equal(field.value, "Example services");
+    field.value = "";
+    page.fire(field, "input");
+    await settle();
+    await page.save();
+    assert.deepEqual(page.server.sent, [{ public_title: "" }]);
+  }, { public_title: "Example services" });
+  await onPage(async (page) => {
+    assert.equal(page.byId("public-title"), undefined);
+    assert.match(page.text(), /When it is on, the page shows your one monitor\./, "said while the page is off");
+  });
 });

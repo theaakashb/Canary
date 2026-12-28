@@ -428,6 +428,7 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
             )}
           </div>
         )}
+        <Switch label="Show on the public page" note="Counts only while the public status page is on. A hidden monitor has no badge either." checked={v.shown} onChange={(x) => set("shown", x)} />
       </fieldset>
 
       <fieldset class="cn-fieldset">
