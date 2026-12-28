@@ -525,7 +525,8 @@ both("after a silent mail server no further connection is opened in the tick, no
   await downByMail(adapter, "fresh", 3, later);
   tried.length = 0;
   const report = await tick(later);
-  assert.deepEqual(tried, ["silent0.example.com", "fresh0.example.com"]);
+  // Two emails that go at the same time can connect in either order.
+  assert.deepEqual(tried.sort(), ["fresh0.example.com", "silent0.example.com"]);
   assert.deepEqual(got.splice(0), ["fresh0@example.com", "/x"]);
   assert.deepEqual([report.alerts?.retrying, report.alerts?.deferred, report.reminders?.sent, report.reminders?.failed, report.reminders?.deferred], [1, 2, 1, 0, 3]);
   assert.equal(await mailStatus(adapter, "fresh1"), null, "what was not sent was not claimed");
@@ -543,7 +544,7 @@ both("a refused message does not stop the emails after it, and a connection that
   const { got, connections, tick } = cloudflareTicks(adapter);
   const { alerts } = await tick(H + MIN);
   assert.deepEqual([alerts?.gaveUp, alerts?.sent, alerts?.deferred], [2, 2, 1], "the message that was taken counts as sent");
-  assert.deepEqual(got, ["hangs0@example.com", "good0@example.com"]);
+  assert.deepEqual(got.sort(), ["good0@example.com", "hangs0@example.com"]);
   assert.equal(connections.most, 2);
 });
 
