@@ -294,29 +294,35 @@ test("the side page checks on request and says what came back", async (t) => {
   const web = { id: "one", name: "Website", type: "pull", url: "https://example.com/", method: "GET", interval_seconds: 60, timeout_ms: 8000, grace_seconds: 0, paused: false, paused_until: null, notify_type: null, state: null, results: [], subchecks: [], days: [], fail_count: 0, failures_for_down: 2, created_at: 0 };
   const root = new El("div");
   t.after(() => render(null, root as never));
-  let answer: () => Promise<object> = async () => web;
-  const show = async (monitor: object, checking: string[] = []) => {
+  let answer: () => Promise<object> = async () => ({ result: null, monitor: web });
+  const show = async (monitor: object, more: object = {}) => {
     const actions = { put() {}, navigate() {}, say() {}, sessionExpired() {}, check: () => answer() };
-    render(h(SidePage as never, { id: "one", data: { monitors: [monitor], installation: null, now: 1000, checking }, actions }), root as never);
+    render(h(SidePage as never, { id: "one", data: { monitors: [monitor], installation: null, now: 1000, ...more }, actions }), root as never);
     await settle();
   };
   const button = () => root.all((el) => el.localName === "button" && /^Check/.test(el.text))[0];
-  await show(web, ["one"]);
+  await show(web, { checking: ["one"] });
   assert.match(root.text, /Checking it now\./);
   assert.equal(button()?.text, "Checking");
   await show(web);
-  assert.match(root.text, /Waiting for the first check\./);
-  answer = async () => ({ ...web, results: [{ at: 900, status: "down", latency_ms: 5, message: "HTTP 503" }] });
-  await drive(root).press("Check now");
-  assert.match(root.text, /Checked\. HTTP 503\./);
-  answer = async () => web;
+  assert.match(root.text, /Waiting for the first scheduled check\./);
   await drive(root).press("Check now");
   assert.match(root.text, /Checked, without a clear result\./);
-  const failed = { fail_count: 1, results: [{ at: 900, status: "down", latency_ms: 5, message: "connection refused" }] };
-  for (const state of [null, "up"]) {
-    await show({ ...web, ...failed, state });
-    assert.match(root.text, /1 of 2 failed checks\..*connection refused/s, "says at once that a new or changed address fails, and why");
-  }
+  answer = async () => ({ result: { at: 900, status: "up", message: "HTTP 200", latency_ms: 5 }, monitor: web });
+  await drive(root).press("Check now");
+  assert.match(root.text, /Checked\. HTTP 200\./);
+  const failed = { id: "one", result: { at: 900, status: "down", latency_ms: 5, message: "connection refused" } };
+  answer = async () => ({ ...failed, monitor: web });
+  await drive(root).press("Check now");
+  assert.doesNotMatch(root.text, /Checked/);
+  await show(web, { failed });
+  assert.match(root.text, /This check failed: connection refused\. Only scheduled checks can mark the monitor as down\./);
+  await show({ ...web, state: "down" }, { failed });
+  assert.doesNotMatch(root.text, /Only scheduled checks/);
+  await show({ ...web, state: "up", results: [{ at: 950, status: "up", latency_ms: 5, message: "" }] }, { failed });
+  assert.doesNotMatch(root.text, /This check failed/, "a scheduled result came after it");
+  await show(web, { failed: { ...failed, id: "other" } });
+  assert.doesNotMatch(root.text, /This check failed/);
   for (const stopped of [{ paused: true }, { maintenance: { id: "w", name: "Works", ends_at: 5000 } }]) {
     await show({ ...web, ...stopped });
     assert.equal(button(), undefined);

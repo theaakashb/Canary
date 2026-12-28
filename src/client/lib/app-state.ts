@@ -18,7 +18,7 @@ import {
   type SessionModel,
   type SessionState,
 } from "./session.ts";
-import type { ApiInstallation, ApiMonitor } from "./types.ts";
+import type { ApiCheck, ApiInstallation, ApiMonitor, ApiResult } from "./types.ts";
 
 export interface AppData {
   monitors?: ApiMonitor[];
@@ -30,12 +30,14 @@ export interface AppData {
   installation?: ApiInstallation | null;
   /** The monitor id of each check that was asked for and has not come back. */
   checking?: readonly string[];
+  /** The last check that was asked for, if it failed. Nothing is stored about it. */
+  failed?: { id: string; result: ApiResult };
 }
 
 export interface AppDeps {
   monitors(signal?: AbortSignal): Promise<ApiMonitor[]>;
   installation?(): Promise<ApiInstallation>;
-  check?(id: string): Promise<ApiMonitor>;
+  check?(id: string): Promise<ApiCheck>;
   signOut(): Promise<void>;
   /** The reason in the page's words for a failed sign-out. */
   describe(error: unknown): string;
@@ -179,20 +181,23 @@ export class AppController {
   put(m: ApiMonitor): void {
     const monitors = this.data.monitors?.some((x) => x.id === m.id) ? this.data.monitors.map((x) => (x.id === m.id ? m : x)) : [...(this.data.monitors ?? []), m];
     this.changes++;
-    this.setData({ monitors });
+    this.setData({ monitors, failed: undefined });
   }
 
   /**
    * Check a monitor now and show its result. The answer shows the monitor as it
    * was then, so after any other change here only the list read behind it counts.
    */
-  async check(id: string): Promise<ApiMonitor> {
+  async check(id: string): Promise<ApiCheck> {
     const startedAt = this.model.epoch;
     const changes = this.changes;
-    this.setData({ checking: [...(this.data.checking ?? []), id] });
+    this.setData({ checking: [...(this.data.checking ?? []), id], failed: undefined });
     try {
       const checked = await this.deps.check!(id);
-      if (answerAccepted(this.model, startedAt) && changes === this.changes && this.data.monitors?.some((x) => x.id === id)) this.put(checked);
+      if (answerAccepted(this.model, startedAt) && changes === this.changes && this.data.monitors?.some((x) => x.id === id)) {
+        this.put(checked.monitor);
+        if (checked.result?.status === "down") this.setData({ failed: { id, result: checked.result } });
+      }
       return checked;
     } finally {
       if (answerAccepted(this.model, startedAt)) {

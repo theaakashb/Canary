@@ -80,8 +80,9 @@ curl -sS -X POST "$CANARY_URL/api/v1/monitors/$MONITOR_ID/check" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-One failure does not change the state; two in a row make the monitor `down`,
-unless you [set another number](http-checks.md#failed-checks-until-down).
+Two failed scheduled checks in a row make the monitor `down`, unless you
+[set another number](http-checks.md#failed-checks-until-down). A check you ask
+for can only bring it up.
 The scheduler runs once a minute on Cloudflare and every 10 seconds on Docker.
 See [HTTP checks](http-checks.md).
 

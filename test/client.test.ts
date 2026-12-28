@@ -76,7 +76,7 @@ import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds
 import { ago, duration, every, failureText, meanShares, meter, ms as msText, names, NBSP, pct, sentence, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, certificateNote, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
 import { href, onUnauthorized, parseRoute } from "../src/client/lib/route.ts";
-import type { ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
+import type { ApiCheck, ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
 
 const NOW = new Date(2026, 11, 23, 10, 13, 0).getTime();
 const MIN = 60_000;
@@ -1708,11 +1708,12 @@ test("controller: a check shows its result; one that outlives a sign-out or its 
   let list = [fresh];
   let reads = 0;
   const settle = () => new Promise((r) => setTimeout(r, 0));
-  let answer!: (m: ApiMonitor) => void;
+  let resolveCheck!: (checked: ApiCheck) => void;
+  const answer = (m: ApiMonitor, status: "up" | "down" = "up") => resolveCheck({ result: { at: 5, status, message: "HTTP 503", latency_ms: null }, monitor: m });
   let refuse!: (e: unknown) => void;
   const c = new AppController({
     monitors: async () => (reads++, list),
-    check: () => new Promise((resolve, reject) => void ([answer, refuse] = [resolve, reject])),
+    check: () => new Promise((resolve, reject) => void ([resolveCheck, refuse] = [resolve, reject])),
     signOut: async () => {},
     describe: () => "failed",
   });
@@ -1737,14 +1738,23 @@ test("controller: a check shows its result; one that outlives a sign-out or its 
   assert.deepEqual([...shown], ["https://new.example.com/"], "an answer from before an edit is never shown");
   c.onChange = undefined;
 
-  const [first, answerFirst] = [c.check("m1"), answer];
+  const [first, resolveFirst] = [c.check("m1"), resolveCheck];
   const second = c.check("m1");
-  answerFirst(list[0]);
+  resolveFirst({ result: null, monitor: list[0] });
   await first;
   assert.deepEqual(c.data.checking, ["m1"], "the second check is still out");
   answer(list[0]);
   await second;
   assert.deepEqual(c.data.checking, []);
+
+  const down = c.check("m1");
+  answer(list[0], "down");
+  await down;
+  assert.deepEqual([c.data.failed?.id, c.data.failed?.result.message], ["m1", "HTTP 503"], "nothing is stored about a failure, so the page remembers it");
+  await settle();
+  assert.equal(c.data.failed?.id, "m1", "also after the list is read again");
+  c.put(list[0]);
+  assert.equal(c.data.failed, undefined, "but not after the monitor is changed");
 
   const failed = c.check("m1");
   refuse(new ApiError(0, "offline", "x"));

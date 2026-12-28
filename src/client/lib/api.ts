@@ -2,7 +2,7 @@
 // admin token is sent once, to sign in, and never kept.
 
 import { ApiError, problemText } from "./problem.ts";
-import type { ApiAgent, ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
+import type { ApiAgent, ApiCheck, ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
 import type { PublicRefreshSeconds } from "../../public-refresh.ts";
 import type { PublicNotice } from "../../public-notice.ts";
 import type { PublicHistoryDays } from "../../public-history.ts";
@@ -148,7 +148,7 @@ export const api = {
     call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/pause`, seconds === undefined ? undefined : { duration_seconds: seconds }),
   resume: (id: string) => call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/resume`),
   /** Waits longer than the slowest check, which may take 30 s on Docker. */
-  check: (id: string) => call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/check`, undefined, undefined, 40_000),
+  check: (id: string) => call<ApiCheck>("POST", `/monitors/${encodeURIComponent(id)}/check`, undefined, undefined, 40_000),
   bulk: (ids: string[], action: BulkAction) => call<{ monitors: ApiMonitor[]; refused: Refusal[] }>("POST", "/monitors/bulk", { ids, ...action }),
   testAlert: (id: string) => call<{ ok: true }>("POST", `/monitors/${encodeURIComponent(id)}/test-alert`),
   uptime: (id: string) => call<ApiUptime>("GET", `/monitors/${encodeURIComponent(id)}/uptime`),

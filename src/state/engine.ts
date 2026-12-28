@@ -249,8 +249,6 @@ export interface PullResultInput {
    * old target.
    */
   checkedKey?: string;
-  /** `own_at` and `fail_count` of that row: what was known when the check started. */
-  before?: Pick<MonitorRecord, "own_at" | "fail_count">;
 }
 
 /** Facts from outside the monitor row that an evaluation needs. */
@@ -1117,14 +1115,9 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
 
   const draft = createDraft(row);
   advance(draft, now, context);
-  // Time counted during the check, such as an hour that was closed, stays as it is.
-  const countsFrom = draft.row.evaluated_at ?? now;
   const previous = draft.row.state;
 
-  // One more than the failures known when the check started: checks that failed at the same time count once.
-  const { fail_count: known, own_at: knownAt } = input.before ?? row;
-  const reset = row.fail_count < known || draft.results.some((x) => x.status !== "down" && x.at > (knownAt ?? 0));
-  const failCount = input.status === "down" ? Math.max(row.fail_count, (reset ? 0 : known) + 1) : 0;
+  const failCount = input.status === "down" ? row.fail_count + 1 : 0;
   const ownState = pullOwnState(draft.row.own_state, input.status, failCount, row.failures_for_down);
   const kept = input.status === "down" && ownState !== "down";
 
@@ -1141,7 +1134,7 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
   const next = effectiveState(draft.row.own_state, draft.subchecks);
   draft.row.state = next;
   const reason = changeMessage(draft, previous, message || input.status);
-  recordStateChange(draft, previous, next, reason, countsFrom, countsFrom, context);
+  recordStateChange(draft, previous, next, reason, now, now, context);
   return { kind: "write", write: draft };
 }
 
@@ -1164,7 +1157,7 @@ export function isNoResultDue(row: MonitorRecord, now: number, message: string):
  */
 function planNoResult(row: MonitorRecord, operation: Extract<MonitorOperation, { kind: "no_result" }>, context: EngineContext): MonitorPlan {
   const { at, message, checkedKey } = operation;
-  if (checkedKey !== pullCheckKey(row) || at < (row.own_at ?? 0) || !isNoResultDue(row, at, message)) return skip(baseOutcome(row));
+  if (checkedKey !== pullCheckKey(row) || !isNoResultDue(row, at, message)) return skip(baseOutcome(row));
   const draft = createDraft(row);
   advance(draft, at, context);
   if (row.own_state !== "down") draft.row.fail_count = 0;
@@ -1381,7 +1374,7 @@ export function planOperation(
   if (plan.kind === "write") {
     plan.write.row.rev = crypto.randomUUID();
     plan.write.row.updated_at = operationTime(operation);
-    if (plan.write.row.state === "up" && row.state !== "up") plan.write.row.up_since = plan.write.row.evaluated_at;
+    if (plan.write.row.state === "up" && row.state !== "up") plan.write.row.up_since = operationTime(operation);
   }
   return plan;
 }

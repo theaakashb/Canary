@@ -256,9 +256,10 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </Notice>,
     );
   }
-  const needed = m.failures_for_down ?? 2;
   const checking = data.checking?.includes(m.id) === true;
-  const counting = !push && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
+  // Counting failures: with 1 there is nothing to count, and at 2 the next check decides.
+  const needed = m.failures_for_down ?? 2;
+  const counting = !push && needed > 2 && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
   if (counting) {
     notices.push(
       <Notice key="count" lead={`${m.fail_count} of ${needed} failed checks.`}>
@@ -270,7 +271,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     // The count above says more than "Waiting for the first check".
   } else if (kind === "nodata" && !push && m.own_message) {
     notices.push(<Notice key="nd" lead={`${m.own_message}.`}>{last ? `Last result: ${when(last.at, now)}.` : "No check has worked yet."}</Notice>);
-  } else if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : checking ? "Checking it now." : "Waiting for the first check."}</Notice>);
+  } else if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : checking ? "Checking it now." : "Waiting for the first scheduled check."}</Notice>);
   if (m.alert_failure) {
     const f = failureText(m.alert_failure, now);
     notices.push(
@@ -286,6 +287,9 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </Notice>,
     );
   }
+
+  // A newer scheduled result says more.
+  const failed = data.failed?.id === m.id && data.failed.result.at > (last?.at ?? 0) ? data.failed.result : undefined;
 
   async function resume() {
     setBusy(true);
@@ -305,10 +309,9 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   async function check() {
     setSaid(undefined);
     try {
-      const checked = await actions.check(m.id);
-      const result = checked.results.at(-1);
-      // No newer result: the check could not tell, or the monitor was changed meanwhile.
-      setSaid({ ok: true, text: result && result.at !== last?.at ? `Checked. ${sentence(result.message || WORD[result.status])}` : "Checked, without a clear result." });
+      const { result } = await actions.check(m.id);
+      // A failure is said below, also when the check after a save or a resume finds it.
+      if (result?.status !== "down") setSaid({ ok: true, text: result ? `Checked. ${sentence(result.message || WORD[result.status])}` : "Checked, without a clear result." });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else setSaid({ ok: false, text: problemText(error) });
@@ -411,6 +414,11 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </div>
       <div class="cn-live" role="status">
         {said?.ok ? <Notice lead={said.text} /> : null}
+        {failed ? (
+          <Notice lead={`This check failed: ${sentence(failed.message)}`} problem>
+            {kind === "down" ? "" : "Only scheduled checks can mark the monitor as down."}
+          </Notice>
+        ) : null}
       </div>
       {said && !said.ok ? <Notice lead="That did not work." problem alert>{said.text}</Notice> : null}
 

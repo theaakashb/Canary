@@ -28,7 +28,9 @@ Each check sends one request to the monitor's URL and records a result:
 - If a monitor's URL or check settings change while it is being checked, that
   result is dropped and the new settings are checked on the next tick.
 - The admin page checks a monitor as soon as you save or resume it. **Check now**
-  in its side page checks it again. A failure you asked for counts like any other.
+  in its side page checks it again. A success counts like any other and can bring
+  the monitor back up. A failure only shows you the reason: scheduled checks
+  decide when a monitor is down.
 - Only `GET` and `HEAD` are sent.
 - Redirects are not followed unless the monitor enables them. Without that, a
   `301` or `302` is a failure unless it is the expected status. With it, Canary

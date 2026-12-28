@@ -23,6 +23,12 @@ export interface ApiResult {
   latency_ms: number | null;
 }
 
+/** What a check on request answers. `result` is null when Canary could not tell. */
+export interface ApiCheck {
+  result: ApiResult | null;
+  monitor: ApiMonitor;
+}
+
 export interface ApiSubCheck {
   name: string;
   state: ApiState;

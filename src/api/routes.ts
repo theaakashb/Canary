@@ -724,7 +724,7 @@ async function testAlert(c: Context<ApiEnv>): Promise<Response> {
   return errorResponse(c, 409, result.reason, result.error);
 }
 
-/** Check one pull monitor now; answers the monitor as the check left it. */
+/** Check one pull monitor now; answers what came back and the monitor as the check left it. */
 async function checkMonitorNow(c: Context<ApiEnv>): Promise<Response> {
   const id = c.req.param("id") ?? "";
   const row = await getMonitorRow(c.env.DB!, id);
@@ -736,10 +736,12 @@ async function checkMonitorNow(c: Context<ApiEnv>): Promise<Response> {
   }
   const tools = await c.env.CHECK_TOOLS?.();
   if (tools === undefined) return errorResponse(c, 503, "unavailable", "this server cannot run checks");
-  await checkNow(c.env.DB!, row, { ...tools, signal: c.req.raw.signal, copyOn: copyReadOnly(c) });
-  const checked = await presentOne(c, id);
-  if (checked === null) return errorResponse(c, 404, "not_found", "monitor not found");
-  return c.json(checked, 200, { "Cache-Control": "no-store" });
+  const at = Date.now();
+  const result = await checkNow(c.env.DB!, row, { ...tools, signal: c.req.raw.signal, copyOn: copyReadOnly(c) });
+  const monitor = await presentOne(c, id);
+  if (monitor === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  const said = result && { at, status: result.status, message: result.message, latency_ms: result.latencyMs };
+  return c.json({ result: said, monitor }, 200, { "Cache-Control": "no-store" });
 }
 
 type PauseRequest = { ok: true; durationSeconds: number | null } | { ok: false; response: Response };

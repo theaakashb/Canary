@@ -10,7 +10,7 @@ import { hero } from "../lib/monitor.ts";
 import { href, parseRoute, section, type Route } from "../lib/route.ts";
 import { currentLocation, ownsLocation, pushRoute, routeTitle } from "../lib/router.ts";
 import { adminDisabled, dialogCancelled, dialogSignedIn, type SessionState } from "../lib/session.ts";
-import type { ApiMonitor } from "../lib/types.ts";
+import type { ApiCheck, ApiMonitor } from "../lib/types.ts";
 import { EditPage } from "./edit.tsx";
 import { lazyScreen } from "./lazy.tsx";
 import { MonitorsPage } from "./overview.tsx";
@@ -40,8 +40,8 @@ export interface Actions {
   /** Put a changed monitor into the list at once. */
   put(m: ApiMonitor): void;
   drop(id: string): void;
-  /** Check a web or port monitor now and put its result into the list. */
-  check(id: string): Promise<ApiMonitor>;
+  /** Check a web or port monitor now and put what the check changed into the list. */
+  check(id: string): Promise<ApiCheck>;
   /** A short message at the top of the next screen. */
   say(text: string): void;
   /** Signs out. Returns why it failed, or undefined when signed out. */

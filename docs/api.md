@@ -55,7 +55,7 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `DELETE` | `/api/v1/monitors/:id` | Delete a monitor and its rollups, events and alerts. 204, or 404. |
 | `POST` | `/api/v1/monitors/:id/pause` | Pause one monitor. Optional `{"duration_seconds": n}` for a timed pause. |
 | `POST` | `/api/v1/monitors/:id/resume` | Resume one monitor. |
-| `POST` | `/api/v1/monitors/:id/check` | Check a web or port monitor now and return it. See [Check now](#check-now). |
+| `POST` | `/api/v1/monitors/:id/check` | Check a web or port monitor now and return the result. See [Check now](#check-now). |
 | `POST` | `/api/v1/monitors/:id/test-alert` | Send a test alert through the monitor's notification channel. See [Test alerts](#test-alerts). |
 | `GET` | `/api/v1/monitors/:id/uptime` | Uptime over 24 hours, 7 and 30 days, and the latest state changes. See [Uptime figures](#uptime-figures). |
 | `GET` | `/api/v1/monitors/:id/history` | Hourly figures for 7 days and daily figures for a year. See [Uptime figures](#uptime-figures). |
@@ -168,12 +168,16 @@ counts towards 4 keyword checks a minute, and at most 4 run in one tick.
 
 | Status | Body | When |
 |---|---|---|
-| `200` | the monitor | The check ran. The new result is the last one in `results`. There is no new one if Canary could not tell (a home device behind a tunnel that is down), or if the monitor was changed or paused during the check. |
+| `200` | `{"result": {"at", "status", "message", "latency_ms"}, "monitor": {...}}` | The check ran. `status` is `up`, `degraded` or `down`. `result` is `null` if Canary could not tell, for example for a home device behind a tunnel that is down. |
 | `400` | `{"error": "invalid_request", ...}` | A push monitor: it waits for your heartbeats. |
 | `409` | `{"error": "paused", ...}` | The monitor is paused or in a maintenance window. |
 | `404` | `{"error": "not_found", ...}` | No such monitor. |
 
-The result counts like any other: with the default setting, two failed checks in a row make the monitor `down`, also when you asked for both. The next scheduler run sends the alert, normally within a minute on Cloudflare and 10 seconds on Docker. The next scheduled check follows one interval later.
+A successful check counts like a scheduled one. It can bring a monitor back up, and the next scheduler run sends that alert, normally within a minute on Cloudflare and 10 seconds on Docker. The next scheduled check follows one interval later.
+
+A failed check only tells you what went wrong. Canary does not store or count it, so asking for checks can never mark a monitor as `down`; only scheduled checks can.
+
+If the monitor is changed, paused or checked by the scheduler while your check runs, that change stays and the answer is not stored.
 
 ## Test alerts
 

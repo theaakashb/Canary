@@ -11,7 +11,7 @@ import { alertContent } from "../src/alerts/format.ts";
 import { api, ApiError, setRequest } from "../src/client/lib/api.ts";
 import { browserRouter, currentLocation, ownsLocation, pushRoute, routeNotice, routeTitle, setRouter, type Router } from "../src/client/lib/router.ts";
 import { parseRoute } from "../src/client/lib/route.ts";
-import type { ApiFigure, ApiHistory, ApiInstallation, ApiMonitor, ApiShares, ApiUptime } from "../src/client/lib/types.ts";
+import type { ApiCheck, ApiFigure, ApiHistory, ApiInstallation, ApiMonitor, ApiShares, ApiUptime } from "../src/client/lib/types.ts";
 import { createStandin, type MaintenanceWindow, type StorageLike } from "../site/standin.ts";
 import { boardOnly, fromHashString, hashHref, initialHash } from "../site/demo-route.ts";
 import { advanceTour, guideName, guideView, howFilled, prefillPlan } from "../site/tour-steps.ts";
@@ -186,13 +186,15 @@ test("add, edit, pause, resume and delete work against the stand-in", async () =
 test("the stand-in checks a monitor on request, and leaves a check that is about to come to its own moment", async () => {
   const env = setup();
   const made = (await env.call("POST", "/monitors", { name: "My site", type: "pull", url: "https://my-site.example.com/", interval_seconds: 60 })).data as unknown as ApiMonitor;
-  const check = async () => (await env.call("POST", `/monitors/${made.id}/check`)).data as unknown as ApiMonitor;
-  assert.equal((await check()).state, null, "the first check comes a second after saving, as the tour shows it");
+  const check = async () => (await env.call("POST", `/monitors/${made.id}/check`)).data as unknown as ApiCheck;
+  assert.equal((await check()).monitor.state, null, "the first check comes a second after saving, as the tour shows it");
   env.advance(1200);
   const before = env.standin.getMonitor(made.id)!.results.length;
   env.advance(5000);
-  const checked = await check();
-  assert.deepEqual([checked.state, checked.results.length], ["up", before + 1]);
+  const { result, monitor } = await check();
+  assert.deepEqual([result?.status, monitor.state, monitor.results.length], ["up", "up", before + 1]);
+  env.standin.takeDown(made.id);
+  assert.deepEqual([(await check()).result?.status, (await check()).monitor.state], ["down", "up"], "a failure is said and not counted");
   await env.call("POST", `/monitors/${made.id}/pause`, {});
   assert.equal((await env.call("POST", `/monitors/${made.id}/check`)).status, 409);
   const push = (await env.call("POST", "/monitors", { name: "Backup", type: "push", interval_seconds: 3600 })).data;
