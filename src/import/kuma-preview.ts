@@ -30,7 +30,7 @@ import {
 } from "./kuma-types.ts";
 import { lenientBoolean, type RawMonitor, type RawNotification, type RawSnapshot } from "./kuma-parse.ts";
 import { PUSH_TOKEN_MAX_LENGTH, PUSH_TOKEN_MIN_LENGTH, isValidPushToken } from "../push-token.ts";
-import { HEADER_TOKEN, isDiscordWebhook, isSlackWebhook } from "../alerts/address.ts";
+import { HEADER_TOKEN, SMTPS_PORT, checkMail, isDiscordWebhook, isMailSecret, isSlackWebhook } from "../alerts/address.ts";
 import { budgetRate, shortBudgetRate } from "../budget.ts";
 import { KEYWORD_MAX_LENGTH } from "../scheduler/keyword.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
@@ -47,7 +47,13 @@ function copyNotificationFields(target: CreateMonitorRequest, source: CreateMoni
   if (source.notify_telegram_silent !== undefined) target.notify_telegram_silent = source.notify_telegram_silent;
   if (source.notify_ntfy_token !== undefined) target.notify_ntfy_token = source.notify_ntfy_token;
   if (source.notify_gotify_token !== undefined) target.notify_gotify_token = source.notify_gotify_token;
+  Object.assign(target, mailFields(source));
   if (source.remind_hours !== undefined) target.remind_hours = source.remind_hours;
+}
+
+/** The email settings of a draft, as far as it has any. */
+function mailFields(draft: CreateMonitorRequest): Partial<CreateMonitorRequest> {
+  return Object.fromEntries(Object.entries(draft).filter(([key]) => key.startsWith("notify_email_")));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -371,6 +377,62 @@ function readAlertService(
   return { url, token: token === "" ? null : token, lost };
 }
 
+/**
+ * An email channel as Canary's form takes it, or the reason it cannot be used, which quotes nothing from it.
+ * Field names: Uptime Kuma's server/notification-providers/smtp.js at 1.23.16 and 2.5.13.
+ */
+function readMail(config: Record<string, unknown>, allowPrivate: boolean): { fields: Partial<CreateMonitorRequest>; lost: string[] } | { problem: string } {
+  let unreadable = false;
+  const text = (key: string): string => {
+    const field = configIdLike(config, key);
+    if (!field.ok) unreadable = true;
+    return field.ok ? (field.value ?? "") : "";
+  };
+  const on = (key: string): boolean => lenientBoolean(config[key]) === true;
+  /** The addresses in a list such as `"A, B" <a@example.com>, b@example.com`. */
+  const addresses = (key: string): string[] =>
+    text(key).replace(/"[^"]*"/g, "").split(/[,;]/).map((entry) => (/<([^<>]*)>/.exec(entry)?.[1] ?? entry).trim()).filter((entry) => entry !== "");
+  const [from = ""] = addresses("smtpFrom");
+  const to = addresses("smtpTo");
+  const copies = [...addresses("smtpCC"), ...addresses("smtpBCC")];
+  const recipients = [...to, ...copies];
+  const user = text("smtpUsername");
+  const password = typeof config.smtpPassword === "string" ? config.smtpPassword : text("smtpPassword");
+  const port = Number(text("smtpPort"));
+  const lost: string[] = [];
+  if (recipients.length > 1) lost.push(`${recipients.length - 1} of its ${recipients.length} recipients (Canary sends to one address)`);
+  if (/["<]/.test(text("smtpFrom"))) lost.push("the sender's name");
+  if (on("smtpIgnoreTLSError")) lost.push("the setting to accept any certificate (Canary always checks it)");
+  if (text("customSubject") !== "") lost.push("the subject");
+  if (text("customBody") !== "") lost.push("the message template");
+  if (text("smtpAdditionalHeaders") !== "") lost.push("the extra headers");
+  if (text("smtpDkimDomain") !== "") lost.push("the DKIM signature");
+  if (unreadable) return { problem: "a setting could not be read" };
+  if (recipients.length === 0) return { problem: "its recipient is missing" };
+  const checked = checkMail({ host: text("smtpHost"), port, user, from, to: recipients[0] }, allowPrivate);
+  if (!checked.ok) {
+    if (checked.field === "port" && port === 25) return { problem: "it uses port 25, which Canary does not; make the channel in Canary with port 465 or 587" };
+    if (/private-network/.test(checked.reason)) return { problem: "Cloudflare cannot reach its private or local address" };
+    const name = { host: "server", port: "port", user: "user name", from: "sender", to: "recipient" }[checked.field];
+    return { problem: `its ${name} is missing or not valid` };
+  }
+  const { mail } = checked;
+  if (on("smtpSecure") && mail.port !== SMTPS_PORT) return { problem: "it is encrypted from the start on a port other than 465, and Canary does that only on 465" };
+  if (!on("smtpSecure") && mail.port !== SMTPS_PORT && on("smtpIgnoreSTARTTLS")) return { problem: "it sends without encryption, which Canary does not do" };
+  if ((user === "") !== (password === "")) return { problem: "its user name or its password is missing" };
+  if (password.length > MAX_SECRET_LENGTH || !isMailSecret(password)) return { problem: "its password is too long or has control characters" };
+  return {
+    fields: {
+      notify_email_host: mail.host,
+      notify_email_port: mail.port,
+      ...(user === "" ? {} : { notify_email_user: user, notify_email_password: password }),
+      notify_email_from: mail.from,
+      notify_email_to: mail.to,
+    },
+    lost,
+  };
+}
+
 /** The reminder intervals Canary offers, in hours: REMIND_HOURS in src/api/monitors.ts. */
 export const REMIND_CHOICES = [1, 3, 6, 12, 24] as const;
 
@@ -455,6 +517,22 @@ function applyNotifications(
         draft.notify_type = provider;
         draft.notify_webhook_url = read.url;
         if (read.token !== null) draft[provider === "ntfy" ? "notify_ntfy_token" : "notify_gotify_token"] = read.token;
+        if (read.lost.length > 0) gaps.push(`Alert channel "${label}" is imported without ${read.lost.join(", ")}.`);
+      }
+      continue;
+    }
+    if (provider === "smtp") {
+      secrets.alertChannel = true;
+      const read = readMail(config, allowPrivate);
+      if ("problem" in read) {
+        gaps.push(`Alert channel "${label}" was not imported: ${read.problem}.`);
+      } else if (!includeSecrets) {
+        gaps.push(`Alert channel "${label}" was left out because its password is a secret and secrets were not opted in.`);
+      } else if (draft.notify_type !== undefined) {
+        gaps.push(`Additional notification "${label}" was not imported; Canary supports one notification per monitor.`);
+      } else {
+        draft.notify_type = "email";
+        Object.assign(draft, read.fields);
         if (read.lost.length > 0) gaps.push(`Alert channel "${label}" is imported without ${read.lost.join(", ")}.`);
       }
       continue;

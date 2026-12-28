@@ -687,7 +687,7 @@ export interface Correction {
   bot_token?: string;
   chat_id?: string;
   webhook_url?: string;
-  /** An ntfy or Gotify token. */
+  /** An ntfy or Gotify token or an email password. */
   alert_token?: string;
   new_push_token?: boolean;
 }
@@ -717,10 +717,18 @@ export function applyCorrection(body: CreateMonitorRequest, correction: Correcti
     delete next.notify_telegram_silent;
     delete next.notify_ntfy_token;
     delete next.notify_gotify_token;
+    delete next.notify_email_host;
+    delete next.notify_email_port;
+    delete next.notify_email_user;
+    delete next.notify_email_password;
+    delete next.notify_email_from;
+    delete next.notify_email_to;
     delete next.remind_hours;
   } else if (next.notify_type === "telegram") {
     if (correction.bot_token !== undefined && correction.bot_token.trim() !== "") next.notify_telegram_bot_token = correction.bot_token.trim();
     if (correction.chat_id !== undefined && correction.chat_id.trim() !== "") next.notify_telegram_chat_id = correction.chat_id.trim();
+  } else if (next.notify_type === "email") {
+    if (correction.alert_token) next.notify_email_password = correction.alert_token;
   } else if (next.notify_type !== undefined) {
     const old = next.notify_webhook_url ?? "";
     if (correction.webhook_url !== undefined && correction.webhook_url.trim() !== "") next.notify_webhook_url = correction.webhook_url.trim();
@@ -747,6 +755,7 @@ export function alertDestination(body: CreateMonitorRequest): string | null {
   }
   if (body.notify_type === "discord") return "Discord";
   if (body.notify_type === "slack") return "Slack";
+  if (body.notify_type === "email") return `Email · ${body.notify_email_to} · ${body.notify_email_host}${body.notify_email_password === undefined ? "" : " · password set"}`;
   if (body.notify_type !== undefined && body.notify_webhook_url !== undefined) {
     const service = { webhook: "Webhook", ntfy: "ntfy", gotify: "Gotify" }[body.notify_type];
     const token = body.notify_ntfy_token !== undefined || body.notify_gotify_token !== undefined ? " · token set" : "";

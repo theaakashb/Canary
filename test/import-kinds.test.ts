@@ -130,10 +130,14 @@ const ALERTS: Row[] = [
   { type: "discord", discordWebhookUrl: DISCORD },
   { type: "ntfy", ntfyserverurl: "https://ntfy.example.test/", ntfytopic: "synthetic-topic", ntfyPriority: 5, ntfyAuthenticationMethod: "accessToken", ntfyaccesstoken: "tk_synthetic_ntfy" },
   { type: "gotify", gotifyserverurl: "https://gotify.example.test/base/", gotifyapplicationToken: "Synthetic.gotify", gotifyPriority: 8 },
+  {
+    type: "smtp", smtpHost: "mail.example.com", smtpPort: 587, smtpSecure: false, smtpIgnoreTLSError: true, smtpUsername: "synthetic-mail-user", smtpPassword: " synthetic mail pässword",
+    smtpFrom: '"Alerts, home" <canary@example.com>', smtpTo: "you@example.com, Two <two@example.com>", smtpCC: "three@example.com", customSubject: "HOSTILE {{NAME}}",
+  },
 ];
 const LOGIN = { auth_method: "basic", basic_auth_user: "synthetic-user", basic_auth_pass: "synthetic pässword" };
 const HEADERS = '{"X-Api-Key":" synthetic-header-key ","Accept-Language":"en"}';
-const SECRETS = ["synthetic-user", "synthetic pässword", "synthetic-header-key", DISCORD, "synthetic-topic", "tk_synthetic_ntfy", "Synthetic.gotify"];
+const SECRETS = ["synthetic-user", "synthetic pässword", "synthetic-header-key", DISCORD, "synthetic-topic", "tk_synthetic_ntfy", "Synthetic.gotify", "synthetic-mail-user", "synthetic mail pässword"];
 
 const MONITORS: Row[] = [
   { name: "Port", type: "port", hostname: "db.example.test", port: 5432, interval: 300, maxretries: 4, notify: [3], resend_interval: 36 },
@@ -143,6 +147,7 @@ const MONITORS: Row[] = [
   { name: "Heartbeat", type: "push", interval: 600, maxretries: 1, notify: [2], resend_interval: 6 },
   { name: "Login", type: "http", url: "https://login.example.test/", interval: 300, ...LOGIN, headers: HEADERS },
   { name: "Token", type: "http", url: "http://token.example.test/", interval: 300, auth_method: null, basic_auth_user: "synthetic-user", headers: '{"Authorization":"Bearer synthetic-header-key"}' },
+  { name: "Mail", type: "push", interval: 600, maxretries: 1, notify: [4], resend_interval: 6 },
 ];
 const minutes = (n: number): FormValues["every"] => ({ n: String(n), unit: "minutes" });
 const eight: FormValues["timeout"] = { n: "8", unit: "seconds" };
@@ -154,6 +159,10 @@ const FORMS: Partial<FormValues>[] = [
   { kind: "push", name: "Heartbeat", pushEvery: minutes(10), grace: minutes(10), channel: "ntfy", hook: "https://ntfy.example.test/synthetic-topic", ntfyToken: "tk_synthetic_ntfy", remind: "1" },
   { kind: "pull", name: "Login", url: "https://login.example.test/", every: minutes(5), failures: "1", timeout: eight, user: "synthetic-user", pass: "synthetic pässword", headers: [{ name: "X-Api-Key", value: "synthetic-header-key" }, { name: "Accept-Language", value: "en" }] },
   { kind: "pull", name: "Token", url: "http://token.example.test/", every: minutes(5), failures: "1", timeout: eight, headers: [{ name: "Authorization", value: "Bearer synthetic-header-key" }] },
+  {
+    kind: "push", name: "Mail", pushEvery: minutes(10), grace: minutes(10), channel: "email", remind: "1", mailHost: "mail.example.com", mailPort: "587",
+    mailUser: "synthetic-mail-user", mailPass: " synthetic mail pässword", mailFrom: "canary@example.com", mailTo: "you@example.com",
+  },
 ];
 
 for (const format of ["v1", "v2", "backup"] as const) {
@@ -202,6 +211,8 @@ test("the preview shows an address and token only as set, and holds none without
     assert.ok(on[2]!.details.some((d) => d.text.includes("Down when the text")));
     assert.ok(on[3]!.details.some((d) => d.text.includes("data.items.0.state")));
     assert.ok(on[3]!.details.some((d) => d.text.includes("without its priority")));
+    assert.ok(shown.includes("Email · you@example.com · mail.example.com · password set"));
+    assert.ok(on[7]!.details.some((d) => d.text.includes("without 2 of its 3 recipients (Canary sends to one address), the sender's name, the setting to accept any certificate (Canary always checks it), the subject.")));
 
     const off = await preview(format, "cloudflare", MONITORS, ALERTS, false);
     for (const secret of SECRETS) assert.ok(!JSON.stringify(off).includes(secret), secret);
@@ -367,7 +378,19 @@ test("ports: what a target cannot reach is left out with the reason", async () =
 
 test("alert channels Canary cannot use as they are say why, without quoting the file's secrets", async () => {
   const ntfy = { type: "ntfy", ntfyserverurl: "https://ntfy.sh", ntfytopic: "topic" };
+  const mail = { type: "smtp", smtpHost: "mail.example.com", smtpPort: "465", smtpSecure: true, smtpFrom: "a@example.com", smtpTo: "b@example.com" };
   const alerts: [Row, RegExp][] = [
+    [{ ...mail, smtpPort: 25, smtpSecure: false }, /port 25, which Canary does not/],
+    [{ ...mail, smtpPort: 2465 }, /port other than 465/],
+    [{ ...mail, smtpPort: 587, smtpSecure: false, smtpIgnoreSTARTTLS: true }, /without encryption/],
+    [{ ...mail, smtpHost: "192.168.1.9" }, /private or local/],
+    [{ ...mail, smtpHost: "HOSTILE host" }, /its server is missing or not valid/],
+    [{ ...mail, smtpFrom: "HOSTILE" }, /its sender is missing or not valid/],
+    [{ ...mail, smtpTo: "b@example.com\r\nRCPT TO:<HOSTILE@example.com" }, /its recipient is missing or not valid/],
+    [{ ...mail, smtpTo: "", smtpBCC: "" }, /its recipient is missing/],
+    [{ ...mail, smtpUsername: "HOSTILE" }, /its user name or its password is missing/],
+    [{ ...mail, smtpUsername: "a", smtpPassword: "HOSTILE\r\n" }, /too long or has control characters/],
+    [{ ...mail, htmlBody: true, customBody: "HOSTILE", smtpAdditionalHeaders: "HOSTILE", smtpDkimDomain: "HOSTILE" }, /without the message template, the extra headers, the DKIM signature\.$/],
     [{ type: "discord", discordWebhookUrl: DISCORD, discordChannelType: "postToThread", threadId: "1" }, /posts to a thread/],
     [{ type: "discord", discordWebhookUrl: DISCORD, discordChannelType: "createNewForumPost" }, /forum post/],
     [{ type: "discord", discordWebhookUrl: "https://evil.example.test/HOSTILE" }, /not a Discord webhook/],

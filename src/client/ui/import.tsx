@@ -901,7 +901,10 @@ function ImportResult({
                             </div>
                           </div>
                         ) : null}
-                        {correction.keep_alert !== false && body.notify_type !== "telegram" ? (
+                        {correction.keep_alert !== false && body.notify_type === "email" && body.notify_email_user !== undefined ? (
+                          <TextField id={`fix-alert-token-${i}`} label="New mail password" type="password" placeholder="Leave blank to keep the one from the file" value={correction.alert_token ?? ""} onInput={(x) => onCorrection({ alert_token: x })} />
+                        ) : null}
+                        {correction.keep_alert !== false && body.notify_type !== "telegram" && body.notify_type !== "email" ? (
                           <div class="cn-field-row">
                             <TextField id={`fix-hook-${i}`} label={NEW_ADDRESS[body.notify_type]} type="password" mono placeholder="Leave blank to keep the one from the file" value={correction.webhook_url ?? ""} onInput={(x) => onCorrection({ webhook_url: x })} />
                             {body.notify_type === "ntfy" || body.notify_type === "gotify" ? (
