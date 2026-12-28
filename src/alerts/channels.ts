@@ -23,11 +23,20 @@ const GOTIFY_PRIORITY = 5;
 /** A bot token: the bot's number, a colon and the secret part. Anything else could change the API path. */
 const BOT_TOKEN = /^\d{1,20}:[A-Za-z0-9_-]{20,100}$/;
 const THREAD_ID = /^\d{1,20}$/;
+/**
+ * The error words Slack documents for incoming webhooks. Any other text is left out: it could hold a part of the address.
+ * https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/#handling_errors
+ */
+const SLACK_ERRORS = new Set([
+  "action_prohibited", "channel_is_archived", "channel_not_found", "invalid_payload", "invalid_token", "no_active_hooks", "no_service",
+  "no_service_id", "no_team", "no_text", "posting_to_general_channel_denied", "team_disabled", "too_many_attachments", "user_not_found",
+]);
 
 export type Destination =
   | { kind: "telegram"; token: string; chatId: string; threadId: number | null; silent: boolean }
   | { kind: "webhook"; url: string }
   | { kind: "discord"; url: string }
+  | { kind: "slack"; url: string }
   | { kind: "ntfy"; url: string; token: string | null }
   | { kind: "gotify"; url: string; token: string };
 
@@ -72,7 +81,7 @@ type NotifySettings = Pick<
   | "notify_telegram_silent"
 >;
 
-const LABEL = { webhook: "webhook", discord: "Discord webhook", ntfy: "ntfy", gotify: "Gotify" } as const;
+const LABEL = { webhook: "webhook", discord: "Discord webhook", slack: "Slack webhook", ntfy: "ntfy", gotify: "Gotify" } as const;
 
 /**
  * Where a monitor's alerts go: null when alerts are off, or the reason its
@@ -283,6 +292,15 @@ function requestFor(
       }),
     };
   }
+  if (destination.kind === "slack") {
+    // Slack reads `<...>` as links and mentions, and asks for these three to be escaped. The rest switches off
+    // its formatting, links and previews. Not cut: far below the 4,000 characters past which Slack may split a message.
+    const text = content.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text, mrkdwn: false, parse: "none", unfurl_links: false, unfurl_media: false }),
+    };
+  }
   const body =
     destination.kind === "discord"
       ? {
@@ -309,7 +327,7 @@ async function sendWebhook(
   content: AlertContent,
   options: SendOptions,
 ): Promise<SendOutcome> {
-  const name = { webhook: "webhook", discord: "Discord", ntfy: "ntfy", gotify: "Gotify" }[destination.kind];
+  const name = { webhook: "webhook", discord: "Discord", slack: "Slack", ntfy: "ntfy", gotify: "Gotify" }[destination.kind];
   const target = checkTarget(destination.url, options.allowPrivateTargets);
   if (!target.ok) return failure(0, true, `${LABEL[destination.kind]} URL refused: ${target.reason}`);
   const request = requestFor(destination, content);
@@ -328,16 +346,20 @@ async function sendWebhook(
       body: request.body,
     });
     let retryAfter: unknown = response.headers.get("retry-after") ?? undefined;
+    let said = "";
+    // The status and the wait already count, also when the text after them breaks off.
+    const text = (limit: number) => readLimited(response, limit).catch(() => "");
     if (destination.kind === "discord" && response.status === 429 && retryAfter === undefined) {
-      retryAfter = bodyRetryAfter(await readLimited(response, TELEGRAM_BODY_LIMIT));
-    } else await discard(response);
-    return { status: response.status, retryAfter };
+      retryAfter = bodyRetryAfter(await text(TELEGRAM_BODY_LIMIT));
+    } else if (destination.kind === "slack" && !response.ok) said = (await text(1024)).trim();
+    else await discard(response);
+    return { status: response.status, retryAfter, said };
   });
   if ("error" in answer) return failure(1, false, answer.error);
-  const { status, retryAfter } = answer.value;
+  const { status, retryAfter, said } = answer.value;
   if (status >= 200 && status <= 299) return { ok: true, subrequests: 1 };
   if (status >= 300 && status <= 399) return failure(1, true, `${name} answered HTTP ${status}; redirects are not followed`);
-  const why = destination.kind === "gotify" && status === 401 ? ": the app token is wrong or was deleted" : "";
+  const why = destination.kind === "gotify" && status === 401 ? ": the app token is wrong or was deleted" : SLACK_ERRORS.has(said) ? `: ${said}` : "";
   return failure(1, !retryable(status), `${name} answered HTTP ${status}${why}`, retryAfterMs(retryAfter));
 }
 

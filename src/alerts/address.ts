@@ -2,20 +2,27 @@
 
 const DISCORD_HOSTS = new Set(["discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"]);
 const DISCORD_PATH = /^\/api\/(v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]+\/?$/;
+/** The second is GovSlack, a separate Slack for the US public sector. */
+const SLACK_HOSTS = new Set(["hooks.slack.com", "hooks.slack-gov.com"]);
+/** Workspace, webhook, secret. Workflow Builder's `/triggers/` addresses take another format. */
+const SLACK_PATH = /^\/services\/[A-Za-z0-9]+\/[A-Za-z0-9]+\/[A-Za-z0-9]+$/;
 
 /** An ntfy or Gotify token goes in a header, so printable ASCII without spaces only. */
 export const HEADER_TOKEN = /^[\x21-\x7e]{1,512}$/;
 
 /** Checked when a monitor is saved: any 2xx counts as delivered, so a wrong address would lose alerts unnoticed. */
-export function isDiscordWebhook(address: string): boolean {
+function isWebhookOf(hosts: Set<string>, path: RegExp, address: string): boolean {
   let url: URL;
   try {
     url = new URL(address);
   } catch {
     return false;
   }
-  return url.protocol === "https:" && url.port === "" && DISCORD_HOSTS.has(url.hostname) && DISCORD_PATH.test(url.pathname);
+  return url.protocol === "https:" && url.port === "" && hosts.has(url.hostname) && path.test(url.pathname);
 }
+
+export const isDiscordWebhook = (address: string): boolean => isWebhookOf(DISCORD_HOSTS, DISCORD_PATH, address);
+export const isSlackWebhook = (address: string): boolean => isWebhookOf(SLACK_HOSTS, SLACK_PATH, address);
 
 /**
  * The address alerts are posted to. An unversioned or old version answers a
