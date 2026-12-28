@@ -258,9 +258,10 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     );
   }
   const checking = data.checking?.includes(m.id) === true;
-  // Counting failures: with 1 there is nothing to count, and at 2 the next check decides.
+  // Counting failures: with 1 there is nothing to count, and at 2 the next check decides. A monitor without
+  // a result yet shows the count anyway: it is the only place that says why its first check failed.
   const needed = m.failures_for_down ?? 2;
-  const counting = !push && needed > 2 && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
+  const counting = !push && (needed > 2 || kind === "nodata") && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
   if (counting) {
     notices.push(
       <Notice key="count" lead={`${m.fail_count} of ${needed} failed checks.`}>
@@ -317,7 +318,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       if (result?.status !== "down") setSaid({ ok: true, text: result ? `Checked. ${sentence(result.message || WORD[result.status])}` : "Checked, without a clear result.", rev: monitor.rev });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
-      else setSaid({ ok: false, text: problemText(error), rev: m.rev });
+      // Only a refusal is about what the monitor was; a lost connection is still news after the next read.
+      else setSaid({ ok: false, text: problemText(error), rev: error instanceof ApiError && error.status === 409 ? m.rev : undefined });
     }
   }
 
