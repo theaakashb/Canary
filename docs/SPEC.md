@@ -21,6 +21,7 @@ Both targets share the UI (Vite SPA), schema, API and state logic. Target differ
 
 - `DbAdapter` is the small part of the D1 interface Canary uses (`prepare`, `bind`, `first`, `all`, `run`, `batch`). D1 satisfies it directly; `node:sqlite` gets a thin wrapper that sets `journal_mode = WAL` and `busy_timeout = 5000`.
 - The Docker base image is pinned to a Node 24 minor version.
+- The Docker image is published as `ghcr.io/theaakashb/canary` for `linux/amd64` and `linux/arm64`, under the tags `X.Y.Z`, `X.Y` and `latest`. Only a tag `vX.Y.Z` that matches `package.json`, is on `main` and is the newest version publishes it (`.github/workflows/release.yml`). Each kind is built and checked on its own kind of machine, and the checked files are the ones that are pushed.
 
 **Migrations** are the files in `migrations/`, applied in the order of their number prefix.
 

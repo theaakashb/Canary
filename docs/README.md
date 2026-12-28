@@ -21,7 +21,7 @@ the dashboard or through the API, or import them from
 
 ## Guides
 
-- [Docker](docker.md): build the image, run it with Compose, data folder and backup, update, HTTPS with a reverse proxy, next to Uptime Kuma.
+- [Docker](docker.md): start the published image, run it with Compose, check where the image came from, data folder and backup, update and go back, HTTPS with a reverse proxy, build the image yourself, next to Uptime Kuma.
 - [Cloudflare](cloudflare.md): from an empty account to a working site, and the secrets to set first.
 - [First steps with the API](first-steps.md): create a web monitor, a push monitor, a self-signed monitor, and an alert destination with a test alert.
 - [Alerts](alerts.md): Telegram, webhook, Discord, ntfy and Gotify setup, what sends an alert, testing, and what to check when nothing arrives.
