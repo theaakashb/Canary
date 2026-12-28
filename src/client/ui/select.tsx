@@ -1,7 +1,7 @@
 // Choosing several monitors in the list and changing them together.
 
 import { useId, useRef, useState } from "preact/hooks";
-import { isDiscordWebhook } from "../../alerts/address.ts";
+import { isDiscordWebhook, isSlackWebhook } from "../../alerts/address.ts";
 import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../../budget.ts";
 import { api, ApiError, problemText, type BulkAction, type Refusal } from "../lib/api.ts";
 import { BULK_REMIND_OPTIONS, bulkRemind, type FormValues, type Remind } from "../lib/form.ts";
@@ -219,11 +219,12 @@ function GroupDialog({ n, names, busy, problem, onClose, onSave }: { n: number; 
 }
 
 type BulkChannel = FormValues["channel"];
-const HOOK_LABEL = { webhook: "Webhook address", discord: "Discord webhook address", ntfy: "Topic address", gotify: "Server address" } as const;
+const HOOK_LABEL = { webhook: "Webhook address", discord: "Discord webhook address", slack: "Slack webhook address", ntfy: "Topic address", gotify: "Server address" } as const;
 
 function hookProblem(channel: keyof typeof HOOK_LABEL, address: string): string | undefined {
-  if (!address) return `Enter the ${HOOK_LABEL[channel].replace("W", "w").replace("T", "t").replace("S", "s")}.`;
+  if (!address) return `Enter the ${HOOK_LABEL[channel].replace("W", "w").replace("T", "t").replace("Server", "server")}.`;
   if (channel === "discord" && !isDiscordWebhook(address)) return "This is not a Discord webhook address. It starts with https://discord.com/api/webhooks/.";
+  if (channel === "slack" && !isSlackWebhook(address)) return "This is not a Slack webhook address. It starts with https://hooks.slack.com/services/.";
   return undefined;
 }
 
@@ -250,7 +251,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
     if (Object.values(empty).some(Boolean)) return;
     const reminders = bulkRemind(remind);
     if (channel === "none") onSave({ notify_type: null });
-    else if (channel === "webhook" || channel === "discord") onSave({ notify_type: channel, notify_webhook_url: hook.trim(), ...reminders });
+    else if (channel === "webhook" || channel === "discord" || channel === "slack") onSave({ notify_type: channel, notify_webhook_url: hook.trim(), ...reminders });
     else if (channel === "ntfy") onSave({ notify_type: "ntfy", notify_webhook_url: hook.trim(), notify_ntfy_token: token.trim() || null, ...reminders });
     else if (channel === "gotify") onSave({ notify_type: "gotify", notify_webhook_url: hook.trim(), notify_gotify_token: token.trim(), ...reminders });
     else {
@@ -274,7 +275,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           id={`${id}-c`}
           label="Tell me through"
           value={channel}
-          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["ntfy", "ntfy"], ["gotify", "Gotify"]]}
+          options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["slack", "Slack"], ["ntfy", "ntfy"], ["gotify", "Gotify"]]}
           onChange={(next) => {
             setChannel(next);
             setToken("");
