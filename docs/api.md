@@ -168,7 +168,7 @@ counts towards 4 keyword checks a minute, and at most 4 run in one tick.
 
 | Status | Body | When |
 |---|---|---|
-| `200` | `{"result": {"at", "status", "message", "latency_ms"}, "monitor": {...}}` | The check ran. `status` is `up`, `degraded` or `down`. `result` is `null` if Canary could not tell, for example for a home device behind a tunnel that is down. |
+| `200` | `{"result": {"at", "status", "message", "latency_ms"}, "monitor": {...}}` | The check ran. `status` is `up`, `degraded` or `down`. `result` is `null` if Canary could not tell, for example for a home device behind a tunnel that is down, or if the monitor was changed, paused or checked by the scheduler meanwhile. |
 | `400` | `{"error": "invalid_request", ...}` | A push monitor: it waits for your heartbeats. |
 | `409` | `{"error": "paused", ...}` | The monitor is paused or in a maintenance window. |
 | `404` | `{"error": "not_found", ...}` | No such monitor. |
@@ -177,7 +177,7 @@ A successful check counts like a scheduled one. It can bring a monitor back up, 
 
 A failed check only tells you what went wrong. Canary does not store or count it, so asking for checks can never mark a monitor as `down`; only scheduled checks can.
 
-If the monitor is changed, paused or checked by the scheduler while your check runs, that change stays and the answer is not stored.
+If the monitor is changed, paused or checked by the scheduler while your check runs, that change stays and your check's result is dropped.
 
 ## Test alerts
 

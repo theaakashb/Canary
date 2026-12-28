@@ -737,11 +737,14 @@ async function checkMonitorNow(c: Context<ApiEnv>): Promise<Response> {
   const tools = await c.env.CHECK_TOOLS?.();
   if (tools === undefined) return errorResponse(c, 503, "unavailable", "this server cannot run checks");
   const at = Date.now();
-  const result = await checkNow(c.env.DB!, row, { ...tools, signal: c.req.raw.signal, copyOn: copyReadOnly(c) });
-  const monitor = await presentOne(c, id);
-  if (monitor === null) return errorResponse(c, 404, "not_found", "monitor not found");
-  const said = result && { at, status: result.status, message: result.message, latency_ms: result.latencyMs };
-  return c.json({ result: said, monitor }, 200, { "Cache-Control": "no-store" });
+  const checked = await checkNow(c.env.DB!, row, { ...tools, signal: c.req.raw.signal, copyOn: copyReadOnly(c) });
+  const found = await getMonitorWithDays(c.env.DB!, id, Date.now());
+  if (found === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  const [monitor] = await present(c, [found.row], new Map([[id, found.days]]));
+  // Changed meanwhile, for example its address: the result says nothing about the monitor in this answer.
+  const { status, message, latencyMs } = (checked?.rev === found.row.rev ? checked?.result : null) ?? {};
+  const result = status === undefined ? null : { at, status, message, latency_ms: latencyMs };
+  return c.json({ result, monitor }, 200, { "Cache-Control": "no-store" });
 }
 
 type PauseRequest = { ok: true; durationSeconds: number | null } | { ok: false; response: Response };

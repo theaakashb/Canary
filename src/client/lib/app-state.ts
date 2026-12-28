@@ -30,8 +30,11 @@ export interface AppData {
   installation?: ApiInstallation | null;
   /** The monitor id of each check that was asked for and has not come back. */
   checking?: readonly string[];
-  /** The last check that was asked for, if it failed. Nothing is stored about it. */
-  failed?: { id: string; result: ApiResult };
+  /**
+   * By monitor id, the last check that was asked for, if it failed: nothing is
+   * stored about it. It counts while the monitor is as it was then (`updated_at`).
+   */
+  failed?: Readonly<Record<string, { updated_at: number; result: ApiResult } | undefined>>;
 }
 
 export interface AppDeps {
@@ -181,22 +184,23 @@ export class AppController {
   put(m: ApiMonitor): void {
     const monitors = this.data.monitors?.some((x) => x.id === m.id) ? this.data.monitors.map((x) => (x.id === m.id ? m : x)) : [...(this.data.monitors ?? []), m];
     this.changes++;
-    this.setData({ monitors, failed: undefined });
+    this.setData({ monitors });
   }
 
   /**
    * Check a monitor now and show its result. The answer shows the monitor as it
-   * was then, so after any other change here only the list read behind it counts.
+   * was then, so after a newer change only the list read behind it counts.
    */
   async check(id: string): Promise<ApiCheck> {
     const startedAt = this.model.epoch;
-    const changes = this.changes;
-    this.setData({ checking: [...(this.data.checking ?? []), id], failed: undefined });
+    this.setData({ checking: [...(this.data.checking ?? []), id], failed: { ...this.data.failed, [id]: undefined } });
     try {
       const checked = await this.deps.check!(id);
-      if (answerAccepted(this.model, startedAt) && changes === this.changes && this.data.monitors?.some((x) => x.id === id)) {
-        this.put(checked.monitor);
-        if (checked.result?.status === "down") this.setData({ failed: { id, result: checked.result } });
+      const { result, monitor } = checked;
+      const shown = this.data.monitors?.find((x) => x.id === id);
+      if (answerAccepted(this.model, startedAt) && shown && monitor.updated_at >= shown.updated_at) {
+        this.put(monitor);
+        if (result?.status === "down") this.setData({ failed: { ...this.data.failed, [id]: { updated_at: monitor.updated_at, result } } });
       }
       return checked;
     } finally {

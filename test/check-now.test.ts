@@ -91,7 +91,7 @@ both("whatever changes the monitor during the check wins: an edit, a pause, a sc
     pause: () => adminRequest(envFor(backend), "POST", "/api/v1/monitors/m/pause"),
     tick: () => runTick(backend.adapter, { limits: NODE_LIMITS, fetch: answer(503) }),
   };
-  for (const [name, change] of Object.entries(changes)) {
+  for (const [name, change] of Object.entries(changes)) for (const status of [200, 503]) {
     await backend.adapter.prepare("DELETE FROM monitors").run();
     await backend.adapter.prepare("DELETE FROM scheduler_state").run();
     await insertMonitor(backend.adapter, { ...PULL, failures_for_down: 1 });
@@ -100,9 +100,9 @@ both("whatever changes the monitor during the check wins: an edit, a pause, a sc
       await wait();
       await change();
       changed = await getMonitor(backend.adapter, "m");
-      return new Response(null, { status: 200 });
+      return new Response(null, { status });
     });
-    assert.equal(result?.[0], "up", name);
+    assert.equal(result, null, `${name}: the result is not about the monitor in the answer`);
     assert.deepEqual(await getMonitor(backend.adapter, "m"), changed, name);
     assert.equal(monitor?.state, name === "tick" ? "down" : null, name);
   }

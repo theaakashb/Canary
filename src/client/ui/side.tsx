@@ -288,8 +288,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     );
   }
 
-  // A newer scheduled result says more.
-  const failed = data.failed?.id === m.id && data.failed.result.at > (last?.at ?? 0) ? data.failed.result : undefined;
+  const asked = data.failed?.[m.id];
+  const failed = asked?.updated_at === m.updated_at ? asked.result : undefined;
 
   async function resume() {
     setBusy(true);
@@ -390,7 +390,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       {notices.slice(0, 2)}
       <div class="cn-row-actions">
         {push || m.paused || m.maintenance ? null : (
-          <button type="button" class="cn-btn cn-btn-outline" disabled={busy || checking} onClick={() => void check()}>
+          <button type="button" class="cn-btn cn-btn-outline" disabled={busy} aria-disabled={checking || undefined} onClick={() => checking || void check()}>
             {checking ? "Checking" : "Check now"}
           </button>
         )}

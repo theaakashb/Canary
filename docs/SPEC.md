@@ -272,8 +272,8 @@ One tick a minute on Cloudflare (the Cron Trigger), every 10 s on Node: an in-pr
 
 - It is the same check as the tick's, with the same limits, refusals and home routes. It does not take the lease.
 - **Only an answer is stored** (`up` or `degraded`), through the state engine like a tick's. It can bring a monitor back up and sets its failures to 0. An alert is stored with it and sent by the next tick. The monitor is next due one interval after it, at the first tick from then. On Cloudflare a 1-minute monitor can therefore go up to about 110 s until its next check, once per request.
-- **A failure is stored nowhere.** The answer has it and the page shows it until the monitor is changed, checked again or has a newer result. Only the tick's checks count towards `down`. They never overlap, so no failure counts twice.
-- Whatever changed the monitor during the check wins, such as an edit, a pause or a tick's result: the write is guarded by the `rev` from before the check and is not tried again. A tick's check that started before a stored answer is dropped as older, and one that started after it counts.
+- **A failure is stored nowhere.** The answer has it and the page shows it for as long as the monitor is as it was then: until it is changed, checked again or has a newer result. Only the tick's checks count towards `down`. They never overlap, so no failure counts twice.
+- Whatever changed the monitor during the check wins, such as an edit, a pause or a tick's result: the write is guarded by the `rev` from before the check and is not tried again. A tick's check that started before a stored answer is dropped as older, and one that started after it counts. `result` is then null, so a page never shows it for another address.
 - When a home route cannot tell, `result` is null and nothing is stored. Only a tick writes "no data".
 - Push monitors are refused (400), and so are paused ones and those in a maintenance window (409). There is no rate limit: only the admin can ask, and the button is off while a check of that monitor runs.
 - On Cloudflare it uses the subrequests of its own request, at most 5 (4 with redirects, 1 for the tunnel check), so it takes nothing from a tick.
@@ -366,7 +366,7 @@ Trade-off: past the last 60 results, there are hourly figures and state changes 
 
 **A monitor checked every minute** writes about 1,540 rows a day, measured on local D1: 1,440 monitor rows, 48 for the 24 new hourly rollups and 25 for the daily one (2 when new, then 1 per update), plus 25 when retention later deletes those rollups. A deleted row costs 1 row written on local D1, whatever its indexes.
 
-**A check on request** that gets an answer writes the rows a scheduled one would: 1, the hourly and daily rows of the hours it closes (5 in all for one hour, 9 for three, measured on local D1), and those of a change of state. A failed one writes nothing. Each save, resume or press of "Check now" is one such check. It does not mark the public status snapshot. The page reads the list once more after it.
+**A check on request** that gets an answer writes the rows a scheduled one would: 1, the hourly and daily rows of the hours it closes (5 in all for one hour, 9 for three, measured on local D1), and those of a change of state. A failed one writes nothing. Either writes 1 row more, once, for a home route that no check has used yet (`home_routes_seen`). Each save, resume or press of "Check now" is one such check. It does not mark the public status snapshot. The page reads the list once more after it.
 
 **Fixed costs:**
 

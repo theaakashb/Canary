@@ -7,7 +7,9 @@ import { HOME_ROUTES_SEEN_KEY } from "../sync/state.ts";
 
 /**
  * Check one pull monitor now instead of at its next tick, and say what came
- * back: null when a home route cannot tell. An answer is stored as a tick's is,
+ * back: null when a home route cannot tell. The result is about the monitor
+ * only while its `rev` is the returned one: any other change since came later,
+ * and what it says counts. An answer is stored as a tick's is,
  * so it can bring a monitor back up. A failure is stored nowhere: only the
  * tick's checks, which never overlap, count towards `down`.
  */
@@ -15,7 +17,7 @@ export async function checkNow(
   adapter: DbAdapter,
   row: MonitorRecord,
   tools: CheckTools & { signal?: AbortSignal; copyOn: boolean },
-): Promise<CheckResult | null> {
+): Promise<{ result: CheckResult; rev: string } | null> {
   const at = Date.now();
   const [context, seen] = await Promise.all([
     readSchedulerContext(adapter),
@@ -26,10 +28,10 @@ export async function checkNow(
   if (!result) return null;
   const probe = tools.homeRoutes?.check;
   if (needsTunnel && !(probe && (await tunnelAlive(probe)))) return null;
-  if (result.status !== "down") {
-    // Guarded by the `rev` read before the check: whatever changed the monitor meanwhile wins.
-    const plan = planOperation({ ...row }, { kind: "pull", input: { ...result, at } }, { ...context, copyOn: tools.copyOn });
-    if (plan.kind === "write") await adapter.batch(writeStatements(adapter, plan.write));
-  }
-  return result;
+  if (result.status === "down") return { result, rev: row.rev };
+  const plan = planOperation({ ...row }, { kind: "pull", input: { ...result, at } }, { ...context, copyOn: tools.copyOn });
+  if (plan.kind === "skip") return null;
+  // Guarded by the `rev` read before the check.
+  await adapter.batch(writeStatements(adapter, plan.write));
+  return { result, rev: plan.write.row.rev };
 }

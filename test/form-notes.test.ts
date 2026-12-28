@@ -291,7 +291,7 @@ test("saving a web monitor checks it at once; a push monitor or a save that chan
 });
 
 test("the side page checks on request and says what came back", async (t) => {
-  const web = { id: "one", name: "Website", type: "pull", url: "https://example.com/", method: "GET", interval_seconds: 60, timeout_ms: 8000, grace_seconds: 0, paused: false, paused_until: null, notify_type: null, state: null, results: [], subchecks: [], days: [], fail_count: 0, failures_for_down: 2, created_at: 0 };
+  const web = { id: "one", name: "Website", type: "pull", url: "https://example.com/", method: "GET", interval_seconds: 60, timeout_ms: 8000, grace_seconds: 0, paused: false, paused_until: null, notify_type: null, state: null, results: [], subchecks: [], days: [], fail_count: 0, failures_for_down: 2, created_at: 0, updated_at: 800 };
   const root = new El("div");
   t.after(() => render(null, root as never));
   let answer: () => Promise<object> = async () => ({ result: null, monitor: web });
@@ -311,17 +311,18 @@ test("the side page checks on request and says what came back", async (t) => {
   answer = async () => ({ result: { at: 900, status: "up", message: "HTTP 200", latency_ms: 5 }, monitor: web });
   await drive(root).press("Check now");
   assert.match(root.text, /Checked\. HTTP 200\./);
-  const failed = { id: "one", result: { at: 900, status: "down", latency_ms: 5, message: "connection refused" } };
-  answer = async () => ({ ...failed, monitor: web });
+  const result = { at: 900, status: "down", latency_ms: 5, message: "connection refused" };
+  answer = async () => ({ result, monitor: web });
   await drive(root).press("Check now");
   assert.doesNotMatch(root.text, /Checked/);
+  const failed = { one: { updated_at: 800, result } };
   await show(web, { failed });
   assert.match(root.text, /This check failed: connection refused\. Only scheduled checks can mark the monitor as down\./);
   await show({ ...web, state: "down" }, { failed });
   assert.doesNotMatch(root.text, /Only scheduled checks/);
-  await show({ ...web, state: "up", results: [{ at: 950, status: "up", latency_ms: 5, message: "" }] }, { failed });
-  assert.doesNotMatch(root.text, /This check failed/, "a scheduled result came after it");
-  await show(web, { failed: { ...failed, id: "other" } });
+  await show({ ...web, url: "https://example.org/", updated_at: 950 }, { failed });
+  assert.doesNotMatch(root.text, /This check failed/, "it says nothing about what the monitor is now");
+  await show(web, { failed: { other: failed.one } });
   assert.doesNotMatch(root.text, /This check failed/);
   for (const stopped of [{ paused: true }, { maintenance: { id: "w", name: "Works", ends_at: 5000 } }]) {
     await show({ ...web, ...stopped });
