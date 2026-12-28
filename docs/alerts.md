@@ -1,8 +1,9 @@
 # Alerts
 
 Canary sends a message when a monitor changes state. Each monitor has one alert
-channel: Telegram, a webhook, Discord, Slack, ntfy or Gotify. You choose it on the monitor's edit
-page, under **Alerts**, so two monitors can use different channels.
+channel: Telegram, a webhook, Discord, Slack, ntfy, Gotify or email. You choose
+it on the monitor's edit page, under **Alerts**, so two monitors can use
+different channels.
 
 - [Set up Telegram](#set-up-telegram)
 - [Set up a webhook](#set-up-a-webhook)
@@ -10,6 +11,7 @@ page, under **Alerts**, so two monitors can use different channels.
 - [Set up Slack](#set-up-slack)
 - [Set up ntfy](#set-up-ntfy)
 - [Set up Gotify](#set-up-gotify)
+- [Set up email](#set-up-email)
 - [Set alerts on several monitors](#set-alerts-on-several-monitors)
 - [Get a reminder while a monitor is down](#get-a-reminder-while-a-monitor-is-down)
 - [Send a test alert](#send-a-test-alert)
@@ -245,6 +247,42 @@ priority decides how the Android app tells you:
 | The monitor went down | 8 | Sound and vibration |
 | Recovery, degraded, reminder or test | 5 | Sound |
 
+## Set up email
+
+Canary sends email through a mail server you have an account on, such as your
+email provider's. It has no mail service of its own.
+
+1. Look up your provider's settings for sending mail (SMTP): the server's name,
+   the port and the user name. Many providers with two-step sign-in want an app
+   password here in place of your normal one.
+2. In Canary, add a monitor, or open one and press **Edit**.
+3. Under **Alerts**, set **Tell me through** to **Email**.
+4. Type the **Mail server**, such as `mail.example.com`, and the **Mail port**.
+5. Type the **Mail user name** and **Mail password**. Leave both empty if the
+   server needs no sign-in.
+6. Type the sender's address in **From** and yours in **To**, one address each.
+   Most servers accept only your own address as the sender.
+7. Press **Save**, then [send a test alert](#send-a-test-alert).
+
+| Port | Encryption |
+|---|---|
+| 465 | From the start |
+| 587, or any other | The connection starts plain and switches to encryption (STARTTLS) before Canary signs in or sends the message |
+| 25 | Refused. Mail servers use it between themselves, and Cloudflare blocks it. |
+
+Canary sends nothing to a server that does not encrypt, and it checks the
+server's certificate. On Cloudflare the server must have a public address. On
+Docker it can be on your own network, but a certificate it signed itself is
+refused unless you add it to the ones Node trusts, with
+[`NODE_EXTRA_CA_CERTS`](https://nodejs.org/api/cli.html#node_extra_ca_certsfile).
+
+Canary shows the saved settings again, but never the password. The password is
+only ever sent to the server and port it was saved for. If you change either,
+type it again.
+
+The monitor's name and its newest state are the subject. The message is plain
+text, the same as Telegram gets.
+
 ## Set alerts on several monitors
 
 In the list, press **Select**, tick the monitors and press **Set alerts**. What
@@ -254,9 +292,10 @@ another channel, the old bot token stays stored but unused. So does the old
 address if you change from Webhook to Telegram. To remove them, save **Nothing**
 first, then set the new channel.
 
-For Discord, Slack, ntfy and Gotify the dialog asks for the address, with the same rules
-as for one monitor. The ntfy or Gotify token you type is saved on each monitor.
-For ntfy you can leave it empty to have none.
+For Discord, Slack, ntfy and Gotify the dialog asks for the address, and for
+email it asks for all the settings, with the same rules as for one monitor. The
+token or password you type is saved on each monitor. For ntfy you can leave the
+token empty to have none.
 
 The dialog also sets the [reminder](#get-a-reminder-while-a-monitor-is-down) for
 all of them. It starts at **Leave as it is**, which keeps what each monitor has.
@@ -303,8 +342,11 @@ Website
 Test alert from Canary, 2026-12-25 18:00 UTC. Alerts for this monitor arrive here.
 ```
 
-Discord, Slack and ntfy get the same two lines. Gotify shows the first as the title. If the test fails, the page says why.
-You can also
+Discord, Slack, ntfy and email get the same two lines, and Gotify shows the first
+as the title. The subject of the email is `Website: test alert from Canary`.
+
+Canary tries a test once. If it fails, the page says why. Only real alerts are
+[tried again](#delays-and-retries). You can also
 [send a test through the API](api.md#test-alerts).
 
 ## What sends an alert
@@ -324,8 +366,8 @@ You can also
 | You pause or resume a monitor | No |
 | A monitor is paused or in [maintenance](#pause-and-maintenance) | No |
 
-A Telegram, Discord, Slack, ntfy or Gotify message has the monitor's name and one line
-for each change, with the time in UTC:
+A Telegram, Discord, Slack, ntfy, Gotify or email message has the monitor's name
+and one line for each change, with the time in UTC:
 
 ```
 Website
@@ -361,7 +403,8 @@ the backup takes over, its first reminder comes one full interval later.
   redirect or most `4xx` answers.
 - One message can carry up to 10 waiting changes. Older ones are dropped, and
   the next message says how many.
-- In rare cases, such as a lost answer, the same alert arrives twice.
+- In rare cases, such as a lost answer, the same alert arrives twice. Both copies
+  of an email usually have the same Message-ID, so some mail programs show only one.
 
 To hear about it when Canary itself stops or cannot deliver alerts, set
 [`HEARTBEAT_URL`](configuration.md).
@@ -384,15 +427,22 @@ To hear about it when Canary itself stops or cannot deliver alerts, set
 | `Slack answered HTTP 403` or `404`, often with `no_service` or `invalid_token` | The webhook was removed or the address is wrong. Make a new webhook and save its address. |
 | `Slack answered HTTP 403: action_prohibited` | An admin of the workspace has restricted the webhook. Ask them. |
 | `Slack answered HTTP 410: channel_is_archived` | The channel is archived. Restore it, or make a webhook for another channel. |
-| `Slack answered HTTP 429` | Slack's limit, about one message a second. Canary waits as long as Slack asks, at most an hour. |
+| `Slack answered HTTP 429` | Slack's limit, about one message a second. For a real alert Canary waits as long as Slack asks, at most an hour. A test is tried once: send it again later. |
 | `ntfy answered HTTP 401` or `403` | The access token, and that it may publish to the topic. |
-| `ntfy answered HTTP 429` | The server's publishing limit. Canary tries again later. |
+| `ntfy answered HTTP 429` | The server's publishing limit. Canary tries a real alert again later. A test is tried once: send it again yourself. |
 | `Gotify answered HTTP 401` | The app token is wrong, or its application was deleted. Copy the token again, or make a new application. Gotify 2 also answers this to a client token: use one from **Apps**. |
 | `Gotify answered HTTP 400` | In Gotify 3 the token may be a client token: use one from **Apps**. It also answers this to an `http` address when it is set to redirect to `https`: save the `https` address. |
 | `Gotify answered HTTP 404` | The server address, and its path if Gotify runs under one. |
+| `the mail server answered 535: it refused the user name or password` | Both, and whether your provider wants an app password. |
+| `the mail server answered …: it refused the sender` | **From**. Most servers accept only the address you sign in with. |
+| `the mail server answered …: it refused the recipient` | **To**. Some servers send to other domains only after a sign-in. |
+| `the mail server does not offer STARTTLS on this port` | The port. Try 465 or 587. |
+| `could not connect to the mail server` or `certificate was not accepted` | The server's name and port. The name must be the one in the certificate, and the certificate must be valid. |
 | `webhook answered HTTP …` | The receiver's logs. `3xx` means it redirects: save the final address. |
 | `webhook URL refused`, `ntfy URL refused` or `Gotify URL refused` | On Cloudflare the address must be public. |
 | `no answer within …` or `network error` | The service is up and reachable from the machine that runs Canary. Canary waits 5 seconds on Cloudflare and 10 on Docker. |
+
+An email that Canary sent but you cannot find may be in the spam folder.
 
 If the test arrives but an alert did not, look at the monitor's history: did
 its state change while it was neither paused nor in maintenance? See
@@ -439,3 +489,9 @@ JSON.
   another channel there, press **Select** in the list, tick the monitor and press
   **Set alerts**.
 - The saved address stays, so Slack alerts work again after you upgrade.
+
+A version that has Slack but not email sends nothing for an email monitor. Canary
+gives up on the alert, and the monitor shows `undefined URL refused`. As with
+Slack, its edit page stays empty there, and **Set alerts** in the list can choose
+another channel. The email settings stay for when you upgrade, unless you save a
+change to the monitor in the older version: that removes the password.
