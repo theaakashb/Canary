@@ -31,6 +31,13 @@ export const SYNC_DAILY_MS = 24 * 60 * 60 * 1000;
 /** No successful copy for this long makes the main Canary's heartbeat say `degraded`. */
 export const SYNC_STALE_MS = 2 * 24 * 60 * 60 * 1000;
 
+/**
+ * Sent with a copy that leaves hidden monitors out for a backup that once
+ * refused `on_public_page`. A backup that has been updated since refuses such a
+ * copy, which would delete theirs. An older one does not look at headers.
+ */
+export const HIDDEN_LEFT_OUT_HEADER = "canary-hidden-left-out";
+
 export interface SyncOptions {
   token?: string;
   /** The backup's address on the main Canary; unset means this Canary never sends. */
@@ -225,6 +232,7 @@ export async function runPreparedSync(
         authorization: `Bearer ${options.token}`,
         "content-type": "application/json",
         "user-agent": "Canary uptime monitor",
+        ...(snapshot.unsent.some((entry) => entry.reason === "hidden") ? { [HIDDEN_LEFT_OUT_HEADER]: "1" } : {}),
       },
       body: JSON.stringify(payload),
     });
@@ -243,9 +251,10 @@ export async function runPreparedSync(
       // port checks and reminders.
       const answer = (parsedBody ?? {}) as { home_routes?: unknown; port_checks?: unknown; reminders?: unknown; public_choice?: unknown };
       const told = answer.home_routes !== undefined || error.code === "invalid_copy" || error.code === "unsupported_field";
-      // Only a refused field shows that the backup does not know the choice: a hidden monitor is then
-      // left out, which deletes its copy there, so nothing less may lead to that.
-      const publicChoice = answer.public_choice === true ? true : error.code === "unsupported_field" ? false : base.public_choice;
+      // Only a refusal of this field shows that the backup does not know the choice: a hidden monitor is
+      // then left out, which deletes its copy there, so nothing less may lead to that.
+      const refused = error.code === "unsupported_field" && /field: on_public_page\b/.test(error.message);
+      const publicChoice = answer.public_choice === true ? true : refused ? false : base.public_choice;
       return await failed(error, {
         ...(told ? { home_routes: parseHomeOrigins(answer.home_routes), port_checks: answer.port_checks === true, reminders: answer.reminders === true } : {}),
         public_choice: publicChoice,

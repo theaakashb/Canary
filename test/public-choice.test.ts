@@ -13,7 +13,7 @@ import { readPublicAnswer } from "../src/client/lib/public-status.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import type { DbAdapter, DbStatement } from "../src/db/types.ts";
 import { TITLE_MAX_LENGTH } from "../src/public-title.ts";
-import { prepareSync, runPreparedSync } from "../src/sync/client.ts";
+import { HIDDEN_LEFT_OUT_HEADER, prepareSync, runPreparedSync } from "../src/sync/client.ts";
 import { readSyncOut } from "../src/sync/state.ts";
 import { adminRequest, envFor, resetBothAndCaches } from "./helpers/api.ts";
 import { bothBackends as both, d1, getMonitor, insertMonitor, sqlite, useBackends, type TestBackend } from "./helpers/backends.ts";
@@ -150,6 +150,46 @@ both("an answer stored by the previous version is cleaned before it is used", as
   assert.deepEqual(await names(backend), ["First - Example"]);
 });
 
+both("an old version that stores its answer again right after the cleaning cannot bring a monitor back", async (backend) => {
+  const db = backend.adapter;
+  await insertMonitor(db, { ...HIDDEN, on_public_page: 1 });
+  await setVisibility(db, "status");
+  await names(backend);
+  await db.prepare("UPDATE monitors SET on_public_page = 0").run();
+  const storeOld = () => db.prepare("UPDATE settings SET value = json_set(json_remove(value, '$.choice'), '$.monitors', json(?)) WHERE key = ?")
+    .bind(JSON.stringify([{ id: "hidden", name: SECRET, state: "up" }]), SNAPSHOT_KEY).run();
+  await storeOld();
+  const real = new Map<DbStatement, DbStatement>();
+  const wrap = (statement: DbStatement): DbStatement => {
+    const wrapped: DbStatement = {
+      bind: (...values) => wrap(statement.bind(...values)),
+      first: (() => statement.first()) as DbStatement["first"],
+      all: () => statement.all(),
+      run: (async () => {
+        const done = await statement.run();
+        await storeOld();
+        return done;
+      }) as DbStatement["run"],
+    };
+    real.set(wrapped, statement);
+    return wrapped;
+  };
+  const busy: DbAdapter = {
+    prepare: (sql) => (sql.includes("'$.choice', 1") ? wrap(db.prepare(sql)) : db.prepare(sql)),
+    batch: (statements) => db.batch(statements.map((statement) => real.get(statement) ?? statement)),
+  };
+  const answer = await new PublicStatusCache().badge(busy);
+  assert.ok(real.size > 0, "the stored answer was cleaned");
+  assert.deepEqual(answer.kind === "ok" ? answer.monitors : answer.kind, []);
+});
+
+both("a damaged stored answer does not stop a monitor from being hidden", async (backend) => {
+  await insertMonitor(backend.adapter, { ...HIDDEN, on_public_page: 1 });
+  await backend.adapter.prepare("INSERT INTO settings (key, value) VALUES (?, '{')").bind(SNAPSHOT_KEY).run();
+  await patch(backend, "/monitors/hidden", { on_public_page: false });
+  assert.equal((await getMonitor(backend.adapter, "hidden")).on_public_page, 0);
+});
+
 both("the choice is a monitor field: shown by default, refused when it is not true or false", async (backend) => {
   const push = { name: "Job - Example", type: "push", interval_seconds: 3600 };
   const create = (body: object) => adminRequest(envFor(backend), "POST", "/api/v1/monitors", body);
@@ -202,8 +242,9 @@ const TOKEN = "unit-test-sync-token-bbbbbbbbbbbbbbbbbb";
 const T = 1_700_006_400_000;
 const MIN = 60_000;
 
-/** Copies from the main Canary until nothing is due. `old` is a backup from before the choice: it refuses the field and shows every copy. */
-async function copy(backend: TestBackend, from: number, options: { old?: boolean; resolves?: boolean; strip?: boolean } = {}): Promise<number> {
+/** Copies from the main Canary until nothing is due. `old` is a backup from before the choice: it refuses the field (or `refuses`) and shows every copy. */
+async function copy(backend: TestBackend, from: number, options: { old?: boolean; refuses?: string; resolves?: boolean; strip?: boolean } = {}): Promise<number> {
+  const refuses = options.refuses ?? "on_public_page";
   const main = backend.name === "d1" ? sqlite.adapter : d1.adapter;
   let sent = 0;
   for (let minute = 0; minute < 4; minute += 1) {
@@ -217,12 +258,15 @@ async function copy(backend: TestBackend, from: number, options: { old?: boolean
       fetch: async (url: unknown, init?: RequestInit) => {
         sent += 1;
         let body = String(init?.body);
-        if (options.old && body.includes("on_public_page")) {
-          return Response.json({ ok: false, error: "unsupported_field", message: "This backup does not understand the field: on_public_page (monitor 0). Update the backup Canary first.", port_checks: true, reminders: true }, { status: 400 });
+        if (options.old && body.includes(refuses)) {
+          return Response.json({ ok: false, error: "unsupported_field", message: `This backup does not understand the field: ${refuses} (monitor 0). Update the backup Canary first.`, port_checks: true, reminders: true }, { status: 400 });
         }
         // What a main Canary from before the choice sends.
         if (options.strip) body = body.replace(/"on_public_page":(true|false),/g, "").replace(/,"on_public_page":(true|false)/g, "");
-        const response = await app.fetch(new Request(String(url), { method: "POST", headers: init?.headers, body }), envFor(backend, { SYNC_TOKEN: TOKEN }));
+        const headers = new Headers(init?.headers);
+        // A backup from before the choice does not look at it.
+        if (options.old) headers.delete(HIDDEN_LEFT_OUT_HEADER);
+        const response = await app.fetch(new Request(String(url), { method: "POST", headers, body }), envFor(backend, { SYNC_TOKEN: TOKEN }));
         if (!options.old) return response;
         const answer = (await response.json()) as Record<string, unknown>;
         return Response.json({ ...answer, public_choice: undefined }, { status: response.status });
@@ -275,6 +319,33 @@ both("hiding reaches a copy that is kept because its address cannot be looked up
   await copy(backend, T + 10 * MIN, { resolves: false });
   assert.deepEqual((await copies(backend)).map((row) => [row.main, row.shown]), [["b", 0]]);
 });
+
+for (const refuses of ["on_public_page", "failures_for_down"]) {
+  both(`an updated backup keeps the copy of a monitor hidden later, though it refused ${refuses} before`, async (backend) => {
+    const main = backend.name === "d1" ? sqlite : d1;
+    await insertMonitor(main.adapter, site("a", "First - Example", 1));
+    await insertMonitor(main.adapter, site("b", SECRET, 1));
+    // Without a shown one the copy would be empty, which the backup refuses anyway.
+    await insertMonitor(main.adapter, site("c", "Third - Example", 1));
+    await copy(backend, T, { old: true });
+    const before = (await copies(backend))[1];
+    await backend.adapter.prepare("INSERT INTO rollup_daily (monitor_id, day, up_ms, degraded_ms, down_ms) VALUES (?, 0, 1, 0, 0)").bind(before.id).run();
+    await patch(main, "/monitors/a", refuses === "on_public_page" ? { on_public_page: false } : { failures_for_down: 3 });
+    await copy(backend, T + 10 * MIN, { old: true, refuses });
+    // Only a refusal of the choice itself says anything about it.
+    assert.equal((await readSyncOut(main.adapter))?.public_choice, refuses === "on_public_page" ? false : undefined);
+
+    // The backup is updated, and the main Canary has not heard of it yet.
+    await patch(main, "/monitors/b", { on_public_page: false });
+    await copy(backend, T + 20 * MIN);
+    const after = await copies(backend);
+    assert.deepEqual(after.map((row) => [row.main, row.shown]), [["a", refuses === "on_public_page" ? 0 : 1], ["b", 0], ["c", 1]]);
+    assert.equal(after[1].id, before.id);
+    const days = await backend.adapter.prepare("SELECT COUNT(*) AS n FROM rollup_daily WHERE monitor_id = ?").bind(before.id).first<{ n: number }>();
+    assert.equal(days?.n, 1, "its history is still there");
+    assert.equal((await readSyncOut(main.adapter))?.last_error, null);
+  });
+}
 
 both("an update of both sides never deletes the copy of a monitor hidden first thing", async (backend) => {
   const main = backend.name === "d1" ? sqlite : d1;

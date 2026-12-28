@@ -13,13 +13,14 @@ const SHOWN = `(SELECT json_group_array(json(entry.value)) FROM json_each(settin
  * Take hidden monitors out of the stored answer and mark it for a rebuild.
  * Goes in the same batch as the write that hides them, after it, so no request
  * after that write can be served them, also while another request rebuilds.
+ * A damaged answer is never served, so it must not stop the write either.
  */
 export function hideFromPublicSnapshotStatement(db: DbAdapter): DbStatement {
   return db
     .prepare(
       `UPDATE settings SET value = json_set(value, '$.dirty', 1, '$.change_seq', COALESCE(json_extract(value, '$.change_seq'), 0) + 1,
                                             '$.monitors', json(${SHOWN}))
-       WHERE key = ?`,
+       WHERE key = ? AND json_valid(value)`,
     )
     .bind(SNAPSHOT_KEY);
 }

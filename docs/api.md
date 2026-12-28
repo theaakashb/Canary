@@ -440,7 +440,7 @@ Canary stops sending the monitor as soon as the change is saved, whatever the re
 
 - On Cloudflare, another server instance can send the answer it holds in memory for up to 5 seconds.
 - A browser can keep an answer or a badge for what is left of its `max-age`, which is at most the refresh setting (1, 5 or 15 minutes).
-- A page that is already open shows the monitor until its next refresh. A page in a background tab waits until someone returns to it.
+- A page that is already open shows the monitor until its next successful refresh. A page in a background tab waits until someone returns to it.
 - Canary cannot take back a copy that somebody saved, or one held by a proxy that ignores the cache headers.
 
 A backup Canary gets the choice with the settings copy. See [Two Canaries](two-canaries.md#what-the-backup-shows-in-public).

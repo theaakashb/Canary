@@ -200,17 +200,13 @@ interface Read {
 }
 
 async function readSnapshot(db: DbAdapter, now: number): Promise<Read> {
-  const read = async () => {
-    const result = await db
-      .prepare("SELECT value FROM settings WHERE key = ?")
-      .bind(SNAPSHOT_KEY)
-      .all<{ value: string }>();
-    return parseStored(result.results[0]?.value);
-  };
-  let stored = await read();
+  const select = () => db.prepare("SELECT value FROM settings WHERE key = ?").bind(SNAPSHOT_KEY);
+  const result = await select().all<{ value: string }>();
+  let stored = parseStored(result.results[0]?.value);
   if (stored !== null && stored.choice === undefined) {
-    await repairPublicSnapshotStatement(db).run();
-    stored = await read();
+    // One transaction: an old version still running could store its answer again between the two.
+    const [, repaired] = await db.batch<{ value: string }>([repairPublicSnapshotStatement(db), select()]);
+    stored = parseStored(repaired.results[0]?.value);
   }
   return { stored, readAt: now };
 }
