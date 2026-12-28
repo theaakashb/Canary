@@ -418,7 +418,7 @@ function readMail(config: Record<string, unknown>, allowPrivate: boolean): { fie
   }
   const { mail } = checked;
   if (on("smtpSecure") && mail.port !== SMTPS_PORT) return { problem: "it is encrypted from the start on a port other than 465, and Canary does that only on 465" };
-  if (!on("smtpSecure") && mail.port !== SMTPS_PORT && on("smtpIgnoreSTARTTLS")) return { problem: "it sends without encryption, which Canary does not do" };
+  if (!on("smtpSecure") && on("smtpIgnoreSTARTTLS")) return { problem: "it sends without encryption, which Canary does not do" };
   if ((user === "") !== (password === "")) return { problem: "its user name or its password is missing" };
   if (password.length > MAX_SECRET_LENGTH || !isMailSecret(password)) return { problem: "its password is too long or has control characters" };
   return {

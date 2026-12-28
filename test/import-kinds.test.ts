@@ -383,6 +383,7 @@ test("alert channels Canary cannot use as they are say why, without quoting the 
     [{ ...mail, smtpPort: 25, smtpSecure: false }, /port 25, which Canary does not/],
     [{ ...mail, smtpPort: 2465 }, /port other than 465/],
     [{ ...mail, smtpPort: 587, smtpSecure: false, smtpIgnoreSTARTTLS: true }, /without encryption/],
+    [{ ...mail, smtpSecure: false, smtpIgnoreSTARTTLS: true }, /without encryption/],
     [{ ...mail, smtpHost: "192.168.1.9" }, /private or local/],
     [{ ...mail, smtpHost: "HOSTILE host" }, /its server is missing or not valid/],
     [{ ...mail, smtpFrom: "HOSTILE" }, /its sender is missing or not valid/],
