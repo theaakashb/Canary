@@ -124,7 +124,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   const [history, setHistory] = useState<HistoryLoaded>({ state: "loading" });
   const [visibility, setVisibility] = useState<Visibility>();
   const [pausing, setPausing] = useState(false);
-  const [said, setSaid] = useState<{ ok: boolean; text: string }>();
+  /** With a `rev`, it counts only while the monitor is as it was then. */
+  const [said, setSaid] = useState<{ ok: boolean; text: string; rev?: string }>();
   const [busy, setBusy] = useState(false);
 
   // Reload with the monitor list, so the changes and the down time stay right
@@ -289,7 +290,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   }
 
   const asked = data.failed?.[m.id];
-  const failed = asked?.updated_at === m.updated_at ? asked.result : undefined;
+  const failed = asked?.rev === m.rev ? asked.result : undefined;
 
   async function resume() {
     setBusy(true);
@@ -309,9 +310,9 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   async function check() {
     setSaid(undefined);
     try {
-      const { result } = await actions.check(m.id);
+      const { result, monitor } = await actions.check(m.id);
       // A failure is said below, also when the check after a save or a resume finds it.
-      if (result?.status !== "down") setSaid({ ok: true, text: result ? `Checked. ${sentence(result.message || WORD[result.status])}` : "Checked, without a clear result." });
+      if (result?.status !== "down") setSaid({ ok: true, text: result ? `Checked. ${sentence(result.message || WORD[result.status])}` : "Checked, without a clear result.", rev: monitor.rev });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else setSaid({ ok: false, text: problemText(error) });
@@ -413,7 +414,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
         </button>
       </div>
       <div class="cn-live" role="status">
-        {said?.ok ? <Notice lead={said.text} /> : null}
+        {said?.ok && (said.rev ?? m.rev) === m.rev ? <Notice lead={said.text} /> : null}
         {failed ? (
           <Notice lead={`This check failed: ${sentence(failed.message)}`} problem>
             {kind === "down" ? "" : "Only scheduled checks can mark the monitor as down."}

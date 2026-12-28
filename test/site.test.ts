@@ -1025,7 +1025,7 @@ test("the guide shortens very long names and the prefill leaves typed text alone
     subchecks: [],
     results: [],
     deadline_at: null,
-    created_at: START, updated_at: 0,
+    created_at: START, rev: "r",
     alert_failure: null,
   });
   const view = guideView({ step: "3", monitorId: "m1" }, parseRoute("/", ""), monitor(long), []);

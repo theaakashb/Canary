@@ -113,7 +113,7 @@ function monitor(extra: Partial<ApiMonitor> = {}): ApiMonitor {
     results: [],
     deadline_at: null,
     created_at: NOW - 1000 * MIN,
-    updated_at: NOW - 1000 * MIN,
+    rev: "r1",
     alert_failure: null,
     ...extra,
   };
@@ -1729,14 +1729,15 @@ test("controller: a check shows its result; one that outlives a sign-out or its 
   assert.equal(reads, 2, "the list is read again, and the side page's changes with it");
 
   const before = c.check("m1");
-  list = [monitor({ id: "m1", state: "up", url: "https://new.example.com/", updated_at: 3 })];
+  list = [monitor({ id: "m1", state: "up", url: "https://new.example.com/", rev: "r3" })];
   c.put(list[0]);
   const shown = new Set<unknown>();
   c.onChange = () => shown.add(c.data.monitors?.[0].url);
-  answer(monitor({ id: "m1", state: "up", url: "https://old.example.com/", updated_at: 2 }));
+  answer(monitor({ id: "m1", state: "up", url: "https://old.example.com/", rev: "r2" }), "down");
   await before;
   await settle();
   assert.deepEqual([...shown], ["https://new.example.com/"], "an answer from before an edit is never shown");
+  assert.equal(c.data.failed?.m1?.rev, "r2", "and its failure belongs to the monitor as it was then");
   c.onChange = undefined;
 
   const [first, resolveFirst] = [c.check("m1"), resolveCheck];
@@ -1749,21 +1750,24 @@ test("controller: a check shows its result; one that outlives a sign-out or its 
   assert.deepEqual(c.data.checking, []);
 
   // Nothing is stored about a failure, so the page keeps it, for each monitor by itself.
-  const other = monitor({ id: "m2", state: null, updated_at: 7 });
+  const other = monitor({ id: "m2", state: null, rev: "r7" });
   list = [list[0], other];
   await c.refresh();
   const [down, resolveDown] = [c.check("m2"), resolveCheck];
   const meanwhile = c.check("m1");
   answer(list[0]);
   await meanwhile;
-  resolveDown({ result: { at: 5, status: "down", message: "HTTP 503", latency_ms: null }, monitor: other });
+  // A scheduled result came between the page's last read and the check.
+  list = [list[0], { ...other, state: "up", rev: "r8" }];
+  resolveDown({ result: { at: 5, status: "down", message: "HTTP 503", latency_ms: null }, monitor: list[1] });
   await down;
   await settle();
-  assert.deepEqual([c.data.failed?.m2?.updated_at, c.data.failed?.m2?.result.message], [7, "HTTP 503"], "also when another monitor was checked meanwhile");
+  assert.deepEqual([c.data.failed?.m2?.rev, c.data.failed?.m2?.result.message], ["r8", "HTTP 503"], "also when another monitor was checked meanwhile");
+  assert.equal(c.data.monitors?.[1].rev, "r8");
   const again = c.check("m1");
   answer(list[0]);
   await again;
-  assert.equal(c.data.failed?.m2?.updated_at, 7);
+  assert.equal(c.data.failed?.m2?.rev, "r8");
   const passes = c.check("m2");
   assert.equal(c.data.failed?.m2, undefined);
   answer(other);

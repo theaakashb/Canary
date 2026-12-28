@@ -36,6 +36,7 @@ both("a new monitor has its first result in the answer, and is next due one inte
   const { status, result, monitor } = await check(backend, answer(200));
   assert.deepEqual([status, result?.[0], monitor?.state, (monitor?.results as unknown[]).length], [200, "up", "up", 1]);
   const row = await getMonitor(backend.adapter, "m");
+  assert.equal(monitor?.rev, row.rev, "the page compares it");
   assert.equal(isCheckDue(row, row.own_at! + 40_000, NODE_LIMITS), false);
   assert.equal(isCheckDue(row, row.own_at! + 60_000, NODE_LIMITS), true);
   await runTick(backend.adapter, { limits: NODE_LIMITS, fetch: answer(503) });

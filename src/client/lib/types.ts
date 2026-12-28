@@ -90,8 +90,8 @@ export interface ApiMonitor {
   results: ApiResult[];
   deadline_at: number | null;
   created_at: number;
-  /** The time of the last change: an edit, a pause or a result. */
-  updated_at: number;
+  /** Differs after every change, a result included. It says nothing about which of two is newer. */
+  rev: string;
   alert_failure?: ApiAlertFailure | null;
   // Groups and thirty days.
   group?: string | null;

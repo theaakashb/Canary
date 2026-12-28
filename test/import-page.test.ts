@@ -249,7 +249,7 @@ function existingMonitor(overrides: Partial<ApiMonitor>): ApiMonitor {
     results: [],
     deadline_at: null,
     created_at: 0,
-    updated_at: 0,
+    rev: "r",
     alert_failure: null,
     ...overrides,
   };

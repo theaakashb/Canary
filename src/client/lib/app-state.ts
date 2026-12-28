@@ -32,9 +32,9 @@ export interface AppData {
   checking?: readonly string[];
   /**
    * By monitor id, the last check that was asked for, if it failed: nothing is
-   * stored about it. It counts while the monitor is as it was then (`updated_at`).
+   * stored about it. It counts while the monitor is as it was then (`rev`).
    */
-  failed?: Readonly<Record<string, { updated_at: number; result: ApiResult } | undefined>>;
+  failed?: Readonly<Record<string, { rev: string; result: ApiResult } | undefined>>;
 }
 
 export interface AppDeps {
@@ -188,19 +188,21 @@ export class AppController {
   }
 
   /**
-   * Check a monitor now and show its result. The answer shows the monitor as it
-   * was then, so after a newer change only the list read behind it counts.
+   * Check a monitor now and show its result. The answer is newer than what was
+   * shown when it was asked for. If the page shows something else by now,
+   * nobody can tell which is newer, and only the list read behind it counts.
    */
   async check(id: string): Promise<ApiCheck> {
     const startedAt = this.model.epoch;
+    const shownRev = () => this.data.monitors?.find((x) => x.id === id)?.rev;
+    const before = shownRev();
     this.setData({ checking: [...(this.data.checking ?? []), id], failed: { ...this.data.failed, [id]: undefined } });
     try {
       const checked = await this.deps.check!(id);
       const { result, monitor } = checked;
-      const shown = this.data.monitors?.find((x) => x.id === id);
-      if (answerAccepted(this.model, startedAt) && shown && monitor.updated_at >= shown.updated_at) {
-        this.put(monitor);
-        if (result?.status === "down") this.setData({ failed: { ...this.data.failed, [id]: { updated_at: monitor.updated_at, result } } });
+      if (answerAccepted(this.model, startedAt)) {
+        if (before !== undefined && shownRev() === before) this.put(monitor);
+        if (result?.status === "down") this.setData({ failed: { ...this.data.failed, [id]: { rev: monitor.rev, result } } });
       }
       return checked;
     } finally {

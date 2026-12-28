@@ -980,7 +980,7 @@ export function createStandin(options: StandinOptions = {}): Standin {
       results: m.results,
       deadline_at: m.type === "push" && m.own_at !== null ? m.own_at + (m.interval_seconds + m.grace_seconds) * 1000 : null,
       created_at: m.created_at,
-      updated_at: Math.max(m.created_at, m.own_at ?? 0),
+      rev: [m.url, m.own_at, paused].join(),
       alert_failure: m.alert_failure,
       group: m.group,
       days_start: dayStart(now) - (DAYS_SHOWN - 1) * DAY_MS,
