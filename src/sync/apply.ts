@@ -18,6 +18,7 @@ import type { ApiTarget } from "../api/types.ts";
 import { listMonitorRows, storedBudgetMonitor } from "../api/monitors.ts";
 import { getStandbyFor } from "../api/settings.ts";
 import { markPublicSnapshotDirty } from "../api/public-cache.ts";
+import { hideFromPublicSnapshotStatement } from "../api/public-snapshot.ts";
 import { readSchedulerContext } from "../scheduler/last-run.ts";
 import {
   planOperation,
@@ -123,6 +124,7 @@ function monitorMatches(row: MonitorRecord | undefined, target: MonitorTarget): 
     (row.json_path ?? null) === (m.json_path ?? null) &&
     (row.json_value ?? null) === (m.json_value ?? null) &&
     row.failures_for_down === (m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN) &&
+    row.on_public_page === publicPageOf(target) &&
     (row.group_name ?? null) === m.group &&
     row.sync_alerts === (m.alerts ? 1 : 0) &&
     (row.remind_hours ?? null) === (m.remind_hours ?? null) &&
@@ -144,6 +146,11 @@ function monitorMatches(row: MonitorRecord | undefined, target: MonitorTarget): 
       (row.paused_until ?? null) === target.desired.until
     : row.paused === 0 && row.paused_until === null && row.pause_reason === null;
   return configOk && pauseOk;
+}
+
+/** A main Canary that does not send the choice says nothing about it: a copy keeps its own, and a new one is shown. */
+function publicPageOf({ payload, existing }: MonitorTarget): number {
+  return payload.on_public_page === undefined ? (existing?.on_public_page ?? 1) : Number(payload.on_public_page);
 }
 
 function sameIds(a: readonly string[] | null, b: readonly string[] | null): boolean {
@@ -316,7 +323,8 @@ function checkConfigChanged(existing: MonitorRecord, payload: SyncMonitorPayload
 }
 
 /** In the column order of both statements below: `name` to `notify_telegram_silent`. */
-function configValues({ payload: m, channel }: MonitorTarget): unknown[] {
+function configValues(target: MonitorTarget): unknown[] {
+  const { payload: m, channel } = target;
   return [
     m.name,
     m.type,
@@ -333,6 +341,7 @@ function configValues({ payload: m, channel }: MonitorTarget): unknown[] {
     m.json_path ?? null,
     m.json_value ?? null,
     m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
+    publicPageOf(target),
     m.group,
     m.id,
     m.alerts ? 1 : 0,
@@ -362,11 +371,11 @@ function insertMonitorStatement(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         keyword, keyword_inverted, json_path, json_value, failures_for_down, group_name, copied_from, sync_alerts, remind_hours, push_token,
+         keyword, keyword_inverted, json_path, json_value, failures_for_down, on_public_page, group_name, copied_from, sync_alerts, remind_hours, push_token,
          notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent,
          visibility, paused, paused_until, pause_reason, push_limit_per_hour, rev, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -395,7 +404,7 @@ function configUpdateStatement(
       `UPDATE monitors SET
          name = ?, type = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?, latency_threshold_ms = ?,
-         follow_redirects = ?, basic_auth = NULL, request_headers = NULL, keyword = ?, keyword_inverted = ?, json_path = ?, json_value = ?, failures_for_down = ?, group_name = ?, copied_from = ?, sync_alerts = ?, remind_hours = ?, push_token = ?,
+         follow_redirects = ?, basic_auth = NULL, request_headers = NULL, keyword = ?, keyword_inverted = ?, json_path = ?, json_value = ?, failures_for_down = ?, on_public_page = ?, group_name = ?, copied_from = ?, sync_alerts = ?, remind_hours = ?, push_token = ?,
          notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -587,6 +596,7 @@ export async function applySync(
         (current.json_path ?? null) !== (m.json_path ?? null) ||
         (current.json_value ?? null) !== (m.json_value ?? null) ||
         current.failures_for_down !== (m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN) ||
+        current.on_public_page !== publicPageOf(target) ||
         (current.group_name ?? null) !== m.group ||
         current.push_token !== m.push_token ||
         // Typed here while the copy was off: the main never sends a monitor that has them.
@@ -635,6 +645,7 @@ export async function applySync(
           json_path: m.json_path ?? null,
           json_value: m.json_value ?? null,
           failures_for_down: m.failures_for_down ?? DEFAULT_FAILURES_FOR_DOWN,
+          on_public_page: publicPageOf(target),
           group_name: m.group,
           copied_from: m.id,
           sync_alerts: m.alerts ? 1 : 0,
@@ -693,6 +704,19 @@ export async function applySync(
           changed = true;
         }
       }
+    }
+
+    // A kept copy stays as it is, except for the choice.
+    for (const entry of payload.keep) {
+      const row = existingByMain.get(entry.id);
+      if (row === undefined || entry.on_public_page === undefined || row.on_public_page === Number(entry.on_public_page)) continue;
+      // Not guarded by `rev`: a check result that lands meanwhile must not lose it.
+      statements.push(
+        adapter
+          .prepare("UPDATE monitors SET on_public_page = ?, rev = ?, updated_at = ? WHERE id = ? AND copied_from IS NOT NULL")
+          .bind(Number(entry.on_public_page), crypto.randomUUID(), now, row.id),
+      );
+      changed = true;
     }
 
     // Maintenance windows: replace only copied windows, keep hand-made ones.
@@ -788,7 +812,7 @@ export async function applySync(
       confirmed_awaiting_copy: null,
     };
     statements.push(syncInStatement(adapter, next));
-    if (changed) statements.push(markPublicSnapshotDirty(adapter));
+    if (changed) statements.push(hideFromPublicSnapshotStatement(adapter));
     await adapter.batch(statements);
 
     // A guarded write can lose to a push or check result that landed meanwhile.

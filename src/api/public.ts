@@ -157,7 +157,7 @@ export function windowStart(now: number, historyDays: PublicHistoryDays): number
 }
 
 /**
- * Every monitor's public fields, from the monitor rows only. Uptime adds the
+ * The public fields of every monitor on the public page, from the monitor rows only. Uptime adds the
  * open hour's counters in the row to the daily totals passed in.
  */
 export async function loadPublicMonitors(
@@ -169,7 +169,7 @@ export async function loadPublicMonitors(
   const result = await db
     .prepare(
       `SELECT id, name, state, paused, own_message, subchecks, open_hour, up_ms, degraded_ms, down_ms
-       FROM monitors ORDER BY created_at ASC, id ASC`,
+       FROM monitors WHERE on_public_page = 1 ORDER BY created_at ASC, id ASC`,
     )
     .all<PublicRow>();
   const windows = await readMaintenanceWindows(db);
@@ -226,6 +226,8 @@ export interface PublicStatusResponse {
   updated_at: number;
   /** Only when a history length is chosen: 7, 30 or 90. */
   history_days?: PublicHistoryDays;
+  /** Only when the owner named the page. */
+  title?: string;
   /** Only while there is an announcement that has not ended. */
   notice?: PublicNotice;
   monitors: unknown[];

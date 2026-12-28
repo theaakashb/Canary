@@ -22,6 +22,7 @@ import {
   MAINTENANCE_SWITCH_SCHEMA_SQL,
   REQUEST_HEADERS_SCHEMA_SQL,
   FAILURES_FOR_DOWN_SCHEMA_SQL,
+  ON_PUBLIC_PAGE_SCHEMA_SQL,
   SETTINGS_SCHEMA_SQL,
   TIMED_PAUSE_SCHEMA_SQL,
   applyMigrations,
@@ -51,6 +52,7 @@ const ALL_IDS = [
   "0018_maintenance_switch",
   "0019_request_headers",
   "0021_failures_for_down",
+  "0022_on_public_page",
 ];
 
 test("the migration files match the shared schema SQL", async () => {
@@ -91,6 +93,8 @@ test("the migration files match the shared schema SQL", async () => {
   assert.equal(requestHeaders.trim(), REQUEST_HEADERS_SCHEMA_SQL.trim());
   const failuresForDown = await readFile(join(dir, "0021_failures_for_down.sql"), "utf8");
   assert.equal(failuresForDown.trim(), FAILURES_FOR_DOWN_SCHEMA_SQL.trim());
+  const onPublicPage = await readFile(join(dir, "0022_on_public_page.sql"), "utf8");
+  assert.equal(onPublicPage.trim(), ON_PUBLIC_PAGE_SCHEMA_SQL.trim());
   assert.deepEqual(
     MIGRATIONS.map((migration) => migration.id),
     ALL_IDS,
@@ -303,6 +307,7 @@ for (const backend of ["sqlite", "d1"] as const) {
         "0018_maintenance_switch",
         "0019_request_headers",
         "0021_failures_for_down",
+        "0022_on_public_page",
       ]);
       assert.deepEqual(await alertSchema(adapter), { index: false, status: true });
       assert.deepEqual(await applyMigrations(adapter), [], "applied once");
@@ -462,6 +467,22 @@ test("0021 gives every stored monitor 2, also one the previous version adds or e
     assert.deepEqual(rows.results.map((row) => [row.id, row.n]), [["after", 2], ["before", 5]]);
     const later = { id: "0016_later", sql: "ALTER TABLE monitors ADD COLUMN later_column TEXT;" };
     assert.deepEqual(await applyMigrations(adapter, [...MIGRATIONS.slice(0, -1), later, MIGRATIONS.at(-1)!]), ["0016_later"]);
+  } finally {
+    adapter.close();
+  }
+});
+
+test("0022 shows every stored monitor, also one the previous version adds afterwards", async () => {
+  const adapter = createSqliteAdapter(":memory:");
+  try {
+    await applyMigrations(adapter, MIGRATIONS.filter((m) => m.id !== "0022_on_public_page"));
+    const insert = (id: string) =>
+      adapter.prepare("INSERT INTO monitors (id, name, type, interval_seconds, rev, created_at, updated_at) VALUES (?, 'Job - Example', 'push', 60, 'r', 0, 0)").bind(id).run();
+    await insert("before");
+    assert.deepEqual(await applyMigrations(adapter), ["0022_on_public_page"]);
+    await insert("after");
+    const rows = await adapter.prepare("SELECT on_public_page AS shown FROM monitors").all<{ shown: number }>();
+    assert.deepEqual(rows.results.map((row) => row.shown), [1, 1]);
   } finally {
     adapter.close();
   }

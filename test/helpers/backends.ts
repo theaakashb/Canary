@@ -295,6 +295,7 @@ export async function insertMonitor(
     json_path: null,
     json_value: null,
     failures_for_down: 2,
+    on_public_page: 1,
     group_name: null,
     copied_from: null,
     sync_alerts: 0,

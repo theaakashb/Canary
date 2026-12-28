@@ -25,11 +25,11 @@ export interface SyncError {
 
 export interface SkippedMonitor {
   name: string;
-  /** The last three are never sent: `port` is a port check a Worker may not make, `old-backup` one the backup's version does not know, `login` a web check with a login or request headers. */
-  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup" | "login";
+  /** The last four are never sent: `port` is a port check a Worker may not make, `old-backup` one the backup's version does not know, `login` a web check with a login or request headers, `hidden` one hidden from the public page that the backup's version would show. */
+  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup" | "login" | "hidden";
 }
 
-const SKIP_REASONS: ReadonlySet<unknown> = new Set<SkippedMonitor["reason"]>(["home", "self-signed", "backup", "unknown", "port", "old-backup", "login"]);
+const SKIP_REASONS: ReadonlySet<unknown> = new Set<SkippedMonitor["reason"]>(["home", "self-signed", "backup", "unknown", "port", "old-backup", "login", "hidden"]);
 
 export interface KeptCopy {
   name: string;
@@ -69,6 +69,11 @@ export interface SyncOutState {
   port_checks?: boolean;
   /** The backup's last answer said it understands reminders. */
   reminders?: boolean;
+  /**
+   * Whether the backup understands `on_public_page`: true from any answer that
+   * says so, false once it refused the field. Absent while it is not known.
+   */
+  public_choice?: boolean;
   /** Set while the copy is off or misconfigured, so the first copy after it works again sends all. */
   needs_copy: boolean;
 }
@@ -253,6 +258,7 @@ export function parseSyncOut(raw: string | null | undefined): SyncOutState | nul
       home_routes: parseHomeOrigins(value.home_routes),
       port_checks: value.port_checks === true,
       reminders: value.reminders === true,
+      public_choice: typeof value.public_choice === "boolean" ? value.public_choice : undefined,
       needs_copy: value.needs_copy === true,
     };
   } catch {

@@ -63,8 +63,8 @@ export async function syncCopyHandler(c: Context<ApiEnv>, now = Date.now()): Pro
   });
   if (result.status === 200) resetPublicStatusCache();
   // In refusals too, so the main Canary learns why a home monitor no longer fits,
-  // and that port checks and `remind_hours` do.
-  return c.json({ ...result.body, port_checks: true, reminders: true, ...(homeRoutes.length > 0 ? { home_routes: homeRoutes } : {}) }, result.status as 200, NO_STORE);
+  // and that port checks, `remind_hours` and `on_public_page` do.
+  return c.json({ ...result.body, port_checks: true, reminders: true, public_choice: true, ...(homeRoutes.length > 0 ? { home_routes: homeRoutes } : {}) }, result.status as 200, NO_STORE);
 }
 
 export interface SyncStatus {
