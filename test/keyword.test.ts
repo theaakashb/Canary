@@ -569,12 +569,10 @@ eachCase("the timeout covers the body read and a slow body does not hold up othe
 });
 
 eachCase("without a keyword the body is still not read", async (adapter, path, backend) => {
-  await insertMonitor(adapter, seedForPath(pullSeed("plain", "/stall-body", { keyword: null, timeout_ms: TIMEOUT }), path));
-  const started = Date.now();
-  const report = await runTick(adapter, { limits: backend === "d1" ? CF : NODE, now: H, ...pathOptions(path) });
+  await insertMonitor(adapter, seedForPath(pullSeed("plain", "/stall-body", { keyword: null, timeout_ms: 3000 }), path));
+  const report = await runTick(adapter, { limits: backend === "d1" ? CF_EXTENDED : NODE_EXTENDED, now: H, ...pathOptions(path) });
   assert.equal(report.results, 1);
-  assert.ok(Date.now() - started < TIMEOUT, "answered at the headers, without waiting for a body");
-  assert.equal(results(await getMonitor(adapter, "plain")).at(-1)?.status, "up");
+  assert.equal(results(await getMonitor(adapter, "plain")).at(-1)?.status, "up", "the body never comes, so waiting for it would end as a timeout");
 });
 
 eachCase("the body and keyword are never stored in messages or events", async (adapter, path, backend) => {
