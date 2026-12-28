@@ -31,6 +31,6 @@ export async function checkNow(
   if (needsTunnel && !(probe && (await tunnelAlive(probe)))) return;
   if (tools.signal?.aborted) return;
   const { status, message, latencyMs } = result;
-  const input = { status, message, latencyMs, at, checkedKey: pullCheckKey(row), previousAt: row.own_at };
+  const input = { status, message, latencyMs, at, checkedKey: pullCheckKey(row), before: row };
   await commitOperations(adapter, [{ monitorId: row.id, operation: { kind: "pull", input } }], { ...context, copyOn: tools.copyOn });
 }

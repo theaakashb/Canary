@@ -568,7 +568,7 @@ export async function runTick(adapter: DbAdapter, options: TickOptions): Promise
           monitorId: row.id,
           operation: {
             kind: "pull",
-            input: { status: result.status, message: result.message, at: startedAt, latencyMs: result.latencyMs, checkedKey: key, previousAt: row.own_at },
+            input: { status: result.status, message: result.message, at: startedAt, latencyMs: result.latencyMs, checkedKey: key, before: row },
           },
         });
       } else if (reason !== undefined && isNoResultDue(row, startedAt, reason)) {

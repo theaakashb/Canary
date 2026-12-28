@@ -171,19 +171,20 @@ test("in every order of three checks and what can happen meanwhile, the last to 
         let row = fresh;
         const run = (operation: MonitorOperation) => {
           const plan = planOperation(row, operation, { lastRunAt: HOUR });
-          if (plan.kind === "write") row = plan.write.row;
+          if (plan.kind === "write") row = { ...plan.write.row, results: JSON.stringify(plan.write.results) };
         };
         for (let i = 0; i < failuresBefore; i++) run({ kind: "pull", input: { status: "down", at: HOUR - 60_000 + i } });
         let at = HOUR - 10;
         const checks: PullResultInput[] = [];
-        const counted: (PullResultInput & { end: number })[] = [];
+        const counted: (PullResultInput & { end: number; stored: boolean })[] = [];
         for (const step of order) {
           at += 3;
           const n = Number(step.at(-1));
-          if (step.startsWith("start")) checks[n] = { status: outcome[n], at, checkedKey: pullCheckKey(row), previousAt: row.own_at };
+          if (step.startsWith("start")) checks[n] = { status: outcome[n], at, checkedKey: pullCheckKey(row), before: row };
           else if (step.startsWith("end")) {
-            if (!row.paused) counted.push({ ...checks[n], end: at });
+            const [paused, rev] = [row.paused, row.rev];
             run({ kind: "pull", input: checks[n] });
+            if (!paused) counted.push({ ...checks[n], end: at, stored: row.rev !== rev });
           } else if (step === "interval") run({ kind: "reschedule", interval_seconds: 86_400, grace_seconds: 0, at });
           else if (step === "hour") run({ kind: "evaluate", at });
           else if (step === "cannot tell") run({ kind: "no_result", at, message: "cannot tell", checkedKey: pullCheckKey(row) });
@@ -195,12 +196,37 @@ test("in every order of three checks and what can happen meanwhile, the last to 
         // "No data" clears the failures of a monitor that is not down.
         if (last.status === "up" || !meanwhile.includes("cannot tell")) assert.equal(row.fail_count > 0, last.status === "down", label);
         if (last.status === "up") assert.equal(row.state, "up", label);
-        let [failures, busyUntil] = [failuresBefore, 0];
-        for (const check of counted.filter((x) => x.status === "down")) if (check.at > busyUntil) [failures, busyUntil] = [failures + 1, check.end];
-        assert.ok(row.fail_count <= failures, `${label}: counted ${row.fail_count} failures, not ${failures}`);
+        // One after the other counts each, overlapping counts once, since the last success that was stored.
+        const success = Math.max(0, ...counted.filter((x) => x.stored && x.status === "up").map((x) => x.at));
+        const failures = (stored: boolean) => {
+          let [n, busyUntil] = [success > 0 ? 0 : failuresBefore, 0];
+          for (const x of counted) if (x.status === "down" && x.at > success && x.at > busyUntil && (x.stored || !stored)) [n, busyUntil] = [n + 1, x.end];
+          return n;
+        };
+        assert.ok(row.fail_count <= failures(false), `${label}: counted ${row.fail_count} failures`);
+        if (last.status === "down" && !meanwhile.includes("cannot tell")) assert.ok(row.fail_count >= failures(true), `${label}: counted only ${row.fail_count} failures`);
       }
     }
   }
+});
+
+both("a scheduled failure written late does not hide the second of two failures one after the other", async (backend) => {
+  await insertMonitor(backend.adapter, { ...PULL, interval_seconds: 86_400 });
+  await insertMonitor(backend.adapter, { ...PULL, id: "slow", url: "https://slow.example.com/" });
+  const [first, second, slow] = [held(), held(), held()];
+  const requested = check(backend, first.fetch);
+  await first.asked;
+  await new Promise((resolve) => setTimeout(resolve, 3));
+  const tick = runTick(backend.adapter, { limits: NODE_LIMITS, fetch: (input, init) => (String(input).includes("slow") ? slow.fetch : answer(503))(input, init) });
+  await slow.asked;
+  first.release(503);
+  assert.equal((await requested).body.fail_count, 1);
+  const again = check(backend, second.fetch);
+  await second.asked;
+  slow.release(200);
+  await tick;
+  second.release(503);
+  assert.deepEqual([(await again).body.state, (await getAlerts(backend.adapter, "m")).map((x) => x.to_state)], ["down", ["down"]]);
 });
 
 both("an interval changed during a check does not cost it its result", async (backend) => {

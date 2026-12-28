@@ -249,8 +249,8 @@ export interface PullResultInput {
    * old target.
    */
   checkedKey?: string;
-  /** `own_at` of that row: another now means that a second check answered during this one. */
-  previousAt?: number | null;
+  /** `own_at` and `fail_count` of that row: what was known when the check started. */
+  before?: Pick<MonitorRecord, "own_at" | "fail_count">;
 }
 
 /** Facts from outside the monitor row that an evaluation needs. */
@@ -1121,9 +1121,10 @@ function planPullResult(row: MonitorRecord, input: PullResultInput, context: Eng
   const countsFrom = draft.row.evaluated_at ?? now;
   const previous = draft.row.state;
 
-  // Two checks at the same time that both failed are one failure.
-  const counted = row.fail_count > 0 && input.previousAt !== undefined && input.previousAt !== row.own_at;
-  const failCount = input.status === "down" ? row.fail_count + (counted ? 0 : 1) : 0;
+  // One more than the failures known when the check started: checks that failed at the same time count once.
+  const { fail_count: known, own_at: knownAt } = input.before ?? row;
+  const reset = row.fail_count < known || draft.results.some((x) => x.status !== "down" && x.at > (knownAt ?? 0));
+  const failCount = input.status === "down" ? Math.max(row.fail_count, (reset ? 0 : known) + 1) : 0;
   const ownState = pullOwnState(draft.row.own_state, input.status, failCount, row.failures_for_down);
   const kept = input.status === "down" && ownState !== "down";
 
