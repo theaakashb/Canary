@@ -40,9 +40,9 @@ async function runTickHere(env: Env, callsMade: number): Promise<void> {
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
-    const step = await tickStep(request, env);
-    if (step === "run") await runTickHere(env, PLACED_TICK_CALLS);
-    if (step !== null) return new Response(null, { status: 204 });
+    const asked = await tickStep(request, env);
+    if (asked?.step === "run") await runTickHere(env, PLACED_TICK_CALLS);
+    if (asked) return asked.answer;
     const refused = await cloudflareGate(request, env.ALLOWED_CLIENTS, {
       publicStatusVisible: () => isPublicStatusVisible(env.DB),
     });

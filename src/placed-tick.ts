@@ -25,14 +25,18 @@ interface PlacedTickEnv {
   SELF?: Fetcher;
 }
 
-/** What this Worker asks of itself, or null for every other request, which must then be answered as usual. */
-export async function tickStep(request: Request, env: PlacedTickEnv): Promise<Step | null> {
+/** Proves that this Worker answered. SELF can be bound to any Worker in the dashboard, and that one may say 204 too. */
+const signAnswer = (payload: string, token: string) => signTickCall(`answer.${payload}`, token);
+
+/** What this Worker asks of itself and the answer to give, or null for every other request, which must then be answered as usual. */
+export async function tickStep(request: Request, env: PlacedTickEnv): Promise<{ step: Step; answer: Response } | null> {
   const header = request.headers.get(TICK_HEADER);
   if (header === null || request.url !== TICK_URL) return null;
   const admin = checkAdminToken(env.ADMIN_TOKEN);
   const [, payload, step, at, signature] = /^((ready|run)\.(\d+))\.([\w-]+)$/.exec(header) ?? [];
   if (!admin.ok || payload === undefined || Math.abs(Date.now() - Number(at)) > MAX_AGE_MS) return null;
-  return (await constantTimeEqual(signature, await signTickCall(payload, admin.token))) ? (step as Step) : null;
+  if (!(await constantTimeEqual(signature, await signTickCall(payload, admin.token)))) return null;
+  return { step: step as Step, answer: new Response(null, { status: 204, headers: { [TICK_HEADER]: await signAnswer(payload, admin.token) } }) };
 }
 
 /**
@@ -54,7 +58,9 @@ export async function runPlacedTick(env: PlacedTickEnv, runHere: (callsMade: num
     const headers = { [TICK_HEADER]: `${payload}.${await signTickCall(payload, admin.token)}` };
     const response = await self.fetch(TICK_URL, { method: "POST", headers, signal });
     await response.body?.cancel();
-    if (response.status !== 204) throw new Error(`the Worker answered ${response.status}`);
+    if (response.headers.get(TICK_HEADER) !== (await signAnswer(payload, admin.token))) {
+      throw new Error(`SELF did not answer as this Worker (HTTP ${response.status})`);
+    }
   };
   try {
     await call("ready", AbortSignal.timeout(READY_TIMEOUT_MS));

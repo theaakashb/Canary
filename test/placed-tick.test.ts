@@ -119,6 +119,8 @@ describe("placed tick", { concurrency: 4 }, () => {
     ["throws", () => Promise.reject(new Error("no such Worker"))],
     ["is refused", async () => new MfResponse("no", { status: 403 })],
     ["gets a page", async () => new MfResponse("<!doctype html>")],
+    ["another Worker answers with 204", async () => new MfResponse(null, { status: 204 })],
+    ["another Worker sends back", async (request) => new MfResponse(null, { status: 204, headers: { "Canary-Tick": request.headers.get("Canary-Tick")! } })],
     ["never answers", () => new Promise(() => undefined)],
   ];
   for (const [name, fail] of failures) {
@@ -135,8 +137,9 @@ describe("placed tick", { concurrency: 4 }, () => {
       for (const answer of [() => Promise.reject(new Error("lost")), async () => new MfResponse("", { status: 503 })]) {
         const { cron, seen, calls } = await canary({
           self: async (_request, forward) => {
-            if (calls.length === 1 || ran) await forward();
-            return calls.length === 1 ? new MfResponse(null, { status: 204 }) : answer();
+            if (calls.length === 1) return forward();
+            if (ran) await forward();
+            return answer();
           },
         });
         assert.notEqual((await cron()).outcome, "ok", "the run is reported as failed");
