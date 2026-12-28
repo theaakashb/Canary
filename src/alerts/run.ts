@@ -16,6 +16,7 @@ import {
 } from "./heartbeat.ts";
 import { sendReminders, type ReminderReport } from "./remind.ts";
 import type { AlertLimits } from "./limits.ts";
+import type { MailConnect } from "./smtp.ts";
 import { prepareSync, runPreparedSync, syncStale, type PreparedSync } from "../sync/client.ts";
 import type { ResolveHost } from "../sync/snapshot.ts";
 import type { SyncOutState } from "../sync/state.ts";
@@ -25,6 +26,8 @@ import { syncCopiedChannels } from "../sync/channel.ts";
 
 export interface ScheduledTickOptions extends TickOptions {
   alertLimits: AlertLimits;
+  /** Opens the connections of email alerts. */
+  connectMail?: MailConnect;
   /** External subrequests the whole invocation may make, redirects included. */
   subrequestLimit: number;
   /** The optional self-heartbeat URL; empty or missing means none. */
@@ -122,6 +125,7 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       // A tick given a fixed start (tests) sends at that time too; otherwise now.
       now: options.now,
       fetch: doFetch,
+      connectMail: options.connectMail,
       signal: options.signal,
       telegramApi: options.telegramApi,
       log,
@@ -146,8 +150,10 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
       report.reminders = await sendReminders(adapter, {
         limits: options.alertLimits,
         maxSends: Math.min(options.alertLimits.maxSends, left - forAgent) - used,
+        mailStopped: report.alerts.mailStopped,
         now: tick.startedAt,
         fetch: doFetch,
+        connectMail: options.connectMail,
         signal: options.signal,
         telegramApi: options.telegramApi,
         log,

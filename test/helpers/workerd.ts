@@ -12,12 +12,14 @@ const require = createRequire(import.meta.url);
  * A Worker in plain workerd, whose requests go straight to the network.
  * Miniflare unpacks compressed answers on the way, so what the runtime does
  * with them does not show there. `script` is the entry module; `sources` are
- * files of `src` it can import, such as `./scheduler/keyword.ts`.
+ * files of `src` it can import, such as `./scheduler/keyword.ts`. `trusted` is
+ * the certificate its connections accept, besides none.
  */
-export async function startWorkerd(script: string, sources: string[]): Promise<{ pid: number; post: (body: unknown) => Promise<unknown>; stop: () => Promise<void> }> {
+export async function startWorkerd(script: string, sources: string[], trusted?: string): Promise<{ pid: number; post: (body: unknown) => Promise<unknown>; stop: () => Promise<void> }> {
   const { default: binary } = createRequire(require.resolve("miniflare"))("workerd") as { default: string };
   const directory = await mkdtemp(join(tmpdir(), "canary-workerd-"));
   await writeFile(join(directory, "main.js"), script);
+  if (trusted !== undefined) await writeFile(join(directory, "trusted.pem"), trusted);
   for (const name of sources) {
     const source = await readFile(join(import.meta.dirname, "..", "..", "src", name), "utf8");
     const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
@@ -31,7 +33,7 @@ export async function startWorkerd(script: string, sources: string[]): Promise<{
 const config :Workerd.Config = (
   services = [
     (name = "main", worker = (modules = [${modules.join(", ")}], compatibilityDate = "2026-12-17")),
-    (name = "internet", network = (allow = ["public", "private"])),
+    (name = "internet", network = (allow = ["public", "private"]${trusted === undefined ? "" : ', tlsOptions = (trustedCertificates = [embed "trusted.pem"])'})),
   ],
   sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")],
 );`,

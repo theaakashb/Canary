@@ -19,6 +19,8 @@ export interface AlertItem {
 
 /** What one request says, built once and sent as Telegram text or webhook JSON. */
 export interface AlertContent {
+  /** The name and the newest change on one line, for an email. */
+  subject: string;
   text: string;
   payload: Record<string, unknown>;
 }
@@ -119,6 +121,7 @@ export function alertContent(
   if (standby?.note) lines.push(standby.note);
   const last = alerts[alerts.length - 1];
   return {
+    subject: last ? `${lines[0]}: ${alertText(last)}` : lines[0],
     text: cutUnits(lines.join("\n"), TELEGRAM_TEXT_LIMIT),
     payload: {
       event: "state_change",
@@ -160,6 +163,7 @@ export function reminderContent(
   if (skipped > 0) lines.push(skippedLine(skipped));
   lines.push(`${words}, ${utc(at)}`);
   return {
+    subject: `${lines[0]}: ${words}`,
     text: cutUnits(lines.join("\n"), TELEGRAM_TEXT_LIMIT),
     payload: {
       event: "reminder",
@@ -183,6 +187,7 @@ export function reminderContent(
 export function testContent(monitor: { id: string; name: string }, at: number): AlertContent {
   const name = safeLine(monitor.name, NAME_LIMIT) || monitor.id;
   return {
+    subject: `${name}: test alert from Canary`,
     text: `${name}\nTest alert from Canary, ${utc(at)}. Alerts for this monitor arrive here.`,
     payload: {
       event: "test",

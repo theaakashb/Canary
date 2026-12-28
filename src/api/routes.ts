@@ -27,6 +27,7 @@ import { homeRouteOrigins } from "../home-routes.ts";
 import { budgetUsage, checkCheckBudget, limitsFor } from "./limits.ts";
 import {
   adminMonitor,
+  NO_MAIL,
   budgetMonitors,
   canonicalGroupName,
   checkMonitorBudget,
@@ -177,6 +178,7 @@ async function present(
       monitor.notify_webhook_url_set = false;
       monitor.notify_ntfy_token_set = false;
       monitor.notify_gotify_token_set = false;
+      Object.assign(monitor, NO_MAIL);
       monitor.notify_telegram_bot_token_set = false;
       monitor.notify_telegram_chat_id = null;
       monitor.notify_telegram_thread_id = null;
@@ -720,7 +722,7 @@ async function removeMonitor(c: Context<ApiEnv>): Promise<Response> {
  */
 async function testAlert(c: Context<ApiEnv>): Promise<Response> {
   const limits = c.env.TARGET === "node" ? NODE_ALERT_LIMITS : CLOUDFLARE_ALERT_LIMITS;
-  const result = await sendTestAlert(c.env.DB!, c.req.param("id") ?? "", { limits, signal: c.req.raw.signal });
+  const result = await sendTestAlert(c.env.DB!, c.req.param("id") ?? "", { limits, connectMail: c.env.CONNECT_MAIL, signal: c.req.raw.signal });
   if (result.ok) return c.json({ ok: true }, 200, { "Cache-Control": "no-store" });
   if (result.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
   if (result.reason === "rate_limited") {

@@ -70,7 +70,7 @@ export function TextField({ id, label, hint, problem, value, onInput, mono, type
   secret?: boolean;
   placeholder?: string;
   list?: string;
-  inputMode?: "numeric" | "url" | "text";
+  inputMode?: "numeric" | "url" | "text" | "email";
   maxLength?: number;
   disabled?: boolean;
 }) {

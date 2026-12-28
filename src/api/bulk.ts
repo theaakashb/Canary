@@ -12,6 +12,7 @@ import { hideFromPublicSnapshotStatement } from "./public-snapshot.ts";
 import {
   canonicalGroupName,
   deleteMonitorRows,
+  MAIL_FIELDS,
   parseGroup,
   parseUpdateBody,
   storedBudgetMonitor,
@@ -30,9 +31,14 @@ const ALERT_FIELDS = [
   "notify_telegram_silent",
   "remind_hours",
 ] as const;
-/** What an alerts change may write: the request's fields, and the service `notify_type` is stored with. A Gotify token is stored where the ntfy one is. */
+/** What an alerts change may write: the request's fields, and the service `notify_type` is stored with. */
 const ALERT_COLUMNS = [...ALERT_FIELDS, "notify_service"] as const;
-const GOTIFY_TOKEN = "notify_gotify_token";
+/** Fields stored in another one's column: the tokens where the ntfy one is, the email settings as one address. */
+const STORED_AS: Record<string, (typeof ALERT_FIELDS)[number]> = {
+  notify_gotify_token: "notify_ntfy_token",
+  notify_email_password: "notify_ntfy_token",
+  ...Object.fromEntries(MAIL_FIELDS.map((field) => [field, "notify_webhook_url"])),
+};
 
 export type BulkRequest = { ids: string[] } & (
   | { action: "pause"; durationSeconds: number | null }
@@ -99,7 +105,7 @@ export function parseBulkBody(body: unknown, target: TargetLimits["target"]): Pa
   if (action === "alerts") {
     const alerts = body.alerts;
     if (!isRecord(alerts) || !Object.hasOwn(alerts, "notify_type")) return fail("alerts needs notify_type");
-    const other = Object.keys(alerts).find((key) => key !== GOTIFY_TOKEN && !(ALERT_FIELDS as readonly string[]).includes(key));
+    const other = Object.keys(alerts).find((key) => !Object.hasOwn(STORED_AS, key) && !(ALERT_FIELDS as readonly string[]).includes(key));
     if (other !== undefined) return fail(`unknown field: alerts.${other}`);
     return { ok: true, value: { action, ids: unique, alerts } };
   }
@@ -234,6 +240,7 @@ async function writeAlerts(
     refused: Refusal[];
   },
 ): Promise<void> {
+  const named = new Set(Object.keys(alerts).map((field) => STORED_AS[field] ?? field));
   let pending = targets;
   for (let attempt = 0; attempt < 3 && pending.length > 0; attempt += 1) {
     const accepted: { row: MonitorRecord; columns: (typeof ALERT_COLUMNS)[number][]; values: unknown[] }[] = [];
@@ -250,8 +257,7 @@ async function writeAlerts(
         (field) =>
           off ||
           field === "notify_service" ||
-          Object.hasOwn(alerts, field) ||
-          (field === "notify_ntfy_token" && Object.hasOwn(alerts, GOTIFY_TOKEN)) ||
+          named.has(field) ||
           (config[field] === null && row[field] !== null),
       );
       const values = columns.map((field) => (off ? (field === "notify_telegram_silent" ? 0 : null) : config[field]));
