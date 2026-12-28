@@ -135,6 +135,8 @@ export interface MonitorRecord {
   json_value: string | null;
   /** Failed checks in a row that make a pull monitor `down`, 1 to 10 (migration 0021). */
   failures_for_down: number;
+  /** 0 hides the monitor from the public status page and its badge (migration 0022). */
+  on_public_page: number;
   /** 1 when the check skips TLS certificate verification for its own host (Docker/Node only). */
   ignore_tls: number;
   /** The login and the request headers, each stored with its origin (migration 0019). Secrets. */

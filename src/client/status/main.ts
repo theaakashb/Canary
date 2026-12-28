@@ -84,12 +84,12 @@ function sideLine(text: string, warn = false): HTMLElement {
   return el("p", { class: `cn-data ${warn ? "cn-is-down" : "cn-soft"}` }, text);
 }
 
-function hero(mood: Mood, title: string, lead: string, side: HTMLElement[], label?: string): HTMLElement {
+function hero(mood: Mood, title: string, lead: string, side: HTMLElement[], named: string | undefined, label?: string): HTMLElement {
   return el(
     "section",
     { class: "cn-hero" },
     el("div", { class: "cn-hero-bird" }, bird(mood, false, label)),
-    el("div", { class: "cn-hero-text" }, el("h1", { class: "cn-headline" }, title), el("p", { class: "cn-lead" }, lead)),
+    el("div", { class: "cn-hero-text" }, el(named ? "h2" : "h1", { class: "cn-headline" }, title), el("p", { class: "cn-lead" }, lead)),
     el("div", { class: "cn-hero-side" }, ...side),
   );
 }
@@ -133,25 +133,27 @@ function announcement(n: ReadAnswer["notice"]): HTMLElement[] {
 
 const period = (days: number | null) => (days ? [sideLine(`Uptime over the last ${days} days`)] : []);
 
-function show(nodes: HTMLElement[]): void {
+/** `title` is the owner's name for the page, set as text: then it is the page's heading, and the state comes under it. */
+function show(nodes: HTMLElement[], title?: string): void {
+  document.title = title ?? "Status";
   // The small bird in the header stays green on the public page; the large bird carries the state.
-  brand.replaceChildren(bird("healthy", true, false), "Status");
+  brand.replaceChildren(bird("healthy", true, false), title ? el("h1", { dir: "auto" }, title) : "Status");
   root.replaceChildren(...nodes);
   root.setAttribute("aria-busy", "false");
 }
 
 function render(view: PublicPageView): void {
   if (view.kind === "no-status") {
-    show([hero("nodata", "No status", "This Canary does not publish a status page.", [], "Grey outline of a canary: no status")]);
+    show([hero("nodata", "No status", "This Canary does not publish a status page.", [], undefined, "Grey outline of a canary: no status")]);
     return;
   }
   if (view.kind === "failed") {
     const last = view.last;
     show([
-      hero("nodata", "No status", "The status could not be loaded. This page tries again every minute.", last ? [sideLine(`Last update ${clock(last.updatedAt)}`), ...period(last.historyDays)] : [], "Grey outline of a canary: no status"),
+      hero("nodata", "No status", "The status could not be loaded. This page tries again every minute.", last ? [sideLine(`Last update ${clock(last.updatedAt)}`), ...period(last.historyDays)] : [], last?.title, "Grey outline of a canary: no status"),
       ...announcement(last?.notice),
       ...(last?.monitors.length ? [table(last.monitors, true, last.historyDays)] : []),
-    ]);
+    ], last?.title);
     return;
   }
   const { answer, outOfDate } = view;
@@ -163,7 +165,7 @@ function render(view: PublicPageView): void {
       : sideLine(`Refreshes every ${every(answer.refreshSeconds)}`),
     ...period(answer.historyDays),
   ];
-  show([hero(h.mood, h.title, h.lead, side), ...announcement(answer.notice), ...(answer.monitors.length ? [table(answer.monitors, outOfDate, answer.historyDays)] : [])]);
+  show([hero(h.mood, h.title, h.lead, side, answer.title), ...announcement(answer.notice), ...(answer.monitors.length ? [table(answer.monitors, outOfDate, answer.historyDays)] : [])], answer.title);
 }
 
 applyTheme();

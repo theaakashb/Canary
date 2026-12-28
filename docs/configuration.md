@@ -57,6 +57,8 @@ These are stored in the database, not in the environment. Change them with
 - **`public_history_days`:** how many days the public page's uptime covers:
   `7`, `30`, `90`, or `null` (default) for every stored day, at most a year.
   See [History length](api.md#history-length).
+- **`public_title`:** the heading and browser tab of the public page, up to 80
+  characters. None by default. See [Page title](api.md#page-title).
 - **`public_notice`:** a short notice on the public page, with a level and an
   optional end time. None by default. See
   [Announcement](api.md#announcement).

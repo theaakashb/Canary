@@ -18,6 +18,7 @@ import {
   type TargetLimits,
 } from "./limits.ts";
 import { bytesToBase64Url } from "./auth.ts";
+import { hideFromPublicSnapshotStatement } from "./public-snapshot.ts";
 import { bindToken, isDiscordWebhook, isSlackWebhook, tokenFor } from "../alerts/address.ts";
 import { channelOf, destinationOf, type Channel } from "../alerts/channels.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
@@ -58,6 +59,7 @@ const CREATE_FIELDS = new Set([
   "json_path",
   "json_value",
   "failures_for_down",
+  "on_public_page",
   "push_limit_per_hour",
   "notify_type",
   "notify_webhook_url",
@@ -96,6 +98,8 @@ export interface MonitorConfig {
   json_path: string | null;
   json_value: string | null;
   failures_for_down: number;
+  /** 0 hides the monitor from the public status page and its badge. */
+  on_public_page: number;
   /** Null means no group. */
   group_name: string | null;
   notify_type: "telegram" | "webhook" | null;
@@ -322,21 +326,21 @@ function parsePushToken(value: unknown): ParseResult<string> {
 }
 
 /**
- * A group name: spaces trimmed, any run of white space made one space.
- * Empty, or null, is no group. Control and format characters are refused.
+ * A group name, or another short name: spaces trimmed, any run of white space made one space.
+ * Empty, or null, is none. Control and format characters are refused.
  * The case of an existing group is applied later (`canonicalGroupName`).
  */
-export function parseGroup(value: unknown): ParseResult<string | null> {
+export function parseGroup(value: unknown, field = "group", max = GROUP_MAX_LENGTH): ParseResult<string | null> {
   if (value === null) return { ok: true, value: null };
-  if (typeof value !== "string") return fail("group must be a string or null");
-  if (!value.isWellFormed()) return fail("group must be valid Unicode text");
+  if (typeof value !== "string") return fail(`${field} must be a string or null`);
+  if (!value.isWellFormed()) return fail(`${field} must be valid Unicode text`);
   const tidy = value.normalize("NFC").replace(/\s+/gu, " ").trim();
   // The zero-width joiner is allowed, so emoji sequences that use it work.
-  if (/\p{Cc}|(?!\u200D)\p{Cf}/u.test(tidy)) return fail("group must not contain control or format characters");
+  if (/\p{Cc}|(?!\u200D)\p{Cf}/u.test(tidy)) return fail(`${field} must not contain control or format characters`);
   if (tidy.length === 0) return { ok: true, value: null };
-  if (tidy.replace(/[\s\u200D]/gu, "").length === 0) return fail("group must contain a visible character");
-  if (Array.from(tidy).length > GROUP_MAX_LENGTH) {
-    return fail(`group must be at most ${GROUP_MAX_LENGTH} characters`);
+  if (tidy.replace(/[\s\u200D]/gu, "").length === 0) return fail(`${field} must contain a visible character`);
+  if (Array.from(tidy).length > max) {
+    return fail(`${field} must be at most ${max} characters`);
   }
   return { ok: true, value: tidy };
 }
@@ -467,7 +471,8 @@ function applyFields(
     apply("json_path", parseJsonPath, (value) => (config.json_path = value)),
     apply("json_value", (value) => parseKeyword(value, "json_value"), (value) => (config.json_value = value)),
     apply("failures_for_down", parseFailuresForDown, (value) => (config.failures_for_down = value)),
-    apply("group", parseGroup, (value) => (config.group_name = value)),
+    apply("on_public_page", (value) => parseBoolean(value, "on_public_page"), (value) => (config.on_public_page = value ? 1 : 0)),
+    apply("group", (value) => parseGroup(value), (value) => (config.group_name = value)),
     apply("push_limit_per_hour", (value) => parsePushLimit(value, limits), (value) => (config.push_limit_per_hour = value)),
     apply("notify_type", parseNotifyType, (value) => {
       config.notify_service = value === "telegram" || value === "webhook" ? null : value;
@@ -615,6 +620,7 @@ const DEFAULT_CONFIG: Omit<MonitorConfig, "name" | "type" | "interval_seconds"> 
   json_path: null,
   json_value: null,
   failures_for_down: DEFAULT_FAILURES_FOR_DOWN,
+  on_public_page: 1,
   group_name: null,
   notify_type: null,
   notify_service: null,
@@ -697,6 +703,7 @@ export function parseUpdateBody(
     json_path: existing.json_path ?? null,
     json_value: existing.json_value ?? null,
     failures_for_down: existing.failures_for_down,
+    on_public_page: existing.on_public_page,
     group_name: existing.group_name ?? null,
     notify_type: existing.notify_type,
     notify_service: existing.notify_service,
@@ -754,6 +761,8 @@ export interface AdminMonitor {
   json_value: string | null;
   /** Failed checks in a row that make the monitor `down`; null on a push monitor, which has no such setting. */
   failures_for_down: number | null;
+  /** Whether the public status page and the badge show it, while the page is on. */
+  on_public_page: boolean;
   /** The admin list's group, or null. Never public. */
   group: string | null;
   /** True when this row was copied from the main Canary. */
@@ -818,6 +827,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     json_path: row.json_path ?? null,
     json_value: row.json_value ?? null,
     failures_for_down: row.type === "pull" ? row.failures_for_down : null,
+    on_public_page: row.on_public_page !== 0,
     group: row.group_name ?? null,
     copied: row.copied_from !== null,
     read_only: row.copied_from !== null,
@@ -899,13 +909,13 @@ export async function insertMonitorRow(
       `INSERT INTO monitors (
          id, name, type, interval_seconds, grace_seconds,
          url, method, expected_status, timeout_ms, latency_threshold_ms, follow_redirects, ignore_tls,
-         basic_auth, request_headers, keyword, keyword_inverted, json_path, json_value, failures_for_down, group_name, push_token,
+         basic_auth, request_headers, keyword, keyword_inverted, json_path, json_value, failures_for_down, on_public_page, group_name, push_token,
          notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token,
          notify_telegram_chat_id, notify_telegram_thread_id, notify_telegram_silent, remind_hours,
          visibility, paused, push_limit_per_hour, rev, created_at, updated_at
        ) VALUES (
          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
+         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'off', 0, ?, ?, ?, ?
        )`,
     )
     .bind(
@@ -928,6 +938,7 @@ export async function insertMonitorRow(
       config.json_path,
       config.json_value,
       config.failures_for_down,
+      config.on_public_page,
       config.group_name,
       pushToken,
       config.notify_type,
@@ -968,7 +979,7 @@ export function updateMonitorStatement(
          name = ?, interval_seconds = ?, grace_seconds = ?,
          url = ?, method = ?, expected_status = ?, timeout_ms = ?,
          latency_threshold_ms = ?, follow_redirects = ?, ignore_tls = ?, basic_auth = ?, request_headers = ?, keyword = ?,
-         keyword_inverted = ?, json_path = ?, json_value = ?, failures_for_down = ?, group_name = ?,
+         keyword_inverted = ?, json_path = ?, json_value = ?, failures_for_down = ?, on_public_page = ?, group_name = ?,
          notify_type = ?, notify_service = ?, notify_ntfy_token = ?, notify_webhook_url = ?, notify_telegram_bot_token = ?,
          notify_telegram_chat_id = ?, notify_telegram_thread_id = ?, notify_telegram_silent = ?, remind_hours = ?,
          push_limit_per_hour = ?, fail_count = CASE WHEN ? THEN 0 ELSE fail_count END,
@@ -993,6 +1004,7 @@ export function updateMonitorStatement(
       config.json_path,
       config.json_value,
       config.failures_for_down,
+      config.on_public_page,
       config.group_name,
       config.notify_type,
       config.notify_service,
@@ -1043,7 +1055,10 @@ export async function updateMonitorRow(
     config.keyword_inverted !== (row.keyword_inverted ?? 0) ||
     config.json_path !== (row.json_path ?? null) ||
     config.json_value !== (row.json_value ?? null);
-  const alertsOff = row.notify_type !== null && config.notify_type === null;
+  const also = [
+    ...(row.notify_type !== null && config.notify_type === null ? [clearSentStateStatement(db, row.id)] : []),
+    ...(row.on_public_page !== 0 && config.on_public_page === 0 ? [hideFromPublicSnapshotStatement(db)] : []),
+  ];
   if (!timingChanged) {
     const update = updateMonitorStatement(
       db,
@@ -1054,7 +1069,7 @@ export async function updateMonitorRow(
       now,
       checkChanged,
     );
-    const results = alertsOff ? await db.batch([update, clearSentStateStatement(db, row.id)]) : [await update.run()];
+    const results = also.length > 0 ? await db.batch([update, ...also]) : [await update.run()];
     return (results[0]?.meta.changes ?? 0) > 0;
   }
   const plan = planOperation(
@@ -1072,7 +1087,7 @@ export async function updateMonitorRow(
   const results = await db.batch([
     ...writeStatements(db, plan.write),
     updateMonitorStatement(db, row.id, newRev, newRev, config, now, checkChanged),
-    ...(alertsOff ? [clearSentStateStatement(db, row.id)] : []),
+    ...also,
   ]);
   return (results[0]?.meta.changes ?? 0) > 0;
 }

@@ -506,6 +506,21 @@ The same goes for a monitor that is not set to 2 failed checks until down: a
 backup that does not know the number refuses the whole copy until you update
 it, and keeps the copy it has. Monitors left at 2 are copied as before.
 
+## What the backup shows in public
+
+The backup has its own public page, with its own setting for on or off and its
+own title. The copy carries which monitors are hidden, so a monitor you hide on
+the main Canary is hidden on the backup after the next copy. That usually takes
+a minute.
+
+Update the backup before you hide a monitor. A backup on an older version
+refuses every copy while a copied monitor is hidden, and keeps what it has.
+Settings on the main Canary then says to update the backup. Until you do, the
+backup's own public page still shows the monitor if that page is on.
+
+If the main Canary is the older one, the backup hides each monitor it copies for
+the first time. They appear within a day after you update the main Canary.
+
 ## What it does not cover
 
 - Checks of hosts inside your home, unless you

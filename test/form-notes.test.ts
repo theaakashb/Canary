@@ -265,3 +265,18 @@ test("the demo's tour fills in every field it needs, leaves typed text alone and
   assert.equal(typed.root.all((el) => el.id === "f-bot").length, 0, "no channel is picked for a form the visitor started");
   assert.equal(page.activeElement, typed.field("Name"));
 });
+
+test("several monitors are hidden from the public page in one request", async (t) => {
+  const list = await openList(t);
+  const real = globalThis.fetch;
+  t.after(() => void (globalThis.fetch = real));
+  const sent: unknown[] = [];
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)));
+    return Response.json({ monitors: [], refused: [] });
+  }) as typeof fetch;
+  await list.press("Set public page");
+  await list.choose("hide");
+  await list.fire(list.root.all((el) => el.localName === "form")[0]!, "submit");
+  assert.deepEqual(sent, [{ action: "public", ids: ["one", "two"], on_public_page: false }]);
+});

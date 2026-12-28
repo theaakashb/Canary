@@ -124,9 +124,8 @@ export function badgeHeaders(cacheControl: string): Record<string, string> {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
-    // Shared caches in front of a Docker or Cloudflare installation must not keep a badge past the answer:
-    // only the browser holds it, for the snapshot's remaining cache time. The public answer has no SVG extension
-    // that a CDN would cache by default.
+    // Some CDNs cache SVG files by default: ask them not to. A shared cache that reads only `Cache-Control`
+    // may still keep a badge, as a browser does. The public answer has no SVG extension.
     "CDN-Cache-Control": "no-store",
     "Cloudflare-CDN-Cache-Control": "no-store",
   };

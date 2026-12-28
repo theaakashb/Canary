@@ -61,7 +61,7 @@ export function Undone({ id }: { id: string }) {
   );
 }
 
-export function TextField({ id, label, hint, problem, value, onInput, mono, type = "text", secret = type === "password", placeholder, list, inputMode, disabled }: FieldProps & {
+export function TextField({ id, label, hint, problem, value, onInput, mono, type = "text", secret = type === "password", placeholder, list, inputMode, maxLength, disabled }: FieldProps & {
   value: string;
   onInput(v: string): void;
   mono?: boolean;
@@ -71,6 +71,7 @@ export function TextField({ id, label, hint, problem, value, onInput, mono, type
   placeholder?: string;
   list?: string;
   inputMode?: "numeric" | "url" | "text";
+  maxLength?: number;
   disabled?: boolean;
 }) {
   const { undone, read } = usePersonInput();
@@ -87,6 +88,7 @@ export function TextField({ id, label, hint, problem, value, onInput, mono, type
         disabled={disabled}
         placeholder={placeholder}
         inputMode={inputMode}
+        maxLength={maxLength}
         // Browsers ignore "off" on a password field and may fill in Canary's own sign-in.
         autoComplete={type === "password" ? "new-password" : "off"}
         spellcheck={false}

@@ -284,7 +284,7 @@ function slowAdapter(adapter: DbAdapter, delayMs: number, failMonitors = false):
       all: () => slow(() => statement.all() as Promise<DbResult<never>>),
       run: () => slow(() => statement.run() as Promise<DbResult<never>>),
     };
-    if (failMonitors && /FROM monitors ORDER BY/.test(sql)) {
+    if (failMonitors && /FROM monitors WHERE on_public_page = 1 ORDER BY/.test(sql)) {
       return {
         bind: () => wrapped,
         first: async () => {
@@ -710,7 +710,7 @@ both("a slow first build keeps its claim and is stored while badges ask during i
   const slowFirst: DbAdapter = {
     prepare(query: string): DbStatement {
       const statement = backend.adapter.prepare(query);
-      if (delayed || !/FROM monitors ORDER BY/.test(query)) return statement;
+      if (delayed || !/FROM monitors WHERE on_public_page = 1 ORDER BY/.test(query)) return statement;
       delayed = true;
       const wrap = (inner: DbStatement): DbStatement => ({
         bind: (...values: unknown[]) => wrap(inner.bind(...values)),
