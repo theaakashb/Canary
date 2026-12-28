@@ -344,8 +344,84 @@ test("HOME_ROUTES: a broken list stops the build without quoting it, and a Previ
   const api = await startFakeApi();
   try {
     api.addDatabase("canary");
-    const run = await runScript("preview", api, { HOME_ROUTES: HOME_LIST.slice(0, -1) });
+    const run = await runScript("preview", api, { HOME_ROUTES: HOME_LIST.slice(0, -1), PLACEMENT_REGION: "nowhere" });
     assert.equal(run.status, 0, run.output);
+  } finally {
+    await api.close();
+  }
+});
+
+test("PLACEMENT_REGION: setting, changing and removing it deploys over a dashboard change, and any other change still stops", TIMEOUT, async () => {
+  const self = { name: "SELF", type: "service", service: "canary", environment: "production" };
+  const selfName = { name: "SELF_NAME", type: "plain_text", text: "canary" };
+  const other = { name: "OTHER", type: "service", service: "another-worker", environment: "production" };
+  const placed = { placement_mode: "targeted" };
+  const cases: [string, Record<string, unknown>[], Record<string, unknown>, string, RegExp | null][] = [
+    ["first time", [], {}, "aws:us-east-1", null],
+    ["set before", [self, selfName], placed, "aws:us-east-1", null],
+    ["taken out", [self, selfName], placed, "", null],
+    ["another binding", [self, selfName, other], placed, "aws:us-east-1", /besides the placement: "OTHER"/],
+    ["a variable", [self, selfName, { name: "EXTRA", type: "plain_text", text: "x" }], placed, "", /besides the placement: EXTRA\./],
+    // A binding somebody made by hand under the same name is not this build's to replace.
+    ["another SELF, no region", [{ ...self, service: "another-worker" }], {}, "", /- +service: "another-worker"/],
+    ["another SELF, a region", [{ ...self, service: "another-worker" }], {}, "aws:us-east-1", /besides the placement: services\./],
+    ["SELF to a named entrypoint", [{ ...self, entrypoint: "Admin" }, selfName], placed, "", /besides the placement: services\./],
+    ["another name by hand", [self, { ...selfName, text: "canary-2" }], placed, "", /besides the placement: SELF_NAME\./],
+    ["Smart placement by hand, then a region", [], { placement_mode: "smart" }, "aws:us-east-1", /besides the placement: placement\./],
+    ["a placement by hand", [], { placement_mode: "smart" }, "", /- +mode: "smart"/],
+  ];
+  for (const [name, live, script, region, stops] of cases) {
+    await resetProject();
+    const build = buildWith("", { PLACEMENT_REGION: region });
+    assert.equal(build.status, 0, build.output);
+    const api = await startFakeApi();
+    try {
+      api.dashboardBindings = [...liveBindings(api.addDatabase("canary").uuid, []), ...live];
+      api.dashboardScript = { compatibility_date: "2026-12-22", ...script };
+      const run = await runScript("production", api);
+      const metadata = uploadedMetadata(api, WORKER_VERSION) as { bindings: { name: string }[]; placement?: unknown } | undefined;
+      if (stops !== null) {
+        assert.notEqual(run.status, 0, name);
+        assert.match(run.output, stops, name);
+        assert.equal(metadata, undefined, name);
+        continue;
+      }
+      assert.equal(run.status, 0, `${name}: ${run.output}`);
+      assert.deepEqual(metadata?.placement, region === "" ? undefined : { mode: "targeted", region }, name);
+      const bound = metadata?.bindings.filter((binding) => binding.name.startsWith("SELF"));
+      assert.deepEqual(bound, region === "" ? [] : [selfName, { name: "SELF", type: "service", service: "canary" }], name);
+    } finally {
+      await api.close();
+    }
+  }
+});
+
+test("PLACEMENT_REGION: in a Worker connected under another name, SELF is that Worker", TIMEOUT, async () => {
+  await resetProject();
+  const build = buildWith("", { PLACEMENT_REGION: "aws:us-east-1" });
+  assert.equal(build.status, 0, build.output);
+  const api = await startFakeApi();
+  try {
+    const selfIn = (worker: string) => [
+      { name: "SELF_NAME", type: "plain_text", text: worker },
+      { name: "SELF", type: "service", service: worker },
+    ];
+    const live = liveBindings(api.addDatabase("canary").uuid, []);
+    api.dashboardScript = { compatibility_date: "2026-12-22", placement_mode: "targeted" };
+    const deployOverSelf = async (worker: string) => {
+      api.requests.length = 0;
+      api.dashboardBindings = [...live, ...selfIn(worker)];
+      const run = await runScript("production", api, { CLOUDFLARE_CI_OVERRIDE_WORKER_NAME: "canary-2" });
+      const metadata = uploadedMetadata(api, /\/workers\/scripts\/canary-2\/versions$/) as { bindings: { name: string }[] } | undefined;
+      return { run, bound: metadata?.bindings.filter((binding) => binding.name.startsWith("SELF")) };
+    };
+    const own = await deployOverSelf("canary-2");
+    assert.equal(own.run.status, 0, own.run.output);
+    assert.deepEqual(own.bound, selfIn("canary-2"));
+    // The name in the config is another Worker here, so this SELF was made by hand.
+    const other = await deployOverSelf("canary");
+    assert.notEqual(other.run.status, 0);
+    assert.equal(other.bound, undefined);
   } finally {
     await api.close();
   }
