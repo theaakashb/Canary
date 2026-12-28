@@ -439,7 +439,7 @@ A hidden monitor is in no answer that works without signing in. The page and `/a
 Canary stops sending the monitor as soon as the change is saved, whatever the refresh setting is. Older answers can still be around for a short time:
 
 - On Cloudflare, another server instance can send the answer it holds in memory for up to 5 seconds.
-- A browser can keep an answer or a badge for what is left of its `max-age`, which is at most the refresh setting (1, 5 or 15 minutes).
+- A browser, or a shared cache between it and Canary, can keep an answer or a badge for what is left of its `max-age`, which is at most the refresh setting (1, 5 or 15 minutes). Canary asks CDNs not to keep badges, but not every shared cache reads that header.
 - A page that is already open shows the monitor until its next successful refresh. A page in a background tab waits until someone returns to it.
 - Canary cannot take back a copy that somebody saved, or one held by a proxy that ignores the cache headers.
 
@@ -531,7 +531,8 @@ A page alone asks every R. When other visitors keep the stored answer fresh, a p
 - It follows the public visibility setting like `/api/status`: with visibility `off` it answers the same 404 as an unknown id.
 - Its headers forbid scripts and framing, and the name is escaped.
 - It is built from the same stored snapshot as `/api/status`, with the same cache time, so a badge is never older than the public page would be.
-- Only the browser keeps it: a shared cache or CDN in front of Canary must not. After public status is switched off, the server answers 404 at once, and a browser keeps an earlier badge for at most what was left of its `max-age`.
+- A browser keeps it for what is left of its `max-age`. Canary asks CDNs not to keep it (`CDN-Cache-Control: no-store`), but a shared cache that does not read this header can keep it as long as a browser does.
+- After public status is switched off, Canary answers 404 as soon as the change is saved. On Cloudflare, another server instance can still send the badge it holds in memory for up to 5 seconds. A browser or a shared cache can keep an earlier badge for what was left of its `max-age`.
 - When no answer young enough is available, or the snapshot cannot be read or rebuilt, the badge answers 200 with a small grey badge that says "unknown", carries no monitor name, and is never cached. A page embedding it then shows no broken image. Unlike `/api/status`, a badge does not answer 503.
 - Badges recover by themselves once the database works again.
 
