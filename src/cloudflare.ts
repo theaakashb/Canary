@@ -4,6 +4,7 @@ import { isPublicStatusVisible } from "./api/visibility.ts";
 import { app } from "./app.ts";
 import { assetNotFound, isHashedAssetPath, publicPageFile, withPageHeaders } from "./page-headers.ts";
 import { homeRoutes } from "./home-routes.ts";
+import { PLACED_TICK_CALLS, runPlacedTick, tickStep } from "./placed-tick.ts";
 import { CLOUDFLARE_ALERT_LIMITS } from "./alerts/limits.ts";
 import { runScheduledTick } from "./alerts/run.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS } from "./scheduler/limits.ts";
@@ -20,8 +21,28 @@ function devServer(): boolean {
   return (import.meta as { env?: { DEV?: boolean } }).env?.DEV === true;
 }
 
+/** One tick on this machine. `callsMade` are the requests already used to get here. */
+async function runTickHere(env: Env, callsMade: number): Promise<void> {
+  // Loaded here because the tests load this file in Node, which has no such module.
+  const { connect } = await import("cloudflare:sockets");
+  await runScheduledTick(env.DB, {
+    limits: CLOUDFLARE_LIMITS,
+    connect,
+    fetch: workerFetch,
+    homeRoutes: homeRoutes(env),
+    alertLimits: CLOUDFLARE_ALERT_LIMITS,
+    subrequestLimit: CLOUDFLARE_SUBREQUESTS - callsMade,
+    heartbeatUrl: (env as OptionalEnv).HEARTBEAT_URL,
+    syncToken: (env as OptionalEnv).SYNC_TOKEN ?? "",
+    syncUrl: (env as OptionalEnv).SYNC_URL,
+  });
+}
+
 export default {
   async fetch(request, env, ctx): Promise<Response> {
+    const step = await tickStep(request, env);
+    if (step === "run") await runTickHere(env, PLACED_TICK_CALLS);
+    if (step !== null) return new Response(null, { status: 204 });
     const refused = await cloudflareGate(request, env.ALLOWED_CLIENTS, {
       publicStatusVisible: () => isPublicStatusVisible(env.DB),
     });
@@ -53,18 +74,6 @@ export default {
     return devServer() ? asset : withPageHeaders(asset, pathname);
   },
   async scheduled(_controller, env): Promise<void> {
-    // Loaded here because the tests load this file in Node, which has no such module.
-    const { connect } = await import("cloudflare:sockets");
-    await runScheduledTick(env.DB, {
-      limits: CLOUDFLARE_LIMITS,
-      connect,
-      fetch: workerFetch,
-      homeRoutes: homeRoutes(env),
-      alertLimits: CLOUDFLARE_ALERT_LIMITS,
-      subrequestLimit: CLOUDFLARE_SUBREQUESTS,
-      heartbeatUrl: (env as OptionalEnv).HEARTBEAT_URL,
-      syncToken: (env as OptionalEnv).SYNC_TOKEN ?? "",
-      syncUrl: (env as OptionalEnv).SYNC_URL,
-    });
+    await runPlacedTick(env, (callsMade) => runTickHere(env, callsMade));
   },
 } satisfies ExportedHandler<Env>;

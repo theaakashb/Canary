@@ -15,9 +15,29 @@ function homeRouteBindings(isPreview: boolean) {
   };
 }
 
+const NAME = "canary";
+
+/**
+ * The cloud region the build variable PLACEMENT_REGION names. The Worker then
+ * runs near it, and the cron job calls the Worker itself, because Cloudflare
+ * places only `fetch()` calls (see src/placed-tick.ts). Previews have no cron
+ * job and are never placed.
+ */
+function placement(isPreview: boolean) {
+  const region = isPreview ? "" : (process.env.PLACEMENT_REGION ?? "").trim();
+  if (region === "") return null;
+  if (!/^(aws|gcp|azure):[a-z0-9-]+$/.test(region)) {
+    throw new Error("PLACEMENT_REGION must be a cloud region such as aws:us-east-1. See docs/configuration.md.");
+  }
+  return {
+    config: { placement: { region } },
+    env: { SELF: bindings.worker({ worker: NAME }) },
+  };
+}
+
 export default defineConfig(({ isPreview }) => ({
   worker: {
-    name: "canary",
+    name: NAME,
     compatibilityDate: "2026-12-22",
     entrypoint,
     // Previews get no Cron Trigger (cf previews deploy refuses one), so a
@@ -28,6 +48,7 @@ export default defineConfig(({ isPreview }) => ({
       // Every request, assets included, passes the network gate first.
       runWorkerFirst: true,
     },
+    ...placement(isPreview)?.config,
     env: {
       ASSETS: bindings.assets(),
       // Worker Previews never touch production data. scripts/workers-builds.ts
@@ -36,6 +57,7 @@ export default defineConfig(({ isPreview }) => ({
       ALLOWED_CLIENTS: bindings.secret(),
       ADMIN_TOKEN: bindings.secret(),
       ...homeRouteBindings(isPreview),
+      ...placement(isPreview)?.env,
     },
   },
 }));
