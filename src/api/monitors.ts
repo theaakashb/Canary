@@ -19,7 +19,7 @@ import {
 } from "./limits.ts";
 import { bytesToBase64Url } from "./auth.ts";
 import { hideFromPublicSnapshotStatement } from "./public-snapshot.ts";
-import { bindToken, isDiscordWebhook, tokenFor } from "../alerts/address.ts";
+import { bindToken, isDiscordWebhook, isSlackWebhook, tokenFor } from "../alerts/address.ts";
 import { channelOf, destinationOf, type Channel } from "../alerts/channels.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import { KEYWORD_MAX_LENGTH, hasBodyCheck, jsonPathProblem } from "../scheduler/keyword.ts";
@@ -367,10 +367,10 @@ export async function canonicalGroupName(
 }
 
 function parseNotifyType(value: unknown): ParseResult<Channel | null> {
-  if (value === null || value === "telegram" || value === "webhook" || value === "discord" || value === "ntfy" || value === "gotify") {
+  if (value === null || value === "telegram" || value === "webhook" || value === "discord" || value === "slack" || value === "ntfy" || value === "gotify") {
     return { ok: true, value };
   }
-  return fail("notify_type must be 'telegram', 'webhook', 'discord', 'ntfy', 'gotify' or null");
+  return fail("notify_type must be 'telegram', 'webhook', 'discord', 'slack', 'ntfy', 'gotify' or null");
 }
 
 /** The first setting of a pull monitor that means nothing on a port check, or null. */
@@ -507,7 +507,7 @@ function applyFields(
 
   // Removing the keyword removes its switch with it.
   if (config.keyword === null && !has("keyword_inverted")) config.keyword_inverted = 0;
-  // A Discord, ntfy or Gotify address is only ever used as that: moving to or
+  // A Discord, Slack, ntfy or Gotify address is only ever used as that: moving to or
   // from one needs a new one. A saved token never follows to another server or service.
   const was = channelOf(base);
   const now = channelOf(config);
@@ -596,6 +596,9 @@ function channelSettingsError(config: MonitorConfig, limits: TargetLimits): stri
     if (!target.ok) return `notify_webhook_url is refused: ${target.reason}`;
     if (destination.kind === "discord" && !isDiscordWebhook(destination.url)) {
       return "notify_webhook_url is not a Discord webhook address: copy the webhook URL from the channel's Integrations settings. It starts with https://discord.com/api/webhooks/";
+    }
+    if (destination.kind === "slack" && !isSlackWebhook(destination.url)) {
+      return "notify_webhook_url is not a Slack webhook address: copy the webhook URL from your Slack app's Incoming Webhooks page. It starts with https://hooks.slack.com/services/";
     }
   }
   return null;

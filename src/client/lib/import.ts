@@ -746,6 +746,7 @@ export function alertDestination(body: CreateMonitorRequest): string | null {
     return parts.join(" · ");
   }
   if (body.notify_type === "discord") return "Discord";
+  if (body.notify_type === "slack") return "Slack";
   if (body.notify_type !== undefined && body.notify_webhook_url !== undefined) {
     const service = { webhook: "Webhook", ntfy: "ntfy", gotify: "Gotify" }[body.notify_type];
     const token = body.notify_ntfy_token !== undefined || body.notify_gotify_token !== undefined ? " · token set" : "";

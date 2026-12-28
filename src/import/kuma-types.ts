@@ -34,7 +34,7 @@ export interface CreateMonitorRequest {
   /** A login and headers, only with secret opt-in. */
   basic_auth?: { username: string; password: string };
   request_headers?: { name: string; value: string }[];
-  notify_type?: "telegram" | "webhook" | "discord" | "ntfy" | "gotify";
+  notify_type?: "telegram" | "webhook" | "discord" | "slack" | "ntfy" | "gotify";
   notify_webhook_url?: string;
   notify_telegram_bot_token?: string;
   notify_telegram_chat_id?: string;
@@ -60,7 +60,7 @@ export interface SecretReport {
   pushToken: boolean;
   telegramBotToken: boolean;
   webhookUrl: boolean;
-  /** A Discord webhook address, or an ntfy or Gotify address or token. */
+  /** A Discord or Slack webhook address, or an ntfy or Gotify address or token. */
   alertChannel?: boolean;
   basicAuth: boolean;
   headers: boolean;

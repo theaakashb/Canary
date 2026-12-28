@@ -63,7 +63,7 @@ export interface ApiMonitor {
   on_public_page?: boolean;
   fail_count?: number;
   push_token: string | null;
-  notify_type: "telegram" | "webhook" | "discord" | "ntfy" | "gotify" | null;
+  notify_type: "telegram" | "webhook" | "discord" | "slack" | "ntfy" | "gotify" | null;
   notify_webhook_url_set: boolean;
   notify_ntfy_token_set?: boolean;
   notify_gotify_token_set?: boolean;
@@ -168,7 +168,7 @@ export interface ApiInstallation {
 
 export interface ApiSyncSkipped {
   name: string;
-  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup" | "login" | "hidden";
+  reason: "home" | "self-signed" | "backup" | "unknown" | "port" | "old-backup" | "login";
 }
 
 export interface ApiSyncStatus {

@@ -7,7 +7,7 @@
 // longer allows (after moving to Cloudflare, say) blocks saving only when the
 // person changes that field.
 
-import { isDiscordWebhook } from "../../alerts/address.ts";
+import { isDiscordWebhook, isSlackWebhook } from "../../alerts/address.ts";
 import { shortBudgetRate } from "../../budget.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../../scheduler/limits.ts";
 import { parseLogin, parseRequestHeaders, type HeaderPair } from "../../scheduler/request-headers.ts";
@@ -89,7 +89,7 @@ export interface FormValues {
   pushEvery: Amount;
   grace: Amount;
   token: string;
-  channel: "none" | "telegram" | "webhook" | "discord" | "ntfy" | "gotify";
+  channel: "none" | "telegram" | "webhook" | "discord" | "slack" | "ntfy" | "gotify";
   bot: string;
   chat: string;
   thread: string;
@@ -160,6 +160,11 @@ export const PUSH_UNITS: Unit[] = ["seconds", "minutes", "hours", "days"];
 export const GRACE_UNITS: Unit[] = ["seconds", "minutes", "hours", "days"];
 
 /** The form as a monitor opens it, showing every stored value exactly. */
+/** Another channel starts without the address and token typed for the last one, so neither can reach the wrong service. */
+export function withChannel(values: FormValues, channel: FormValues["channel"]): FormValues {
+  return { ...values, channel, hook: "", ntfyToken: "", gotifyToken: "" };
+}
+
 export function formFrom(m: ApiMonitor): FormValues {
   const base = emptyForm(isPortUrl(m.url) ? "port" : m.type);
   const [, host = "", port = ""] = isPortUrl(m.url) ? (/^tcp:\/\/(.*):(\d+)$/.exec(m.url) ?? []) : [];
@@ -213,10 +218,13 @@ export function isPrivateHost(hostname: string): boolean {
 const GOTIFY_ADDRESS = "Use only the server's address, as in https://gotify.example.com. Put the token in its own field.";
 const GOTIFY_TOKEN = "Type the app token. Canary does not take a saved one along to another server.";
 const NOT_DISCORD = "This is not a Discord webhook address. Copy the webhook URL from the channel's Integrations settings; it starts with https://discord.com/api/webhooks/.";
+export const SLACK_HINT = "On api.slack.com/apps, open or create an app, turn on Incoming Webhooks, add a webhook for your channel and copy its URL. Canary never shows a saved address again.";
+const NOT_SLACK = "This is not a Slack webhook address. Copy the webhook URL from your Slack app's Incoming Webhooks page; it starts with https://hooks.slack.com/services/.";
 
-/** What a Discord, ntfy or Gotify address needs beyond being a web address. */
+/** What a Discord, Slack, ntfy or Gotify address needs beyond being a web address. */
 function serviceProblem(channel: FormValues["channel"], address: string): string | undefined {
   if (channel === "discord" && !isDiscordWebhook(address)) return NOT_DISCORD;
+  if (channel === "slack" && !isSlackWebhook(address)) return NOT_SLACK;
   if (channel === "ntfy" && new URL(address).pathname === "/") return "Add the topic after the server name, as in https://ntfy.sh/your-topic.";
   if (channel === "gotify" && /[?#]/.test(address)) return GOTIFY_ADDRESS;
   return undefined;
@@ -719,6 +727,7 @@ export function apiProblem(code: string, message: string, kind: FormKind, inst?:
       break;
     case "hook":
       if (/discord webhook/.test(lower)) text = NOT_DISCORD;
+      else if (/slack webhook/.test(lower)) text = NOT_SLACK;
       else if (/http and https|http or https/.test(lower)) text = "Start the webhook address with http:// or https://.";
       else if (/credentials/.test(lower)) text = "Take the user name and password out of the webhook address.";
       else if (/private-network|private network|local hosts/.test(lower)) text = "Cloudflare cannot reach addresses on a private network. Use a public address, or run Canary on Docker.";

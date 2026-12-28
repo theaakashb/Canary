@@ -589,7 +589,7 @@ function isStateOrNull(v: unknown): v is ApiState | null {
 const isChannel = (v: unknown): v is NonNullable<ApiMonitor["notify_type"]> =>
   v === "telegram" || usesAddress(v);
 /** The channels whose address is `notify_webhook_url`. */
-const usesAddress = (v: unknown): boolean => v === "webhook" || v === "discord" || v === "ntfy" || v === "gotify";
+const usesAddress = (v: unknown): boolean => v === "webhook" || v === "discord" || v === "slack" || v === "ntfy" || v === "gotify";
 
 function isAlert(v: unknown): v is StoredAlert {
   if (!isObj(v)) return false;

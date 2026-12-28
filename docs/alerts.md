@@ -1,12 +1,13 @@
 # Alerts
 
 Canary sends a message when a monitor changes state. Each monitor has one alert
-channel: Telegram, a webhook, Discord, ntfy or Gotify. You choose it on the monitor's edit
+channel: Telegram, a webhook, Discord, Slack, ntfy or Gotify. You choose it on the monitor's edit
 page, under **Alerts**, so two monitors can use different channels.
 
 - [Set up Telegram](#set-up-telegram)
 - [Set up a webhook](#set-up-a-webhook)
 - [Set up Discord](#set-up-discord)
+- [Set up Slack](#set-up-slack)
 - [Set up ntfy](#set-up-ntfy)
 - [Set up Gotify](#set-up-gotify)
 - [Set alerts on several monitors](#set-alerts-on-several-monitors)
@@ -164,6 +165,32 @@ channel, and Canary never shows a saved one again.
 The message is the same text Telegram gets. A monitor's name cannot mention
 anyone, and formatting marks in it show as typed.
 
+## Set up Slack
+
+Canary uses an [incoming webhook](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/),
+which posts to one channel.
+
+1. Open [api.slack.com/apps](https://api.slack.com/apps) and create an app in
+   your workspace, or open one you have. On GovSlack, use
+   [api.slack-gov.com/apps](https://api.slack-gov.com/apps).
+2. Open **Incoming Webhooks** and turn it on.
+3. Press **Add New Webhook to Workspace**, choose the channel and allow it. For
+   a private channel you must be a member first. Copy the webhook URL.
+4. In Canary, add a monitor, or open one and press **Edit**.
+5. Under **Alerts**, set **Tell me through** to **Slack**.
+6. Paste the URL into **Slack webhook address** and press **Save**. Then
+   [send a test alert](#send-a-test-alert).
+
+Canary saves only an address that starts with `https://hooks.slack.com/services/`,
+or `https://hooks.slack-gov.com/services/` for GovSlack. The address of a Slack
+workflow (`/triggers/`) does not work. Anyone who has the address can post in the
+channel, and Canary never shows a saved one again.
+
+The message is the same text Telegram gets. A monitor's name cannot mention
+anyone, and formatting marks and web addresses in it are sent as plain text. An
+emoji code such as `:fire:` may still show as an emoji. The app's name and icon
+are set in Slack.
+
 ## Set up ntfy
 
 1. Choose a topic. On the public server `ntfy.sh`, anyone who knows the topic
@@ -227,7 +254,7 @@ another channel, the old bot token stays stored but unused. So does the old
 address if you change from Webhook to Telegram. To remove them, save **Nothing**
 first, then set the new channel.
 
-For Discord, ntfy and Gotify the dialog asks for the address, with the same rules
+For Discord, Slack, ntfy and Gotify the dialog asks for the address, with the same rules
 as for one monitor. The ntfy or Gotify token you type is saved on each monitor.
 For ntfy you can leave it empty to have none.
 
@@ -276,7 +303,7 @@ Website
 Test alert from Canary, 2026-12-25 18:00 UTC. Alerts for this monitor arrive here.
 ```
 
-Discord and ntfy get the same two lines. Gotify shows the first as the title. If the test fails, the page says why.
+Discord, Slack and ntfy get the same two lines. Gotify shows the first as the title. If the test fails, the page says why.
 You can also
 [send a test through the API](api.md#test-alerts).
 
@@ -297,7 +324,7 @@ You can also
 | You pause or resume a monitor | No |
 | A monitor is paused or in [maintenance](#pause-and-maintenance) | No |
 
-A Telegram, Discord, ntfy or Gotify message has the monitor's name and one line
+A Telegram, Discord, Slack, ntfy or Gotify message has the monitor's name and one line
 for each change, with the time in UTC:
 
 ```
@@ -354,6 +381,10 @@ To hear about it when Canary itself stops or cannot deliver alerts, set
 | `Telegram answered HTTP 400` | Read the words after the number. `chat not found`: press **Start** in the bot's chat, or add the bot to the group or channel, then check the chat ID and its minus sign. `administrator rights`: let the bot post in the channel. `upgraded to a supergroup`: look up the group's new ID. `thread not found`: check the topic ID. |
 | `Telegram answered HTTP 403` | The bot may not write there. For your own chat, press **Start**, and unblock the bot if you blocked it. For a group or channel, add the bot, or add it back if it was removed. |
 | `Discord answered HTTP 401` or `404` | The webhook was deleted or the address is wrong. Make or copy it again. |
+| `Slack answered HTTP 403` or `404`, often with `no_service` or `invalid_token` | The webhook was removed or the address is wrong. Make a new webhook and save its address. |
+| `Slack answered HTTP 403: action_prohibited` | An admin of the workspace has restricted the webhook. Ask them. |
+| `Slack answered HTTP 410: channel_is_archived` | The channel is archived. Restore it, or make a webhook for another channel. |
+| `Slack answered HTTP 429` | Slack's limit, about one message a second. Canary waits as long as Slack asks, at most an hour. |
 | `ntfy answered HTTP 401` or `403` | The access token, and that it may publish to the topic. |
 | `ntfy answered HTTP 429` | The server's publishing limit. Canary tries again later. |
 | `Gotify answered HTTP 401` | The app token is wrong, or its application was deleted. Copy the token again, or make a new application. Gotify 2 also answers this to a client token: use one from **Apps**. |
@@ -398,3 +429,13 @@ again after you upgrade.
 
 Before going back, move monitors whose alerts you cannot miss to Telegram or a
 webhook.
+
+A version that has Gotify but not Slack sends a Slack monitor's alerts as webhook
+JSON.
+
+- Slack refuses it, because the JSON has no `text`. Canary gives up on the alert,
+  and the monitor shows `undefined answered HTTP 400`.
+- That version cannot open the monitor's edit page: it stays empty. To choose
+  another channel there, press **Select** in the list, tick the monitor and press
+  **Set alerts**.
+- The saved address stays, so Slack alerts work again after you upgrade.
