@@ -1,6 +1,6 @@
 // Compressed static files on Node.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -101,6 +101,58 @@ test("no copy for fonts, for files it would not shrink, and none older than its 
   const stale = await get("/assets/app-abc123.js", { "Accept-Encoding": "br, gzip" });
   assert.equal(stale.headers.get("content-encoding"), null);
   assert.equal(await stale.text(), await readFile(file, "utf8"));
+});
+
+test("a browser that has the file gets a 304 without it, until the content changes", async () => {
+  for (const [path, encoding] of [["/", "br"], ["/monitors/example", "gzip"], ["/status/app.js", "br"], ["/status/fonts/Geist.woff2", "br"], ["/assets/tiny-abc123.js", "identity"]] as const) {
+    const full = await get(path, { "Accept-Encoding": encoding });
+    const tag = full.headers.get("etag")!;
+    assert.match(tag, /^W\/"[\w-]{22}"$/, path);
+    assert.ok((await bytes(full)).length > 0);
+    for (const header of [tag, tag.slice(2), `"other", ${tag}`, "*"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const known = await get(path, { "Accept-Encoding": encoding, "If-None-Match": header }, method);
+        assert.deepEqual([known.status, (await bytes(known)).length], [304, 0], `${method} ${path} ${header}`);
+        for (const name of ["etag", "vary", "cache-control", "content-security-policy"]) assert.equal(known.headers.get(name), full.headers.get(name), name);
+        assert.equal(known.headers.get("content-length"), null);
+      }
+    }
+    for (const other of ['"other"', '"one,*,two"']) assert.equal((await get(path, { "If-None-Match": other })).status, 200);
+    const range = await get(path, { "If-None-Match": (await get(path)).headers.get("etag")!, Range: "bytes=0-0" });
+    assert.deepEqual([range.status, range.headers.get("content-range")], [304, null]);
+  }
+
+  const font = join(root, "status", "fonts", "Geist.woff2");
+  const old = (await get("/status/fonts/Geist.woff2")).headers.get("etag")!;
+  await writeFile(font, "a new font");
+  await utimes(font, new Date(0), new Date(0));
+  const changed = await get("/status/fonts/Geist.woff2", { "If-None-Match": old });
+  assert.deepEqual([changed.status, await changed.text()], [200, "a new font"], "also when its date is older");
+
+  await writeFile(`${font}.new`, "a new FONT");
+  await utimes(`${font}.new`, new Date(0), new Date(0));
+  await rename(`${font}.new`, font);
+  const swapped = await get("/status/fonts/Geist.woff2", { "If-None-Match": changed.headers.get("etag")! });
+  assert.deepEqual([swapped.status, await swapped.text()], [200, "a new FONT"], "also with the same date and size");
+});
+
+test("an old compressed copy sent during a change by hand is not kept once the copy is new", async () => {
+  const file = join(root, "status", "app.js");
+  const { atime, mtime } = await stat(file);
+  await writeFile(file, SCRIPT.replaceAll("canary", "finch!"));
+  await utimes(file, atime, mtime);
+  const between = await get("/status/app.js", { "Accept-Encoding": "gzip" });
+  assert.equal(gunzipSync(await bytes(between)).toString(), SCRIPT, "the copy is not older than its file");
+  precompress(root);
+  const later = await get("/status/app.js", { "Accept-Encoding": "gzip", "If-None-Match": between.headers.get("etag")! });
+  assert.equal(later.status, 200);
+  assert.match(gunzipSync(await bytes(later)).toString(), /finch/);
+});
+
+test("a missing hashed file stays a 404, also for a browser that knows the page it would fall back to", async () => {
+  const page = (await get("/")).headers.get("etag")!;
+  const missing = await get("/assets/gone-abc123.js", { "If-None-Match": page });
+  assert.deepEqual([missing.status, missing.headers.get("cache-control"), await missing.text()], [404, "no-store", "Not Found"]);
 });
 
 test("nothing outside the static folder, and no compressed API answers", async () => {
