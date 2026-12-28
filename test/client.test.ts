@@ -76,7 +76,7 @@ import { apiProblem, buildBody, emptyForm, formFrom, isPrivateHost, pauseSeconds
 import { ago, duration, every, failureText, meanShares, meter, ms as msText, names, NBSP, pct, sentence, thousands, when } from "../src/client/lib/format.ts";
 import { badSince, bars, barsLabel, certificateNote, changeText, dayDots, dayDotsLabel, detail, hero, kindOf, linkable, listing, matches, mergeDots, stateLine, tally, toShares } from "../src/client/lib/monitor.ts";
 import { href, onUnauthorized, parseRoute } from "../src/client/lib/route.ts";
-import type { ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
+import type { ApiCheck, ApiInstallation, ApiMonitor, ApiResult } from "../src/client/lib/types.ts";
 
 const NOW = new Date(2026, 11, 23, 10, 13, 0).getTime();
 const MIN = 60_000;
@@ -113,6 +113,7 @@ function monitor(extra: Partial<ApiMonitor> = {}): ApiMonitor {
     results: [],
     deadline_at: null,
     created_at: NOW - 1000 * MIN,
+    rev: "r1",
     alert_failure: null,
     ...extra,
   };
@@ -1701,6 +1702,138 @@ test("window edits use the stored exact end when only Starts changes; save plans
   assert.equal(describeStatus(soon, T0).text, "Next · today 10:13");
   assert.equal(describeStatus(soon, T0 + 8000).kind, "running");
   assert.equal(describeStatus(soon, T0 + 3_600_001).text, "Ended");
+});
+
+test("controller: a check shows its result; one that outlives a sign-out or its monitor changes nothing", async () => {
+  const fresh = monitor({ id: "m1", state: null });
+  let list = [fresh];
+  let reads = 0;
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  let resolveCheck!: (checked: ApiCheck) => void;
+  const answer = (m: ApiMonitor, status: "up" | "down" = "up") => resolveCheck({ result: { at: 5, status, message: "HTTP 503", latency_ms: null }, monitor: m });
+  let refuse!: (e: unknown) => void;
+  const c = new AppController({
+    monitors: async () => (reads++, list),
+    check: () => new Promise((resolve, reject) => void ([resolveCheck, refuse] = [resolve, reject])),
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  await c.refresh();
+  const checked = c.check("m1");
+  assert.deepEqual(c.data.checking, ["m1"]);
+  list = [monitor({ id: "m1", state: "up" })];
+  answer(list[0]);
+  await checked;
+  assert.deepEqual([c.data.checking, c.data.monitors?.[0].state], [[], "up"]);
+  await settle();
+  assert.equal(reads, 2, "the list is read again, and the side page's changes with it");
+
+  const before = c.check("m1");
+  list = [monitor({ id: "m1", state: "up", url: "https://new.example.com/", rev: "r3" })];
+  c.put(list[0]);
+  const shown = new Set<unknown>();
+  c.onChange = () => shown.add(c.data.monitors?.[0].url);
+  answer(monitor({ id: "m1", state: "up", url: "https://old.example.com/", rev: "r2" }), "down");
+  await before;
+  await settle();
+  assert.deepEqual([...shown], ["https://new.example.com/"], "an answer from before an edit is never shown");
+  assert.equal(c.data.failed?.m1?.rev, "r2", "and its failure belongs to the monitor as it was then");
+  c.onChange = undefined;
+
+  const [first, resolveFirst] = [c.check("m1"), resolveCheck];
+  const second = c.check("m1");
+  resolveFirst({ result: null, monitor: list[0] });
+  await first;
+  assert.deepEqual(c.data.checking, ["m1"], "the second check is still out");
+  answer(list[0]);
+  await second;
+  assert.deepEqual(c.data.checking, []);
+
+  // Nothing is stored about a failure, so the page keeps it, for each monitor by itself.
+  const other = monitor({ id: "m2", state: null, rev: "r7" });
+  list = [list[0], other];
+  await c.refresh();
+  const [down, resolveDown] = [c.check("m2"), resolveCheck];
+  const meanwhile = c.check("m1");
+  answer(list[0]);
+  await meanwhile;
+  // A scheduled result came between the page's last read and the check.
+  list = [list[0], { ...other, state: "up", rev: "r8" }];
+  resolveDown({ result: { at: 5, status: "down", message: "HTTP 503", latency_ms: null }, monitor: list[1] });
+  await down;
+  await settle();
+  assert.deepEqual([c.data.failed?.m2?.rev, c.data.failed?.m2?.result.message], ["r8", "HTTP 503"], "also when another monitor was checked meanwhile");
+  assert.equal(c.data.monitors?.[1].rev, "r8");
+  const again = c.check("m1");
+  answer(list[0]);
+  await again;
+  assert.equal(c.data.failed?.m2?.rev, "r8");
+  const passes = c.check("m2");
+  assert.equal(c.data.failed?.m2, undefined);
+  answer(other);
+  await passes;
+  c.drop("m2");
+  list = [list[0]];
+  await settle();
+
+  // The address is changed while a check is out, and the check after the save fails first.
+  const old = list[0];
+  const [slow, resolveSlow] = [c.check("m1"), resolveCheck];
+  list = [{ ...old, rev: "r9" }];
+  c.put(list[0]);
+  const last = c.check("m1");
+  answer(list[0], "down");
+  await last;
+  resolveSlow({ result: { at: 4, status: "down", message: "HTTP 502", latency_ms: null }, monitor: old });
+  await slow;
+  await settle();
+  assert.deepEqual([c.data.failed?.m1?.rev, c.data.failed?.m1?.result.message], ["r9", "HTTP 503"], "a late answer does not replace the failure of the last check");
+
+  const failed = c.check("m1");
+  refuse(new ApiError(0, "offline", "x"));
+  await assert.rejects(failed);
+  assert.deepEqual([c.data.checking, c.data.monitors?.length], [[], 1], "a failed check leaves the list");
+
+  const deleted = c.check("m1");
+  c.drop("m1");
+  list = [];
+  answer(fresh);
+  await deleted;
+  await settle();
+  assert.deepEqual(c.data.monitors, [], "a monitor deleted meanwhile does not come back");
+
+  const late = c.check("m1");
+  await c.signOut();
+  answer(fresh);
+  await late;
+  assert.deepEqual(c.data, {}, "nothing from before a sign-out");
+});
+
+test("controller: a list read before a monitor was added, checked or deleted here is read again, never shown", async () => {
+  const reads: ((list: ApiMonitor[]) => void)[] = [];
+  const failures: ((e: unknown) => void)[] = [];
+  const c = new AppController({
+    monitors: () => new Promise((resolve, reject) => void (reads.push(resolve), failures.push(reject))),
+    signOut: async () => {},
+    describe: () => "failed",
+  });
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  void c.refresh();
+  c.put(monitor({ id: "new", state: "up" }));
+  reads[0]([]);
+  await settle();
+  assert.deepEqual([c.data.monitors?.map((m) => m.id), reads.length], [["new"], 2]);
+  failures[1](new ApiError(0, "offline", "x"));
+  await settle();
+  assert.deepEqual(c.data.monitors?.map((m) => m.id), ["new"], "also when the second read fails");
+  void c.refresh();
+  c.drop("new");
+  reads[2]([monitor({ id: "new" })]);
+  await settle();
+  assert.equal(c.data.monitors?.length, 0);
+  reads[3]([monitor({ id: "other" })]);
+  await settle();
+  assert.deepEqual([c.data.monitors?.map((m) => m.id), reads.length], [["other"], 4]);
 });
 
 test("controller: a cancelled request is not an error, a good read clears the error, and an old request cannot release the new one", async () => {

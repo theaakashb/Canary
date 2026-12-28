@@ -125,6 +125,8 @@ export function EditPage({ data, actions, existing, kind }: { data: Data; action
           : existing
         : await api.create(built.body);
       actions.put(saved);
+      // Show at once whether the address works. If this fails, the next scheduled check tells.
+      if (saved.type === "pull" && !saved.paused && !saved.maintenance && saved !== existing) actions.check(saved.id).catch(() => undefined);
       actions.navigate(`/monitors/${encodeURIComponent(saved.id)}`);
       // The API drops a token when the address moves to another server, scheme or port.
       const tokenDropped = existing?.notify_ntfy_token_set && saved.notify_type === "ntfy" && !saved.notify_ntfy_token_set && !("notify_ntfy_token" in built.body);

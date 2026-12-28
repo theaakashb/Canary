@@ -42,3 +42,27 @@ test("HOME_ROUTES adds bindings to production and none to Previews; without it t
     delete process.env.HOME_ROUTES;
   }
 });
+
+test("PLACEMENT_REGION places production and binds the Worker to itself; without it, and in Previews, nothing changes", () => {
+  const production = () => config({ isPreview: false, mode: "production" }).worker;
+  const preview = () => config({ isPreview: true, mode: "production" }).worker;
+  const [before, previewBefore] = [production(), preview()];
+  assert.ok(!("placement" in before));
+  assert.ok(!("SELF" in before.env) && !("SELF_NAME" in before.env));
+  try {
+    process.env.PLACEMENT_REGION = " ";
+    assert.deepEqual(production(), before);
+    process.env.PLACEMENT_REGION = "aws:us-east-1";
+    assert.deepEqual(production(), {
+      ...before,
+      placement: { region: "aws:us-east-1" },
+      env: { ...before.env, SELF: { type: "worker", worker: before.name }, SELF_NAME: { type: "text", value: before.name } },
+    });
+    assert.deepEqual(preview(), previewBefore);
+    process.env.PLACEMENT_REGION = "us-east-1";
+    assert.throws(production, /PLACEMENT_REGION must be a cloud region such as/);
+    assert.deepEqual(preview(), previewBefore);
+  } finally {
+    delete process.env.PLACEMENT_REGION;
+  }
+});

@@ -9,7 +9,7 @@ import { deliverAlerts } from "../src/alerts/deliver.ts";
 import { alertContent, reminderContent, testContent } from "../src/alerts/format.ts";
 import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS, type AlertLimits } from "../src/alerts/limits.ts";
 import { nodeMail } from "../src/alerts/node-mail.ts";
-import { runScheduledTick } from "../src/alerts/run.ts";
+import { runScheduledTick, type ScheduledTickReport } from "../src/alerts/run.ts";
 import { mailMessage, type MailConnect, type MailSocket } from "../src/alerts/smtp.ts";
 import { applyBulk, parseBulkBody } from "../src/api/bulk.ts";
 import { limitsFor } from "../src/api/limits.ts";
@@ -21,6 +21,7 @@ import { apiProblem, buildBody, emptyForm, formFrom, withChannel, withoutChannel
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { CLOUDFLARE_LIMITS } from "../src/scheduler/limits.ts";
+import { startNodeScheduler } from "../src/scheduler/node-timer.ts";
 import { applyPush, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
 import { syncCopiedChannels } from "../src/sync/channel.ts";
 import { getMonitor, insertMonitor, recordingAdapter, resetBackend, resetScheduler, d1, sqlite, useBackends, bothAdapters as both } from "./helpers/backends.ts";
@@ -296,6 +297,16 @@ both("a down and a recovery arrive; a refused recipient is given up at once, a 4
   const row = await adapter.prepare("SELECT error FROM alert_status WHERE monitor_id = 'a'").first<{ error: string }>();
   assert.equal(row?.error, "the mail server answered 550: it refused the recipient");
   assert.ok(!logs.join("\n").includes(PASSWORD), logs.join("\n"));
+});
+
+test("the Node timer sends email", async () => {
+  await insertMonitor(sqlite.adapter, { id: "a", name: "Website", ...stored(local()) });
+  await push(sqlite.adapter, "a", Date.now(), "down");
+  const report = await new Promise<ScheduledTickReport>((resolve, reject) => {
+    const scheduler = startNodeScheduler(sqlite.adapter, { periodMs: 60_000, alertLimits: LIMITS, onTick: (_tick, whole) => void scheduler.stop().then(() => resolve(whole)), onError: reject });
+  });
+  assert.equal(report.alerts?.sent, 1);
+  assert.match(subject(mail.mails[0]!.data), /^Website: .*down/);
 });
 
 both("an answer lost after the message is sent again, with the same Message-ID", async (adapter) => {

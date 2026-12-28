@@ -91,7 +91,8 @@ are also what a browser script should look for.
 
 Three things that mislead:
 
-- An open page refreshes itself once a minute. Reload to see a new state sooner.
+- An open page refreshes itself once a minute, and after a save, a resume or "Check
+  now". Reload to see any other new state sooner.
 - "Up" and "Down" are also a table heading and a chart legend. Read the state in
   the monitor's side page, on the line under its name. It can hold more than the
   state, such as `Down · 42 s`.
@@ -112,7 +113,8 @@ The browser console shows 401 errors before you sign in. Those are expected.
 1. Open `/add`. Set "Name" to `Website - Example`, "Address" to `$TARGET_URL/`
    and "Check every" to 10 seconds. Under alerts choose "Webhook" and set
    "Webhook address" to `$TARGET_URL/`. Press "Save".
-2. The side page opens at "No data". Reload after about 10 seconds: "Up".
+2. The side page opens and says "Up" within a second or so, without a reload. Press
+   "Check now". Expect "Checked. HTTP 200."
 3. Press "Send test alert". Expect "Test sent through Webhook." and a new line in
    `alerts.log`.
 4. Run `touch "$CHECK_DIR/down"`. Within about 30 seconds a reload shows "Down",

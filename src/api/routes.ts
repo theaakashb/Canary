@@ -101,6 +101,7 @@ import { AGENT_MAX_PER_DAY, CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from ".
 import { badgeHeaders, badgeNotFound, badgeSvg, badgeUnknownSvg } from "./badge.ts";
 import { changeAgentConfig, newAgentSecret, previewAgentMessage, readAgent, testAgent } from "../alerts/agent.ts";
 import { checkTarget } from "../scheduler/target.ts";
+import { checkNow } from "../scheduler/check-now.ts";
 import { hasBodyCheck } from "../scheduler/keyword.ts";
 import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
 import { confirmSyncHandler, getSyncStatusHandler, syncCopyHandler } from "./sync.ts";
@@ -734,6 +735,29 @@ async function testAlert(c: Context<ApiEnv>): Promise<Response> {
   return errorResponse(c, 409, result.reason, result.error);
 }
 
+/** Check one pull monitor now; answers what came back and the monitor as the check left it. */
+async function checkMonitorNow(c: Context<ApiEnv>): Promise<Response> {
+  const id = c.req.param("id") ?? "";
+  const row = await getMonitorRow(c.env.DB!, id);
+  if (row === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  if (row.type !== "pull") return errorResponse(c, 400, "invalid_request", "a push monitor has no check to run");
+  // A window that has begun counts from now, also before a tick has paused its monitors.
+  if (row.paused !== 0 || activeMaintenanceFor(await readMaintenanceWindows(c.env.DB!), id, Date.now()) !== null) {
+    return errorResponse(c, 409, "paused", "the monitor is paused");
+  }
+  const tools = await c.env.CHECK_TOOLS?.();
+  if (tools === undefined) return errorResponse(c, 503, "unavailable", "this server cannot run checks");
+  const at = Date.now();
+  const checked = await checkNow(c.env.DB!, row, { ...tools, signal: c.req.raw.signal, copyOn: copyReadOnly(c) });
+  const found = await getMonitorWithDays(c.env.DB!, id, Date.now());
+  if (found === null) return errorResponse(c, 404, "not_found", "monitor not found");
+  const [monitor] = await present(c, [found.row], new Map([[id, found.days]]));
+  // Changed meanwhile, for example its address: the result says nothing about the monitor in this answer.
+  const { status, message, latencyMs } = (checked?.rev === found.row.rev ? checked?.result : null) ?? {};
+  const result = status === undefined ? null : { at, status, message, latency_ms: latencyMs };
+  return c.json({ result, monitor }, 200, { "Cache-Control": "no-store" });
+}
+
 type PauseRequest = { ok: true; durationSeconds: number | null } | { ok: false; response: Response };
 
 /** An optional JSON body `{ "duration_seconds": n }`; no body means open-ended. */
@@ -1049,8 +1073,8 @@ export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => numb
     await next();
     if (c.req.method === "GET") return;
     resetPublicStatusCache();
-    // A test alert changes no monitor, so it leaves the snapshot alone.
-    if (c.req.path.endsWith("/test-alert")) return;
+    // A test alert changes no monitor, and a check's result waits for the next rebuild as a tick's does.
+    if (c.req.path.endsWith("/test-alert") || c.req.path.endsWith("/check")) return;
     if (
       c.res.status < 400 &&
       (c.req.path.startsWith("/api/v1/monitors") || c.req.path.startsWith("/api/v1/maintenance-windows")) &&
@@ -1074,6 +1098,7 @@ export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => numb
   v1.delete("/monitors/:id", needsDatabase, removeMonitor);
   v1.post("/monitors/:id/pause", needsDatabase, (c) => setPaused(c, true));
   v1.post("/monitors/:id/resume", needsDatabase, (c) => setPaused(c, false));
+  v1.post("/monitors/:id/check", needsDatabase, checkMonitorNow);
   v1.post("/monitors/:id/test-alert", needsDatabase, testAlert);
   v1.get("/maintenance-windows", needsDatabase, listMaintenanceWindows);
   v1.post("/maintenance-windows", needsDatabase, createMaintenanceWindow);

@@ -81,7 +81,7 @@ function base64UrlToBytes(text: string): Uint8Array | null {
   }
 }
 
-async function signingKey(purpose: "canary-session-v1" | "canary-alert-server-v1", token: string) {
+async function signingKey(purpose: "canary-session-v1" | "canary-alert-server-v1" | "canary-tick-v1", token: string) {
   // The signing key is derived from the admin token, so rotating the token
   // invalidates every existing session. The token itself never enters the cookie.
   const material = await sha256(`${purpose}\0${token}`);
@@ -108,11 +108,15 @@ export async function alertServerMarker(token: string) {
   };
 }
 
-async function signSession(payload: string, token: string): Promise<string> {
-  const key = await signingKey("canary-session-v1", token);
-  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(payload));
+async function sign(purpose: Parameters<typeof signingKey>[0], payload: string, token: string): Promise<string> {
+  const signature = await crypto.subtle.sign("HMAC", await signingKey(purpose, token), encoder.encode(payload));
   return bytesToBase64Url(new Uint8Array(signature));
 }
+
+const signSession = (payload: string, token: string) => sign("canary-session-v1", payload, token);
+
+/** Proves that a call comes from this Worker itself (see src/placed-tick.ts). */
+export const signTickCall = (payload: string, token: string) => sign("canary-tick-v1", payload, token);
 
 /** The cookie value holds only the expiry and a signature, never the token. */
 export async function createSessionValue(expiresAt: number, token: string): Promise<string> {

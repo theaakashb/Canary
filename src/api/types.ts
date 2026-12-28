@@ -1,5 +1,6 @@
 import type { MailConnect } from "../alerts/smtp.ts";
 import type { DbAdapter } from "../db/types.ts";
+import type { CheckTools } from "../scheduler/tick.ts";
 
 export type ApiTarget = "cloudflare" | "node";
 
@@ -23,6 +24,8 @@ export interface ApiBindings {
   SYNC_URL?: string;
   /** Cloudflare only, written by the build: home origins and their bindings (see home-routes.ts). */
   HOME_ROUTES?: unknown;
+  /** Set by both entrypoints: what the scheduler checks with, for a check on request. */
+  CHECK_TOOLS?: () => CheckTools | Promise<CheckTools>;
 }
 
 export interface ApiEnv {

@@ -23,6 +23,12 @@ export interface ApiResult {
   latency_ms: number | null;
 }
 
+/** What a check on request answers. `result` is null when Canary could not tell, or the monitor was changed meanwhile. */
+export interface ApiCheck {
+  result: ApiResult | null;
+  monitor: ApiMonitor;
+}
+
 export interface ApiSubCheck {
   name: string;
   state: ApiState;
@@ -92,6 +98,8 @@ export interface ApiMonitor {
   results: ApiResult[];
   deadline_at: number | null;
   created_at: number;
+  /** Differs after every change, a result included. It says nothing about which of two is newer. */
+  rev: string;
   alert_failure?: ApiAlertFailure | null;
   // Groups and thirty days.
   group?: string | null;

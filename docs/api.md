@@ -55,6 +55,7 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `DELETE` | `/api/v1/monitors/:id` | Delete a monitor and its rollups, events and alerts. 204, or 404. |
 | `POST` | `/api/v1/monitors/:id/pause` | Pause one monitor. Optional `{"duration_seconds": n}` for a timed pause. |
 | `POST` | `/api/v1/monitors/:id/resume` | Resume one monitor. |
+| `POST` | `/api/v1/monitors/:id/check` | Check a web or port monitor now and return the result. See [Check now](#check-now). |
 | `POST` | `/api/v1/monitors/:id/test-alert` | Send a test alert through the monitor's notification channel. See [Test alerts](#test-alerts). |
 | `GET` | `/api/v1/monitors/:id/uptime` | Uptime over 24 hours, 7 and 30 days, and the latest state changes. See [Uptime figures](#uptime-figures). |
 | `GET` | `/api/v1/monitors/:id/history` | Hourly figures for 7 days and daily figures for a year. See [Uptime figures](#uptime-figures). |
@@ -124,7 +125,7 @@ A monitor is `type: "push"` or `type: "pull"`.
 | `group` | `null` | Optional group name for the admin list; `null` or empty is no group. Never public. See [Groups](#groups). |
 | `on_public_page` | `true` | Boolean. `false` hides the monitor from the public page and turns off its badge. See [Choose the monitors](#choose-the-monitors). |
 
-Monitor answers also include `pause_reason`: `"manual"`, `"maintenance"` or `null` (unpaused), and `maintenance`: `null`, or `{"id", "name", "ends_at"}` for the active maintenance window covering the monitor.
+Monitor answers also include `rev`, a text that changes when a result, a pause or an edit of the monitor is stored. It is read-only, and only good for comparing whether two answers show the same state. They also include `pause_reason`: `"manual"`, `"maintenance"` or `null` (unpaused), and `maintenance`: `null`, or `{"id", "name", "ends_at"}` for the active maintenance window covering the monitor.
 
 Unknown fields are refused with 400.
 
@@ -166,6 +167,23 @@ curl -X POST https://canary.example.com/api/v1/monitors \
 Add `"keyword":"ok"` to require an exact, case-sensitive text in the response
 body; `null` or `""` clears it on `PATCH`. On Cloudflare a keyword monitor
 counts towards 4 keyword checks a minute, and at most 4 run in one tick.
+
+## Check now
+
+`POST /api/v1/monitors/:id/check` checks one web or port monitor at once and answers when the check is over, so allow for the monitor's timeout. No body. The admin page uses it after you save or resume a monitor, and for its **Check now** button.
+
+| Status | Body | When |
+|---|---|---|
+| `200` | `{"result": {"at", "status", "message", "latency_ms"}, "monitor": {...}}` | The check ran. `status` is `up`, `degraded` or `down`. `result` is `null` if Canary could not tell, for example for a home device behind a tunnel that is down, or if the monitor was changed, paused or checked by the scheduler meanwhile. |
+| `400` | `{"error": "invalid_request", ...}` | A push monitor: it waits for your heartbeats. |
+| `409` | `{"error": "paused", ...}` | The monitor is paused or in a maintenance window. |
+| `404` | `{"error": "not_found", ...}` | No such monitor. |
+
+A successful check counts like a scheduled one. It can bring a monitor back up, and the next scheduler run sends that alert, normally within a minute on Cloudflare and 10 seconds on Docker. The next scheduled check follows one interval later.
+
+A failed check only tells you what went wrong. Canary does not store or count it, so asking for checks can never mark a monitor as `down`; only scheduled checks can.
+
+If the monitor is changed, paused or checked by the scheduler while your check runs, that change stays and your check's result is dropped.
 
 ## Test alerts
 

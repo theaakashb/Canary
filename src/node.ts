@@ -14,7 +14,7 @@ import { assetNotFound, isHashedAssetPath, publicPageFile, withPageHeaders } fro
 import { applyMigrations } from "./db/schema.ts";
 import { createSqliteAdapter, type SqliteAdapter } from "./db/sqlite.ts";
 import { serveFiles } from "./static-files.ts";
-import { startNodeScheduler, type NodeScheduler } from "./scheduler/node-timer.ts";
+import { NODE_CHECK_TOOLS, startNodeScheduler, type NodeScheduler } from "./scheduler/node-timer.ts";
 
 export const DEFAULT_STATIC_ROOT = "dist/client";
 export const DEFAULT_DATABASE_PATH = "canary.db";
@@ -138,6 +138,7 @@ export function startServer(options: {
       SYNC_TOKEN: process.env.SYNC_TOKEN,
       SYNC_URL: process.env.SYNC_URL,
       TARGET: "node",
+      CHECK_TOOLS: () => NODE_CHECK_TOOLS,
       CONNECT_MAIL: nodeMail,
       STARTED_AT: health.startedAt,
       TICK_FAILED_AT: health.tickFailedAt,
