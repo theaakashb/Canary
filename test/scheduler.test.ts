@@ -462,8 +462,11 @@ both("a check that cannot finish before the tick's deadline waits for the next t
 
 test("a huge response body is not read", async () => {
   const row = (await insertPull(sqlite.adapter, "huge", targets.url("/huge?m=huge"), H - MIN)) as MonitorRecord;
-  const outcome = await runHttpCheck(row, NODE, { fetch });
-  assert.equal(outcome.result?.status, "up", "answered at the headers: the body never ends, so waiting for it would be a timeout");
+  const started = Date.now();
+  // The body never ends, so reading it would take the whole 5 s.
+  const outcome = await runHttpCheck({ ...row, timeout_ms: 5000 }, { ...NODE, maxTimeoutMs: 5000 }, { fetch });
+  assert.equal(outcome.result?.status, "up");
+  assert.ok(Date.now() - started < 4000, "answered at the headers");
   await new Promise((resolve) => setTimeout(resolve, 100));
   // The server keeps writing until the client goes away; socket buffers hold a few MB at most.
   assert.ok(targets.hugeBytesWritten() < 16 * 1024 * 1024, `${targets.hugeBytesWritten()} bytes sent`);
