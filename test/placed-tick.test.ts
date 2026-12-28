@@ -37,12 +37,13 @@ type Self = (request: MfRequest, forward: () => Promise<MfResponse>) => Promise<
  * A Canary with one web monitor. Every tick that ran sends one heartbeat, so
  * `ticks` counts them. `self` stands between the Worker and itself; "direct"
  * is a plain service binding, undefined is a Canary without the setting.
+ * `selfName` is the name the build writes with it, null for a SELF bound by hand.
  */
-async function canary(options: { self?: Self | "direct"; adminToken?: string; allowed?: string; home?: () => void; siteDown?: boolean } = {}) {
+async function canary(options: { self?: Self | "direct"; selfName?: string | null; adminToken?: string; allowed?: string; home?: () => void; siteDown?: boolean } = {}) {
   const calls: { url: string; header: string }[] = [];
   const seen = { ticks: 0, checks: 0 };
   const alerts = { sent: 0 };
-  const { self } = options;
+  const { self, selfName = "canary" } = options;
   const mf: Miniflare = new Miniflare(
     convertV4MiniflareOptions({
       name: "canary",
@@ -54,6 +55,7 @@ async function canary(options: { self?: Self | "direct"; adminToken?: string; al
         ADMIN_TOKEN: options.adminToken ?? ADMIN_TOKEN,
         ALLOWED_CLIENTS: options.allowed ?? "192.0.2.1",
         HEARTBEAT_URL: "https://heartbeat.example.com/",
+        ...(self === undefined || selfName === null ? {} : { SELF_NAME: selfName }),
         ...(options.home ? { HOME_ROUTES: { "http://10.0.0.5": "HOME_ROUTE_1" } } : {}),
       },
       serviceBindings: {
@@ -85,7 +87,7 @@ async function canary(options: { self?: Self | "direct"; adminToken?: string; al
 }
 
 const steps = (calls: { header: string }[]) => calls.map(({ header }) => header.split(".")[0]);
-const signed = async (step: string, at = Date.now(), token = ADMIN_TOKEN) => `${step}.${at}.${await signTickCall(`${step}.${at}`, token)}`;
+const signed = async (step: string, at = Date.now(), token = ADMIN_TOKEN, as = "canary.call") => `${step}.${at}.${await signTickCall(`${as}.${step}.${at}`, token)}`;
 
 describe("placed tick", { concurrency: 4 }, () => {
   test("without the setting the tick runs where Cloudflare starts it", async () => {
@@ -131,6 +133,26 @@ describe("placed tick", { concurrency: 4 }, () => {
       assert.deepEqual(seen, { ticks: 1, checks: 1 });
     });
   }
+
+  test("a SELF bound by hand is not called when the build did not place the Worker", async () => {
+    const { cron, seen, calls } = await canary({ self: (_request, forward) => forward(), selfName: null });
+    assert.equal((await cron()).outcome, "ok");
+    assert.deepEqual(calls, []);
+    assert.deepEqual(seen, { ticks: 1, checks: 1 });
+  });
+
+  test("another Canary with the same admin token, placed or not, runs no tick for this one", async () => {
+    for (const selfName of ["canary-2", null]) {
+      const other = await canary({ self: "direct", selfName });
+      const { cron, seen, calls } = await canary({
+        self: (request) => other.mf.dispatchFetch(request.url, { method: request.method, headers: { "Canary-Tick": request.headers.get("Canary-Tick")! } }),
+      });
+      assert.equal((await cron()).outcome, "ok");
+      assert.deepEqual(steps(calls), ["ready"]);
+      assert.deepEqual(seen, { ticks: 1, checks: 1 });
+      assert.deepEqual(other.seen, { ticks: 0, checks: 0 });
+    }
+  });
 
   test("a second call that fails is never repeated, whether or not its tick ran", async () => {
     for (const ran of [false, true]) {
@@ -208,6 +230,8 @@ describe("placed tick", { concurrency: 4 }, () => {
         await signed("run", old),
         await signed("run", Date.now() + 120_000),
         await signed("stop"),
+        await signed("run", Date.now(), ADMIN_TOKEN, "canary-2.call"),
+        await signed("run", Date.now(), ADMIN_TOKEN, "canary.answer"),
       ];
       for (const method of ["GET", "POST"]) {
         const usual = await answer(URL_OF_TICK, method);

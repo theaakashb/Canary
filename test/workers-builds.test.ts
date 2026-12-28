@@ -353,18 +353,20 @@ test("HOME_ROUTES: a broken list stops the build without quoting it, and a Previ
 
 test("PLACEMENT_REGION: setting, changing and removing it deploys over a dashboard change, and any other change still stops", TIMEOUT, async () => {
   const self = { name: "SELF", type: "service", service: "canary", environment: "production" };
+  const selfName = { name: "SELF_NAME", type: "plain_text", text: "canary" };
   const other = { name: "OTHER", type: "service", service: "another-worker", environment: "production" };
   const placed = { placement_mode: "targeted" };
   const cases: [string, Record<string, unknown>[], Record<string, unknown>, string, RegExp | null][] = [
     ["first time", [], {}, "aws:us-east-1", null],
-    ["set before", [self], placed, "aws:us-east-1", null],
-    ["taken out", [self], placed, "", null],
-    ["another binding", [self, other], placed, "aws:us-east-1", /besides the placement: "OTHER"/],
-    ["a variable", [self, { name: "EXTRA", type: "plain_text", text: "x" }], placed, "", /besides the placement: EXTRA\./],
+    ["set before", [self, selfName], placed, "aws:us-east-1", null],
+    ["taken out", [self, selfName], placed, "", null],
+    ["another binding", [self, selfName, other], placed, "aws:us-east-1", /besides the placement: "OTHER"/],
+    ["a variable", [self, selfName, { name: "EXTRA", type: "plain_text", text: "x" }], placed, "", /besides the placement: EXTRA\./],
     // A binding somebody made by hand under the same name is not this build's to replace.
     ["another SELF, no region", [{ ...self, service: "another-worker" }], {}, "", /- +service: "another-worker"/],
     ["another SELF, a region", [{ ...self, service: "another-worker" }], {}, "aws:us-east-1", /besides the placement: services\./],
-    ["SELF to a named entrypoint", [{ ...self, entrypoint: "Admin" }], placed, "", /besides the placement: services\./],
+    ["SELF to a named entrypoint", [{ ...self, entrypoint: "Admin" }, selfName], placed, "", /besides the placement: services\./],
+    ["another name by hand", [self, { ...selfName, text: "canary-2" }], placed, "", /besides the placement: SELF_NAME\./],
     ["Smart placement by hand, then a region", [], { placement_mode: "smart" }, "aws:us-east-1", /besides the placement: placement\./],
     ["a placement by hand", [], { placement_mode: "smart" }, "", /- +mode: "smart"/],
   ];
@@ -386,8 +388,8 @@ test("PLACEMENT_REGION: setting, changing and removing it deploys over a dashboa
       }
       assert.equal(run.status, 0, `${name}: ${run.output}`);
       assert.deepEqual(metadata?.placement, region === "" ? undefined : { mode: "targeted", region }, name);
-      const bound = metadata?.bindings.find((binding) => binding.name === "SELF");
-      assert.deepEqual(bound, region === "" ? undefined : { name: "SELF", type: "service", service: "canary" }, name);
+      const bound = metadata?.bindings.filter((binding) => binding.name.startsWith("SELF"));
+      assert.deepEqual(bound, region === "" ? [] : [selfName, { name: "SELF", type: "service", service: "canary" }], name);
     } finally {
       await api.close();
     }

@@ -2,6 +2,9 @@ import { bindings, defineConfig, triggers } from "cf/config";
 import * as entrypoint from "./src/cloudflare.ts" with { type: "cf-worker" };
 import { parseHomeRoutes } from "./src/home-routes-build.ts";
 
+/** A renamed Worker must also call itself by its new name, so there is one place for it. */
+const WORKER = { name: "canary" } as const;
+
 /**
  * Bindings for the devices listed in the build variable HOME_ROUTES, and the
  * variable that maps their origins to them. Previews never get any.
@@ -29,14 +32,14 @@ function placement(isPreview: boolean) {
   }
   return {
     config: { placement: { region } },
-    // This Worker itself: the same as `name` below.
-    env: { SELF: bindings.worker({ worker: "canary" }) },
+    // This Worker itself, and its name to sign the calls with.
+    env: { SELF: bindings.worker({ worker: WORKER.name }), SELF_NAME: bindings.text(WORKER.name) },
   };
 }
 
 export default defineConfig(({ isPreview }) => ({
   worker: {
-    name: "canary",
+    ...WORKER,
     compatibilityDate: "2026-12-22",
     entrypoint,
     // Previews get no Cron Trigger (cf previews deploy refuses one), so a

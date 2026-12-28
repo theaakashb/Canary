@@ -78,7 +78,7 @@ function readComparison(lines: string[], placed: boolean, name: string): { ours:
   // A binding to itself shows that PLACEMENT_REGION was set before; without it a placement was chosen by hand.
   const ourPlacement = placed || (removes('binding: "SELF"') && removes(`service: "${name}"`));
   // What the build writes, and the environment Cloudflare may add to it. Anything else was set by hand.
-  const written = ['binding: "SELF"', `service: "${name}"`, 'environment: "production"'];
+  const written = ['binding: "SELF"', `service: "${name}"`, 'environment: "production"', `SELF_NAME: "${name}"`];
   const others = new Set<string>();
   let section = "";
   let variable = "";
@@ -89,7 +89,7 @@ function readComparison(lines: string[], placed: boolean, name: string): { ours:
     if (key !== undefined && indent.length === 4) variable = key;
     const isHome = section === "vpc_services" || (section === "vars" && variable === "HOME_ROUTES");
     home ||= isHome;
-    const isPlacement = ourPlacement && (section === "placement" || section === "services");
+    const isPlacement = ourPlacement && (section === "placement" || section === "services" || (section === "vars" && variable === "SELF_NAME"));
     placement ||= isPlacement;
     if (sign !== "-") continue;
     if (section === "vpc_services") {
@@ -97,7 +97,7 @@ function readComparison(lines: string[], placed: boolean, name: string): { ours:
       if (key === "binding" && !value.startsWith(' "HOME_')) others.add(value.trim());
     } else if (isPlacement) {
       if (section === "placement" ? value.trim() === '"smart"' : key !== undefined && indent.length > 2 && !written.includes(`${key}:${value}`)) {
-        others.add(key === "binding" ? value.trim() : section);
+        others.add(key === "binding" ? value.trim() : section === "vars" ? variable : section);
       }
     } else if (!isHome) others.add(section === "vars" && variable !== "" ? variable : section);
   }
