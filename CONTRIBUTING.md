@@ -90,8 +90,10 @@ reuse a tag that was published: people rely on a version staying the same.
 
 GitHub may create a new package as private. If the step "Anyone can pull it"
 fails on the first release, make the package public in its settings, then
-choose "Re-run failed jobs" on that run. A pull request that changes the image or this workflow runs all of it
-except the last job, which publishes.
+choose "Re-run failed jobs" on that run.
+
+A pull request that changes the image or this workflow runs all of it except
+the last job, which publishes.
 
 ## Build
 
