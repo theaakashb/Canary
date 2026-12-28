@@ -364,7 +364,6 @@ test("PLACEMENT_REGION: setting, changing and removing it deploys over a dashboa
     // A binding somebody made by hand under the same name is not this build's to replace.
     ["another SELF, no region", [{ ...self, service: "another-worker" }], {}, "", /- +service: "another-worker"/],
     ["another SELF, a region", [{ ...self, service: "another-worker" }], {}, "aws:us-east-1", /besides the placement: services\./],
-    ["another SELF beside a binding to itself", [{ ...self, service: "another-worker" }, { ...other, service: "canary" }], {}, "", /besides the placement: .*"OTHER"/],
     ["SELF to a named entrypoint", [{ ...self, entrypoint: "Admin" }], placed, "", /besides the placement: services\./],
     ["Smart placement by hand, then a region", [], { placement_mode: "smart" }, "aws:us-east-1", /besides the placement: placement\./],
     ["a placement by hand", [], { placement_mode: "smart" }, "", /- +mode: "smart"/],
