@@ -165,7 +165,7 @@ address:
 
 ```sh
 # 192.168.1.20 is the host's address on the LAN. Use your own.
-docker run -d --name canary -p 192.168.1.20:3000:3000 canary
+docker run -d --name canary -p 192.168.1.20:3000:3000 ghcr.io/theaakashb/canary:0.1.0
 ```
 
 With Compose:
@@ -173,7 +173,7 @@ With Compose:
 ```yaml
 services:
   canary:
-    image: canary
+    image: ghcr.io/theaakashb/canary:0.1.0
     ports:
       - "192.168.1.20:3000:3000"
 ```
@@ -201,7 +201,7 @@ and forwards requests to Canary.
    ```yaml
    services:
      canary:
-       image: canary
+       image: ghcr.io/theaakashb/canary:0.1.0
        environment:
          TRUSTED_PROXIES: cloudflared
          ALLOWED_CLIENTS: home.example.com

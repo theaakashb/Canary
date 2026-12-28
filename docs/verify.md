@@ -192,7 +192,7 @@ it needs.
 
 - The Cloudflare target. `npm run dev` runs it locally; see
   [Contributing](../CONTRIBUTING.md#running-locally).
-- The Docker image, whose health route CI checks.
+- The Docker image. CI builds it and runs `scripts/check-image.sh` on it.
 - Telegram, Discord, Slack, ntfy and Gotify alerts. [Alerts](alerts.md) covers their
   setup; test them with your own account.
 - [Port checks](port-checks.md) and the [Uptime Kuma import](import.md).
