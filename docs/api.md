@@ -439,7 +439,7 @@ A hidden monitor is in no answer that works without signing in. The page and `/a
 Canary stops sending the monitor as soon as the change is saved, whatever the refresh setting is. Older answers can still be around for a short time:
 
 - On Cloudflare, another server instance can send the answer it holds in memory for up to 5 seconds.
-- A browser, or a shared cache between it and Canary, can keep an answer or a badge for what is left of its `max-age`, which is at most the refresh setting (1, 5 or 15 minutes). Canary asks CDNs not to keep badges, but not every shared cache reads that header.
+- A browser, or a shared cache between it and Canary, can keep an answer or a badge for what is left of its `max-age`, which is at most the refresh setting (1, 5 or 15 minutes). Canary asks CDNs not to keep badges, but not every shared cache reads that header. A cache that cannot reach Canary when that time is over may use its old copy for longer.
 - A page that is already open shows the monitor until its next successful refresh. A page in a background tab waits until someone returns to it.
 - Canary cannot take back a copy that somebody saved, or one held by a proxy that ignores the cache headers.
 
@@ -495,7 +495,7 @@ curl -X PATCH https://canary.example.com/api/v1/settings \
   -d '{"public_refresh_seconds":300}'
 ```
 
-Call the setting R. The answer comes from one stored snapshot for the whole deployment, whatever the query string. It is rebuilt once it is R / 2 old (30 seconds at the default), and `Cache-Control: public, max-age=N` gives the browser what is left of R. So an answer is at most R + 5 seconds old (65, 305 or 905 seconds), counting the stored snapshot and the browser's cache together, and 5 seconds allowed for overlapping requests.
+Call the setting R. The answer comes from one stored snapshot for the whole deployment, whatever the query string. It is rebuilt once it is R / 2 old (30 seconds at the default), and `Cache-Control: public, max-age=N` gives the browser what is left of R. So an answer that is still fresh is at most R + 5 seconds old (65, 305 or 905 seconds), counting the stored snapshot and the browser's cache together, and 5 seconds allowed for overlapping requests.
 
 **An open page:**
 
@@ -532,7 +532,7 @@ A page alone asks every R. When other visitors keep the stored answer fresh, a p
 - Its headers forbid scripts and framing, and the name is escaped.
 - It is built from the same stored snapshot as `/api/status`, with the same cache time, so a badge is never older than the public page would be.
 - A browser keeps it for what is left of its `max-age`. Canary asks CDNs not to keep it (`CDN-Cache-Control: no-store`), but a shared cache that does not read this header can keep it as long as a browser does.
-- After public status is switched off, Canary answers 404 as soon as the change is saved. On Cloudflare, another server instance can still send the badge it holds in memory for up to 5 seconds. A browser or a shared cache can keep an earlier badge for what was left of its `max-age`.
+- After public status is switched off, Canary answers 404 as soon as the change is saved. On Cloudflare, another server instance can still send the badge it holds in memory for up to 5 seconds. A browser or a shared cache can keep an earlier badge for what was left of its `max-age`, or longer while it cannot reach Canary.
 - When no answer young enough is available, or the snapshot cannot be read or rebuilt, the badge answers 200 with a small grey badge that says "unknown", carries no monitor name, and is never cached. A page embedding it then shows no broken image. Unlike `/api/status`, a badge does not answer 503.
 - Badges recover by themselves once the database works again.
 
