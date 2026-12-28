@@ -45,6 +45,8 @@ export interface SyncMonitorPayload {
   json_value?: string;
   /** Sent only when it is not the default, for the same reason. */
   failures_for_down?: number;
+  /** Sent only as `false`, for the same reason. What its absence means depends on `PUBLIC_CHOICE_HEADER`. */
+  on_public_page?: boolean;
   group: string | null;
   push_token: string | null;
   push_limit_per_hour: number;
@@ -82,6 +84,8 @@ export interface KeepPayload {
   name: string;
   /** When this monitor's address first could not be looked up (epoch ms). */
   since: number;
+  /** As on a copied monitor: hiding also reaches a copy that is otherwise kept as it is. */
+  on_public_page?: boolean;
 }
 
 export interface SyncPayload {
@@ -104,7 +108,7 @@ export type ResolveHost = (hostname: string) => Promise<readonly string[]>;
 
 const MONITOR_FIELDS = new Set([
   "id", "name", "type", "interval_seconds", "grace_seconds", "url", "method", "expected_status",
-  "timeout_ms", "latency_threshold_ms", "follow_redirects", "keyword", "keyword_inverted", "json_path", "json_value", "failures_for_down", "group", "push_token",
+  "timeout_ms", "latency_threshold_ms", "follow_redirects", "keyword", "keyword_inverted", "json_path", "json_value", "failures_for_down", "on_public_page", "group", "push_token",
   "push_limit_per_hour", "paused", "paused_until", "pause_reason", "alerts", "remind_hours",
 ]);
 const WINDOW_FIELDS = new Set([
@@ -240,11 +244,13 @@ export async function buildSnapshot(
       unsent.push({ name: row.name, reason: "login" });
       continue;
     }
+    const choice = row.on_public_page === 0 ? { on_public_page: false } : {};
     if (check === "keep") {
       keep.push({
         id: row.id,
         name: row.name,
         since: options.unknownSince?.get(row.id) ?? options.now ?? Date.now(),
+        ...choice,
       });
       continue;
     }
@@ -270,6 +276,7 @@ export async function buildSnapshot(
       ...(row.type === "pull" && row.keyword_inverted ? { keyword_inverted: true as const } : {}),
       ...(row.type === "pull" && row.json_path ? { json_path: row.json_path, json_value: row.json_value ?? "" } : {}),
       ...(row.type === "pull" && row.failures_for_down !== DEFAULT_FAILURES_FOR_DOWN ? { failures_for_down: row.failures_for_down } : {}),
+      ...choice,
       group: row.group_name ?? null,
       push_token: row.type === "push" ? row.push_token : null,
       push_limit_per_hour: Math.min(BACKUP_MAX_PUSH_LIMIT_PER_HOUR, row.push_limit_per_hour),
@@ -380,7 +387,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
   const bad = (field: string) => ({ ok: false as const, code: "invalid_copy", message: `${where} has an invalid field: ${field}` });
   const { id, name, type, interval_seconds, grace_seconds, url, method, expected_status, timeout_ms,
     latency_threshold_ms, follow_redirects, keyword, group, push_token, push_limit_per_hour, paused, paused_until,
-    pause_reason, alerts, keyword_inverted, json_path, json_value, failures_for_down, remind_hours } = raw;
+    pause_reason, alerts, keyword_inverted, json_path, json_value, failures_for_down, on_public_page, remind_hours } = raw;
   if (typeof id !== "string" || id.length === 0 || id.length > 128) return bad("id");
   if (typeof name !== "string" || name.trim().length === 0 || name.length > NAME_MAX) return bad("name");
   if (type !== "push" && type !== "pull") return bad("type");
@@ -397,6 +404,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
   if (json_path !== undefined && (type !== "pull" || method === "HEAD" || keyword !== null || !text(json_path) || jsonPathProblem(json_path) !== null)) return bad("json_path");
   if ((json_path === undefined) !== (json_value === undefined) || (json_value !== undefined && !text(json_value))) return bad("json_value");
   if (failures_for_down !== undefined && (type !== "pull" || !Number.isSafeInteger(failures_for_down) || (failures_for_down as number) < 1 || (failures_for_down as number) > MAX_FAILURES_FOR_DOWN)) return bad("failures_for_down");
+  if (on_public_page !== undefined && typeof on_public_page !== "boolean") return bad("on_public_page");
   if (group !== null && (typeof group !== "string" || !group.isWellFormed() || /\p{Cc}|(?!\u200D)\p{Cf}/u.test(group) || group.replace(/[\s\u200D]/gu, "").length === 0 || Array.from(group).length > GROUP_MAX)) return bad("group");
   if (!Number.isSafeInteger(push_limit_per_hour) || (push_limit_per_hour as number) < 1 || (push_limit_per_hour as number) > limits.maxPushLimitPerHour) return bad("push_limit_per_hour");
   if (typeof paused !== "boolean") return bad("paused");
@@ -440,6 +448,7 @@ function parseMonitor(raw: unknown, index: number, limits: TargetLimits, homeRou
       ...(keyword_inverted === true ? { keyword_inverted } : {}),
       ...(json_path === undefined ? {} : { json_path: json_path as string, json_value: json_value as string }),
       ...(failures_for_down === undefined ? {} : { failures_for_down: failures_for_down as number }),
+      ...(on_public_page === undefined ? {} : { on_public_page }),
       group: group as string | null,
       push_token: push_token as string | null, push_limit_per_hour: push_limit_per_hour as number,
       paused: paused as boolean, paused_until: paused_until as number | null,
@@ -553,14 +562,18 @@ export function parseSyncPayload(raw: unknown, limits: TargetLimits, homeRoutes:
     if (!Number.isSafeInteger(entry.since) || (entry.since as number) < 0) {
       return fail("invalid_copy", `keep ${index} is not valid.`);
     }
-    const unknownKeep = unknownField(entry, new Set(["id", "name", "since"]));
+    if (entry.on_public_page !== undefined && typeof entry.on_public_page !== "boolean") return fail("invalid_copy", `keep ${index} is not valid.`);
+    const unknownKeep = unknownField(entry, new Set(["id", "name", "since", "on_public_page"]));
     if (unknownKeep !== null) {
       return fail("unsupported_field", `This backup does not understand the field: ${unknownKeep} (keep ${index}). Update the backup Canary first.`);
     }
     if (monitorIds.has(entry.id)) return fail("invalid_copy", `keep ${index} is also in monitors.`);
     if (keepIds.has(entry.id)) return fail("invalid_copy", `keep ${index} has a duplicate id.`);
     keepIds.add(entry.id);
-    keep.push({ id: entry.id, name: entry.name, since: entry.since as number });
+    keep.push({
+      id: entry.id, name: entry.name, since: entry.since as number,
+      ...(entry.on_public_page === undefined ? {} : { on_public_page: entry.on_public_page }),
+    });
   }
   const skipped: SkippedPayload[] = [];
   for (let index = 0; index < raw.skipped.length; index += 1) {

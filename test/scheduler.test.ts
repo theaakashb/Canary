@@ -368,7 +368,8 @@ both("a success slower than the threshold is degraded; an expected non-2xx statu
   await tick(adapter, H, roomy);
   const slow = await getMonitor(adapter, "slow");
   assert.equal(slow.state, "degraded");
-  assert.ok((results(slow).at(-1)?.latency_ms ?? 0) >= 80);
+  // A timer can end a moment early, so a little under the 80 ms counts too.
+  assert.ok((results(slow).at(-1)?.latency_ms ?? 0) >= 75, `${results(slow).at(-1)?.latency_ms} ms`);
   assert.equal((await getMonitor(adapter, "gone")).state, "up");
 });
 

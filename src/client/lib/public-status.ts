@@ -13,7 +13,7 @@ export type PublicStatusResult =
   | { kind: "no-status" }
   | {
       kind: "ok";
-      body: { monitors?: PublicMonitor[]; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown; notice?: unknown };
+      body: { monitors?: PublicMonitor[]; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown; title?: unknown; notice?: unknown };
       /** The server's clock from the Date header, or null; the request is never answered from a cache. */
       serverDate: number | null;
     };
@@ -36,6 +36,8 @@ export interface ReadAnswer {
   outOfDate: boolean;
   /** How long to wait before asking again: the rest of the setting, at least a minute. */
   waitMs: number;
+  /** The page's name, absent when the owner gave none. */
+  title?: string;
   /** The announcement, absent once it has ended. */
   notice?: PublicNotice;
   /** Time left until it ends, on the server's clock; absent without an end time. */
@@ -49,7 +51,7 @@ export interface ReadAnswer {
  * neither the age nor the wait.
  */
 export function readPublicAnswer(
-  body: { monitors?: unknown; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown; notice?: unknown },
+  body: { monitors?: unknown; refresh_seconds?: unknown; updated_at?: unknown; history_days?: unknown; title?: unknown; notice?: unknown },
   serverDate: number | null,
   deviceNow: number,
 ): ReadAnswer {
@@ -61,6 +63,7 @@ export function readPublicAnswer(
   const noticeLeftMs = typeof notice?.ends_at === "number" ? notice.ends_at - serverNow : Infinity;
   return {
     ...(typeof notice?.text === "string" && noticeLeftMs > 0 ? { notice, ...(Number.isFinite(noticeLeftMs) ? { noticeLeftMs } : {}) } : {}),
+    ...(typeof body.title === "string" && body.title ? { title: body.title } : {}),
     monitors: Array.isArray(body.monitors) ? (body.monitors as PublicMonitor[]) : [],
     refreshSeconds,
     historyDays: historyDaysOf(body.history_days),

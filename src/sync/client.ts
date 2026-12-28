@@ -31,6 +31,13 @@ export const SYNC_DAILY_MS = 24 * 60 * 60 * 1000;
 /** No successful copy for this long makes the main Canary's heartbeat say `degraded`. */
 export const SYNC_STALE_MS = 2 * 24 * 60 * 60 * 1000;
 
+/**
+ * Says that this Canary knows `on_public_page`, so a monitor sent without it is
+ * shown. Not in the body, because an older backup refuses fields it does not
+ * know. Without the header a backup never shows a monitor it does not show yet.
+ */
+export const PUBLIC_CHOICE_HEADER = "canary-public-choice";
+
 export interface SyncOptions {
   token?: string;
   /** The backup's address on the main Canary; unset means this Canary never sends. */
@@ -224,6 +231,7 @@ export async function runPreparedSync(
         authorization: `Bearer ${options.token}`,
         "content-type": "application/json",
         "user-agent": "Canary uptime monitor",
+        [PUBLIC_CHOICE_HEADER]: "1",
       },
       body: JSON.stringify(payload),
     });

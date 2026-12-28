@@ -120,6 +120,7 @@ export interface ApiSettings {
   /** Absent from a server without it (the demo), and the choice is then not shown. */
   standby_for?: string | null;
   public_history_days?: PublicHistoryDays | null;
+  public_title?: string | null;
   public_notice?: PublicNotice | null;
 }
 
@@ -127,6 +128,7 @@ export type BulkAction =
   | { action: "pause"; duration_seconds?: number }
   | { action: "resume" }
   | { action: "group"; group: string | null }
+  | { action: "public"; on_public_page: boolean }
   | { action: "alerts"; alerts: Record<string, unknown> }
   | { action: "delete" };
 
