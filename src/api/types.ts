@@ -1,3 +1,4 @@
+import type { MailConnect } from "../alerts/smtp.ts";
 import type { DbAdapter } from "../db/types.ts";
 
 export type ApiTarget = "cloudflare" | "node";
@@ -14,6 +15,8 @@ export interface ApiBindings {
   TICK_FAILED_AT?: number;
   /** The self-heartbeat's URL. The API only says whether it is set, never what it is. */
   HEARTBEAT_URL?: string;
+  /** Set by both entrypoints: opens the connection of an email test alert. */
+  CONNECT_MAIL?: MailConnect;
   /** The separate token that opens the settings copy endpoint; unset means off. */
   SYNC_TOKEN?: string;
   /** The backup's address on the main Canary; set on the main only. */

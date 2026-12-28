@@ -6,6 +6,7 @@ import { destinationOf, sendToDestination, type Destination } from "./channels.t
 import { applyCopiedChannels, runPool, type ChannelRow } from "./deliver.ts";
 import { reminderContent } from "./format.ts";
 import { MAX_ATTEMPTS, type AlertLimits } from "./limits.ts";
+import type { MailConnect } from "./smtp.ts";
 import { backupHold, darkAnnounced, holdDecision, standbyView, type StandbyMonitor } from "./standby.ts";
 
 /*
@@ -32,6 +33,7 @@ export interface ReminderOptions {
   /** The tick's start, so the times between reminders do not drift. */
   now: number;
   fetch: FetchLike;
+  connectMail?: MailConnect;
   signal?: AbortSignal;
   telegramApi?: string;
   log: (message: string) => void;
@@ -215,6 +217,7 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
     else {
       const outcome = await sendToDestination(destination, reminderContent(row, row.since, hours, now, skipped, view !== null), {
         fetch: options.fetch,
+        connectMail: options.connectMail,
         timeoutMs: options.limits.timeoutMs,
         allowPrivateTargets: options.limits.allowPrivateTargets,
         telegramApi: options.telegramApi,

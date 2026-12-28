@@ -18,7 +18,7 @@ import {
   type TargetLimits,
 } from "./limits.ts";
 import { bytesToBase64Url } from "./auth.ts";
-import { bindToken, isDiscordWebhook, isSlackWebhook, tokenFor } from "../alerts/address.ts";
+import { bindToken, checkMail, isDiscordWebhook, isSlackWebhook, mailUrl, parseMailUrl, tokenFor, type MailSettings } from "../alerts/address.ts";
 import { channelOf, destinationOf, type Channel } from "../alerts/channels.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import { KEYWORD_MAX_LENGTH, hasBodyCheck, jsonPathProblem } from "../scheduler/keyword.ts";
@@ -37,6 +37,9 @@ export const GROUP_MAX_LENGTH = 64;
 const URL_MAX_LENGTH = 2048;
 const CHAT_ID_MAX_LENGTH = 128;
 const SECRET_MAX_LENGTH = 512;
+/** An email channel's fields, in the order of `MailSettings`. The password is a token like ntfy's. */
+export const MAIL_FIELDS = ["notify_email_host", "notify_email_port", "notify_email_user", "notify_email_from", "notify_email_to"] as const;
+const NO_MAIL_SETTINGS: MailSettings = { host: "", port: 0, user: "", from: "", to: "" };
 const ALLOWED_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 
 const CREATE_FIELDS = new Set([
@@ -67,6 +70,8 @@ const CREATE_FIELDS = new Set([
   "notify_telegram_silent",
   "notify_ntfy_token",
   "notify_gotify_token",
+  ...MAIL_FIELDS,
+  "notify_email_password",
   "remind_hours",
   "push_token",
   "group",
@@ -100,7 +105,7 @@ export interface MonitorConfig {
   group_name: string | null;
   notify_type: "telegram" | "webhook" | null;
   notify_service: MonitorRecord["notify_service"];
-  /** The ntfy or Gotify token, bound to its server (`bindToken`). */
+  /** The ntfy or Gotify token or the email password, bound to its server (`bindToken`). */
   notify_ntfy_token: string | null;
   notify_webhook_url: string | null;
   notify_telegram_bot_token: string | null;
@@ -237,6 +242,12 @@ function parseNullableId(value: unknown, label: string): ParseResult<string | nu
   return { ok: true, value: trimmed };
 }
 
+/** The checks of the content are in `checkMail`. Null and an empty text are the same. */
+function parseMailText(value: unknown, label: string): ParseResult<string> {
+  if (value === null) return { ok: true, value: "" };
+  return typeof value === "string" ? { ok: true, value: value.trim() } : fail(`${label} must be a string or null`);
+}
+
 export const REMIND_HOURS: readonly unknown[] = [1, 3, 6, 12, 24];
 
 function parseRemindHours(value: unknown): ParseResult<number | null> {
@@ -363,10 +374,10 @@ export async function canonicalGroupName(
 }
 
 function parseNotifyType(value: unknown): ParseResult<Channel | null> {
-  if (value === null || value === "telegram" || value === "webhook" || value === "discord" || value === "slack" || value === "ntfy" || value === "gotify") {
+  if (value === null || value === "telegram" || value === "webhook" || value === "discord" || value === "slack" || value === "ntfy" || value === "gotify" || value === "email") {
     return { ok: true, value };
   }
-  return fail("notify_type must be 'telegram', 'webhook', 'discord', 'slack', 'ntfy', 'gotify' or null");
+  return fail("notify_type must be 'telegram', 'webhook', 'discord', 'slack', 'ntfy', 'gotify', 'email' or null");
 }
 
 /** The first setting of a pull monitor that means nothing on a port check, or null. */
@@ -446,7 +457,8 @@ function applyFields(
     return null;
   };
 
-  const tokens: { ntfy?: string | null; gotify?: string | null } = {};
+  const tokens: { ntfy?: string | null; gotify?: string | null; email?: string | null } = {};
+  const mail: Partial<MailSettings> = {};
   const errors: (string | null)[] = [
     apply("name", parseName, (value) => (config.name = value)),
     apply("type", (value) => {
@@ -475,6 +487,12 @@ function applyFields(
     }),
     apply("notify_ntfy_token", (value) => parseSecret(value, "notify_ntfy_token"), (value) => (tokens.ntfy = value)),
     apply("notify_gotify_token", (value) => parseSecret(value, "notify_gotify_token"), (value) => (tokens.gotify = value)),
+    apply("notify_email_password", (value) => parseSecret(value, "notify_email_password"), (value) => (tokens.email = value)),
+    apply("notify_email_host", (value) => parseMailText(value, "notify_email_host"), (value) => (mail.host = value)),
+    apply("notify_email_port", (value) => (typeof value === "number" ? { ok: true, value } : fail("notify_email_port must be a number")), (value) => (mail.port = value)),
+    apply("notify_email_user", (value) => parseMailText(value, "notify_email_user"), (value) => (mail.user = value)),
+    apply("notify_email_from", (value) => parseMailText(value, "notify_email_from"), (value) => (mail.from = value)),
+    apply("notify_email_to", (value) => parseMailText(value, "notify_email_to"), (value) => (mail.to = value)),
     apply("notify_webhook_url", (value) => parseNullableUrl(value, "notify_webhook_url"), (value) => (config.notify_webhook_url = value)),
     apply("notify_telegram_bot_token", (value) => parseSecret(value, "notify_telegram_bot_token"), (value) => (config.notify_telegram_bot_token = value)),
     apply("notify_telegram_chat_id", (value) => parseNullableId(value, "notify_telegram_chat_id"), (value) => (config.notify_telegram_chat_id = value)),
@@ -502,16 +520,29 @@ function applyFields(
 
   // Removing the keyword removes its switch with it.
   if (config.keyword === null && !has("keyword_inverted")) config.keyword_inverted = 0;
-  // A Discord, Slack, ntfy or Gotify address is only ever used as that: moving to or
+  // A Discord, Slack, ntfy, Gotify or email address is only ever used as that: moving to or
   // from one needs a new one. A saved token never follows to another server or service.
   const was = channelOf(base);
   const now = channelOf(config);
   if (was !== now && (base.notify_service !== null || config.notify_service !== null) && !has("notify_webhook_url")) config.notify_webhook_url = null;
-  for (const service of ["ntfy", "gotify"] as const) {
-    if (tokens[service] && now !== service) return fail(`notify_${service}_token is only for notify_type ${service}`);
+  for (const service of ["ntfy", "gotify", "email"] as const) {
+    if (tokens[service] && now !== service) return fail(`notify_${service}_${service === "email" ? "password" : "token"} is only for notify_type ${service}`);
   }
+  if (now === "email") {
+    if (has("notify_webhook_url")) return fail("notify_webhook_url is not for notify_type email, which has its own fields");
+    if (was !== now || Object.keys(mail).length > 0) {
+      const saved = was === now ? parseMailUrl(base.notify_webhook_url) : null;
+      const checked = checkMail({ ...(saved ?? NO_MAIL_SETTINGS), ...mail }, limits.target === "node");
+      if (!checked.ok) return fail(`notify_email_${checked.field} ${checked.reason}`);
+      config.notify_webhook_url = mailUrl(checked.mail);
+      if (checked.mail.user === "") {
+        if (tokens.email) return fail("notify_email_user is required with notify_email_password");
+        config.notify_ntfy_token = null;
+      }
+    }
+  } else if (Object.keys(mail).length > 0) return fail(`${MAIL_FIELDS.find(has)} is only for notify_type email`);
   const url = config.notify_webhook_url;
-  const token = now === "ntfy" || now === "gotify" ? tokens[now] : null;
+  const token = now === "ntfy" || now === "gotify" || now === "email" ? tokens[now] : null;
   if (token !== undefined) config.notify_ntfy_token = token === null || url === null ? null : bindToken(url, token);
   if (was !== now && !token) config.notify_ntfy_token = null;
   if (tokenFor(url, config.notify_ntfy_token) === null) config.notify_ntfy_token = null;
@@ -583,10 +614,16 @@ function channelSettingsError(config: MonitorConfig, limits: TargetLimits): stri
   if (config.notify_service === "gotify" && config.notify_ntfy_token === null) {
     return "notify_gotify_token is required when notify_type is gotify; a saved one is dropped when the address moves to another server, scheme or port";
   }
+  if (config.notify_service === "email" && config.notify_ntfy_token === null && parseMailUrl(config.notify_webhook_url)?.user !== "") {
+    return "notify_email_password is required with notify_email_user; a saved one is dropped when the server or the port changes";
+  }
   const destination = destinationOf(config);
   if (destination === null) return null;
   if ("error" in destination) return destination.error;
-  if (destination.kind !== "telegram") {
+  if (destination.kind === "email") {
+    const checked = checkMail(parseMailUrl(destination.url)!, limits.target === "node");
+    if (!checked.ok) return `notify_email_${checked.field} ${checked.reason}`;
+  } else if (destination.kind !== "telegram") {
     const target = checkTarget(destination.url, limits.target === "node");
     if (!target.ok) return `notify_webhook_url is refused: ${target.reason}`;
     if (destination.kind === "discord" && !isDiscordWebhook(destination.url)) {
@@ -765,6 +802,13 @@ export interface AdminMonitor {
   notify_webhook_url_set: boolean;
   notify_ntfy_token_set: boolean;
   notify_gotify_token_set: boolean;
+  notify_email_password_set: boolean;
+  /** An email channel's settings; null for the other types, and for a user that is not set. */
+  notify_email_host: string | null;
+  notify_email_port: number | null;
+  notify_email_user: string | null;
+  notify_email_from: string | null;
+  notify_email_to: string | null;
   notify_telegram_bot_token_set: boolean;
   notify_telegram_chat_id: string | null;
   notify_telegram_thread_id: string | null;
@@ -795,9 +839,20 @@ export interface AdminMonitor {
   updated_at: number;
 }
 
+/** What a monitor without an email channel shows. */
+export const NO_MAIL = {
+  notify_email_password_set: false,
+  notify_email_host: null,
+  notify_email_port: null,
+  notify_email_user: null,
+  notify_email_from: null,
+  notify_email_to: null,
+};
+
 export function adminMonitor(row: MonitorRecord): AdminMonitor {
   const channel = channelOf(row);
   const tokenSet = tokenFor(row.notify_webhook_url, row.notify_ntfy_token) !== null;
+  const mail = channel === "email" ? parseMailUrl(row.notify_webhook_url) : null;
   return {
     id: row.id,
     name: row.name,
@@ -825,7 +880,17 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     notify_type: channel,
     notify_ntfy_token_set: channel === "ntfy" && tokenSet,
     notify_gotify_token_set: channel === "gotify" && tokenSet,
-    notify_webhook_url_set: row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
+    ...(mail === null
+      ? NO_MAIL
+      : {
+          notify_email_password_set: tokenSet,
+          notify_email_host: mail.host,
+          notify_email_port: mail.port,
+          notify_email_user: mail.user || null,
+          notify_email_from: mail.from,
+          notify_email_to: mail.to,
+        }),
+    notify_webhook_url_set: channel !== "email" && row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
     notify_telegram_bot_token_set:
       row.notify_telegram_bot_token !== null && row.notify_telegram_bot_token.length > 0,
     notify_telegram_chat_id: row.notify_telegram_chat_id,

@@ -1,10 +1,11 @@
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { checkTarget } from "../scheduler/target.ts";
-import { HEADER_TOKEN, discordSendAddress, gotifySendAddress, tokenFor } from "./address.ts";
+import { HEADER_TOKEN, SMTPS_PORT, checkMail, discordSendAddress, gotifySendAddress, isMailSecret, parseMailUrl, tokenFor } from "./address.ts";
 import type { MonitorRecord } from "../state/engine.ts";
 import type { AlertContent } from "./format.ts";
 import { cutBytes, cutUnits, safeLine } from "./format.ts";
 import { MAX_RETRY_AFTER_MS } from "./limits.ts";
+import { MailError, mailMessage, sendMail, type MailConnect } from "./smtp.ts";
 
 export const TELEGRAM_API = "https://api.telegram.org";
 export const USER_AGENT = "Canary uptime monitor";
@@ -38,7 +39,9 @@ export type Destination =
   | { kind: "discord"; url: string }
   | { kind: "slack"; url: string }
   | { kind: "ntfy"; url: string; token: string | null }
-  | { kind: "gotify"; url: string; token: string };
+  | { kind: "gotify"; url: string; token: string }
+  /** `url` holds the settings (`parseMailUrl`), `token` the password, null without a sign-in. */
+  | { kind: "email"; url: string; token: string | null };
 
 export type Channel = Destination["kind"];
 
@@ -62,6 +65,8 @@ export type SendOutcome =
 
 export interface SendOptions {
   fetch: FetchLike;
+  /** Opens the connections of email alerts; without it those fail. */
+  connectMail?: MailConnect;
   timeoutMs: number;
   allowPrivateTargets: boolean;
   /** Telegram's API origin; tests point it at a fake server. */
@@ -106,6 +111,15 @@ export function destinationOf(row: NotifySettings): Destination | { error: strin
   if (row.notify_type === "webhook") {
     const url = row.notify_webhook_url ?? "";
     const kind = row.notify_service ?? "webhook";
+    if (kind === "email") {
+      const mail = parseMailUrl(url);
+      if (mail === null) return { error: "the email settings are missing" };
+      if (mail.user === "") return { kind, url, token: null };
+      const password = tokenFor(url, row.notify_ntfy_token ?? null);
+      if (password === null) return { error: "the email password is missing" };
+      if (!isMailSecret(password)) return { error: "the email password has control characters" };
+      return { kind, url, token: password };
+    }
     if (url === "") return { error: `the ${LABEL[kind]} URL is missing` };
     if (kind !== "ntfy" && kind !== "gotify") return { kind, url };
     const token = tokenFor(url, row.notify_ntfy_token ?? null);
@@ -269,7 +283,7 @@ function escapeMarkdown(text: string): string {
 
 /** What each webhook-style service is sent. */
 function requestFor(
-  destination: Exclude<Destination, { kind: "telegram" }>,
+  destination: Exclude<Destination, { kind: "telegram" | "email" }>,
   content: AlertContent,
 ): { headers: Record<string, string>; body: string } {
   if (destination.kind === "ntfy") {
@@ -323,7 +337,7 @@ function bodyRetryAfter(text: string): unknown {
 }
 
 async function sendWebhook(
-  destination: Exclude<Destination, { kind: "telegram" }>,
+  destination: Exclude<Destination, { kind: "telegram" | "email" }>,
   content: AlertContent,
   options: SendOptions,
 ): Promise<SendOutcome> {
@@ -363,6 +377,44 @@ async function sendWebhook(
   return failure(1, !retryable(status), `${name} answered HTTP ${status}${why}`, retryAfterMs(retryAfter));
 }
 
+/**
+ * One email. Waiting for a free connection has its own time limit, so that a
+ * message is never cut off half sent because others were slow. An answer lost
+ * after the message is tried again: a second email is better than none, and
+ * both carry the same Message-ID.
+ */
+async function sendEmail(destination: Extract<Destination, { kind: "email" }>, content: AlertContent, options: SendOptions): Promise<SendOutcome> {
+  const checked = checkMail(parseMailUrl(destination.url)!, options.allowPrivateTargets);
+  if (!checked.ok) return failure(0, true, `email settings refused: ${checked.field} ${checked.reason}`);
+  const { mail } = checked;
+  const { connectMail } = options;
+  if (connectMail === undefined) return failure(0, true, "email alerts are not available here");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([mail.to, content.payload])));
+  const id = Array.from(new Uint8Array(digest).subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const message = mailMessage(mail, content, id, new Date());
+  const opening = await withTimeout(options, async (signal) =>
+    connectMail({ hostname: mail.host, port: mail.port, encrypted: mail.port === SMTPS_PORT }, signal),
+  );
+  if ("error" in opening) return failure(0, false, opening.timedOut ? "other mail servers did not answer and held every connection" : opening.error);
+  const socket = opening.value;
+  try {
+    const answer = await withTimeout(options, (signal) =>
+      sendMail(socket, mail, destination.token, message, signal).then(
+        () => null,
+        (error: unknown) => {
+          if (signal.aborted || !(error instanceof MailError)) throw error;
+          return error;
+        },
+      ),
+    );
+    if ("error" in answer) return failure(1, false, answer.error);
+    return answer.value === null ? { ok: true, subrequests: 1 } : failure(1, answer.value.permanent, answer.value.message);
+  } finally {
+    // Not awaited: a Worker's close() waits for a connection that is still being opened.
+    socket.close().catch(() => undefined);
+  }
+}
+
 /** Send one request with `content` to `destination`. Never throws. */
 export async function sendToDestination(
   destination: Destination,
@@ -370,9 +422,9 @@ export async function sendToDestination(
   options: SendOptions,
 ): Promise<SendOutcome> {
   try {
-    return destination.kind === "telegram"
-      ? await sendTelegram(destination, content, options)
-      : await sendWebhook(destination, content, options);
+    if (destination.kind === "telegram") return await sendTelegram(destination, content, options);
+    if (destination.kind === "email") return await sendEmail(destination, content, options);
+    return await sendWebhook(destination, content, options);
   } catch {
     return failure(1, false, "unexpected error while sending");
   }

@@ -1,6 +1,7 @@
 import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "./http-check.ts";
 import { NODE_ALERT_LIMITS, type AlertLimits } from "../alerts/limits.ts";
+import { nodeMail } from "../alerts/node-mail.ts";
 import { runScheduledTick, type ScheduledTickReport } from "../alerts/run.ts";
 import { nodeConnect } from "./node-connect.ts";
 import { insecureFetch } from "./insecure-fetch.ts";
@@ -69,6 +70,7 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       fetch: options.fetch ?? nodeFetch,
       insecureFetch: options.insecureFetch ?? insecureFetch,
       connect: nodeConnect,
+      connectMail: nodeMail,
       signal: controller.signal,
       background: (work) => void (background = Promise.all([background, work]).then(() => undefined)),
     })

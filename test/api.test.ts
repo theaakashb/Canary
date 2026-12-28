@@ -561,7 +561,7 @@ both("monitor validation rejects malformed and type-mismatched fields", async (b
     [{ ...base, type: "pull", url: "https://example.invalid", timeout_ms: backend.name === "d1" ? 8001 : 30_001 }, /timeout_ms/],
     [{ ...base, type: "pull", url: "https://example.invalid", latency_threshold_ms: -1 }, /latency_threshold_ms/],
     [{ ...base, follow_redirects: "yes" }, /boolean/],
-    [{ ...base, notify_type: "email" }, /notify_type/],
+    [{ ...base, notify_type: "pager" }, /notify_type/],
     [{ ...base, notify_type: "telegram" }, /bot_token is required/],
     [{ ...base, notify_type: "telegram", notify_telegram_bot_token: "s" }, /chat_id is required/],
     [{ ...base, notify_type: "webhook" }, /webhook_url is required/],

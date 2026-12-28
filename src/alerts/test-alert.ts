@@ -4,6 +4,7 @@ import type { MonitorRecord } from "../state/engine.ts";
 import { destinationOf, sendToDestination } from "./channels.ts";
 import { testContent } from "./format.ts";
 import { TEST_ALERT_INTERVAL_MS, type AlertLimits } from "./limits.ts";
+import type { MailConnect } from "./smtp.ts";
 
 export type TestAlertResult =
   | { ok: true }
@@ -23,7 +24,7 @@ export type TestAlertResult =
 export async function sendTestAlert(
   adapter: DbAdapter,
   monitorId: string,
-  options: { limits: AlertLimits; now?: number; fetch?: FetchLike; telegramApi?: string; signal?: AbortSignal },
+  options: { limits: AlertLimits; now?: number; fetch?: FetchLike; connectMail?: MailConnect; telegramApi?: string; signal?: AbortSignal },
 ): Promise<TestAlertResult> {
   const now = options.now ?? Date.now();
   const row = await adapter
@@ -64,6 +65,7 @@ export async function sendTestAlert(
 
   const outcome = await sendToDestination(destination, testContent(row, now), {
     fetch: options.fetch ?? ((input, init) => fetch(input, init)),
+    connectMail: options.connectMail,
     timeoutMs: options.limits.timeoutMs,
     allowPrivateTargets: options.limits.allowPrivateTargets,
     telegramApi: options.telegramApi,

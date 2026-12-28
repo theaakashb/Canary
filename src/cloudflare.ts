@@ -6,6 +6,8 @@ import { assetNotFound, isHashedAssetPath, publicPageFile, withPageHeaders } fro
 import { homeRoutes } from "./home-routes.ts";
 import { CLOUDFLARE_ALERT_LIMITS } from "./alerts/limits.ts";
 import { runScheduledTick } from "./alerts/run.ts";
+import type { MailConnect } from "./alerts/smtp.ts";
+import { workerMail } from "./alerts/worker-mail.ts";
 import { CLOUDFLARE_LIMITS, CLOUDFLARE_SUBREQUESTS } from "./scheduler/limits.ts";
 import { workerFetch } from "./scheduler/worker-fetch.ts";
 
@@ -20,6 +22,12 @@ function devServer(): boolean {
   return (import.meta as { env?: { DEV?: boolean } }).env?.DEV === true;
 }
 
+/** For the test alert. Loaded when used, for the reason given in `scheduled`. */
+const connectMail: MailConnect = async (address, signal) => {
+  const { connect } = await import("cloudflare:sockets");
+  return workerMail(connect)(address, signal);
+};
+
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const refused = await cloudflareGate(request, env.ALLOWED_CLIENTS, {
@@ -28,7 +36,7 @@ export default {
     if (refused) return refused;
     const { pathname } = new URL(request.url);
     if (pathname === "/api" || pathname.startsWith("/api/")) {
-      return app.fetch(request, env, ctx);
+      return app.fetch(request, { ...env, CONNECT_MAIL: connectMail }, ctx);
     }
     const asset = await env.ASSETS.fetch(request);
     // A hashed file that is missing (or that the asset store answers with the
@@ -58,6 +66,7 @@ export default {
     await runScheduledTick(env.DB, {
       limits: CLOUDFLARE_LIMITS,
       connect,
+      connectMail: workerMail(connect),
       fetch: workerFetch,
       homeRoutes: homeRoutes(env),
       alertLimits: CLOUDFLARE_ALERT_LIMITS,

@@ -22,6 +22,7 @@ import {
   type NoteKind,
   type StandbyMonitor,
 } from "./standby.ts";
+import type { MailConnect } from "./smtp.ts";
 import { parseSyncIn } from "../sync/state.ts";
 import { copiedAlertsEnabled } from "../sync/active.ts";
 
@@ -72,6 +73,7 @@ export interface DeliveryOptions {
   /** Time used for due checks and claims. Defaults to the clock. */
   now?: number;
   fetch?: FetchLike;
+  connectMail?: MailConnect;
   signal?: AbortSignal;
   telegramApi?: string;
   /** Where failures are reported. Never given a secret. */
@@ -732,6 +734,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     const content = alertContent({ id: queue.monitor.id, name: queue.monitor.name }, items, skipped, standby);
     const outcome = await sendToDestination(queue.destination as Destination, content, {
       fetch: doFetch,
+      connectMail: options.connectMail,
       timeoutMs: limits.timeoutMs,
       allowPrivateTargets: limits.allowPrivateTargets,
       telegramApi: options.telegramApi,
