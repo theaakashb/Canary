@@ -396,6 +396,37 @@ test("PLACEMENT_REGION: setting, changing and removing it deploys over a dashboa
   }
 });
 
+test("PLACEMENT_REGION: in a Worker connected under another name, SELF is that Worker", TIMEOUT, async () => {
+  await resetProject();
+  const build = buildWith("", { PLACEMENT_REGION: "aws:us-east-1" });
+  assert.equal(build.status, 0, build.output);
+  const api = await startFakeApi();
+  try {
+    const selfIn = (worker: string) => [
+      { name: "SELF_NAME", type: "plain_text", text: worker },
+      { name: "SELF", type: "service", service: worker },
+    ];
+    const live = liveBindings(api.addDatabase("canary").uuid, []);
+    api.dashboardScript = { compatibility_date: "2026-12-22", placement_mode: "targeted" };
+    const deployOverSelf = async (worker: string) => {
+      api.requests.length = 0;
+      api.dashboardBindings = [...live, ...selfIn(worker)];
+      const run = await runScript("production", api, { CLOUDFLARE_CI_OVERRIDE_WORKER_NAME: "canary-2" });
+      const metadata = uploadedMetadata(api, /\/workers\/scripts\/canary-2\/versions$/) as { bindings: { name: string }[] } | undefined;
+      return { run, bound: metadata?.bindings.filter((binding) => binding.name.startsWith("SELF")) };
+    };
+    const own = await deployOverSelf("canary-2");
+    assert.equal(own.run.status, 0, own.run.output);
+    assert.deepEqual(own.bound, selfIn("canary-2"));
+    // The name in the config is another Worker here, so this SELF was made by hand.
+    const other = await deployOverSelf("canary");
+    assert.notEqual(other.run.status, 0);
+    assert.equal(other.bound, undefined);
+  } finally {
+    await api.close();
+  }
+});
+
 test("a failing migration stops before the deploy and is not recorded", TIMEOUT, async () => {
   await resetProject();
   await writeFile(join(project, "migrations", "9999_broken.sql"), "INSERT INTO table_that_does_not_exist VALUES (1);\n");

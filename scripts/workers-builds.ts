@@ -148,7 +148,7 @@ async function deployProduction(env: NodeJS.ProcessEnv, hide: string[], placed: 
     }
   };
   if (await run([])) return;
-  log(`Only ${differs} differ from the Worker that is live. Deploying over them.`);
+  log(`The Worker that is live differs only in ${differs}. Deploying over that.`);
   await run(["--force"]);
 }
 
@@ -251,10 +251,15 @@ export async function deploy(target: Target): Promise<void> {
   // the ID alone: after a secret is added in the dashboard, `cf deploy` takes
   // the name for a conflicting change and stops.
   workerConfig.env = { ...workerConfig.env, DB: isPreview ? { ...binding, id } : { type: "d1", id } };
+  // Workers Builds deploys to the Worker it is connected to, whatever the config calls it, and `cf` leaves
+  // the binding to itself as it was built: a placed tick would then run in another Worker, or in none.
+  const worker = env.CLOUDFLARE_CI_OVERRIDE_WORKER_NAME || String(workerConfig.name);
+  const placed = "SELF" in workerConfig.env;
+  if (placed) Object.assign(workerConfig.env, { SELF: { type: "worker", worker }, SELF_NAME: { type: "text", value: worker } });
   writeFileSync(workerConfigPath, JSON.stringify(workerConfig));
 
   if (!isPreview) {
-    await deployProduction(env, homeValues(workerConfig.env), "SELF" in workerConfig.env, String(workerConfig.name));
+    await deployProduction(env, homeValues(workerConfig.env), placed, worker);
     return;
   }
   // Without the report file Workers Builds gets no Preview URL to post on the

@@ -6,7 +6,7 @@ Every setting Canary has. Each new feature adds its settings here.
 |---|---|---|---|
 | `PORT` | Environment variable, Node target and Docker | `3000` | Port the Node server listens on. The `-p` mapping must match it. |
 | `DATABASE_PATH` | Environment variable, Node target and Docker only | `canary.db` on Node; `/data/canary.db` in the Docker image | Path of the SQLite database file. The parent directory must exist. Canary opens it once at startup, runs the migrations and records them in `schema_migrations`; if it cannot, it logs why and stops. On Docker, mount a volume at `/data` to keep the database when the container is replaced. |
-| Worker name | `cloudflare.config.ts`, `worker.name` | `canary` | Name of the Cloudflare Worker. |
+| Worker name | `cloudflare.config.ts`, `WORKER` | `canary` | Name of the Cloudflare Worker. Workers Builds always deploys to the Worker it is connected to, also when that has another name. |
 | Compatibility date | `cloudflare.config.ts`, `worker.compatibilityDate` | `2026-12-22` | Compatibility date the Worker runs with. |
 | Cron trigger | `cloudflare.config.ts`, `worker.triggers` | `* * * * *` | When the Worker's cron trigger fires. Each firing is one scheduler tick: it resumes timed pauses that ended, runs due HTTP checks and evaluates push deadlines. Keep it at every minute; see [HTTP checks](http-checks.md). |
 | D1 binding | `cloudflare.config.ts`, `worker.env.DB` | Database `canary`, bound as `DB` | The D1 database the Worker binds as `DB`. The scheduler, the push endpoint, the admin API and the public status endpoint use it, so apply the files in `migrations/` to it first; until then those routes answer 500 or 503. |
