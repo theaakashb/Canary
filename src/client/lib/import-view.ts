@@ -677,7 +677,7 @@ export function hasLoginChoice(m: MonitorPreview): boolean {
 /** The one choice for secrets, named after what the file has. */
 export function secretChoice(alerts: boolean, logins: boolean, on: boolean): { label: string; note: string } {
   const [what, secrets] = !logins
-    ? ["alert channels", "addresses and tokens"]
+    ? ["alert channels", "addresses, tokens and passwords"]
     : alerts
       ? ["alert channels, logins and headers", "addresses, tokens and passwords"]
       : ["logins and headers", "passwords and values"];

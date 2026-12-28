@@ -8,6 +8,7 @@ import { formatAddress } from "./access/ip.ts";
 import { adminTokenProblemMessage, checkAdminToken } from "./api/auth.ts";
 import type { ApiBindings } from "./api/types.ts";
 import { isPublicStatusVisible } from "./api/visibility.ts";
+import { nodeMail } from "./alerts/node-mail.ts";
 import { app as apiApp } from "./app.ts";
 import { assetNotFound, isHashedAssetPath, publicPageFile, withPageHeaders } from "./page-headers.ts";
 import { applyMigrations } from "./db/schema.ts";
@@ -138,6 +139,7 @@ export function startServer(options: {
       SYNC_URL: process.env.SYNC_URL,
       TARGET: "node",
       CHECK_TOOLS: () => NODE_CHECK_TOOLS,
+      CONNECT_MAIL: nodeMail,
       STARTED_AT: health.startedAt,
       TICK_FAILED_AT: health.tickFailedAt,
     };

@@ -69,10 +69,16 @@ export interface ApiMonitor {
   on_public_page?: boolean;
   fail_count?: number;
   push_token: string | null;
-  notify_type: "telegram" | "webhook" | "discord" | "slack" | "ntfy" | "gotify" | null;
+  notify_type: "telegram" | "webhook" | "discord" | "slack" | "ntfy" | "gotify" | "email" | null;
   notify_webhook_url_set: boolean;
   notify_ntfy_token_set?: boolean;
   notify_gotify_token_set?: boolean;
+  notify_email_password_set?: boolean;
+  notify_email_host?: string | null;
+  notify_email_port?: number | null;
+  notify_email_user?: string | null;
+  notify_email_from?: string | null;
+  notify_email_to?: string | null;
   /** Stands for the ntfy or Gotify server without naming it. */
   notify_server_mark?: string | null;
   notify_telegram_bot_token_set: boolean;
