@@ -124,7 +124,8 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
   const [history, setHistory] = useState<HistoryLoaded>({ state: "loading" });
   const [visibility, setVisibility] = useState<Visibility>();
   const [pausing, setPausing] = useState(false);
-  const [said, setSaid] = useState<{ ok: boolean; text: string }>();
+  /** With a `rev`, it counts only while the monitor is as it was then. */
+  const [said, setSaid] = useState<{ ok: boolean; text: string; rev?: string }>();
   const [busy, setBusy] = useState(false);
 
   // Reload with the monitor list, so the changes and the down time stay right
@@ -256,6 +257,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </Notice>,
     );
   }
+  const checking = data.checking?.includes(m.id) === true;
   // Counting failures: with 1 there is nothing to count, and at 2 the next check decides.
   const needed = m.failures_for_down ?? 2;
   const counting = !push && needed > 2 && (m.fail_count ?? 0) > 0 && m.fail_count! < needed && (kind === "up" || kind === "degraded" || kind === "nodata");
@@ -270,7 +272,7 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     // The count above says more than "Waiting for the first check".
   } else if (kind === "nodata" && !push && m.own_message) {
     notices.push(<Notice key="nd" lead={`${m.own_message}.`}>{last ? `Last result: ${when(last.at, now)}.` : "No check has worked yet."}</Notice>);
-  } else if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : "Waiting for the first check."}</Notice>);
+  } else if (kind === "nodata") notices.push(<Notice key="nd" lead="No data yet.">{push ? "Waiting for the first push." : checking ? "Checking it now." : "Waiting for the first scheduled check."}</Notice>);
   if (m.alert_failure) {
     const f = failureText(m.alert_failure, now);
     notices.push(
@@ -287,16 +289,35 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
     );
   }
 
+  const asked = data.failed?.[m.id];
+  const failed = asked && asked.rev === m.rev ? asked.result : undefined;
+  // What a check said counts until the monitor changes; other messages stay.
+  const news = said && (said.rev ?? m.rev) === m.rev ? said : undefined;
+
   async function resume() {
     setBusy(true);
     try {
-      actions.put(await api.resume(m.id));
+      const resumed = await api.resume(m.id);
+      actions.put(resumed);
       setSaid({ ok: true, text: "Resumed." });
+      if (!push && !resumed.paused) actions.check(m.id).catch(() => undefined);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
       else setSaid({ ok: false, text: problemText(error) });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function check() {
+    setSaid(undefined);
+    try {
+      const { result, monitor } = await actions.check(m.id);
+      // A failure is said below, also when the check after a save or a resume finds it.
+      if (result?.status !== "down") setSaid({ ok: true, text: result ? `Checked. ${sentence(result.message || WORD[result.status])}` : "Checked, without a clear result.", rev: monitor.rev });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) actions.sessionExpired();
+      else setSaid({ ok: false, text: problemText(error), rev: m.rev });
     }
   }
 
@@ -373,6 +394,11 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
       </div>
       {notices.slice(0, 2)}
       <div class="cn-row-actions">
+        {push || m.paused || m.maintenance ? null : (
+          <button type="button" class="cn-btn cn-btn-outline" disabled={busy} aria-disabled={checking || undefined} onClick={() => checking || void check()}>
+            {checking ? "Checking" : "Check now"}
+          </button>
+        )}
         {readOnly ? null : m.paused && kind !== "maintenance" ? (
           <button type="button" class="cn-btn cn-btn-outline" disabled={busy} onClick={() => void resume()}>
             Resume
@@ -392,9 +418,14 @@ function Details({ m, data, actions, close }: { m: ApiMonitor; data: Data; actio
         </button>
       </div>
       <div class="cn-live" role="status">
-        {said?.ok ? <Notice lead={said.text} /> : null}
+        {news?.ok ? <Notice lead={news.text} /> : null}
+        {failed ? (
+          <Notice lead={`This check failed: ${sentence(failed.message)}`} problem>
+            {kind === "down" ? "" : "Only scheduled checks can mark the monitor as down."}
+          </Notice>
+        ) : null}
       </div>
-      {said && !said.ok ? <Notice lead="That did not work." problem alert>{said.text}</Notice> : null}
+      {news && !news.ok ? <Notice lead="That did not work." problem alert>{news.text}</Notice> : null}
 
       <section class="cn-section">
         <h3 class="cn-caption">

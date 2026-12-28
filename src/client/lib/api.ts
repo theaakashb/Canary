@@ -2,7 +2,7 @@
 // admin token is sent once, to sign in, and never kept.
 
 import { ApiError, problemText } from "./problem.ts";
-import type { ApiAgent, ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
+import type { ApiAgent, ApiCheck, ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
 import type { PublicRefreshSeconds } from "../../public-refresh.ts";
 import type { PublicNotice } from "../../public-notice.ts";
 import type { PublicHistoryDays } from "../../public-history.ts";
@@ -44,7 +44,7 @@ interface Meta<T> {
   serverDate: number | null;
 }
 
-async function callMeta<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Meta<T>> {
+async function callMeta<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, limitMs = 20_000): Promise<Meta<T>> {
   // One controller carries both the time limit and the caller's cancel, so the
   // page needs nothing newer than Safari 16.4 (AbortSignal.timeout is not used).
   const controller = new AbortController();
@@ -53,9 +53,9 @@ async function callMeta<T>(method: string, path: string, body?: unknown, signal?
     if (signal.aborted) controller.abort();
     else signal.addEventListener("abort", cancel, { once: true });
   }
-  const timer = setTimeout(cancel, 20_000);
+  const timer = setTimeout(cancel, limitMs);
   // Rejects as soon as the limit or the caller's cancel aborts: it is raced against the fetch and
-  // against reading the body, so a response that stops halfway cannot hang the page past 20 s.
+  // against reading the body, so a response that stops halfway cannot hang the page past the limit.
   const aborted = new Promise<never>((_, reject) => {
     if (controller.signal.aborted) reject(new Error("aborted"));
     else controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
@@ -110,8 +110,8 @@ async function callMeta<T>(method: string, path: string, body?: unknown, signal?
   return { data: data as T, serverDate };
 }
 
-async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  return (await callMeta<T>(method, path, body, signal)).data;
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, limitMs?: number): Promise<T> {
+  return (await callMeta<T>(method, path, body, signal, limitMs)).data;
 }
 
 export interface ApiSettings {
@@ -149,6 +149,8 @@ export const api = {
   pause: (id: string, seconds?: number) =>
     call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/pause`, seconds === undefined ? undefined : { duration_seconds: seconds }),
   resume: (id: string) => call<ApiMonitor>("POST", `/monitors/${encodeURIComponent(id)}/resume`),
+  /** Waits longer than the slowest check, which may take 30 s on Docker. */
+  check: (id: string) => call<ApiCheck>("POST", `/monitors/${encodeURIComponent(id)}/check`, undefined, undefined, 40_000),
   bulk: (ids: string[], action: BulkAction) => call<{ monitors: ApiMonitor[]; refused: Refusal[] }>("POST", "/monitors/bulk", { ids, ...action }),
   testAlert: (id: string) => call<{ ok: true }>("POST", `/monitors/${encodeURIComponent(id)}/test-alert`),
   uptime: (id: string) => call<ApiUptime>("GET", `/monitors/${encodeURIComponent(id)}/uptime`),

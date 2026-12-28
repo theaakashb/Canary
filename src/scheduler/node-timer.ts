@@ -6,8 +6,11 @@ import { nodeConnect } from "./node-connect.ts";
 import { insecureFetch } from "./insecure-fetch.ts";
 import { nodeFetch } from "./node-fetch.ts";
 import { NODE_LIMITS, NODE_TICK_MS, type TickLimits } from "./limits.ts";
-import type { TickReport } from "./tick.ts";
+import type { CheckTools, TickReport } from "./tick.ts";
 import type { ResolveHost } from "../sync/snapshot.ts";
+
+/** What Docker/Node checks with, in a tick and on request. */
+export const NODE_CHECK_TOOLS: CheckTools = { limits: NODE_LIMITS, fetch: nodeFetch, insecureFetch, connect: nodeConnect };
 
 export interface NodeScheduler {
   /**
@@ -46,7 +49,7 @@ export interface NodeSchedulerOptions {
  */
 export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOptions = {}): NodeScheduler {
   const periodMs = options.periodMs ?? NODE_TICK_MS;
-  const limits = options.limits ?? NODE_LIMITS;
+  const limits = options.limits ?? NODE_CHECK_TOOLS.limits;
   const onError = options.onError ?? ((error: unknown) => console.error("scheduler tick failed:", error));
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -66,9 +69,9 @@ export function startNodeScheduler(adapter: DbAdapter, options: NodeSchedulerOpt
       syncUrl: options.syncUrl,
       resolveHost: options.resolveHost,
       telegramApi: options.telegramApi,
-      fetch: options.fetch ?? nodeFetch,
-      insecureFetch: options.insecureFetch ?? insecureFetch,
-      connect: nodeConnect,
+      fetch: options.fetch ?? NODE_CHECK_TOOLS.fetch,
+      insecureFetch: options.insecureFetch ?? NODE_CHECK_TOOLS.insecureFetch,
+      connect: NODE_CHECK_TOOLS.connect,
       signal: controller.signal,
       background: (work) => void (background = Promise.all([background, work]).then(() => undefined)),
     })

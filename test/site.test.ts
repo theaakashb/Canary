@@ -11,7 +11,7 @@ import { alertContent } from "../src/alerts/format.ts";
 import { api, ApiError, setRequest } from "../src/client/lib/api.ts";
 import { browserRouter, currentLocation, ownsLocation, pushRoute, routeNotice, routeTitle, setRouter, type Router } from "../src/client/lib/router.ts";
 import { parseRoute } from "../src/client/lib/route.ts";
-import type { ApiFigure, ApiHistory, ApiInstallation, ApiMonitor, ApiShares, ApiUptime } from "../src/client/lib/types.ts";
+import type { ApiCheck, ApiFigure, ApiHistory, ApiInstallation, ApiMonitor, ApiShares, ApiUptime } from "../src/client/lib/types.ts";
 import { createStandin, type MaintenanceWindow, type StorageLike } from "../site/standin.ts";
 import { boardOnly, fromHashString, hashHref, initialHash } from "../site/demo-route.ts";
 import { advanceTour, guideName, guideView, howFilled, prefillPlan } from "../site/tour-steps.ts";
@@ -181,6 +181,24 @@ test("add, edit, pause, resume and delete work against the stand-in", async () =
   assert.equal((await env.call("DELETE", `/monitors/${m.id}`)).status, 204);
   assert.equal((await env.call("GET", `/monitors/${m.id}`)).status, 404);
   assert.equal(((await env.call("GET", "/monitors")).data.monitors as ApiMonitor[]).length, 18);
+});
+
+test("the stand-in checks a monitor on request, and leaves a check that is about to come to its own moment", async () => {
+  const env = setup();
+  const made = (await env.call("POST", "/monitors", { name: "My site", type: "pull", url: "https://my-site.example.com/", interval_seconds: 60 })).data as unknown as ApiMonitor;
+  const check = async () => (await env.call("POST", `/monitors/${made.id}/check`)).data as unknown as ApiCheck;
+  assert.equal((await check()).monitor.state, null, "the first check comes a second after saving, as the tour shows it");
+  env.advance(1200);
+  const before = env.standin.getMonitor(made.id)!.results.length;
+  env.advance(5000);
+  const { result, monitor } = await check();
+  assert.deepEqual([result?.status, monitor.state, monitor.results.length], ["up", "up", before + 1]);
+  env.standin.takeDown(made.id);
+  assert.deepEqual([(await check()).result?.status, (await check()).monitor.state], ["down", "up"], "a failure is said and not counted");
+  await env.call("POST", `/monitors/${made.id}/pause`, {});
+  assert.equal((await env.call("POST", `/monitors/${made.id}/check`)).status, 409);
+  const push = (await env.call("POST", "/monitors", { name: "Backup", type: "push", interval_seconds: 3600 })).data;
+  assert.equal((await env.call("POST", `/monitors/${push.id as string}/check`)).status, 400);
 });
 
 test("the tour's failures and recovery make the real alert text and a ring on today", async () => {
@@ -1007,7 +1025,7 @@ test("the guide shortens very long names and the prefill leaves typed text alone
     subchecks: [],
     results: [],
     deadline_at: null,
-    created_at: START,
+    created_at: START, rev: "r",
     alert_failure: null,
   });
   const view = guideView({ step: "3", monitorId: "m1" }, parseRoute("/", ""), monitor(long), []);

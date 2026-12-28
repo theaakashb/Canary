@@ -802,6 +802,8 @@ export interface AdminMonitor {
   push_hour_count: number;
   created_at: number;
   updated_at: number;
+  /** Differs after every change, a result included. It says nothing about which of two is newer. */
+  rev: string;
 }
 
 export function adminMonitor(row: MonitorRecord): AdminMonitor {
@@ -864,6 +866,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     push_hour_count: row.push_hour_count,
     created_at: row.created_at,
     updated_at: row.updated_at,
+    rev: row.rev,
   };
 }
 
