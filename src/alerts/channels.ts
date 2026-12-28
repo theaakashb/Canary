@@ -23,8 +23,14 @@ const GOTIFY_PRIORITY = 5;
 /** A bot token: the bot's number, a colon and the secret part. Anything else could change the API path. */
 const BOT_TOKEN = /^\d{1,20}:[A-Za-z0-9_-]{20,100}$/;
 const THREAD_ID = /^\d{1,20}$/;
-/** Slack's error words, such as `no_service`. No part of a webhook address has an underscore, so none can match. */
-const SLACK_ERROR = /^[a-z]{1,40}(_[a-z]{1,40}){1,8}$/;
+/**
+ * The error words Slack documents for incoming webhooks. Any other text is left out: it could hold a part of the address.
+ * https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/#handling_errors
+ */
+const SLACK_ERRORS = new Set([
+  "action_prohibited", "channel_is_archived", "channel_not_found", "invalid_payload", "invalid_token", "no_active_hooks", "no_service",
+  "no_service_id", "no_team", "no_text", "posting_to_general_channel_denied", "team_disabled", "too_many_attachments", "user_not_found",
+]);
 
 export type Destination =
   | { kind: "telegram"; token: string; chatId: string; threadId: number | null; silent: boolean }
@@ -341,9 +347,11 @@ async function sendWebhook(
     });
     let retryAfter: unknown = response.headers.get("retry-after") ?? undefined;
     let said = "";
+    // The status and the wait already count, also when the text after them breaks off.
+    const text = (limit: number) => readLimited(response, limit).catch(() => "");
     if (destination.kind === "discord" && response.status === 429 && retryAfter === undefined) {
-      retryAfter = bodyRetryAfter(await readLimited(response, TELEGRAM_BODY_LIMIT));
-    } else if (destination.kind === "slack" && !response.ok) said = (await readLimited(response, 1024)).trim();
+      retryAfter = bodyRetryAfter(await text(TELEGRAM_BODY_LIMIT));
+    } else if (destination.kind === "slack" && !response.ok) said = (await text(1024)).trim();
     else await discard(response);
     return { status: response.status, retryAfter, said };
   });
@@ -351,7 +359,7 @@ async function sendWebhook(
   const { status, retryAfter, said } = answer.value;
   if (status >= 200 && status <= 299) return { ok: true, subrequests: 1 };
   if (status >= 300 && status <= 399) return failure(1, true, `${name} answered HTTP ${status}; redirects are not followed`);
-  const why = destination.kind === "gotify" && status === 401 ? ": the app token is wrong or was deleted" : SLACK_ERROR.test(said) ? `: ${said}` : "";
+  const why = destination.kind === "gotify" && status === 401 ? ": the app token is wrong or was deleted" : SLACK_ERRORS.has(said) ? `: ${said}` : "";
   return failure(1, !retryable(status), `${name} answered HTTP ${status}${why}`, retryAfterMs(retryAfter));
 }
 

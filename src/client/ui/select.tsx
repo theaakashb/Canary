@@ -4,7 +4,7 @@ import { useId, useRef, useState } from "preact/hooks";
 import { isDiscordWebhook, isSlackWebhook } from "../../alerts/address.ts";
 import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../../budget.ts";
 import { api, ApiError, problemText, type BulkAction, type Refusal } from "../lib/api.ts";
-import { BULK_REMIND_OPTIONS, bulkRemind, type FormValues, type Remind } from "../lib/form.ts";
+import { BULK_REMIND_OPTIONS, bulkRemind, SLACK_HINT, type FormValues, type Remind } from "../lib/form.ts";
 import { kindName, kindOf, listing, stateLine, tone } from "../lib/monitor.ts";
 import type { ApiMonitor } from "../lib/types.ts";
 import type { Actions } from "./app.tsx";
@@ -278,6 +278,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           options={[["none", "Nothing"], ["telegram", "Telegram"], ["webhook", "Webhook"], ["discord", "Discord"], ["slack", "Slack"], ["ntfy", "ntfy"], ["gotify", "Gotify"]]}
           onChange={(next) => {
             setChannel(next);
+            setHook("");
             setToken("");
             setMissing({});
           }}
@@ -292,7 +293,7 @@ function AlertsDialog({ n, busy, problem, onClose, onSave }: { n: number; busy: 
           </div>
         ) : null}
         {channel !== "none" && channel !== "telegram" ? (
-          <TextField id={`${id}-w`} label={HOOK_LABEL[channel]} type="password" mono value={hook} onInput={setHook} problem={missing.hook} />
+          <TextField id={`${id}-w`} label={HOOK_LABEL[channel]} type="password" mono value={hook} onInput={setHook} problem={missing.hook} hint={channel === "slack" ? SLACK_HINT : undefined} />
         ) : null}
         {channel === "ntfy" || channel === "gotify" ? (
           <TextField key={channel} id={`${id}-n`} label={channel === "ntfy" ? "Access token" : "App token"} type="password" mono placeholder={channel === "ntfy" ? "Optional" : undefined} value={token} onInput={setToken} problem={missing.token} />

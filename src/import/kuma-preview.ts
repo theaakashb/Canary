@@ -329,9 +329,9 @@ function readAlertService(
     if (text("slackchannel") !== "") lost.push("the channel name (Slack posts to the webhook's own channel)");
     if (text("slackusername") !== "") lost.push("the bot name");
     if (text("slackiconemo") !== "") lost.push("the icon");
-    // Uptime Kuma 1 has no switch for this and always sends rich messages.
-    if (on("slackrichmessage") || format !== "kuma-db-v2") lost.push("the rich message");
+    // Uptime Kuma 1 has no switch for this and always sends rich messages. Version 2 sends the template instead, if there is one.
     if (on("slackUseTemplate")) lost.push("the message template");
+    else if (on("slackrichmessage") || format !== "kuma-db-v2") lost.push("the rich message");
     if (on("slackchannelnotify")) lost.push("the @channel mention");
   } else if (service === "ntfy") {
     const server = withoutEndSlashes(text("ntfyserverurl"));

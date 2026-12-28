@@ -158,6 +158,11 @@ export const PUSH_UNITS: Unit[] = ["seconds", "minutes", "hours", "days"];
 export const GRACE_UNITS: Unit[] = ["seconds", "minutes", "hours", "days"];
 
 /** The form as a monitor opens it, showing every stored value exactly. */
+/** Another channel starts without the address and token typed for the last one, so neither can reach the wrong service. */
+export function withChannel(values: FormValues, channel: FormValues["channel"]): FormValues {
+  return { ...values, channel, hook: "", ntfyToken: "", gotifyToken: "" };
+}
+
 export function formFrom(m: ApiMonitor): FormValues {
   const base = emptyForm(isPortUrl(m.url) ? "port" : m.type);
   const [, host = "", port = ""] = isPortUrl(m.url) ? (/^tcp:\/\/(.*):(\d+)$/.exec(m.url) ?? []) : [];
@@ -210,6 +215,7 @@ export function isPrivateHost(hostname: string): boolean {
 const GOTIFY_ADDRESS = "Use only the server's address, as in https://gotify.example.com. Put the token in its own field.";
 const GOTIFY_TOKEN = "Type the app token. Canary does not take a saved one along to another server.";
 const NOT_DISCORD = "This is not a Discord webhook address. Copy the webhook URL from the channel's Integrations settings; it starts with https://discord.com/api/webhooks/.";
+export const SLACK_HINT = "On api.slack.com/apps, open or create an app, turn on Incoming Webhooks, add a webhook for your channel and copy its URL. Canary never shows a saved address again.";
 const NOT_SLACK = "This is not a Slack webhook address. Copy the webhook URL from your Slack app's Incoming Webhooks page; it starts with https://hooks.slack.com/services/.";
 
 /** What a Discord, Slack, ntfy or Gotify address needs beyond being a web address. */

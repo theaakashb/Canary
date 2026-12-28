@@ -380,6 +380,8 @@ test("alert channels Canary cannot use as they are say why, without quoting the 
       { type: "slack", slackwebhookURL: SLACK, slackchannel: "#HOSTILE", slackusername: "HOSTILE", slackiconemo: ":HOSTILE:", slackrichmessage: true, slackchannelnotify: true },
       /without the channel name \(.*\), the bot name, the icon, the rich message, the @channel mention\.$/,
     ],
+    // With a template, Uptime Kuma sends that and no rich message.
+    [{ type: "slack", slackwebhookURL: SLACK, slackrichmessage: true, slackUseTemplate: true, slackTemplate: "HOSTILE" }, /imported without the message template\.$/],
     [{ ...ntfy, ntfyAuthenticationMethod: "usernamePassword", ntfyusername: "HOSTILE", ntfypassword: "HOSTILE" }, /user name and password/],
     [{ ...ntfy, ntfytopic: "a/../HOSTILE" }, /not valid/],
     [{ ...ntfy, ntfyserverurl: "http://192.168.1.9" }, /private or local/],

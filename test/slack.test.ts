@@ -11,7 +11,7 @@ import { applyBulk, parseBulkBody } from "../src/api/bulk.ts";
 import { limitsFor } from "../src/api/limits.ts";
 import { adminMonitor, listMonitorRows, parseCreateBody, parseUpdateBody } from "../src/api/monitors.ts";
 import { setStandbyForStatement } from "../src/api/settings.ts";
-import { buildBody, formFrom } from "../src/client/lib/form.ts";
+import { buildBody, emptyForm, formFrom, withChannel } from "../src/client/lib/form.ts";
 import type { ApiMonitor } from "../src/client/lib/types.ts";
 import type { DbAdapter } from "../src/db/types.ts";
 import { applyPush, type MonitorRecord, type MonitorState } from "../src/state/engine.ts";
@@ -101,10 +101,11 @@ test("Slack's answers: refusals are permanent, a rate limit waits, a server erro
     [410, "channel_is_archived", true, "Slack answered HTTP 410: channel_is_archived"],
     [403, "action_prohibited", true, "Slack answered HTTP 403: action_prohibited"],
     [400, "invalid_payload", true, "Slack answered HTTP 400: invalid_payload"],
-    [500, "rollup_error", false, "Slack answered HTTP 500: rollup_error"],
+    [500, "invalid_token", false, "Slack answered HTTP 500: invalid_token"],
     // Anything but Slack's own error words is left out: it could repeat the address.
     [404, `no such address ${PATH}`, true, "Slack answered HTTP 404"],
     [404, "inventedsecret", true, "Slack answered HTTP 404"],
+    [404, "bad_inventedsecret", true, "Slack answered HTTP 404"],
     [503, `<html>${"x".repeat(5000)}</html>`, false, "Slack answered HTTP 503"],
   ] as const) {
     answer = { status, text };
@@ -114,6 +115,26 @@ test("Slack's answers: refusals are permanent, a rate limit waits, a server erro
   answer = { status: 429, text: "rate_limited", headers: { "retry-after": "30" } };
   const limited = await sendToDestination({ kind: "slack", url: `${base}${PATH}` }, testContent({ id: "a", name: "A" }, H), options);
   assert.ok(!limited.ok && !limited.permanent && limited.retryAfterMs === 30_000, JSON.stringify(limited));
+});
+
+test("the status and the wait count when the text after them breaks off or never comes", async () => {
+  for (const breaks of [true, false]) {
+    for (const [status, permanent, retryAfterMs] of [[429, false, 600_000], [404, true, undefined], [410, true, undefined]] as const) {
+      const fake = async (_url: string, init: RequestInit) => {
+        const body = new ReadableStream({
+          start(stream) {
+            stream.enqueue(new TextEncoder().encode("no_"));
+            if (breaks) stream.error(new Error("cut off"));
+            else init.signal!.addEventListener("abort", () => stream.error(init.signal!.reason));
+          },
+        });
+        return new Response(body, { status, headers: status === 429 ? { "retry-after": "600" } : {} });
+      };
+      const outcome = await sendToDestination({ kind: "slack", url: ADDRESS }, testContent({ id: "a", name: "A" }, H), { fetch: fake, timeoutMs: 50, allowPrivateTargets: true });
+      const error = `Slack answered HTTP ${status}`;
+      assert.deepEqual(outcome, { ok: false, subrequests: 1, permanent, error, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) });
+    }
+  }
 });
 
 both("a removed webhook is given up at once, a rate limit waits, and no log names the address", async (adapter) => {
@@ -211,6 +232,12 @@ both("a copied monitor takes the backup's own Slack channel", async (adapter) =>
   await syncCopiedChannels(adapter, true);
   const copy = await getMonitor(adapter, "copy");
   assert.deepEqual([copy.notify_service, copy.notify_webhook_url], ["slack", `${base}${PATH}`]);
+});
+
+test("the form takes no address or token along to another channel", () => {
+  const typed = { ...emptyForm(), channel: "ntfy" as const, hook: "https://ntfy.sh/topic", ntfyToken: "tk_a", gotifyToken: "A1", chat: "5" };
+  const { channel, hook, ntfyToken, gotifyToken, chat } = withChannel(withChannel(typed, "slack"), "ntfy");
+  assert.deepEqual({ channel, hook, ntfyToken, gotifyToken, chat }, { channel: "ntfy", hook: "", ntfyToken: "", gotifyToken: "", chat: "5" });
 });
 
 test("the form refuses another address and sends a Slack one", async () => {
