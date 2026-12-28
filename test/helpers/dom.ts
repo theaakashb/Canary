@@ -116,6 +116,11 @@ export class El {
   get text(): string {
     return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.text).join("");
   }
+  /** Only `[name="value"]`. */
+  querySelector(selector: string): El | null {
+    const [, name, value] = /^\[([\w-]+)="(.*)"\]$/.exec(selector)!;
+    return this.all((el) => el.attr(name) === value)[0] ?? null;
+  }
   all(match: (el: El) => boolean): El[] {
     return [...(match(this) ? [this] : []), ...this.childNodes.flatMap((c) => c.all(match))];
   }

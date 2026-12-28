@@ -1,6 +1,6 @@
 // Choosing several monitors in the list and changing them together.
 
-import { useId, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { isDiscordWebhook, isSlackWebhook } from "../../alerts/address.ts";
 import { CLOUDFLARE_MAX_BULK_DELETE, MAX_BULK_IDS } from "../../budget.ts";
 import { api, ApiError, problemText, type BulkAction, type Refusal } from "../lib/api.ts";
@@ -242,6 +242,9 @@ function AlertsDialog({ n, busy, problem, cloudflare, onClose, onSave }: { n: nu
   const [mailProblems, setMailProblems] = useState<Problems>({});
   const [remind, setRemind] = useState<Remind | "keep">(BULK_REMIND_OPTIONS[0][0]);
   const [missing, setMissing] = useState<{ bot?: string; chat?: string; hook?: string; token?: string }>({});
+  const form = useRef<HTMLFormElement>(null);
+  // Each refused Save sets one of these anew: the first wrong field may be above the view.
+  useEffect(() => form.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(), [missing, mailProblems]);
   const submit = (e: Event) => {
     e.preventDefault();
     if (channel === "email") {
@@ -277,7 +280,7 @@ function AlertsDialog({ n, busy, problem, cloudflare, onClose, onSave }: { n: nu
   };
   return (
     <Modal titleId={`${id}-t`} onClose={onClose}>
-      <form onSubmit={submit} noValidate>
+      <form ref={form} onSubmit={submit} noValidate>
         <h2 class="cn-h2" id={`${id}-t`}>Set alerts for {count(n)}</h2>
         <p class="cn-soft">This replaces the alert settings they have now.</p>
         {problem ? <Notice lead="Not saved." problem alert>{problem}</Notice> : null}

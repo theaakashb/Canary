@@ -265,3 +265,21 @@ test("the demo's tour fills in every field it needs, leaves typed text alone and
   assert.equal(typed.root.all((el) => el.id === "f-bot").length, 0, "no channel is picked for a form the visitor started");
   assert.equal(page.activeElement, typed.field("Name"));
 });
+
+test("a refused Save in the bulk dialog moves to the first wrong field, on every channel", async (t) => {
+  const list = await openList(t);
+  await list.press("Set alerts");
+  const save = async () => {
+    page.activeElement = page.body;
+    await list.fire(list.root.all((el) => el.localName === "form")[0]!, "submit");
+    return page.activeElement?.id.split("-").at(-1);
+  };
+  for (const [channel, field] of [["telegram", "b"], ["webhook", "w"], ["discord", "w"], ["slack", "w"], ["ntfy", "w"], ["gotify", "w"], ["email", "mailHost"]]) {
+    await list.choose(channel);
+    assert.equal(await save(), field, channel);
+    assert.equal(await save(), field, `${channel} again`);
+  }
+  await list.type(list.field("Mail server"), "mail.example.com");
+  await list.type(list.field("Mail port"), "25");
+  assert.equal(await save(), "mailPort");
+});
