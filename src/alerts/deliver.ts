@@ -56,8 +56,8 @@ import { copiedAlertsEnabled } from "../sync/active.ts";
  * Order of sends: due monitors with no open batch, or a batch on a
  * destination that is not failing, go first, oldest alert first. The rest,
  * on a destination where some batch is waiting after a failure, get at most
- * one send per destination a tick (an untried queue before a retry), at
- * least `RETRY_SHARE` sends when they are due, and any the first group
+ * one send per destination a tick (an untried queue before a retry, for
+ * email the one ready longest), at least `RETRY_SHARE` sends when they are due, and any the first group
  * leaves.
  *
  * Emails go in waves of at most `mailConnections`, the first one together
