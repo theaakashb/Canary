@@ -344,10 +344,48 @@ test("HOME_ROUTES: a broken list stops the build without quoting it, and a Previ
   const api = await startFakeApi();
   try {
     api.addDatabase("canary");
-    const run = await runScript("preview", api, { HOME_ROUTES: HOME_LIST.slice(0, -1) });
+    const run = await runScript("preview", api, { HOME_ROUTES: HOME_LIST.slice(0, -1), PLACEMENT_REGION: "nowhere" });
     assert.equal(run.status, 0, run.output);
   } finally {
     await api.close();
+  }
+});
+
+test("PLACEMENT_REGION: setting, changing and removing it deploys over a dashboard change, and any other change still stops", TIMEOUT, async () => {
+  const self = { name: "SELF", type: "service", service: "canary", environment: "production" };
+  const other = { name: "OTHER", type: "service", service: "another-worker", environment: "production" };
+  const placed = { placement_mode: "targeted" };
+  const cases: [string, Record<string, unknown>[], Record<string, unknown>, string, RegExp | null][] = [
+    ["first time", [], {}, "aws:us-east-1", null],
+    ["set before", [self], placed, "aws:us-east-1", null],
+    ["taken out", [self], placed, "", null],
+    ["another binding", [self, other], placed, "aws:us-east-1", /besides the placement: "OTHER"\./],
+    ["a variable", [self, { name: "EXTRA", type: "plain_text", text: "x" }], placed, "", /besides the placement: EXTRA\./],
+    ["a placement by hand", [], { placement_mode: "smart" }, "", /- +mode: "smart"/],
+  ];
+  for (const [name, live, script, region, stops] of cases) {
+    await resetProject();
+    const build = buildWith("", { PLACEMENT_REGION: region });
+    assert.equal(build.status, 0, build.output);
+    const api = await startFakeApi();
+    try {
+      api.dashboardBindings = [...liveBindings(api.addDatabase("canary").uuid, []), ...live];
+      api.dashboardScript = { compatibility_date: "2026-12-22", ...script };
+      const run = await runScript("production", api);
+      const metadata = uploadedMetadata(api, WORKER_VERSION) as { bindings: { name: string }[]; placement?: unknown } | undefined;
+      if (stops !== null) {
+        assert.notEqual(run.status, 0, name);
+        assert.match(run.output, stops, name);
+        assert.equal(metadata, undefined, name);
+        continue;
+      }
+      assert.equal(run.status, 0, `${name}: ${run.output}`);
+      assert.deepEqual(metadata?.placement, region === "" ? undefined : { mode: "targeted", region }, name);
+      const bound = metadata?.bindings.find((binding) => binding.name === "SELF");
+      assert.deepEqual(bound, region === "" ? undefined : { name: "SELF", type: "service", service: "canary" }, name);
+    } finally {
+      await api.close();
+    }
   }
 });
 

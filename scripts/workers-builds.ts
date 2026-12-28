@@ -66,11 +66,15 @@ function cf(args: string[], options: { capture?: boolean; env?: NodeJS.ProcessEn
 
 /**
  * Reads the comparison `cf deploy` prints when the Worker was last changed in
- * the dashboard: whether it touches the home routes, and the names of all
- * other settings the deploy would change or remove. `cf` stops for those.
+ * the dashboard: which settings that come from build variables it touches (the
+ * home routes, and with `placed` the placement), and the names of all other
+ * settings the deploy would change or remove. `cf` stops for those.
  */
-function readComparison(lines: string[]): { home: boolean; others: string[] } {
+function readComparison(lines: string[], placed: boolean): { ours: string[]; others: string[] } {
   let home = false;
+  let placement = false;
+  // The binding shows that PLACEMENT_REGION was set before; without it a placement was chosen by hand.
+  const ourPlacement = placed || lines.some((line) => /^│ {2}- +binding: "SELF"/.test(line));
   const others = new Set<string>();
   let section = "";
   let variable = "";
@@ -81,24 +85,29 @@ function readComparison(lines: string[]): { home: boolean; others: string[] } {
     if (key !== undefined && indent.length === 4) variable = key;
     const isHome = section === "vpc_services" || (section === "vars" && variable === "HOME_ROUTES");
     home ||= isHome;
+    const isPlacement = ourPlacement && (section === "placement" || section === "services");
+    placement ||= isPlacement;
     if (sign !== "-") continue;
     if (section === "vpc_services") {
       // This config has no VPC services but the home routes: any other one was added by hand.
       if (key === "binding" && !value.startsWith(' "HOME_')) others.add(value.trim());
+    } else if (isPlacement) {
+      if (key === "binding" && !value.startsWith(' "SELF"')) others.add(value.trim());
     } else if (!isHome) others.add(section === "vars" && variable !== "" ? variable : section);
   }
-  return { home, others: [...others] };
+  return { ours: [...(home ? ["the home routes"] : []), ...(placement ? ["the placement"] : [])], others: [...others] };
 }
 
 /**
  * Deploys the Build Output to production. The log never shows an address or a
  * service ID of a home route, neither of this build nor of the Worker that is
  * live. When the Worker was last changed in the dashboard, `cf deploy` stops
- * for every setting that differs. The home routes come from the build alone,
- * so a difference in nothing else is deployed over.
+ * for every setting that differs. The home routes and the placement come from
+ * the build alone, so a difference in nothing else is deployed over.
  */
-async function deployProduction(env: NodeJS.ProcessEnv, hide: string[]): Promise<void> {
-  /** False when `cf` stopped only because the home routes differ. */
+async function deployProduction(env: NodeJS.ProcessEnv, hide: string[], placed: boolean): Promise<void> {
+  let differs = "";
+  /** False when `cf` stopped only because of what comes from the build alone. */
   const run = async (args: string[]): Promise<boolean> => {
     const comparison: string[] = [];
     let comparing = false;
@@ -124,15 +133,16 @@ async function deployProduction(env: NodeJS.ProcessEnv, hide: string[]): Promise
       return true;
     } catch (error) {
       if (comparison.length === 0) throw error;
-      const { home, others } = readComparison(comparison);
-      if (!home) comparison.forEach(log);
-      else if (others.length > 0) log(`Settings that differ, besides the home routes: ${others.join(", ")}.`);
-      if (!home || others.length > 0 || args.length > 0) throw error;
+      const { ours, others } = readComparison(comparison, placed);
+      differs = ours.join(" and ");
+      if (ours.length === 0) comparison.forEach(log);
+      else if (others.length > 0) log(`Settings that differ, besides ${differs}: ${others.join(", ")}.`);
+      if (ours.length === 0 || others.length > 0 || args.length > 0) throw error;
       return false;
     }
   };
   if (await run([])) return;
-  log("Only the home routes differ from the Worker that is live. Deploying over them.");
+  log(`Only ${differs} differ from the Worker that is live. Deploying over them.`);
   await run(["--force"]);
 }
 
@@ -186,9 +196,10 @@ export async function deploy(target: Target): Promise<void> {
   const env = process.env;
   const isPreview = target === "preview";
   if (isPreview) {
-    // Previews get no home routes, so a broken list must not stop one. Without
-    // this, reading the production database below would parse it.
+    // Previews get no home routes and no placement, so a broken value must not
+    // stop one. Without this, reading the production database below would parse it.
     delete env.HOME_ROUTES;
+    delete env.PLACEMENT_REGION;
     // With this flag `cf build` writes Preview Build Output; `cf previews
     // deploy` sets the same flag when it builds by itself.
     await cf(["build"], { env: { ...env, CLOUDFLARE_PREVIEW_BUILD: "true" } });
@@ -237,7 +248,7 @@ export async function deploy(target: Target): Promise<void> {
   writeFileSync(workerConfigPath, JSON.stringify(workerConfig));
 
   if (!isPreview) {
-    await deployProduction(env, homeValues(workerConfig.env));
+    await deployProduction(env, homeValues(workerConfig.env), "SELF" in workerConfig.env);
     return;
   }
   // Without the report file Workers Builds gets no Preview URL to post on the
