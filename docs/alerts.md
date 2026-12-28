@@ -327,8 +327,9 @@ still down, 3 h after it went down, 2026-12-25 21:00 UTC
 - If you turn this on for a monitor that has been down longer than the time you
   chose, the first reminder arrives within minutes.
 - On Cloudflare Canary sends at most 2 email reminders a minute, so when 50 are
-  due at once the last one can come 25 minutes late, or later while mail
-  servers do not answer.
+  due at once the last one can come 25 minutes late. While one mail server
+  keeps failing, email reminders can be held back for as long as that lasts,
+  also those to healthy servers.
 - [Your own agent](agents.md) is not asked again by a reminder.
 
 ## Send a test alert
@@ -403,7 +404,9 @@ the backup takes over, its first reminder comes one full interval later.
 - If a send fails, Canary tries again after 1, 2, 4 and 8 minutes, or later if
   the service asks it to wait. It gives up after 5 attempts.
 - It gives up at once when retrying cannot help, such as a wrong token, a
-  redirect or most `4xx` answers.
+  redirect or most `4xx` answers to a web request. A mail server's codes work
+  the other way round: Canary tries again after a `4xx` and gives up at once
+  after a `5xx`.
 - One message can carry up to 10 waiting changes. Older ones are dropped, and
   the next message says how many.
 - In rare cases, such as a lost answer, the same alert arrives twice. Both copies

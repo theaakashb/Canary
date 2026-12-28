@@ -361,8 +361,21 @@ function dueSince(queue: Queue): number {
   return queue.open ? queue.state!.next_attempt_at : queue.rows[0].created_at;
 }
 
-/** Whether `a` goes before `b` for a failing destination's one send: untried first, then due longest. */
+/**
+ * `dueSince`, but trimming keeps moving a full untried queue's oldest alert,
+ * so that one counts from the monitor's last send: it would never get old.
+ */
+function readySince(queue: Queue): number {
+  return !queue.open && queue.rows.length === MAX_WAITING_PER_MONITOR ? (queue.state?.claimed_at ?? 0) : dueSince(queue);
+}
+
+/**
+ * Whether `a` goes before `b` for a failing destination's one send: untried
+ * first, then due longest. Emails go by the wait alone, because a mail server
+ * can refuse one monitor's messages for good and take another's.
+ */
 function before(a: Queue, b: Queue): boolean {
+  if (isEmail(a)) return readySince(a) < readySince(b);
   if (a.open !== b.open) return !a.open;
   return dueSince(a) < dueSince(b);
 }
@@ -679,8 +692,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       first.push(queue);
       continue;
     }
-    // One send a tick per failing destination: an untried queue before a
-    // retry, then the one that has been due longest.
+    // One send a tick per failing destination, see `before`.
     const current = perDestination.get(queue.key);
     if (current === undefined || before(queue, current)) {
       if (current !== undefined) report.deferred += 1;
