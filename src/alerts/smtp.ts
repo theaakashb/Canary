@@ -118,6 +118,9 @@ export class MailError extends Error {
   }
 }
 
+/** RFC 5321, 4.5.3.1.4: the longest command a server must take, without its CRLF. */
+const COMMAND_LIMIT = 510;
+
 /** The longest answer read, all its lines together. */
 const ANSWER_LIMIT = 16 * 1024;
 
@@ -197,8 +200,16 @@ export async function sendMail(
   if (password !== null) {
     const methods = offers.flatMap((line) => /^AUTH[ =](.*)$/i.exec(line)?.[1].toUpperCase().split(/\s+/) ?? []);
     const refused = "it refused the user name or password";
-    if (methods.includes("PLAIN")) await ask(`AUTH PLAIN ${base64(`\0${mail.user}\0${password}`)}`, 235, refused);
-    else if (methods.includes("LOGIN")) {
+    if (methods.includes("PLAIN")) {
+      const response = base64(`\0${mail.user}\0${password}`);
+      const command = `AUTH PLAIN ${response}`;
+      if (command.length <= COMMAND_LIMIT) await ask(command, 235, refused);
+      else {
+        // RFC 4954, 4: a response too long for the command follows on its own line, of up to 12,288 characters.
+        await ask("AUTH PLAIN", 334, refused);
+        await ask(response, 235, refused);
+      }
+    } else if (methods.includes("LOGIN")) {
       await ask("AUTH LOGIN", 334, refused);
       await ask(base64(mail.user), 334, refused);
       await ask(base64(password), 235, refused);

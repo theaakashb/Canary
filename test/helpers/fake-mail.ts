@@ -41,7 +41,7 @@ export async function startFakeMail(certificate: { key: string; cert: string }, 
 
   const talk = (raw: Socket, socket: Socket, secure: boolean, greet: boolean): void => {
     let buffer = "";
-    let mode: "command" | "message" | "login" | "password" = "command";
+    let mode: "command" | "message" | "login" | "password" | "plain" = "command";
     let mail: ReceivedMail = { user: null, password: null, from: "", to: [], data: "" };
     const say = (command: string, usual: string): boolean => {
       const answer = fake.answers[command] ?? usual;
@@ -49,6 +49,12 @@ export async function startFakeMail(certificate: { key: string; cert: string }, 
       return answer === usual;
     };
     const command = (line: string): void => {
+      if (mode === "plain") {
+        [, mail.user, mail.password] = unbase64(line).split("\0");
+        mode = "command";
+        say("AUTH", "235 welcome");
+        return;
+      }
       if (mode === "login" || mode === "password") {
         mail[mode === "login" ? "user" : "password"] = unbase64(line);
         if (mode === "password") say("AUTH", "235 welcome");
@@ -58,6 +64,11 @@ export async function startFakeMail(certificate: { key: string; cert: string }, 
       }
       fake.commands.push(`${secure ? "TLS " : ""}${line}`);
       const verb = line.split(" ")[0].toUpperCase();
+      // RFC 5321, 4.5.3.1.4: 512 with the CRLF.
+      if (line.length > 510) {
+        socket.write("500 line too long\r\n");
+        return;
+      }
       if (verb === "EHLO") say("EHLO", ["mail.example.com", ...(secure ? fake.offers : ["PIPELINING", "STARTTLS"])].map((text, i, all) => `250${i === all.length - 1 ? " " : "-"}${text}`).join("\r\n"));
       else if (verb === "STARTTLS") {
         if (!say("STARTTLS", "220 go ahead")) return;
@@ -66,6 +77,9 @@ export async function startFakeMail(certificate: { key: string; cert: string }, 
       } else if (line === "AUTH LOGIN") {
         mode = "login";
         socket.write("334 VXNlcm5hbWU6\r\n");
+      } else if (line === "AUTH PLAIN") {
+        mode = "plain";
+        socket.write("334 \r\n");
       } else if (verb === "AUTH") {
         [, mail.user, mail.password] = unbase64(line.split(" ")[2]).split("\0");
         say("AUTH", "235 welcome");

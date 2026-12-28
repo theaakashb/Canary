@@ -187,6 +187,25 @@ test("refusals: 5xx is permanent, 4xx is tried again, and the server's words are
   assert.equal(mail.mails[0].user, null);
 });
 
+test("a sign-in too long for one command follows on a line of its own", async () => {
+  const user = "u".repeat(120);
+  const long = "p".repeat(254);
+  const signIn = (password: string) => sendToDestination(destination(local({ user }), password), content, OPTIONS);
+  assert.ok((await signIn(long)).ok);
+  assert.deepEqual([mail.mails[0].user, mail.mails[0].password], [user, long]);
+  // The longest that still fits: 11 + 496 characters, and 2 for the line's end.
+  assert.ok((await signIn("p".repeat(250))).ok);
+  assert.equal(mail.mails[1].password, "p".repeat(250));
+  assert.ok(mail.commands.every((line) => line.replace(/^TLS /, "").length <= 510), "RFC 5321 allows 512 with the line's end");
+  assert.deepEqual(mail.commands.filter((line) => line.startsWith("TLS AUTH")).map((line) => line.length > "TLS AUTH PLAIN".length), [false, true]);
+  // The longest user name and password that can be saved, in letters of 3 bytes.
+  const most = { user: "€".repeat(254), password: "€".repeat(512) };
+  assert.ok(btoa(`\0${"x".repeat(3 * 254)}\0${"x".repeat(3 * 512)}`).length <= 12_288);
+  mail.reset();
+  assert.ok((await sendToDestination(destination(local({ user: most.user }), most.password), content, OPTIONS)).ok);
+  assert.deepEqual([mail.mails[0].user, mail.mails[0].password], [most.user, most.password]);
+});
+
 test("one time limit covers the whole conversation, and every connection is closed", async () => {
   for (const command of ["greeting", "STARTTLS", "AUTH", "message"]) {
     mail.reset();
@@ -325,8 +344,127 @@ both("silent mail servers take at most 2 connections of a Cloudflare tick, and o
   });
   assert.equal(connections, 2);
   assert.deepEqual(asked, ["hooks.example.com", "beat.example.com"]);
-  assert.equal(report.alerts?.retrying, 6);
+  assert.deepEqual([report.alerts?.retrying, report.alerts?.deferred], [2, 4], "without a connection there was no attempt");
   assert.equal(report.subrequests, 4);
+});
+
+/** A mail server that takes everything at once, without a network. `took` gets each recipient. */
+function readyMail(took: (to: string) => void): MailSocket {
+  const answers = ["220 hello"];
+  let message = false;
+  return {
+    ...silentMail(),
+    opened: Promise.resolve(),
+    read: async () => new TextEncoder().encode(`${answers.shift()}\r\n`),
+    async write(bytes) {
+      const text = new TextDecoder().decode(bytes);
+      if (text.startsWith("RCPT")) took(/<(.*)>/.exec(text)![1]);
+      const verb = message ? "message" : text.split(/\s/)[0];
+      message = verb === "DATA";
+      answers.push({ EHLO: "250-hello\r\n250-STARTTLS\r\n250 AUTH PLAIN", STARTTLS: "220 go", AUTH: "235 in", DATA: "354 go on" }[verb] ?? "250 ok");
+    },
+    startTls: async () => undefined,
+    close: async () => undefined,
+  };
+}
+
+/** Ticks under Cloudflare's limits, where a host `silent…` or in `silent` never answers. */
+function cloudflareTicks(adapter: DbAdapter) {
+  const got: string[] = [];
+  const tried: string[] = [];
+  const silent = new Set<string>();
+  const webhooks = { open: 0, most: 0 };
+  const tick = (now: number) =>
+    runScheduledTick(adapter, {
+      limits: CLOUDFLARE_LIMITS,
+      alertLimits: { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs: 100 },
+      subrequestLimit: 50,
+      now,
+      log: quiet,
+      connectMail: ({ hostname }) => {
+        tried.push(hostname);
+        return hostname.startsWith("silent") || silent.has(hostname) ? silentMail() : readyMail((to) => got.push(to));
+      },
+      fetch: async (url) => {
+        webhooks.most = Math.max(webhooks.most, (webhooks.open += 1));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        webhooks.open -= 1;
+        got.push(new URL(url).pathname);
+        return new Response("ok");
+      },
+    });
+  return { got, tried, silent, webhooks, tick };
+}
+const mailStatus = (adapter: DbAdapter, id: string) =>
+  adapter.prepare("SELECT attempts, tried_upto, next_attempt_at, dest, claimed_at, skipped, error FROM alert_status WHERE monitor_id = ?").bind(id).first<Record<string, unknown>>();
+
+both("a silent mail server uses up no attempt of another one, which is sent to in the next tick", async (adapter) => {
+  for (const [id, host, to] of [["s1", "silent.example.com", "a@example.com"], ["s2", "silent.example.com", "b@example.com"], ["good", "mail.example.com", "you@example.com"]]) {
+    await insertMonitor(adapter, { id, ...stored({ ...MAIL, host, to }) });
+    for (let i = 0; i < (id === "good" ? 12 : 1); i += 1) await push(adapter, id, H - (12 - i) * 1000, i % 2 === 0 ? "down" : "up");
+  }
+  const { got, tried, tick } = cloudflareTicks(adapter);
+  // Its newest alerts are the youngest, so the silent ones take both connections.
+  const first = await tick(H);
+  assert.deepEqual([tried.splice(0), got, first.alerts?.deferred], [["silent.example.com", "silent.example.com"], [], 1]);
+  assert.deepEqual({ ...(await mailStatus(adapter, "good")) }, { attempts: 0, tried_upto: null, next_attempt_at: 0, dest: null, claimed_at: null, skipped: 2, error: null });
+  await tick(H + MIN);
+  assert.equal(tried[0], "mail.example.com", "the one that waited is first");
+  assert.deepEqual(got, ["you@example.com"]);
+  assert.equal((await mailStatus(adapter, "good"))?.error, null);
+  for (const minute of [3, 7, 15]) await tick(H + minute * MIN);
+  assert.deepEqual([(await mailStatus(adapter, "good"))?.error, (await mailStatus(adapter, "s1"))?.error], [null, "no answer within 0.1 seconds"]);
+});
+
+both("many silent mail servers: other channels keep their sends, and a waiting retry keeps its attempts and gets its turn", async (adapter) => {
+  const { got, tried, silent, webhooks, tick } = cloudflareTicks(adapter);
+  await insertMonitor(adapter, { id: "good", ...stored(MAIL) });
+  await push(adapter, "good", H, "down");
+  silent.add(MAIL.host);
+  await tick(H);
+  silent.delete(MAIL.host);
+  const failedOnce = await mailStatus(adapter, "good");
+  assert.equal(failedOnce?.attempts, 1);
+  for (let i = 0; i < 10; i += 1) {
+    await insertMonitor(adapter, { id: `s${i}`, ...stored({ ...MAIL, host: `silent${i}.example.com` }) });
+    await push(adapter, `s${i}`, H + 1000, "down");
+  }
+  for (let i = 0; i < 9; i += 1) {
+    await insertMonitor(adapter, { id: `h${i}`, notify_type: "webhook", notify_webhook_url: `https://hooks.example.com/${i}` });
+    await push(adapter, `h${i}`, H + 2000, "down");
+  }
+  await tick(H + MIN);
+  assert.equal(got.length, 7, "7 of the 9 sends are left to the webhooks");
+  assert.equal(webhooks.most, 5, "and all 5 places, because the emails go after them");
+  await tick(H + 2 * MIN);
+  assert.equal(got.length, 9);
+  assert.deepEqual({ ...(await mailStatus(adapter, "good")) }, { ...failedOnce });
+  // Two first sends a tick to the 10 silent ones, then the retry that is due longest.
+  for (let minute = 3; minute <= 6; minute += 1) await tick(H + minute * MIN);
+  assert.equal(got.at(-1), "you@example.com");
+  assert.equal(got.length, 10);
+  assert.equal((await mailStatus(adapter, "good"))?.error, null);
+  assert.ok(tried.length <= 1 + 5 * 2 + 3, tried.join());
+});
+
+both("a reminder that got no connection is no failure and goes in a later tick", async (adapter) => {
+  await insertMonitor(adapter, { id: "good", ...stored(MAIL), remind_hours: 1 });
+  await push(adapter, "good", H, "down");
+  const { got, tried, tick } = cloudflareTicks(adapter);
+  await tick(H);
+  assert.deepEqual(got.splice(0), ["you@example.com"]);
+  const later = H + 61 * MIN;
+  for (const id of ["s1", "s2"]) {
+    await insertMonitor(adapter, { id, ...stored({ ...MAIL, host: `silent-${id}.example.com` }) });
+    await push(adapter, id, later, "down");
+  }
+  tried.length = 0;
+  const report = await tick(later);
+  assert.deepEqual([tried.length, report.reminders?.failed, report.reminders?.deferred], [2, 0, 1]);
+  assert.deepEqual([(await mailStatus(adapter, "good"))?.error, (await mailStatus(adapter, "good"))?.claimed_at], [null, H]);
+  // The silent ones wait for their second attempt until minute 1, so nothing is in the way here.
+  await tick(later + MIN / 2);
+  assert.deepEqual(got, ["you@example.com"]);
 });
 
 test("a place is free again once its connection is gone, and one that cannot be opened takes none", async () => {
@@ -416,6 +554,11 @@ test("saving: the settings are shown again, the password never, and it stays wit
     assert.equal(token({ ...moved, notify_email_password: "new" }), "new");
   }
   assert.equal(token({ notify_email_user: null }), null);
+  const open = await insertMonitor(sqlite.adapter, stored({ ...MAIL, user: "" }, null));
+  for (const more of [{}, { notify_type: "email" }, { notify_email_to: "other@example.com" }]) {
+    const unused = parseUpdateBody({ notify_email_password: "new", ...more }, open, node);
+    assert.ok(!unused.ok && /^notify_email_user is required with notify_email_password/.test(unused.message), JSON.stringify(unused));
+  }
   for (const type of ["webhook", "slack", "ntfy"]) assert.ok(!update({ notify_type: type }).ok, type);
   const moved = update({ notify_type: "ntfy", notify_webhook_url: "https://mail.example.com:587/topic" });
   assert.ok(moved.ok && moved.value.config.notify_ntfy_token === null);
