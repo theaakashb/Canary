@@ -80,7 +80,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 /* 36px to look at, 44px to press: the clear border is part of the button. */
 .cn-nav .cn-btn { position: relative; margin: 0 -4px 0 4px; border: 4px solid transparent; background-clip: padding-box; font-size: 15px; outline-offset: -1px; }
 /* The bird stands on the button's edge. */
-.cn-nav .cn-btn .cn-bird { position: absolute; right: 16px; bottom: calc(100% - 2px); width: 22px; }
+.cn-perched { position: absolute; right: 16px; bottom: calc(100% - 2px); width: 22px; }
 .cn-pagehead { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; padding: 12px 0 4px; }
 .cn-pagehead > div { display: flex; flex-direction: column; gap: 10px; }
 .cn-stack { display: flex; flex-direction: column; gap: 20px; }
@@ -341,7 +341,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   .cn-nav a { flex: none; padding: 0 10px; }
   .cn-head .cn-btn-primary { position: absolute; top: 0; right: 0; }
   /* No room above the button here. */
-  .cn-nav .cn-btn .cn-bird { display: none; }
+  .cn-perched { display: none; }
   .cn-head { position: relative; }
   .cn-hero-bird { width: 120px; }
   .cn-hero-text { flex-basis: 100%; }

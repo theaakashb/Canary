@@ -1,8 +1,8 @@
 // Small drawings and pieces used on every screen.
 
 import { Fragment, type ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
-import { BIRD_LABELS, draw, type Mood } from "../lib/bird.ts";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { BIRD_LABELS, draw, hopFrames, PERCHES, type Mood } from "../lib/bird.ts";
 import { pct, sharesLabel, type Shares } from "../lib/format.ts";
 import { dayDotsLabel, type DayDots } from "../lib/monitor.ts";
 
@@ -39,6 +39,34 @@ export function Bird({ mood, mini = false, label }: { mood: Mood; mini?: boolean
       <path class="cn-wing" d={d.wing} />
       <path class="cn-beak" d={d.beak} />
     </svg>
+  );
+}
+
+/** The small bird on "Add monitor". Every 10 to 30 s it hops to another place on the button, never with reduced motion. */
+export function PerchedBird() {
+  const el = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    let at = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const wait = () => {
+      timer = setTimeout(() => {
+        if (el.current && !calm?.matches && !document.hidden) {
+          const to = (at + 1 + Math.floor(Math.random() * (PERCHES - 1))) % PERCHES;
+          const frames = hopFrames(at, to);
+          el.current.style.transform = frames[frames.length - 1].transform;
+          el.current.animate(frames, 280 * Math.abs(to - at));
+          at = to;
+        }
+        wait();
+      }, 10_000 + Math.random() * 20_000);
+    };
+    wait();
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    <span class="cn-perched" ref={el}>
+      <Bird mood="healthy" mini label={false} />
+    </span>
   );
 }
 

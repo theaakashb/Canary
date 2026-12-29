@@ -14,7 +14,7 @@ import type { ApiCheck, ApiMonitor } from "../lib/types.ts";
 import { EditPage } from "./edit.tsx";
 import { lazyScreen } from "./lazy.tsx";
 import { MonitorsPage } from "./overview.tsx";
-import { Bird, Notice } from "./parts.tsx";
+import { Bird, Notice, PerchedBird } from "./parts.tsx";
 import { SignIn, SignInDialog } from "./signin.tsx";
 
 // Screens people open now and then: their code is fetched on the first visit.
@@ -342,7 +342,7 @@ function Header({ here, mood }: { here?: string; mood: "healthy" | "degraded" | 
           </a>
         ))}
         <a class="cn-btn cn-btn-primary" href={href({ page: "add", kind: "pull" })}>
-          <Bird mood="healthy" mini label={false} />
+          <PerchedBird />
           Add monitor
         </a>
       </nav>
