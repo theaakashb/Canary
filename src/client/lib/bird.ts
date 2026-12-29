@@ -103,3 +103,15 @@ export function draw(mood: Mood, mini: boolean, beat = 0): Drawing {
   cache.set(key, drawing);
   return drawing;
 }
+
+/** The bird on "Add monitor" has five places along the button's flat top. 0 is the right one, where it starts. */
+export const PERCHES = 5;
+
+/** Its way from one place to another: hops of 15px, 5px high, beak first. The last frame is where it stays. */
+export function hopFrames(from: number, to: number): { transform: string; easing: string }[] {
+  const way = Math.sign(to - from);
+  const frame = (place: number, up: number) => ({ transform: `translate(${-15 * place}px, ${-up}px) scaleX(${-way})`, easing: up ? "ease-in" : "ease-out" });
+  const frames = [frame(from, 0)];
+  for (let at = from; at !== to; at += way) frames.push(frame(at + way / 2, 5), frame(at + way, 0));
+  return frames;
+}

@@ -5,7 +5,7 @@
 process.env.TZ = "UTC";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { draw } from "../src/client/lib/bird.ts";
+import { draw, hopFrames, PERCHES } from "../src/client/lib/bird.ts";
 import { copyContainerFor, copyText } from "../src/client/lib/copy.ts";
 import {
   LENGTH_UNITS,
@@ -792,6 +792,18 @@ test("a private address is accepted on Cloudflare only when it has a home route"
   assert.equal(addressProblem("http://10.0.0.5:8080/ping", "cloudflare", routes), undefined);
   assert.match(addressProblem("http://10.0.0.5/ping", "cloudflare", routes) ?? "", /private network/);
   assert.match(addressProblem("http://10.0.0.5:8080/ping", "cloudflare") ?? "", /private network/);
+});
+
+test("the bird on Add monitor hops from place to place, beak first, and stays on the button", () => {
+  assert.deepEqual(hopFrames(0, 1).map((f) => f.transform), ["translate(0px, 0px) scaleX(-1)", "translate(-7.5px, -5px) scaleX(-1)", "translate(-15px, 0px) scaleX(-1)"]);
+  for (let from = 0; from < PERCHES; from++) {
+    for (let to = 0; to < PERCHES; to++) {
+      if (from === to) continue;
+      const frames = hopFrames(from, to).map((f) => f.transform);
+      assert.equal(frames.length, 2 * Math.abs(to - from) + 1);
+      assert.equal(frames.at(-1), `translate(${-15 * to}px, 0px) scaleX(${to > from ? -1 : 1})`);
+    }
+  }
 });
 
 test("the bird: five different shapes, and only the large healthy one sings", () => {
