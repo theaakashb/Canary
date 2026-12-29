@@ -222,9 +222,9 @@ export function App() {
   const mood = route.page === "monitors" && data.monitors?.length && !data.error ? hero(data.monitors, now).mood : "healthy";
   const narrow = route.page === "add" || route.page === "edit" || route.page === "settings" || route.page === "maintenance-new" || route.page === "maintenance-edit";
   return (
-    <div class={`cn-page${narrow ? " cn-page-narrow" : ""}`}>
+    <div class="cn-page">
       <Header here={section(route)} mood={mood} />
-      <main class="cn-stack">
+      <main class={`cn-stack${narrow ? " cn-narrow" : ""}`}>
         <div class="cn-live" role="status">{said && !inSide ? <Notice lead={said} /> : null}</div>
         <Screen route={route} data={full} actions={actions} />
       </main>
@@ -342,6 +342,7 @@ function Header({ here, mood }: { here?: string; mood: "healthy" | "degraded" | 
           </a>
         ))}
         <a class="cn-btn cn-btn-primary" href={href({ page: "add", kind: "pull" })}>
+          <Bird mood="healthy" mini label={false} />
           Add monitor
         </a>
       </nav>
