@@ -308,8 +308,8 @@ has an alert channel. It is off until you save it.
 2. Fill in the same fields as for [email alerts](#set-up-email).
 3. Press **Save fallback email**, then **Send test**.
 
-Canary sends the email after the second failed try, about a minute after the
-first, or at once when it stops trying. The email says what the alert says and
+Canary sends the email about a minute after the first failed try, if the channel
+still does not work, or at once when it stops trying. The email says what the alert says and
 why the usual channel failed:
 
 ```
@@ -326,11 +326,12 @@ It keeps trying Telegram, so the alert may arrive there too.
 - You get one email for an alert, however often the usual channel fails. If the
   monitor changes again meanwhile, that change can come by email up to about 17
   minutes later.
-- When many monitors use the same broken channel, Canary tries them in turn, so
-  some of these emails come later.
+- When many monitors go down together and use the same broken channel, some of
+  these emails come later. On Cloudflare the last one came after 2 minutes with
+  10 monitors and after 12 minutes with 20.
 - If the email fails too, Canary tries it again for a while and then stops.
 - The monitor still shows **Alert failed** when its channel gave up. The text
-  then says that the alert was sent by fallback email.
+  then says how many alerts were sent by fallback email.
 - A failed [reminder](#get-a-reminder-while-a-monitor-is-down) is not emailed.
 - A monitor that already alerts the same address through the same mail server
   gets no second email.

@@ -125,8 +125,8 @@ export interface AlertFailure {
   /** How many alerts were given up; 0 when it was a reminder that failed. */
   alerts: number;
   error: string;
-  /** Only when they went out through the fallback email instead. */
-  emailed?: true;
+  /** How many of them went out through the fallback email; missing when none did. */
+  emailed?: number;
 }
 
 /** The last given-up delivery of each of `ids` that has one: one query. */
@@ -143,8 +143,9 @@ export async function readAlertFailures(adapter: DbAdapter, ids: readonly string
   const rows = await query.all<{ monitor_id: string; failed_at: number; failed_alerts: number; error: string | null; fallback: string | null }>();
   for (const row of rows.results) {
     if (wanted.has(row.monitor_id)) {
-      const emailed = row.failed_alerts > 0 && parseFallbackState(row.fallback).failure === row.failed_at;
-      failures.set(row.monitor_id, { at: row.failed_at, alerts: row.failed_alerts, error: row.error ?? "", ...(emailed ? { emailed } : {}) });
+      const { failed, left } = parseFallbackState(row.fallback);
+      const emailed = failed === row.failed_at ? row.failed_alerts - (left?.length ?? 0) : 0;
+      failures.set(row.monitor_id, { at: row.failed_at, alerts: row.failed_alerts, error: row.error ?? "", ...(emailed > 0 ? { emailed } : {}) });
     }
   }
   return failures;

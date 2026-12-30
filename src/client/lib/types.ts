@@ -42,8 +42,8 @@ export interface ApiAlertFailure {
   at: number;
   alerts: number;
   error: string;
-  /** The fallback email said it instead. */
-  emailed?: true;
+  /** How many of them the fallback email told instead. */
+  emailed?: number;
 }
 
 export interface ApiMonitor {

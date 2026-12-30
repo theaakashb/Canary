@@ -181,10 +181,14 @@ test("numbers, durations and times in Canary's words", () => {
   assert.ok(!/not sent|next reminder/.test(failed(0).text));
   assert.equal(failed(2).lead, "Alert failed.");
   assert.match(failed(2).text, /2 alerts were not sent\.$/);
-  const mailed = failureText({ at: 0, alerts: 1, error: "webhook answered HTTP 500", emailed: true }, 60_000);
+  const mailed = failureText({ at: 0, alerts: 1, error: "webhook answered HTTP 500", emailed: 1 }, 60_000);
   assert.equal(mailed.lead, "Alert failed.");
   assert.match(mailed.text, /^Webhook answered HTTP 500\.|^webhook answered HTTP 500\./);
-  assert.match(mailed.text, /1 alert was sent by fallback email instead\.$/);
+  assert.match(mailed.text, /\. 1 alert was sent by fallback email\.$/);
+  const some = (emailed: number, alerts: number) => failureText({ at: 0, alerts, error: "x", emailed }, 60_000).text;
+  assert.match(some(2, 2), /\. 2 alerts were sent by fallback email\.$/);
+  assert.match(some(1, 2), /\. 1 of 2 alerts was sent by fallback email\.$/);
+  assert.match(some(2, 3), /\. 2 of 3 alerts were sent by fallback email\.$/);
 });
 
 test("limits: a meter says how much is used and never fills past its end", () => {

@@ -59,14 +59,15 @@ export function sameMailbox(own: Destination | { error: string } | null, fallbac
 export interface FallbackState {
   /** The newest alert that went out by email. */
   upto?: number;
-  /** The `failed_at` of the failure whose alerts went out by email. */
-  failure?: number;
+  /** The `failed_at` of the last give-up, and those of its alerts that no email carried. */
+  failed?: number;
+  left?: number[];
   /** Tries of the email that is still owed, and when the last one was claimed. */
   tries?: number;
   at?: number;
-  /** Why the usual channel gave up on the owed alerts, and that failure's `failed_at`. */
+  /** Why the usual channel gave up on the owed alerts, and which channel that was. */
   error?: string;
-  failed?: number;
+  via?: Channel;
 }
 
 export function parseFallbackState(raw: string | null | undefined): FallbackState {
@@ -74,11 +75,12 @@ export function parseFallbackState(raw: string | null | undefined): FallbackStat
   const number = (key: string) => (typeof value[key] === "number" ? value[key] : undefined);
   return {
     upto: number("upto"),
-    failure: number("failure"),
+    failed: number("failed"),
+    left: Array.isArray(value.left) ? value.left.filter((id): id is number => typeof id === "number") : undefined,
     tries: number("tries"),
     at: number("at"),
     error: typeof value.error === "string" ? value.error : undefined,
-    failed: number("failed"),
+    via: typeof value.via === "string" && Object.hasOwn(NAME, value.via) ? (value.via as Channel) : undefined,
   };
 }
 

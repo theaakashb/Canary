@@ -205,7 +205,7 @@ The message says what went wrong in Canary's own words with the HTTP status, and
 
 ### Last delivery failure
 
-Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch ms>, "alerts": <alerts its last refused send carried>, "error": <message>}` for the last time Canary gave up delivering its alerts (after 5 attempts over about 15 minutes, or at once when retrying cannot help). A failed [reminder](alerts.md#get-a-reminder-while-a-monitor-is-down) is reported the same way with `"alerts": 0`, and never replaces an alert that was given up. When the [fallback email](#fallback-email) told you instead, it also has `"emailed": true`. It stays until the next give-up replaces it, and holds no secret.
+Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch ms>, "alerts": <alerts its last refused send carried>, "error": <message>}` for the last time Canary gave up delivering its alerts (after 5 attempts over about 15 minutes, or at once when retrying cannot help). A failed [reminder](alerts.md#get-a-reminder-while-a-monitor-is-down) is reported the same way with `"alerts": 0`, and never replaces an alert that was given up. When the [fallback email](#fallback-email) carried some of these alerts, `"emailed"` says how many. It stays until the next give-up replaces it, and holds no secret.
 
 ## Fallback email
 

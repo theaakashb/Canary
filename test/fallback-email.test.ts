@@ -10,7 +10,8 @@ import { CLOUDFLARE_ALERT_LIMITS, NODE_ALERT_LIMITS } from "../src/alerts/limits
 import { nodeMail } from "../src/alerts/node-mail.ts";
 import { runScheduledTick, type ScheduledTickOptions } from "../src/alerts/run.ts";
 import type { MailSocket } from "../src/alerts/smtp.ts";
-import { sendFallbackTest } from "../src/alerts/test-alert.ts";
+import { changeAgentConfig, newAgentSecret } from "../src/alerts/agent.ts";
+import { readAlertFailures, sendFallbackTest } from "../src/alerts/test-alert.ts";
 import { setStandbyForStatement } from "../src/api/settings.ts";
 import type { DbAdapter, DbStatement } from "../src/db/types.ts";
 import { CLOUDFLARE_LIMITS, NODE_LIMITS } from "../src/scheduler/limits.ts";
@@ -164,7 +165,7 @@ both("a channel that gives up at once: the email goes at once, and the record sa
   const env = envFor(backend === "d1" ? d1 : sqlite);
   const failure = async () => ((await (await adminRequest(env, "GET", "/api/v1/monitors/a")).json()) as { alert_failure: unknown }).alert_failure;
   const expected = { at: H, alerts: 1, error: "Telegram answered HTTP 403: Forbidden: bot was blocked by the user" };
-  assert.deepEqual(await failure(), { ...expected, emailed: true });
+  assert.deepEqual(await failure(), { ...expected, emailed: 1 });
   assert.equal((await deliver(adapter, H + 1 * MIN)).emailed, 0);
   // The next failure has no email, so it does not say so.
   await adapter.prepare("DELETE FROM settings").run();
@@ -178,8 +179,8 @@ both("five failures: the record says that the alert went by email minutes before
   await down(adapter, "a", telegram("fail"));
   for (const minute of [0, 1, 3, 7, 15]) await deliver(adapter, H + minute * MIN);
   assert.equal(mail.mails.length, 1);
-  const { alert_failure } = (await (await adminRequest(envFor(backend === "d1" ? d1 : sqlite), "GET", "/api/v1/monitors/a")).json()) as { alert_failure: { emailed?: boolean; at: number } };
-  assert.deepEqual([alert_failure.at, alert_failure.emailed], [H + 15 * MIN, true]);
+  const { alert_failure } = (await (await adminRequest(envFor(backend === "d1" ? d1 : sqlite), "GET", "/api/v1/monitors/a")).json()) as { alert_failure: { emailed?: number; at: number } };
+  assert.deepEqual([alert_failure.at, alert_failure.emailed], [H + 15 * MIN, 1]);
 });
 
 both("alerts that join a batch after its email go in the next one, and none twice", async (adapter) => {
@@ -193,6 +194,70 @@ both("alerts that join a batch after its email go in the next one, and none twic
   for (let minute = 2; minute <= 18; minute += 1) await deliver(adapter, H + minute * MIN);
   assert.equal(mail.mails.length, 2);
   assert.match(bodies()[1], /^Watchdog - Example\ndown \(was up\), 2023-11-15 00:02 UTC\n\nCanary/);
+});
+
+both("two give-ups told by one late email: the record counts what emails carried, whichever give-up they were for", async (adapter) => {
+  await switchOn(adapter);
+  const failure = async () => (await readAlertFailures(adapter, ["a"])).get("a");
+  mail.answers.RCPT = "450 later";
+  await down(adapter, "a", telegram("blocked"));
+  await deliver(adapter, H);
+  await deliver(adapter, H + 1 * MIN);
+  delete mail.answers.RCPT;
+  await push(adapter, "a", H + 2 * MIN - SEC, "up");
+  await deliver(adapter, H + 2 * MIN);
+  assert.equal(mail.mails.length, 0, "the next try is not due");
+  assert.deepEqual(await failure(), { at: H + 2 * MIN, alerts: 1, error: "Telegram answered HTTP 403: Forbidden: bot was blocked by the user" });
+  await deliver(adapter, H + 3 * MIN);
+  assert.equal(mail.mails.length, 1);
+  assert.match(bodies()[0], /down \(was up\).*\nrecovered \(was down\)/);
+  assert.equal((await failure())?.emailed, 1);
+});
+
+both("an alert that joined after the email is not counted as emailed until an email carries it", async (adapter) => {
+  await switchOn(adapter);
+  const failure = async () => (await readAlertFailures(adapter, ["a"])).get("a");
+  await down(adapter, "a", telegram("fail"));
+  await deliver(adapter, H);
+  await deliver(adapter, H + 1 * MIN);
+  await push(adapter, "a", H + 2 * MIN, "up");
+  for (const minute of [3, 7, 15]) await deliver(adapter, H + minute * MIN);
+  assert.equal(mail.mails.length, 1);
+  assert.deepEqual([(await failure())?.alerts, (await failure())?.emailed], [2, 1]);
+  await deliver(adapter, H + 16 * MIN);
+  await deliver(adapter, H + 17 * MIN);
+  assert.equal(mail.mails.length, 2);
+  assert.deepEqual([(await failure())?.alerts, (await failure())?.emailed], [2, 2]);
+});
+
+both("an alert that an email carried does not go in a later one", async (adapter) => {
+  await switchOn(adapter);
+  await down(adapter, "a", telegram("chat"));
+  fake.mode("chat", "fail");
+  await deliver(adapter, H);
+  await push(adapter, "a", H + 30 * SEC, "up");
+  await deliver(adapter, H + 1 * MIN); // carries both
+  for (const minute of [3, 7, 15]) await deliver(adapter, H + minute * MIN);
+  // The recovery starts the next batch, with a new outage; given up at once while the mail server fails.
+  await push(adapter, "a", H + 15 * MIN + SEC, "down");
+  fake.mode("chat", "blocked");
+  mail.answers.RCPT = "450 later";
+  await deliver(adapter, H + 16 * MIN);
+  delete mail.answers.RCPT;
+  await deliver(adapter, H + 17 * MIN);
+  assert.equal(mail.mails.length, 2);
+  assert.match(bodies()[1], /^Watchdog - Example\ndown \(was up\), 2023-11-15 00:15 UTC\n\nCanary/);
+});
+
+both("an owed email names the channel that failed, not the one chosen since", async (adapter) => {
+  await switchOn(adapter);
+  mail.answers.RCPT = "450 later";
+  await down(adapter, "a", telegram("blocked"));
+  await deliver(adapter, H);
+  delete mail.answers.RCPT;
+  await adapter.prepare("UPDATE monitors SET notify_type = 'webhook', notify_webhook_url = ? WHERE id = 'a'").bind(fake.url("/hook/ok")).run();
+  await deliver(adapter, H + 1 * MIN);
+  assert.match(bodies()[0], /through Telegram: Telegram answered HTTP 403: .*\nIt has stopped trying Telegram for this alert\.$/);
 });
 
 both("overlapping senders send one email", async (adapter) => {
@@ -274,7 +339,7 @@ both("an email that fails after a give-up is tried at most 5 times, and a late o
   assert.equal(mail.mails.length, 1);
   assert.match(bodies()[0], /recovered \(was down\).*\n\n.*HTTP 403.*\nIt has stopped trying/);
   assert.equal(await alertCount(adapter), 0);
-  assert.equal(JSON.parse((await row(adapter))!.fallback!).failure, H + 60 * MIN);
+  assert.equal((await readAlertFailures(adapter, ["a"])).get("a")?.emailed, 1);
 });
 
 both("an owed email does not come long after, nor once the usual channel or the owner has moved on", async (adapter) => {
@@ -384,6 +449,54 @@ both("Cloudflare: emails share the tick's 9 sends and take only what alerts and 
     Date.now = clock;
   }
   assert.equal((await deliver(adapter, H + 2 * MIN + 10 * SEC)).emailed, 1);
+});
+
+both("Cloudflare: many monitors on one dead bot get their emails while they wait for their turn", async (adapter) => {
+  for (const [count, last] of [[1, 1], [10, 2], [20, 12]] as const) {
+    const play = async (on: boolean) => {
+      await resetBothAndCaches();
+      await resetScheduler(adapter);
+      fake.reset();
+      mail.reset();
+      await adapter.prepare("DELETE FROM sqlite_sequence WHERE name = 'alerts'").run();
+      if (on) await switchOn(adapter);
+      for (let i = 0; i < count; i += 1) await down(adapter, `m${String(i).padStart(2, "0")}`, telegram("fail"), H);
+      const minutes: number[] = [];
+      const seen: unknown[] = [];
+      for (let minute = 0; minute <= 75; minute += 1) {
+        const report = await deliver(adapter, H + minute * MIN, { limits: { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs: 3000, allowPrivateTargets: true } });
+        assert.ok(report.subrequests <= CLOUDFLARE_ALERT_LIMITS.maxSends);
+        minutes.push(...Array<number>(report.emailed).fill(minute));
+        const state = await adapter.prepare("SELECT monitor_id, attempts, next_attempt_at, tried_upto, skipped, failed_at FROM alert_status ORDER BY monitor_id").all();
+        seen.push([report.gaveUp, report.retrying, report.trouble, state.results]);
+      }
+      return { minutes, seen };
+    };
+    const on = await play(true);
+    assert.deepEqual([on.minutes.length, on.minutes[0], on.minutes.at(-1)], [count, 1, last], `${count} monitors: ${on.minutes.join(" ")}`);
+    if (count === 10) assert.deepEqual(on.seen, (await play(false)).seen, "the usual channel's order, tries and state");
+  }
+});
+
+both("a turn that succeeds sends no email to the monitors that waited for it", async (adapter) => {
+  await switchOn(adapter);
+  fake.mode("chat", "fail");
+  for (const id of ["a", "b", "c"]) await down(adapter, id, telegram("chat"));
+  await deliver(adapter, H);
+  fake.mode("chat", "ok");
+  for (let minute = 1; minute < 5; minute += 1) await deliver(adapter, H + minute * MIN);
+  assert.equal(mail.mails.length, 0);
+  assert.equal(await alertCount(adapter), 0);
+});
+
+both("the owner's agent keeps its place before the emails", async (adapter) => {
+  await switchOn(adapter);
+  await changeAgentConfig(adapter, () => ({ url: fake.url("/hook/agent"), secret: newAgentSecret(), enabled: true, daily_limit: 10 }));
+  await down(adapter, "a", telegram("blocked"));
+  await down(adapter, "b", { notify_type: "webhook", notify_webhook_url: fake.url("/hook/ok") });
+  const report = await tick(adapter, H + SEC, { subrequestLimit: 3 });
+  assert.deepEqual([report.alerts?.emailed, report.agent?.ok], [0, true]);
+  assert.equal((await tick(adapter, H + MIN + 2 * SEC, { subrequestLimit: 3 })).alerts?.emailed, 1);
 });
 
 both("a backup that holds an alert sends no email, and one that sends uses its own fallback", async (adapter) => {
