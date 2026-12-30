@@ -128,7 +128,7 @@ export interface AgentSubject {
  * and is sent without anything shaped like an address (on Cloudflare the
  * runtime's text could name one). What a script pushed is sent as written.
  */
-function errorText(type: MonitorType, message: string): string {
+export function errorText(type: MonitorType, message: string): string {
   return truncateMessage(type === "pull" ? message.replace(/\S*[.:][^\s.:]\S*/g, "[address]") : message);
 }
 

@@ -422,6 +422,18 @@ export const ON_PUBLIC_PAGE_SCHEMA_SQL = `-- Migration number: 0022
 ALTER TABLE monitors ADD COLUMN on_public_page INTEGER NOT NULL DEFAULT 1;
 `;
 
+/** `migrations/0023_telegram_message.sql`; a test asserts the two stay identical. */
+export const TELEGRAM_MESSAGE_SCHEMA_SQL = `-- Migration number: 0023
+-- The Telegram message that told a monitor's outage, so its recovery can
+-- answer it and change it: JSON with the message's number, a digest of its
+-- bot, chat and topic, and when the outage began. NULL when there is none.
+-- Written in the same row update that ends a delivered batch, so it adds no
+-- rows. The previous version ignores the column. Recorded by id, so it applies
+-- with or without 0016 to 0022.
+
+ALTER TABLE alert_status ADD COLUMN telegram_message TEXT;
+`;
+
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -454,6 +466,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0019_request_headers", sql: REQUEST_HEADERS_SCHEMA_SQL },
   { id: "0021_failures_for_down", sql: FAILURES_FOR_DOWN_SCHEMA_SQL },
   { id: "0022_on_public_page", sql: ON_PUBLIC_PAGE_SCHEMA_SQL },
+  { id: "0023_telegram_message", sql: TELEGRAM_MESSAGE_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */

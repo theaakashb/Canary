@@ -13,6 +13,7 @@ import { TITLE_MAX_LENGTH } from "../../public-title.ts";
 import { NOTICE_MAX_LENGTH, type PublicNotice } from "../../public-notice.ts";
 import { localInput } from "../lib/maintenance.ts";
 import { historyDaysOf, type PublicHistoryDays } from "../../public-history.ts";
+import { isOwnMachine } from "../../canary-url.ts";
 import { AgentSettings } from "./agent.tsx";
 import type { Actions, Data } from "./app.tsx";
 import { Seg, TextField } from "./fields.tsx";
@@ -195,6 +196,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [history, setHistory] = useState<PublicHistoryDays | null>(null);
   // undefined: not offered.
   const [title, setTitle] = useState<string>();
+  // undefined: not offered.
+  const [address, setAddress] = useState<string>();
   // The announcement as typed; `ends` is a datetime-local value in this device's time zone. undefined: not offered.
   const [notice, setNotice] = useState<{ text: string; level: PublicNotice["level"]; ends: string; saved: number | null }>();
   // undefined: not loaded; null: off.
@@ -238,6 +241,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
       const n = s.public_notice;
       setNotice({ text: n?.text ?? "", level: n?.level ?? "info", ends: n?.ends_at ? localInput(n.ends_at) : "", saved: n?.ends_at ?? null });
     }
+    if (!marked.current.has("canary_url") && s.canary_url !== undefined) setAddress(s.canary_url ?? "");
     if (!marked.current.has("standby_for")) setBackup(s.standby_for);
   }
 
@@ -314,6 +318,11 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     setNotice((n) => n && { ...n, ...change });
   }
 
+  function editAddress(text: string) {
+    marked.current.add("canary_url");
+    setAddress(text);
+  }
+
   async function save(e: Event) {
     e.preventDefault();
     // Never say "Saved." for a public-page setting that was never loaded or sent.
@@ -325,7 +334,7 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     const had = document.activeElement as HTMLElement | null;
     setBusy(true);
     try {
-      const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, public_history_days: history, standby_for: backup, public_title: title, public_notice: noticeValue() }, marked.current);
+      const next = await saveSettingsForm({ visibility: vis, public_refresh_seconds: refresh, public_history_days: history, standby_for: backup, public_title: title, public_notice: noticeValue(), canary_url: address }, marked.current);
       // The settings copy's warning about this monitor is read with the next refresh.
       if (marked.current.has("standby_for")) void actions.refresh();
       marked.current.clear();
@@ -345,6 +354,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     actions.say(agentUnsaved.current ? "Saved, except your agent's address. Press Save address for that." : "Saved.");
   }
 
+  const here = globalThis.location;
+  const offered = here && !isOwnMachine(here.hostname) && here.origin !== address ? here.origin : null;
   const cloudflare = inst?.platform === "cloudflare";
   const shown = data.monitors!.filter((m) => m.on_public_page !== false).length;
   const choices = backup === undefined ? [] : backupChoices(data.monitors!, backup);
@@ -476,6 +487,29 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
               To use it, first <a href="/add?type=push">add a push monitor</a> for the main Canary to report to.
             </p>
           )}
+        </fieldset>
+      ) : null}
+
+      {address !== undefined ? (
+        <fieldset class="cn-fieldset">
+          <legend>Link in Telegram alerts</legend>
+          <TextField
+            id="canary-url"
+            label="Address of this Canary (optional)"
+            inputMode="url"
+            mono
+            value={address}
+            disabled={busy}
+            onInput={editAddress}
+            hint="Adds the button “Open in Canary” to Telegram alerts. It opens the monitor's page here. Use an address that works on your phone; one from your home network works only while the phone is on it. Leave it empty for no button."
+          />
+          {offered ? (
+            <div class="cn-row-actions">
+              <button type="button" class="cn-btn cn-btn-outline" disabled={busy} onClick={() => editAddress(offered)}>
+                Use the address of this page
+              </button>
+            </div>
+          ) : null}
         </fieldset>
       ) : null}
 

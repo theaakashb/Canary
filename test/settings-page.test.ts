@@ -24,6 +24,7 @@ interface Settings {
   public_refresh_seconds: number;
   standby_for?: string | null;
   public_title?: string | null;
+  canary_url?: string | null;
   public_notice?: { text: string; level: string; ends_at: number | null } | null;
 }
 type Outcome = "ok" | "refused" | "lost" | "signed-out" | "held";
@@ -481,6 +482,30 @@ test("the announcement: a change to its text or level keeps the saved end time, 
     await page.save();
     assert.deepEqual(page.server.sent.at(-1), { public_notice: null });
   }, { public_notice: { text: "First words", level: "info", ends_at } });
+});
+
+test("the address for alerts: filled from the page, sent alone, refused in plain words, and not offered by a server without it", async () => {
+  const had = Object.getOwnPropertyDescriptor(globalThis, "location");
+  const at = (address: string) => Object.defineProperty(globalThis, "location", { value: new URL(address), configurable: true });
+  try {
+    at("http://192.0.2.10:3210/settings");
+    await onPage(async (page) => {
+      await page.press("Use the address of this page");
+      assert.equal(page.byId("canary-url")!.value, "http://192.0.2.10:3210");
+      assert.equal(page.button("Use the address of this page"), undefined, "nothing left to offer");
+      await page.save();
+      assert.deepEqual(page.server.sent, [{ canary_url: "http://192.0.2.10:3210" }]);
+    }, { canary_url: null });
+    at("http://localhost:3210/settings");
+    await onPage(async (page) => {
+      assert.ok(page.byId("canary-url"));
+      assert.equal(page.button("Use the address of this page"), undefined, "useless on a phone");
+    }, { canary_url: null });
+    await onPage(async (page) => assert.equal(page.byId("canary-url"), undefined));
+  } finally {
+    if (had) Object.defineProperty(globalThis, "location", had);
+    else Reflect.deleteProperty(globalThis, "location");
+  }
 });
 
 test("the page title: loaded, sent alone when it changed, and not offered by a server without it", async () => {

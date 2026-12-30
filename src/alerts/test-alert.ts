@@ -5,6 +5,8 @@ import { destinationOf, sendToDestination } from "./channels.ts";
 import { testContent } from "./format.ts";
 import { TEST_ALERT_INTERVAL_MS, type AlertLimits } from "./limits.ts";
 import type { MailConnect } from "./smtp.ts";
+import { telegramTest } from "./telegram.ts";
+import { CANARY_URL_KEY } from "../canary-url.ts";
 
 export type TestAlertResult =
   | { ok: true }
@@ -29,17 +31,17 @@ export async function sendTestAlert(
   const now = options.now ?? Date.now();
   const row = await adapter
     .prepare(
-      `SELECT id, name, notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
+      `SELECT id, name, type, notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
               notify_telegram_thread_id, notify_telegram_silent FROM monitors WHERE id = ?`,
     )
     .bind(monitorId)
-    .first<Pick<MonitorRecord, "id" | "name" | "notify_type" | "notify_service" | "notify_ntfy_token" | "notify_webhook_url" | "notify_telegram_bot_token" | "notify_telegram_chat_id" | "notify_telegram_thread_id" | "notify_telegram_silent">>();
+    .first<Pick<MonitorRecord, "id" | "name" | "type" | "notify_type" | "notify_service" | "notify_ntfy_token" | "notify_webhook_url" | "notify_telegram_bot_token" | "notify_telegram_chat_id" | "notify_telegram_thread_id" | "notify_telegram_silent">>();
   if (row === null) return { ok: false, reason: "not_found", error: "no such monitor" };
   const destination = destinationOf(row);
   if (destination === null) return { ok: false, reason: "not_configured", error: "this monitor has no notification channel" };
   if ("error" in destination) return { ok: false, reason: "invalid_settings", error: destination.error };
 
-  const [taken, status] = await adapter.batch<{ test_at: number | null }>([
+  const [taken, status, address] = await adapter.batch<{ test_at: number | null; value: string }>([
     adapter
       .prepare(
         `INSERT INTO alert_status (monitor_id, test_at)
@@ -50,6 +52,7 @@ export async function sendTestAlert(
       // A last test in the future means the clock went back: it does not block.
       .bind(monitorId, now, monitorId, now - TEST_ALERT_INTERVAL_MS, now),
     adapter.prepare("SELECT test_at FROM alert_status WHERE monitor_id = ?").bind(monitorId),
+    adapter.prepare("SELECT value FROM settings WHERE key = ?").bind(CANARY_URL_KEY),
   ]);
   if ((taken?.meta.changes ?? 0) === 0) {
     const last = status?.results[0]?.test_at;
@@ -63,7 +66,9 @@ export async function sendTestAlert(
     };
   }
 
-  const outcome = await sendToDestination(destination, testContent(row, now), {
+  const content = testContent(row, now);
+  if (destination.kind === "telegram") content.telegram = telegramTest(row, now, address?.results[0]?.value ?? null);
+  const outcome = await sendToDestination(destination, content, {
     fetch: options.fetch ?? ((input, init) => fetch(input, init)),
     connectMail: options.connectMail,
     timeoutMs: options.limits.timeoutMs,

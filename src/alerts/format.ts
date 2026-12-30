@@ -17,12 +17,31 @@ export interface AlertItem {
   spell?: { ms: number; states: MonitorState[] } | null;
 }
 
+export interface TelegramEntity {
+  type: "bold" | "code" | "date_time";
+  /** In UTF-16 units, which is how a JavaScript string counts. */
+  offset: number;
+  length: number;
+  unix_time?: number;
+  date_time_format?: string;
+}
+
+/** The part of a Telegram request that is the message itself, named as the Bot API names it. */
+export interface TelegramMessage {
+  text: string;
+  entities: TelegramEntity[];
+  reply_markup?: { inline_keyboard: { text: string; url: string }[][] };
+  reply_parameters?: { message_id: number; allow_sending_without_reply: true };
+}
+
 /** What one request says, built once and sent as Telegram text or webhook JSON. */
 export interface AlertContent {
   /** The name and the newest change on one line, for an email. */
   subject: string;
   text: string;
   payload: Record<string, unknown>;
+  /** Telegram's own look, sent there instead of `text`. */
+  telegram?: TelegramMessage;
 }
 
 // Control, format (bidi overrides, zero-width) and line or paragraph separators.
@@ -88,11 +107,11 @@ export function alertText(alert: AlertItem): string {
   return `${label}, ${formatDuration(alert.spell.ms)} after it went ${states}`;
 }
 
-function skippedLine(skipped: number): string {
+export function skippedLine(skipped: number): string {
   return `(${skipped} earlier ${skipped === 1 ? "change was" : "changes were"} not sent)`;
 }
 
-function utc(ms: number): string {
+export function utc(ms: number): string {
   return `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 

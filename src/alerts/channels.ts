@@ -2,15 +2,19 @@ import type { FetchLike } from "../scheduler/http-check.ts";
 import { checkTarget } from "../scheduler/target.ts";
 import { HEADER_TOKEN, SMTPS_PORT, checkMail, discordSendAddress, gotifySendAddress, isMailSecret, parseMailUrl, tokenFor } from "./address.ts";
 import type { MonitorRecord } from "../state/engine.ts";
-import type { AlertContent } from "./format.ts";
+import type { AlertContent, TelegramMessage } from "./format.ts";
 import { cutBytes, cutUnits, safeLine } from "./format.ts";
 import { MAX_RETRY_AFTER_MS } from "./limits.ts";
 import { MailError, mailMessage, sendMail, type MailConnect } from "./smtp.ts";
 
 export const TELEGRAM_API = "https://api.telegram.org";
 export const USER_AGENT = "Canary uptime monitor";
-/** Bytes of a Telegram answer read, at most; its answers are small JSON. */
-const TELEGRAM_BODY_LIMIT = 16 * 1024;
+/**
+ * Bytes of a Telegram answer read, at most. It repeats the message and the one
+ * it replies to, with up to 6 bytes a character; cut off, it would not count
+ * as delivered.
+ */
+const TELEGRAM_BODY_LIMIT = 64 * 1024;
 const ERROR_LIMIT = 200;
 /** Discord's limit for a message's content, in characters. */
 const DISCORD_CONTENT_LIMIT = 2000;
@@ -51,7 +55,7 @@ export function channelOf(row: Pick<MonitorRecord, "notify_type" | "notify_servi
 }
 
 export type SendOutcome =
-  | { ok: true; subrequests: number; open?: true }
+  | { ok: true; subrequests: number; open?: true; /** Telegram's number for the message. */ messageId?: number }
   | {
       ok: false;
       subrequests: number;
@@ -61,6 +65,8 @@ export type SendOutcome =
       error: string;
       /** How long the destination asked us to wait, when it did. */
       retryAfterMs?: number;
+      /** Telegram did not take the message's look (`content.telegram`); its plain text may still go. */
+      lookRefused?: true;
       /** An email's connection that was not closed in time. */
       open?: true;
     };
@@ -235,22 +241,46 @@ function retryable(status: number): boolean {
   return status >= 500 || status === 408 || status === 429;
 }
 
-async function sendTelegram(
-  destination: Extract<Destination, { kind: "telegram" }>,
-  content: AlertContent,
-  options: SendOptions,
-): Promise<SendOutcome> {
+type TelegramDestination = Extract<Destination, { kind: "telegram" }>;
+
+async function sendTelegram(destination: TelegramDestination, content: AlertContent, options: SendOptions): Promise<SendOutcome> {
   const body: Record<string, unknown> = {
     chat_id: destination.chatId,
-    text: content.text,
-    // Plain text: no parse mode, so nothing in it is read as Markdown or HTML.
+    // No parse mode, so nothing in the text is read as Markdown or HTML.
+    ...(content.telegram ?? { text: content.text }),
     link_preview_options: { is_disabled: true },
     disable_notification: destination.silent,
   };
   if (destination.threadId !== null) body.message_thread_id = destination.threadId;
+  const outcome = await callTelegram(destination, "sendMessage", body, options);
+  // The look may be what it did not take, so the plain text gets its turn.
+  return !outcome.ok && outcome.status === 400 && content.telegram ? { ...outcome, permanent: false, lookRefused: true } : outcome;
+}
+
+/** Change a message this bot sent. One request. Never throws. */
+export async function editTelegramMessage(
+  destination: TelegramDestination,
+  messageId: number,
+  message: TelegramMessage,
+  options: SendOptions,
+): Promise<SendOutcome> {
+  const body = { chat_id: destination.chatId, message_id: messageId, ...message, link_preview_options: { is_disabled: true } };
+  try {
+    return await callTelegram(destination, "editMessageText", body, options);
+  } catch {
+    return failure(1, false, "unexpected error while sending");
+  }
+}
+
+async function callTelegram(
+  destination: TelegramDestination,
+  method: "sendMessage" | "editMessageText",
+  body: Record<string, unknown>,
+  options: SendOptions,
+): Promise<SendOutcome & { status?: number }> {
   const api = options.telegramApi ?? TELEGRAM_API;
   const answer = await withTimeout(options, async (signal) => {
-    const response = await options.fetch(`${api}/bot${destination.token}/sendMessage`, {
+    const response = await options.fetch(`${api}/bot${destination.token}/${method}`, {
       method: "POST",
       redirect: "manual",
       cache: "no-store",
@@ -262,17 +292,20 @@ async function sendTelegram(
   });
   if ("error" in answer) return failure(1, false, answer.error);
   const { status, text } = answer.value;
-  let parsed: { ok?: unknown; description?: unknown; parameters?: { retry_after?: unknown } } = {};
+  let parsed: { ok?: unknown; result?: { message_id?: unknown }; description?: unknown; parameters?: { retry_after?: unknown } } = {};
   try {
     parsed = JSON.parse(text) as typeof parsed;
   } catch {
     // Not JSON: judged by the status alone.
   }
-  if (status === 200 && parsed.ok === true) return { ok: true, subrequests: 1 };
+  if (status === 200 && parsed.ok === true) {
+    const messageId = parsed.result?.message_id;
+    return typeof messageId === "number" ? { ok: true, subrequests: 1, messageId } : { ok: true, subrequests: 1 };
+  }
   const description = typeof parsed.description === "string" ? `: ${parsed.description}` : "";
   const error = scrub(`Telegram answered HTTP ${status}${description}`, destination);
   // A 4xx says the request itself is wrong; any other answer without `"ok": true` may pass later.
-  return failure(1, status >= 400 && !retryable(status), error, retryAfterMs(parsed.parameters?.retry_after));
+  return { ...failure(1, status >= 400 && !retryable(status), error, retryAfterMs(parsed.parameters?.retry_after)), status };
 }
 
 /** Marks anywhere, and the ones that only format at the start of a line (heading, quote, list). */

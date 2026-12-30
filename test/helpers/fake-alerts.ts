@@ -10,7 +10,8 @@ import { listen } from "./targets.ts";
  *   `ok` (default) 200 `{ok:true}`; `fail` 500; `slow` after 10 s;
  *   `limited` 429 with `retry_after: 600`; `missing` 400 "chat not found";
  *   `echo` 400 with a description that repeats the URL path (and the token).
- *   `mode(chat, ...)` overrides that per chat.
+ *   `old` 400 for a message with entities, 200 for plain text;
+ *   `mode(chat, ...)` overrides that per chat. `editMessageText` answers the same way.
  * - `POST /hook/<mode>[?...]`: `ok` 200, `fail` 500, `dead` never answers,
  *   `redirect` 302 to `/hook/ok`, `limited` 429 with `Retry-After: 300`,
  *   `hour` 429 with `Retry-After: 3600`, `gone` 410. `mode(path, ...)`
@@ -31,6 +32,8 @@ export interface FakeAlerts {
   requests: FakeRequest[];
   /** Requests to `/bot.../sendMessage`, as parsed bodies. */
   telegram(): Record<string, unknown>[];
+  /** Requests to `/bot.../editMessageText`, as parsed bodies. */
+  edits(): Record<string, unknown>[];
   /** Webhook calls, as parsed bodies. */
   hooks(path?: string): Record<string, unknown>[];
   beats(): number;
@@ -63,7 +66,7 @@ export async function startFakeAlerts(): Promise<FakeAlerts> {
       }
       requests.push({ method: request.method ?? "", path: `${url.pathname}${url.search}`, headers: request.headers, body, json });
 
-      if (/^\/bot[^/]+\/sendMessage$/.test(url.pathname)) {
+      if (/^\/bot[^/]+\/(sendMessage|editMessageText)$/.test(url.pathname)) {
         const chat = String(json?.chat_id ?? "ok");
         const mode = modes.get(chat) ?? chat;
         if (mode === "fail") return reply(response, 500, { ok: false, error_code: 500, description: "Internal Server Error" });
@@ -77,6 +80,9 @@ export async function startFakeAlerts(): Promise<FakeAlerts> {
           });
         }
         if (mode === "missing") return reply(response, 400, { ok: false, error_code: 400, description: "Bad Request: chat not found" });
+        if (mode === "old" && json?.entities !== undefined) {
+          return reply(response, 400, { ok: false, error_code: 400, description: "Bad Request: unsupported entity" });
+        }
         if (mode === "blocked") return reply(response, 403, { ok: false, error_code: 403, description: "Forbidden: bot was blocked by the user" });
         if (mode === "notok") return reply(response, 200, { ok: false });
         if (mode === "echo") {
@@ -116,6 +122,7 @@ export async function startFakeAlerts(): Promise<FakeAlerts> {
     base,
     requests,
     telegram: () => requests.filter((r) => r.path.endsWith("/sendMessage")).map((r) => r.json ?? {}),
+    edits: () => requests.filter((r) => r.path.endsWith("/editMessageText")).map((r) => r.json ?? {}),
     hooks: (path) =>
       requests
         .filter((r) => r.path.startsWith("/hook/") && (path === undefined || r.path === path))

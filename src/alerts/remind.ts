@@ -5,6 +5,8 @@ import { parseSyncIn } from "../sync/state.ts";
 import { destinationOf, sendToDestination, type Destination } from "./channels.ts";
 import { applyCopiedChannels, isEmail, runPool, type ChannelRow } from "./deliver.ts";
 import { reminderContent } from "./format.ts";
+import { lastHeard, telegramReminder } from "./telegram.ts";
+import { CANARY_URL_KEY } from "../canary-url.ts";
 import { MAX_ATTEMPTS, type AlertLimits } from "./limits.ts";
 import type { MailConnect } from "./smtp.ts";
 import { backupHold, darkAnnounced, holdDecision, standbyView, type StandbyMonitor } from "./standby.ts";
@@ -18,7 +20,9 @@ import { backupHold, darkAnnounced, holdDecision, standbyView, type StandbyMonit
  * read, and it is sent once: after a lost answer a second try could be a
  * second message, and the next reminder says the same. A failed one is
  * recorded as the monitor's last failure with 0 alerts, unless an alert that
- * was given up is on show there.
+ * was given up is on show there. Only a Telegram message refused for its look
+ * is followed by its plain text at once, when a request is left: it is certain
+ * that nothing arrived.
  *
  * Nothing is sent while an alert of the monitor still waits, so a reminder
  * never overtakes the first alert. A paused monitor, by hand or by a
@@ -62,6 +66,8 @@ type Row = StandbyMonitor &
   Pick<MonitorRecord, "remind_hours" | "deadline_at" | "evaluated_at"> & {
     /** When it last went down; null when that event is no longer stored. */
     since: number | null;
+    /** The text stored with that event. */
+    reason: string | null;
     claimed_at: number | null;
     skipped: number | null;
     sent_state: MonitorState | null;
@@ -107,7 +113,7 @@ function dutySince(main: Row | undefined, spellStart: number | null): number | n
 export async function sendReminders(adapter: DbAdapter, options: ReminderOptions): Promise<ReminderReport> {
   const { now, copyOn } = options;
   const report: ReminderReport = { sent: 0, failed: 0, deferred: 0, subrequests: 0 };
-  const [monitorRows, statusRows, alertRows, standbyRows, syncRows, spellRows] = await adapter.batch<Record<string, unknown>>([
+  const [monitorRows, statusRows, alertRows, standbyRows, syncRows, spellRows, urlRows] = await adapter.batch<Record<string, unknown>>([
     adapter.prepare(
       `SELECT m.id, m.name, m.type, m.paused, m.state, m.own_state, m.own_message, m.own_at, m.interval_seconds, m.grace_seconds,
               m.up_since, m.deadline_at, m.evaluated_at, m.remind_hours, m.copied_from, m.sync_alerts,
@@ -116,7 +122,10 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
               s.claimed_at, s.skipped, s.sent_state,
               CASE WHEN m.state = 'down' AND m.remind_hours IS NOT NULL THEN
                 (SELECT created_at FROM events WHERE monitor_id = m.id AND to_state = 'down' ORDER BY created_at DESC LIMIT 1)
-              END AS since
+              END AS since,
+              CASE WHEN m.state = 'down' AND m.remind_hours IS NOT NULL THEN
+                (SELECT message FROM events WHERE monitor_id = m.id AND to_state = 'down' ORDER BY created_at DESC, id DESC LIMIT 1)
+              END AS reason
        FROM monitors m LEFT JOIN alert_status s ON s.monitor_id = m.id`,
     ),
     adapter.prepare("SELECT monitor_id, attempts, tried_upto, sent_note FROM alert_status"),
@@ -129,7 +138,9 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
          AND to_state <> 'up' AND (from_state IS NULL OR from_state = 'up')
        ORDER BY created_at DESC LIMIT 1`,
     ),
+    adapter.prepare("SELECT value FROM settings WHERE key = ?").bind(CANARY_URL_KEY),
   ]);
+  const canaryUrl = (urlRows?.results[0] as { value: string } | undefined)?.value ?? null;
   const monitors = new Map(((monitorRows?.results ?? []) as unknown as Row[]).map((row) => [row.id, { ...row }]));
   const states = new Map(
     ((statusRows?.results ?? []) as unknown as { monitor_id: string; attempts: number; tried_upto: number | null; sent_note: string | null }[]).map(
@@ -213,20 +224,34 @@ export async function sendReminders(adapter: DbAdapter, options: ReminderOptions
   const claimed = chosen.filter((_, index) => (claims[index]?.meta.changes ?? 0) === 1);
 
   const finish: DbStatement[] = [];
+  /** Requests left for a second, plain try. */
+  let spare = options.maxSends - claimed.length;
   await runPool(claimed, options.limits.concurrency, async ({ row, hours, destination }) => {
     const skipped = row.skipped ?? 0;
     let error: string | null = null;
     if ("error" in destination) error = destination.error;
     else {
-      const outcome = await sendToDestination(destination, reminderContent(row, row.since, hours, now, skipped, view !== null), {
+      const content = reminderContent(row, row.since, hours, now, skipped, view !== null);
+      const outage = row.since === null ? null : { start: row.since, at: row.since, reason: row.reason, heard: lastHeard(row, row.since) };
+      const sending = {
         fetch: options.fetch,
         connectMail: options.connectMail,
         timeoutMs: options.limits.timeoutMs,
         allowPrivateTargets: options.limits.allowPrivateTargets,
         telegramApi: options.telegramApi,
         signal: options.signal,
-      });
+      };
+      let outcome = await sendToDestination(
+        destination,
+        destination.kind === "telegram" ? { ...content, telegram: telegramReminder(row, outage, now, skipped, view !== null, canaryUrl) } : content,
+        sending,
+      );
       report.subrequests += outcome.subrequests;
+      if (!outcome.ok && outcome.lookRefused && spare > 0) {
+        spare -= 1;
+        outcome = await sendToDestination(destination, content, sending);
+        report.subrequests += outcome.subrequests;
+      }
       if (!outcome.ok) error = outcome.error;
     }
     if (error !== null) {
