@@ -37,6 +37,9 @@ export function saveFailure(error: unknown): { lead: string; text: string } {
   if (error instanceof ApiError && error.message === "public_notice.ends_at must be in the future") {
     return { lead: "Not saved.", text: "The announcement's end time has passed. Choose a later one, or clear it." };
   }
+  if (error instanceof ApiError && error.message.startsWith("canary_url ")) {
+    return { lead: "Not saved.", text: `The address of this Canary ${error.message.slice("canary_url ".length)}.` };
+  }
   const unclearStatus = error instanceof ApiError && error.status >= 500 && !REFUSALS.has(error.code);
   const failed = anyFailure(unclearStatus ? new ApiError(0, "offline", "") : error);
   return failed.lead === "Not saved." ? failed : { lead: failed.lead, text: "Reload this page to see what Canary has now." };

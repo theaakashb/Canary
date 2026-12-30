@@ -122,6 +122,8 @@ export interface ApiSettings {
   public_history_days?: PublicHistoryDays | null;
   public_title?: string | null;
   public_notice?: PublicNotice | null;
+  /** The address people open this Canary at, for the button in Telegram alerts. */
+  canary_url?: string | null;
 }
 
 export type BulkAction =

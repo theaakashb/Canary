@@ -63,9 +63,12 @@ import {
   setPublicRefreshSecondsStatement,
   setStandbyForStatement,
   setVisibilityStatement,
+  getCanaryUrl,
+  setCanaryUrlStatement,
 } from "./settings.ts";
 import { isPublicRefreshSeconds, type PublicRefreshSeconds } from "../public-refresh.ts";
 import { TITLE_MAX_LENGTH } from "../public-title.ts";
+import { parseCanaryUrl } from "../canary-url.ts";
 import { parseNotice, type PublicNotice } from "../public-notice.ts";
 import { historyDaysOf, isPublicHistoryDays } from "../public-history.ts";
 import { resetVisibilityCache } from "./visibility.ts";
@@ -344,12 +347,12 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   }
   const fields = body.value as Record<string, unknown>;
   for (const key of Object.keys(fields)) {
-    if (key !== "visibility" && key !== "standby_for" && key !== "public_refresh_seconds" && key !== "public_history_days" && key !== "public_title" && key !== "public_notice") {
+    if (key !== "visibility" && key !== "standby_for" && key !== "public_refresh_seconds" && key !== "public_history_days" && key !== "public_title" && key !== "public_notice" && key !== "canary_url") {
       return errorResponse(c, 400, "invalid_request", `unknown field: ${key}`);
     }
   }
   if (Object.keys(fields).length === 0) {
-    return errorResponse(c, 400, "invalid_request", "give visibility, standby_for, public_refresh_seconds, public_history_days, public_title or public_notice");
+    return errorResponse(c, 400, "invalid_request", "give visibility, standby_for, public_refresh_seconds, public_history_days, public_title, public_notice or canary_url");
   }
   if ("visibility" in fields && !isVisibility(fields.visibility)) {
     return errorResponse(c, 400, "invalid_request", "visibility must be 'off', 'status' or 'details'");
@@ -370,6 +373,12 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
       return errorResponse(c, 400, "invalid_request", "public_notice.ends_at must be in the future");
     }
     notice = parsed;
+  }
+  let canaryUrl: string | null = null;
+  if ("canary_url" in fields && fields.canary_url !== null && fields.canary_url !== "") {
+    const parsed = typeof fields.canary_url === "string" ? parseCanaryUrl(fields.canary_url) : { problem: "must be text or null" };
+    if ("problem" in parsed) return errorResponse(c, 400, "invalid_request", `canary_url ${parsed.problem}`);
+    canaryUrl = parsed.url;
   }
   const db = c.env.DB!;
   const statements = [];
@@ -401,6 +410,7 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
   if (titleGiven) statements.push(setPublicTitleStatement(db, title.value));
   const noticeGiven = "public_notice" in fields;
   if (noticeGiven) statements.push(setPublicNoticeStatement(db, notice));
+  if ("canary_url" in fields) statements.push(setCanaryUrlStatement(db, canaryUrl));
   const publicChanged = nextVisibility !== undefined || nextRefresh !== undefined || historyGiven || titleGiven || noticeGiven;
   if (publicChanged) {
     // The visibility and refresh setting and the stored public snapshot's copies
@@ -414,16 +424,17 @@ async function patchSettings(c: Context<ApiEnv>): Promise<Response> {
 }
 
 async function settingsAnswer(c: Context<ApiEnv>, db: DbAdapter): Promise<Response> {
-  const [visibility, standbyFor, refreshSeconds, historyDays, title, notice] = await Promise.all([
+  const [visibility, standbyFor, refreshSeconds, historyDays, title, notice, canaryUrl] = await Promise.all([
     getVisibility(db),
     getStandbyFor(db),
     getPublicRefreshSeconds(db),
     getPublicHistoryDays(db),
     getPublicTitle(db),
     getPublicNotice(db),
+    getCanaryUrl(db),
   ]);
   return c.json(
-    { visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds, public_history_days: historyDays, public_title: title, public_notice: notice },
+    { visibility, standby_for: standbyFor, public_refresh_seconds: refreshSeconds, public_history_days: historyDays, public_title: title, public_notice: notice, canary_url: canaryUrl },
     200,
     { "Cache-Control": "no-store" },
   );

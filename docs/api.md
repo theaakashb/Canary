@@ -69,8 +69,8 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `PATCH` | `/api/v1/maintenance-windows/:id` | Change the fields given; others are kept. |
 | `DELETE` | `/api/v1/maintenance-windows/:id` | Delete a maintenance window. 204, or 404. |
 | `POST` | `/api/v1/maintenance-windows/:id/end` | End the window's current occurrence early. 409 `not_active` when none is active. |
-| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900, "public_history_days": 7 \| 30 \| 90 \| null, "public_title": "<text>" \| null, "public_notice": {"text", "level", "ends_at"} \| null}`. |
-| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds`, `public_history_days`, `public_title`, `public_notice` and `standby_for`. |
+| `GET` | `/api/v1/settings` | `{"visibility": "off" \| "status" \| "details", "standby_for": "<monitor id>" \| null, "public_refresh_seconds": 60 \| 300 \| 900, "public_history_days": 7 \| 30 \| 90 \| null, "public_title": "<text>" \| null, "public_notice": {"text", "level", "ends_at"} \| null, "canary_url": "<address>" \| null}`. |
+| `PATCH` | `/api/v1/settings` | Set any of `visibility`, `public_refresh_seconds`, `public_history_days`, `public_title`, `public_notice`, `standby_for` and `canary_url`. `canary_url` is the address people open this Canary at, for the button in Telegram alerts: `http` or `https`, without a user name or password, and not `localhost`. Only its origin is kept. `null` or empty removes it. |
 | `GET` | `/api/v1/agent` | The settings of your own agent and its last answer. See [Asking your own agent](#asking-your-own-agent). |
 | `PATCH` | `/api/v1/agent` | Set any of `url`, `enabled` and `daily_limit`. |
 | `POST` | `/api/v1/agent/secret` | Make a new shared secret. Returns 201 and the secret, this once. |

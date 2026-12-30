@@ -66,6 +66,10 @@ These are stored in the database, not in the environment. Change them with
   hears a main Canary. Unset (the default) changes nothing; set, this Canary
   is a quiet backup. You can change it without a redeploy or a new container.
   See [Two Canaries](two-canaries.md).
+- **`canary_url`:** the address you open this Canary at, for the button in
+  Telegram alerts. None by default, and then there is no button. It is never
+  public and is not copied to a backup. See
+  [Add a button](alerts.md#5-add-a-button-that-opens-canary).
 
 - **Your own agent:** off by default. Its address, a shared secret and a daily
   limit of 1 to 10 requests (default 10). Set it up in Settings, under Your

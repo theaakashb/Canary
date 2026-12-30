@@ -8,6 +8,7 @@ import {
 } from "../public-refresh.ts";
 import { parseNotice, type PublicNotice } from "../public-notice.ts";
 import { historyDaysOf, type PublicHistoryDays } from "../public-history.ts";
+import { CANARY_URL_KEY } from "../canary-url.ts";
 import { setSettingStatement } from "../sync/state.ts";
 
 export const VISIBILITY_VALUES = ["off", "status", "details"] as const;
@@ -74,6 +75,17 @@ export async function getPublicTitle(db: DbAdapter): Promise<string | null> {
 export function setPublicTitleStatement(db: DbAdapter, value: string | null): DbStatement {
   if (value === null) return db.prepare("DELETE FROM settings WHERE key = ?").bind(PUBLIC_TITLE_KEY);
   return setSettingStatement(db, PUBLIC_TITLE_KEY, value);
+}
+
+/** The address people open this Canary at; an absent row means none. Never public. */
+export async function getCanaryUrl(db: DbAdapter): Promise<string | null> {
+  const row = await db.prepare("SELECT value FROM settings WHERE key = ?").bind(CANARY_URL_KEY).first<{ value: string }>();
+  return row?.value ?? null;
+}
+
+export function setCanaryUrlStatement(db: DbAdapter, value: string | null): DbStatement {
+  if (value === null) return db.prepare("DELETE FROM settings WHERE key = ?").bind(CANARY_URL_KEY);
+  return setSettingStatement(db, CANARY_URL_KEY, value);
 }
 
 /** The announcement on the public status page; an absent row means none. */
