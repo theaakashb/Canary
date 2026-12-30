@@ -1002,7 +1002,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     return messageId === undefined ? null : JSON.stringify({ id: messageId, dest: queue.digest, start: outage.start });
   };
   const answered = new Set<string>();
-  /** Destinations that did not take this tick's send, and why. Not one that only refused the look. */
+  /** Destinations that did not take this tick's send, and why. */
   const refused = new Map<string, string>();
   for (const queue of claimed) {
     const outcome = outcomes.get(queue);
@@ -1021,7 +1021,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       answered.add(queue.key);
       continue;
     }
-    if (!outcome.lookRefused) refused.set(queue.key, outcome.error);
+    refused.set(queue.key, outcome.error);
     if (outcome.permanent || attempt >= MAX_ATTEMPTS) {
       if (queue.state === null || queue.state.tried_upto === null) queue.state = { ...(queue.state ?? emptyState(queue)), tried_upto: queue.lastId };
       giveUp(queue, outcome.error);
@@ -1111,6 +1111,8 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       if (over) {
         // The record of this give-up, whatever comes of the email.
         Object.assign(state, { failed: now, left: untold.map((row) => row.id) });
+        // Tries made while the batch was open are not those of the email now owed.
+        if (owed.length === 0) Object.assign(state, { tries: undefined, error, via: channelOf(queue.monitor)! });
         finishOf(queue).fallback = JSON.stringify(state);
       }
       if ((state.upto ?? 0) >= batchTo) {

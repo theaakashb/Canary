@@ -478,6 +478,42 @@ both("Cloudflare: many monitors on one dead bot get their emails while they wait
   }
 });
 
+both("mail that works again before a batch is given up: nobody's alert is lost to tries made while it was open", async (adapter) => {
+  for (const [back, command, answer] of [[18, "RCPT", "450 later"], [20, "AUTH", "535 no"], [22, "RCPT", "450 later"], [22, "AUTH", "535 no"], [28, "RCPT", "450 later"]] as const) {
+    await resetBothAndCaches();
+    await resetScheduler(adapter);
+    fake.reset();
+    mail.reset();
+    await switchOn(adapter);
+    mail.answers[command] = answer;
+    for (let i = 0; i < 10; i += 1) await down(adapter, `m${i}`, telegram("fail"));
+    let emailed = 0;
+    for (let minute = 0; minute <= 60; minute += 1) {
+      if (minute === back) delete mail.answers[command];
+      emailed += (await deliver(adapter, H + minute * MIN, { limits: { ...CLOUDFLARE_ALERT_LIMITS, timeoutMs: 3000, allowPrivateTargets: true } })).emailed;
+    }
+    const failures = await readAlertFailures(adapter, Array.from({ length: 10 }, (_, i) => `m${i}`));
+    assert.deepEqual([emailed, [...failures.values()].filter((failure) => failure.emailed === 1).length], [10, 10], `mail back at minute ${back} after ${answer}`);
+    assert.equal(await alertCount(adapter), 0);
+  }
+});
+
+both("an alert the usual channel delivers clears the tries of its email", async (adapter) => {
+  await switchOn(adapter);
+  fake.mode("chat", "blocked");
+  mail.answers.RCPT = "450 later";
+  await down(adapter, "a", telegram("chat"));
+  await deliver(adapter, H);
+  await deliver(adapter, H + 1 * MIN);
+  delete mail.answers.RCPT;
+  fake.mode("chat", "ok");
+  await push(adapter, "a", H + 70 * SEC, "up");
+  await deliver(adapter, H + 70 * SEC);
+  fake.mode("chat", "blocked");
+  await push(adapter, "a", H + 80 * SEC, "down");
+  assert.equal((await deliver(adapter, H + 80 * SEC)).emailed, 1, "at once, not after the last email's wait");
+});
+
 both("a turn that succeeds sends no email to the monitors that waited for it", async (adapter) => {
   await switchOn(adapter);
   fake.mode("chat", "fail");

@@ -115,7 +115,7 @@ export function FallbackEmail({ data, actions, onUnsaved }: { data: Data; action
       ) : (
         <>
           <p class="cn-soft">
-            {`${saved ? "On." : "Off until you save an address."} If Canary cannot send an alert after two tries, it emails you what the alert says and why sending failed. It keeps trying the usual channel too. This covers every monitor with an alert channel, except those that already alert this address.`}
+            {`${saved ? "On." : "Off until you save an address."} If an alert still cannot be sent about a minute after the first failed try, or Canary stops trying, it emails you what the alert says and why sending failed. It keeps trying the usual channel too. This covers every monitor with an alert channel, except those that already alert this address.`}
           </p>
           <p class="cn-hint">A backup Canary needs its own fallback email, because this one is not copied to it. The Save button below does not save this section.</p>
           <div
