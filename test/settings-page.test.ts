@@ -563,6 +563,7 @@ test("the fallback email: off until saved, tested as saved, its password never s
     page.fire(field, "input");
     await settle();
   };
+  Object.assign(dom, { getElementById: page.byId });
   try {
     await page.signInAgain();
     assert.match(page.text(), /Off until you save an address/);
@@ -573,6 +574,7 @@ test("the fallback email: off until saved, tested as saved, its password never s
     await type("mailHost", "mail.example.com");
     await page.press("Save fallback email");
     assert.equal(calls.length, 0, "a missing address is said, not sent");
+    assert.equal(dom.activeElement, page.byId("fallback-mailFrom"), "at the first field to fix");
     await type("mailFrom", "canary@example.com");
     await type("mailTo", "owner@example.net");
     await page.save();

@@ -91,6 +91,7 @@ export function FallbackEmail({ data, actions, onUnsaved }: { data: Data; action
     const mail = mailBody(values, { platform: data.installation?.platform, passwordSaved });
     if ("problems" in mail) {
       setProblems(mail.problems);
+      document.getElementById(`fallback-${Object.keys(mail.problems)[0]}`)?.focus();
       return;
     }
     void run("save", "Not saved.", async () => {
@@ -118,6 +119,7 @@ export function FallbackEmail({ data, actions, onUnsaved }: { data: Data; action
           </p>
           <p class="cn-hint">A backup Canary needs its own fallback email, because this one is not copied to it. The Save button below does not save this section.</p>
           <div
+            class="cn-stack"
             onKeyDown={(e) => {
               // Enter would otherwise save the rest of the page and leave these fields out.
               if (e.key !== "Enter" || !(e.target as HTMLElement).id?.startsWith("fallback-")) return;
