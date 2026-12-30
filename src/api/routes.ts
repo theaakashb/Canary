@@ -37,8 +37,10 @@ import {
   isPushTokenInUse,
   listMonitorRows,
   parseCreateBody,
+  parseFallbackBody,
   parseGroup,
   parseUpdateBody,
+  shownMail,
   storedBudgetMonitor,
   updateMonitorRow,
 } from "./monitors.ts";
@@ -106,7 +108,9 @@ import { changeAgentConfig, newAgentSecret, previewAgentMessage, readAgent, test
 import { checkTarget } from "../scheduler/target.ts";
 import { checkNow } from "../scheduler/check-now.ts";
 import { hasBodyCheck } from "../scheduler/keyword.ts";
-import { readAlertFailures, sendTestAlert, type AlertFailure } from "../alerts/test-alert.ts";
+import { FALLBACK_KEY, parseFallback } from "../alerts/fallback.ts";
+import { readSettingRaw, writeSetting } from "../sync/state.ts";
+import { readAlertFailures, sendFallbackTest, sendTestAlert, type AlertFailure, type TestAlertResult } from "../alerts/test-alert.ts";
 import { confirmSyncHandler, getSyncStatusHandler, syncCopyHandler } from "./sync.ts";
 import { copiedAlertsEnabled, copyIsOn } from "../sync/active.ts";
 
@@ -546,6 +550,35 @@ async function sendAgentTest(c: Context<ApiEnv>): Promise<Response> {
   return errorResponse(c, 409, "not_configured", result.error);
 }
 
+// ----------------------------------------------------------- fallback email
+
+/** Null when it is off. Never the password. */
+async function getFallback(c: Context<ApiEnv>): Promise<Response> {
+  const stored = parseFallback(await readSettingRaw(c.env.DB!, FALLBACK_KEY));
+  return c.json({ email: stored === null ? null : shownMail(stored.url, stored.token) }, 200, { "Cache-Control": "no-store" });
+}
+
+async function patchFallback(c: Context<ApiEnv>): Promise<Response> {
+  const body = await readJsonBody(c);
+  if (!body.ok) return errorResponse(c, 400, "invalid_json", "Request body must be JSON");
+  const db = c.env.DB!;
+  const parsed = parseFallbackBody(body.value, parseFallback(await readSettingRaw(db, FALLBACK_KEY)), limitsFor(c.env.TARGET ?? "cloudflare"));
+  if (!parsed.ok) return errorResponse(c, 400, "invalid_request", parsed.message);
+  await writeSetting(db, FALLBACK_KEY, JSON.stringify(parsed.value));
+  return getFallback(c);
+}
+
+/** Switch it off and forget its settings, the password included. */
+async function deleteFallback(c: Context<ApiEnv>): Promise<Response> {
+  await c.env.DB!.prepare("DELETE FROM settings WHERE key = ?").bind(FALLBACK_KEY).run();
+  return c.body(null, 204, { "Cache-Control": "no-store" });
+}
+
+async function testFallback(c: Context<ApiEnv>): Promise<Response> {
+  const limits = c.env.TARGET === "node" ? NODE_ALERT_LIMITS : CLOUDFLARE_ALERT_LIMITS;
+  return testAnswer(c, await sendFallbackTest(c.env.DB!, { limits, connectMail: c.env.CONNECT_MAIL, signal: c.req.raw.signal }));
+}
+
 // ----------------------------------------------------------------- monitors
 
 async function listMonitors(c: Context<ApiEnv>): Promise<Response> {
@@ -733,7 +766,10 @@ async function removeMonitor(c: Context<ApiEnv>): Promise<Response> {
  */
 async function testAlert(c: Context<ApiEnv>): Promise<Response> {
   const limits = c.env.TARGET === "node" ? NODE_ALERT_LIMITS : CLOUDFLARE_ALERT_LIMITS;
-  const result = await sendTestAlert(c.env.DB!, c.req.param("id") ?? "", { limits, connectMail: c.env.CONNECT_MAIL, signal: c.req.raw.signal });
+  return testAnswer(c, await sendTestAlert(c.env.DB!, c.req.param("id") ?? "", { limits, connectMail: c.env.CONNECT_MAIL, signal: c.req.raw.signal }));
+}
+
+function testAnswer(c: Context<ApiEnv>, result: TestAlertResult): Response {
   if (result.ok) return c.json({ ok: true }, 200, { "Cache-Control": "no-store" });
   if (result.reason === "not_found") return errorResponse(c, 404, "not_found", "monitor not found");
   if (result.reason === "rate_limited") {
@@ -1127,6 +1163,10 @@ export function registerApiRoutes(app: Hono<ApiEnv>, options: { now?: () => numb
   v1.post("/agent/secret", needsDatabase, createAgentSecret);
   v1.get("/agent/preview", needsDatabase, previewAgent);
   v1.post("/agent/test", needsDatabase, sendAgentTest);
+  v1.get("/fallback-email", needsDatabase, getFallback);
+  v1.patch("/fallback-email", needsDatabase, patchFallback);
+  v1.delete("/fallback-email", needsDatabase, deleteFallback);
+  v1.post("/fallback-email/test", needsDatabase, testFallback);
   v1.get("/sync", (c) => getSyncStatusHandler(c, now()));
   v1.post("/sync/confirm", (c) => confirmSyncHandler(c, now()));
 

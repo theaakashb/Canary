@@ -42,6 +42,16 @@ export const RETRY_DELAYS_MS: readonly number[] = [60_000, 120_000, 240_000, 480
 export const MAX_RETRY_AFTER_MS = 3_600_000;
 
 /**
+ * The fallback email (see `deliver.ts`). An alert the usual channel gave up on
+ * is owed by email for this long at most. Its tries wait as sends do, so
+ * `MAX_ATTEMPTS` of them fit when the mail server answers late.
+ */
+export const FALLBACK_MAX_AGE_MS = 20 * 60_000;
+
+/** A tick starts no further fallback email that could run past this: as long as the sends alone may take on Node, below. */
+export const SENDING_LIMIT_MS = 40_000;
+
+/**
  * Waiting alerts kept per monitor, the newest. Older ones are deleted and
  * counted, and the next message says how many earlier changes it could not
  * deliver. One request carries all of them, and Telegram shows them all.

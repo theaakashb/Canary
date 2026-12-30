@@ -73,6 +73,13 @@ function reasonLines(monitor: Subject, outage: Outage | null): Part[][] {
   return reason === "" || reason === "down" || reason === "degraded" ? [] : [[{ code: reason }]];
 }
 
+/** The same reason as plain text, for an email. */
+export function reasonText(monitor: Subject, outage: Outage | null): string | null {
+  const [line] = reasonLines(monitor, outage);
+  if (line === undefined) return null;
+  return line.map((part) => (typeof part === "string" ? part : "at" in part ? utc(part.at) : "code" in part ? part.code : part.bold)).join("");
+}
+
 /** When the monitor was last heard before the push it missed at `at`; null unless its row still tells that miss. */
 export function lastHeard(row: Parameters<typeof missed>[0], at: number): number | null {
   return missed(row) && row.own_at !== null && row.own_at < at ? row.own_at : null;
