@@ -2,7 +2,8 @@ import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "../scheduler/http-check.ts";
 import { runTick, type TickOptions, type TickReport } from "../scheduler/tick.ts";
 import { askAgent, type AgentOutcome } from "./agent.ts";
-import { deliverAlerts, type DeliveryReport } from "./deliver.ts";
+import { editTelegramMessage } from "./channels.ts";
+import { deliverAlerts, runPool, type DeliveryReport } from "./deliver.ts";
 import {
   DEGRADED_MESSAGE,
   NO_DEGRADED_STATE,
@@ -40,8 +41,8 @@ export interface ScheduledTickOptions extends TickOptions {
   resolveHost?: ResolveHost;
   telegramApi?: string;
   /**
-   * Takes the request to the owner's agent instead of the tick waiting for
-   * it, so the next tick is never late (Node). It never rejects.
+   * Takes the request to the owner's agent and the changes to old Telegram
+   * messages instead of the tick waiting for them, so the next tick is never late (Node). They never reject.
    */
   background?: (work: Promise<unknown>) => void;
   log?: (message: string) => void;
@@ -73,7 +74,9 @@ export interface ScheduledTickReport {
  * the hour of `degraded` after a given-up batch starts at the first heartbeat
  * that gets through, and is kept in the database so a restart keeps it.
  * After all of that, the owner's agent may be asked about a monitor whose
- * `down` was just delivered, if a subrequest is left.
+ * `down` was just delivered, if a subrequest is left. Last, the Telegram
+ * messages of outages that are over are changed, with requests the alerts and
+ * reminders left of their cap and nothing else needed.
  */
 export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTickOptions): Promise<ScheduledTickReport> {
   const copyActive = copyIsOn(options.syncToken, options.syncUrl);
@@ -233,6 +236,24 @@ export async function runScheduledTick(adapter: DbAdapter, options: ScheduledTic
         report.subrequests += outcome.subrequests;
       }
     }
+  }
+  if (report.alerts !== null && report.alerts.edits.length > 0 && !options.signal?.aborted) {
+    const unused = options.alertLimits.maxSends - report.alerts.subrequests - (report.reminders?.subrequests ?? 0);
+    const edits = report.alerts.edits.slice(0, Math.max(0, Math.min(unused, options.subrequestLimit - report.subrequests)));
+    // One request each, and never a second try: only how an old message looks depends on it.
+    report.subrequests += edits.length;
+    const editing = runPool(edits, options.alertLimits.concurrency, async ({ monitorId, destination, messageId, message }) => {
+      const outcome = await editTelegramMessage(destination, messageId, message, {
+        fetch: doFetch,
+        timeoutMs: options.alertLimits.timeoutMs,
+        allowPrivateTargets: options.alertLimits.allowPrivateTargets,
+        telegramApi: options.telegramApi,
+        signal: options.signal,
+      });
+      if (!outcome.ok) log(`the old Telegram message of monitor ${monitorId} was not changed: ${outcome.error}`);
+    });
+    if (options.background) options.background(editing);
+    else await editing;
   }
   return report;
 }

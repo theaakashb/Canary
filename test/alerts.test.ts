@@ -201,7 +201,9 @@ both("an answer that says retrying cannot help gives up at once", async (adapter
   await downAlert(adapter, "m1", telegram("missing"));
   await downAlert(adapter, "m2", webhook("gone"));
   const report = await deliver(adapter, H);
-  assert.deepEqual([report.gaveUp, report.subrequests], [2, 2]);
+  // A 400 can be about the message's look, so its plain text is tried once before Canary gives up.
+  assert.deepEqual([report.gaveUp, report.retrying, report.subrequests], [1, 1, 2]);
+  assert.equal((await deliver(adapter, H + 1 * MIN)).gaveUp, 1);
   assert.equal(await waitingCount(adapter), 0);
   assert.equal((await status(adapter, "m1"))?.error, "Telegram answered HTTP 400: Bad Request: chat not found");
   assert.equal((await status(adapter, "m2"))?.error, "webhook answered HTTP 410");
@@ -233,11 +235,12 @@ both("a flapping monitor's alerts go in one request: the newest 10, and a count 
   assert.deepEqual([report.sent, report.delivered, report.compacted, report.subrequests], [1, 10, 20, 1]);
   const [message] = fake.telegram();
   const lines = String(message.text).split("\n");
-  assert.equal(lines[0], "Watchdog - Example");
-  assert.equal(lines[1], "(20 earlier changes were not sent)");
-  assert.equal(lines.length, 12);
-  assert.match(lines[2], /^down \(was up\), /);
-  assert.match(lines[11], /^recovered \(was down\), 1 s after it went down, 2023-11-15 00:00 UTC$/);
+  assert.equal(lines[0], "🟢 Watchdog - Example is back up");
+  assert.equal(lines[1], "Back up after 1 s");
+  assert.equal(lines[2], "(20 earlier changes were not sent)");
+  assert.equal(lines.length, 13);
+  assert.match(lines[3], /^down \(was up\), /);
+  assert.match(lines[12], /^recovered \(was down\), 1 s after it went down, 2023-11-15 00:00 UTC$/);
   assert.equal(await waitingCount(adapter), 0);
   // The count was told, so it starts again.
   assert.equal((await state(adapter, "flap"))?.skipped ?? 0, 0);
@@ -323,7 +326,7 @@ both("down to degraded is a partial recovery, never 'recovered'", async (adapter
   await push(adapter, "m1", H + 2 * MIN, "degraded");
   await deliver(adapter, H + 3 * MIN);
   const text = String(fake.telegram()[0].text);
-  const lines = text.split("\n").slice(1);
+  const lines = text.split("\n").slice(2);
   assert.match(lines[0], /^down \(was up\), /);
   assert.match(lines[1], /^partially recovered, still degraded \(was down\), /);
   assert.doesNotMatch(lines[1], /^recovered/);
@@ -361,10 +364,10 @@ both("a monitor name cannot inject markup, lines or more than the length limits"
   assert.equal(message.parse_mode, undefined);
   assert.deepEqual(message.link_preview_options, { is_disabled: true });
   const [title, line] = String(message.text).split("\n");
-  assert.equal(Array.from(title).length, 128);
-  assert.ok(title.startsWith("<b>evil</b> *bold* [x](https://example.invalid) recovered "));
-  assert.ok(title.endsWith("…"));
-  assert.match(line, /^down \(was up\), /);
+  assert.equal(Array.from(title).length, 128 + "🔴 ".length - 1 + " is down".length);
+  assert.ok(title.startsWith("🔴 <b>evil</b> *bold* [x](https://example.invalid) recovered "));
+  assert.ok(title.endsWith("… is down"));
+  assert.match(line, /^Down since /);
   assert.equal(String(message.text).split("\n").length, 2);
 });
 
@@ -615,7 +618,7 @@ both("a test alert reports success, is rate limited, and reports errors without 
   const options = { limits: CF_ALERTS, telegramApi: fake.base };
   assert.deepEqual(await sendTestAlert(adapter, "tg", { ...options, now: H }), { ok: true });
   const [message] = fake.telegram();
-  assert.match(String(message.text), /^Watchdog - Example\nTest alert from Canary/);
+  assert.match(String(message.text), /^🔔 Watchdog - Example\nTest alert from Canary/);
   const limited = await sendTestAlert(adapter, "tg", { ...options, now: H + 10 * SEC });
   assert.deepEqual(limited, {
     ok: false,

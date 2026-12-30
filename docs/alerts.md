@@ -80,6 +80,20 @@ middle number, `5`. For the **General** topic, leave **Topic ID** empty.
 Canary never shows a saved token again. On a later edit, leave **Bot token**
 empty to keep it.
 
+### 5. Add a button that opens Canary
+
+In **Settings**, under **Link in Telegram alerts**, enter the address you open
+Canary at, or press **Use the address of this page**, then **Save**. Telegram
+messages then have the button **Open in Canary**, which opens the monitor's page.
+
+- `http` and home addresses such as `http://192.168.1.10:3000` are accepted. The
+  button then works only while your phone is on that network.
+- `localhost` is refused, because it opens only on the computer Canary runs on.
+- Empty means no button. A backup Canary has its own address, so set it there too.
+
+Send a test alert afterwards. If Telegram does not accept the address, the test
+says so.
+
 ## Set up a webhook
 
 1. Add a monitor, or open one and press **Edit**.
@@ -312,13 +326,17 @@ Website
 still down, 3 h after it went down, 2026-12-25 21:00 UTC
 ```
 
+In Telegram a reminder looks like [the alert](#what-a-telegram-alert-looks-like)
+and says **is still down**.
+
 - The time counts from the last message about the monitor. If Canary runs late
   or was stopped, you get one reminder, never one for each interval it missed.
 - A degraded monitor sends no reminders.
 - While the monitor is paused or in maintenance there are no reminders. If it is
   still down afterwards and a reminder is overdue, one arrives after Canary has
   checked it again. For a push monitor that is its next push or missed push.
-- Canary tries each reminder once. If it fails, the monitor shows **Reminder
+- Canary tries each reminder once. If Telegram does not accept the formatted
+  message, the plain text is tried too. If a reminder fails, the monitor shows **Reminder
   failed** and the next reminder comes at its usual time. If the monitor already
   shows an alert that was not sent, that note stays instead.
 - If the first alert could not be delivered, no reminder goes out while Canary
@@ -339,15 +357,16 @@ monitor's edit page or in its side panel, or **Send test** on the **Alerts**
 page. A monitor marked **failed** there shows **Fix** instead, which opens its
 edit page. You can test each monitor once every 30 seconds.
 
-In Telegram the message reads:
+Discord, Slack, ntfy and email get two lines, and Gotify shows the first as the
+title:
 
 ```
 Website
 Test alert from Canary, 2026-12-25 18:00 UTC. Alerts for this monitor arrive here.
 ```
 
-Discord, Slack, ntfy and email get the same two lines, and Gotify shows the first
-as the title. The subject of the email is `Website: test alert from Canary`.
+Telegram says the same with a 🔔, the time in your time zone and the
+[button](#5-add-a-button-that-opens-canary) if you set one. The subject of the email is `Website: test alert from Canary`.
 
 Canary tries a test once. If it fails, the page says why. Only real alerts are
 [tried again](#delays-and-retries). You can also
@@ -370,14 +389,38 @@ Canary tries a test once. If it fails, the page says why. Only real alerts are
 | You pause or resume a monitor | No |
 | A monitor is paused or in [maintenance](#pause-and-maintenance) | No |
 
-A Telegram, Discord, Slack, ntfy, Gotify or email message has the monitor's name
-and one line for each change, with the time in UTC:
+A Discord, Slack, ntfy, Gotify or email message has the monitor's name and one line
+for each change, with the time in UTC:
 
 ```
 Website
 down (was up), 2026-12-25 18:00 UTC
 recovered (was down), 4 min after it went down, 2026-12-25 18:04 UTC
 ```
+
+### What a Telegram alert looks like
+
+```
+🔴 Website is down
+HTTP 503
+Down since 6:05 PM
+[ Open in Canary ]
+```
+
+- The mark shows the newest state: 🔴 down, 🟡 degraded, 🟢 back up.
+- The second line is the reason. For a missed push it says **Missed its
+  check-in**, and when Canary last heard from the monitor if that is known. The
+  reason of a push is the text your script sent, up to 300 characters, so it
+  passes through Telegram and can hold names of your machines. Addresses are
+  removed from the reason of a web or port check.
+- Times are in your own time zone, with the date once they are 12 hours old. A
+  Telegram app that does not know this format shows UTC.
+- When the monitor is back up, a new message answers the alert and says how long
+  it took. Canary then changes the old alert to 🟢 and says that it is over, why
+  it was down, and from when to when. It tries that change once. If it fails, or
+  Canary has no request left for it, the old alert stays as it was.
+- If Telegram does not accept this form, the next attempt is plain text without
+  the button. Every later attempt of an alert is plain text too.
 
 ### Pause and maintenance
 
@@ -404,7 +447,8 @@ the backup takes over, its first reminder comes one full interval later.
 - If a send fails, Canary tries again after 1, 2, 4 and 8 minutes, or later if
   the service asks it to wait. It gives up after 5 attempts.
 - It gives up at once when retrying cannot help, such as a wrong token, a
-  redirect or most `4xx` answers to a web request. A mail server's codes work
+  redirect or most `4xx` answers to a web request. After a `400` from Telegram it
+  first tries once more with plain text. A mail server's codes work
   the other way round: Canary tries again after a `4xx` and gives up at once
   after a `5xx`.
 - One message can carry up to 10 waiting changes. Older ones are dropped, and
@@ -427,7 +471,7 @@ To hear about it when Canary itself stops or cannot deliver alerts, set
 | The test says | Check |
 |---|---|
 | `Telegram answered HTTP 401` or `404` | The token. Copy it again from BotFather. |
-| `Telegram answered HTTP 400` | Read the words after the number. `chat not found`: press **Start** in the bot's chat, or add the bot to the group or channel, then check the chat ID and its minus sign. `administrator rights`: let the bot post in the channel. `upgraded to a supergroup`: look up the group's new ID. `thread not found`: check the topic ID. |
+| `Telegram answered HTTP 400` | Read the words after the number. `chat not found`: press **Start** in the bot's chat, or add the bot to the group or channel, then check the chat ID and its minus sign. `administrator rights`: let the bot post in the channel. `upgraded to a supergroup`: look up the group's new ID. `thread not found`: check the topic ID. `BUTTON_URL_INVALID` or other words about a button or URL: change or clear [the address in Settings](#5-add-a-button-that-opens-canary). |
 | `Telegram answered HTTP 403` | The bot may not write there. For your own chat, press **Start**, and unblock the bot if you blocked it. For a group or channel, add the bot, or add it back if it was removed. |
 | `Discord answered HTTP 401` or `404` | The webhook was deleted or the address is wrong. Make or copy it again. |
 | `Slack answered HTTP 403` or `404`, often with `no_service` or `invalid_token` | The webhook was removed or the address is wrong. Make a new webhook and save its address. |
@@ -455,6 +499,9 @@ its state change while it was neither paused nor in maintenance? See
 [What sends an alert](#what-sends-an-alert).
 
 ## Going back to an older version
+
+A version without migration `0023` sends Telegram alerts as plain text in UTC,
+without the button, and does not change old alerts.
 
 A version from before Discord and ntfy treats these monitors as plain webhooks
 and sends them JSON.

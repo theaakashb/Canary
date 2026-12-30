@@ -2,7 +2,8 @@ import type { DbAdapter, DbStatement } from "../db/types.ts";
 import { HOME_NO_RESULT, type FetchLike } from "../scheduler/http-check.ts";
 import type { MonitorRecord, MonitorState } from "../state/engine.ts";
 import { destinationOf, sendToDestination, type Destination, type SendOutcome } from "./channels.ts";
-import { alertContent, type AlertItem } from "./format.ts";
+import { alertContent, type AlertItem, type TelegramMessage } from "./format.ts";
+import { lastHeard, telegramAlert, telegramOver, toldMessage, type Outage } from "./telegram.ts";
 import { pendingDegradedStatement } from "./heartbeat.ts";
 import {
   MAX_ATTEMPTS,
@@ -25,6 +26,7 @@ import {
 import type { MailConnect } from "./smtp.ts";
 import { parseSyncIn } from "../sync/state.ts";
 import { copiedAlertsEnabled } from "../sync/active.ts";
+import { CANARY_URL_KEY } from "../canary-url.ts";
 
 /*
  * Alert delivery, after a tick's write batch has succeeded.
@@ -71,6 +73,13 @@ import { copiedAlertsEnabled } from "../sync/active.ts";
  * this: a held queue is not claimed, so it uses no attempt, no send and no
  * row; the alerts the main Canary reported are deleted without a count. A
  * message from the backup records what it told (`sent_state`, `sent_note`).
+ *
+ * Telegram gets its own look (`telegram.ts`) on a batch's first send, unless
+ * another batch to the same destination has failed and is still open, or this
+ * tick saw it refuse the look. Every other send is the
+ * plain text, so a look Telegram does not take costs one attempt and never the
+ * alert. The message that told an outage is kept in `telegram_message`; the
+ * recovery answers it and then asks for it to be changed (`edits`).
  */
 
 export interface DeliveryOptions {
@@ -96,6 +105,14 @@ export interface DeliveryOptions {
   syncUrlSet?: boolean;
 }
 
+/** The Telegram message that told an outage which is now over, and what it should say. */
+export interface TelegramEdit {
+  monitorId: string;
+  destination: Extract<Destination, { kind: "telegram" }>;
+  messageId: number;
+  message: TelegramMessage;
+}
+
 export interface DeliveryReport {
   /** Waiting alerts read. */
   waiting: number;
@@ -106,6 +123,8 @@ export interface DeliveryReport {
   delivered: number;
   /** Monitors whose delivered message ended with `down`, in the order sent. */
   toldDown: string[];
+  /** Messages to change after everything else, each tried once at most. Holds bot tokens: never log it. */
+  edits: TelegramEdit[];
   /** Sends that failed and will be retried. */
   retrying: number;
   /** Batches given up. */
@@ -170,6 +189,8 @@ interface StateRow {
   /** The last state delivered for the monitor, and which note came with that message (migration 0008). */
   sent_state: MonitorState | null;
   sent_note: string | null;
+  /** See `ToldMessage` (migration 0023). */
+  telegram_message: string | null;
 }
 
 interface Queue {
@@ -240,6 +261,24 @@ function spellStatement(adapter: DbAdapter, alert: AlertRow): DbStatement {
     .bind(alert.monitor_id, alert.created_at, alert.monitor_id, alert.created_at);
 }
 
+/**
+ * What a Telegram message says about its newest alert: when the monitor
+ * stopped being up, and the change with its text. For a recovery that is the
+ * last change to `down` before it, or to `degraded` when it never was down.
+ */
+function outageStatement(adapter: DbAdapter, alert: AlertRow): DbStatement {
+  return adapter
+    .prepare(
+      `SELECT s.start AS start, e.created_at AS at, e.message AS reason
+       FROM (SELECT MAX(created_at) AS start FROM events
+             WHERE monitor_id = ? AND created_at <= ? AND (from_state IS NULL OR from_state = 'up') AND to_state <> 'up') s
+       JOIN events e
+         ON e.monitor_id = ? AND e.created_at >= s.start AND e.created_at <= ? AND e.to_state <> 'up'
+       ORDER BY e.to_state = ? DESC, e.created_at DESC, e.id DESC LIMIT 1`,
+    )
+    .bind(alert.monitor_id, alert.created_at, alert.monitor_id, alert.created_at, alert.to_state === "up" ? "down" : alert.to_state);
+}
+
 function isRecovery(row: AlertRow): boolean {
   return row.to_state === "up" && row.from_state !== null;
 }
@@ -292,6 +331,8 @@ interface Finish {
   /** Set when a send was delivered: the newest state it told, and the note that came with it. */
   sentState: MonitorState | null;
   sentNote: string | null;
+  /** What `telegram_message` holds once this send is delivered. */
+  telegramMessage: string | null;
 }
 
 function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recordDegraded: boolean): DbStatement[] {
@@ -308,8 +349,8 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recor
       adapter
         .prepare(
           // The skipped count is taken from the rows deleted in the same batch.
-          `INSERT INTO alert_status (monitor_id, skipped, failed_at, failed_alerts, error, sent_state, sent_note)
-           SELECT ?, (SELECT COUNT(*) FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?), ?, ?, ?, ?, ?
+          `INSERT INTO alert_status (monitor_id, skipped, failed_at, failed_alerts, error, sent_state, sent_note, telegram_message)
+           SELECT ?, (SELECT COUNT(*) FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?), ?, ?, ?, ?, ?, ?
            WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
            ON CONFLICT (monitor_id) DO UPDATE SET
              skipped = CASE WHEN ? THEN 0 ELSE alert_status.skipped + excluded.skipped END,
@@ -323,7 +364,8 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recor
              failed_alerts = CASE WHEN excluded.failed_at IS NULL THEN alert_status.failed_alerts ELSE excluded.failed_alerts END,
              error = COALESCE(excluded.error, alert_status.error),
              sent_state = COALESCE(excluded.sent_state, alert_status.sent_state),
-             sent_note = CASE WHEN ? THEN excluded.sent_note ELSE alert_status.sent_note END`,
+             sent_note = CASE WHEN ? THEN excluded.sent_note ELSE alert_status.sent_note END,
+             telegram_message = CASE WHEN ? THEN excluded.telegram_message ELSE alert_status.telegram_message END`,
         )
         .bind(
           id,
@@ -334,6 +376,7 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recor
           finish.giveUp?.error ?? null,
           finish.sentState,
           finish.sentNote,
+          finish.telegramMessage,
           id,
           delivered ? 1 : 0,
           ended ? 1 : 0,
@@ -342,6 +385,7 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recor
           finish.bringForward ? 1 : 0,
           queue.state?.next_attempt_at ?? 0,
           finish.notBefore,
+          delivered ? 1 : 0,
           delivered ? 1 : 0,
         ),
     );
@@ -431,6 +475,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     sent: 0,
     delivered: 0,
     toldDown: [],
+    edits: [],
     retrying: 0,
     gaveUp: 0,
     disabled: 0,
@@ -461,7 +506,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     return report;
   }
 
-  const [monitorRows, stateRows, standbyRows, syncRows] = await adapter.batch<Record<string, unknown>>([
+  const [monitorRows, stateRows, standbyRows, syncRows, urlRows] = await adapter.batch<Record<string, unknown>>([
     adapter.prepare(
       `SELECT id, name, notify_type, notify_service, notify_ntfy_token, notify_webhook_url, notify_telegram_bot_token, notify_telegram_chat_id,
               notify_telegram_thread_id, notify_telegram_silent,
@@ -469,11 +514,13 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
               copied_from, sync_alerts FROM monitors`,
     ),
     adapter.prepare(
-      "SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, sent_note FROM alert_status",
+      "SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, sent_note, telegram_message FROM alert_status",
     ),
     adapter.prepare("SELECT value FROM settings WHERE key = 'standby_for'"),
     adapter.prepare("SELECT value FROM settings WHERE key = 'sync_in'"),
+    adapter.prepare("SELECT value FROM settings WHERE key = ?").bind(CANARY_URL_KEY),
   ]);
+  const canaryUrl = (urlRows?.results[0] as { value: string } | undefined)?.value ?? null;
   const monitors = new Map<string, MonitorRow>();
   for (const row of (monitorRows?.results ?? []) as unknown as MonitorRow[]) monitors.set(row.id, row);
   const states = new Map<string, StateRow>();
@@ -554,6 +601,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
         bringForward: false,
         sentState: null,
         sentNote: null,
+        telegramMessage: queue.state?.telegram_message ?? null,
       };
       finishes.set(queue, entry);
     }
@@ -718,9 +766,16 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const claimed: Queue[] = [];
   const outcomes = new Map<Queue, SendOutcome>();
   const notes = new Map<Queue, NoteKind | null>();
+  /** For Telegram: the outage a message is about, and the alerts it carried. */
+  const outages = new Map<Queue, Outage>();
+  const itemsSent = new Map<Queue, AlertItem[]>();
+  /** Destinations with a batch that failed before, or that refused the look in this tick: plain text only. */
+  const plainOnly = new Set(
+    queues.filter((queue) => queue.open && queue.attempts > 0 && queue.state!.dest === queue.digest).map((queue) => queue.key),
+  );
   /** Claim one wave and send it. */
   const sendWave = async (wave: Queue[]): Promise<void> => {
-    // Claim its queues, and read the spells their recoveries end, in one batch.
+    // Claim its queues, and read what their messages tell, in one batch.
     const statements: DbStatement[] = [];
     for (const queue of wave) {
       const attempts = queue.attempts + 1;
@@ -756,6 +811,8 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     }
     const recoveries = wave.flatMap((queue) => queue.rows.filter(isRecovery));
     for (const alert of recoveries) statements.push(spellStatement(adapter, alert));
+    const telegrams = wave.filter((queue) => (queue.destination as Destination).kind === "telegram");
+    for (const queue of telegrams) statements.push(outageStatement(adapter, queue.rows[queue.rows.length - 1]));
     const results = statements.length > 0 ? await adapter.batch<Record<string, unknown>>(statements) : [];
     const spells = new Map<number, AlertItem["spell"]>();
     recoveries.forEach((alert, index) => {
@@ -763,6 +820,10 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       if (!row || row.start === null || row.start === undefined) return;
       const found = (row.states ?? "").split(",").filter((state): state is MonitorState => state === "down" || state === "degraded");
       spells.set(alert.id, { ms: alert.created_at - row.start, states: found.length > 0 ? found : ["down"] });
+    });
+    telegrams.forEach((queue, index) => {
+      const row = results[wave.length + recoveries.length + index]?.results[0] as { start: number; at: number; reason: string } | undefined;
+      if (row) outages.set(queue, { ...row, heard: lastHeard(queue.monitor, row.at) });
     });
     const won = wave.filter((queue, index) => {
       const changed = (results[index]?.meta.changes ?? 0) === 1;
@@ -787,6 +848,17 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       notes.set(queue, note?.kind ?? null);
       const standby = view === null ? null : { note: note?.text ?? null };
       const content = alertContent({ id: queue.monitor.id, name: queue.monitor.name }, items, skipped, standby);
+      if ((queue.destination as Destination).kind === "telegram") {
+        itemsSent.set(queue, items);
+        const outage = outages.get(queue) ?? null;
+        const told = outage === null ? null : toldMessage(queue.state?.telegram_message ?? null, queue.digest, outage.start);
+        if (queue.attempts === 0 && !plainOnly.has(queue.key)) {
+          content.telegram = {
+            ...telegramAlert(queue.monitor, items, skipped, standby, outage, canaryUrl, now),
+            ...(told === null ? {} : { reply_parameters: { message_id: told.id, allow_sending_without_reply: true } }),
+          };
+        }
+      }
       const outcome = await sendToDestination(queue.destination as Destination, content, {
         fetch: doFetch,
         connectMail: options.connectMail,
@@ -796,6 +868,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
         signal: options.signal,
       });
       report.subrequests += outcome.subrequests;
+      if (!outcome.ok && outcome.lookRefused) plainOnly.add(queue.key);
       outcomes.set(queue, outcome);
       if (isEmail(queue) && (outcome.open || (!outcome.ok && !outcome.permanent))) report.mailStopped = true;
     });
@@ -813,6 +886,26 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   }
   report.deferred += first.length + retries.length - taken.size;
 
+  /** What to keep in `telegram_message` after a delivered send, and the change a recovery asks for. */
+  const messageAfter = (queue: Queue, messageId: number | undefined): string | null => {
+    const outage = outages.get(queue);
+    const destination = queue.destination as Destination;
+    if (outage === undefined || destination.kind !== "telegram") return null;
+    const kept = queue.state?.telegram_message ?? null;
+    const told = toldMessage(kept, queue.digest, outage.start);
+    const items = itemsSent.get(queue)!;
+    const last = items[items.length - 1];
+    if (last.to_state === "up") {
+      if (told !== null) {
+        const message = telegramOver(queue.monitor, last, outage, view !== null, canaryUrl, now);
+        report.edits.push({ monitorId: queue.monitor.id, destination, messageId: told.id, message });
+      }
+      return null;
+    }
+    // A message that says "down" is the one to turn green; "degraded" only when nothing else told the outage.
+    if (told !== null && last.to_state === "degraded") return kept;
+    return messageId === undefined ? null : JSON.stringify({ id: messageId, dest: queue.digest, start: outage.start });
+  };
   const answered = new Set<string>();
   for (const queue of claimed) {
     const outcome = outcomes.get(queue);
@@ -824,6 +917,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       finishOf(queue).end = "delivered";
       finishOf(queue).sentState = queue.rows[queue.rows.length - 1].to_state;
       finishOf(queue).sentNote = notes.get(queue) ?? null;
+      finishOf(queue).telegramMessage = messageAfter(queue, outcome.messageId);
       report.sent += 1;
       report.delivered += queue.rows.length;
       if (queue.rows[queue.rows.length - 1].to_state === "down") report.toldDown.push(queue.monitor.id);
@@ -876,5 +970,6 @@ function emptyState(queue: Queue): StateRow {
     skipped: 0,
     sent_state: null,
     sent_note: null,
+    telegram_message: null,
   };
 }
