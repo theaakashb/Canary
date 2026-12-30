@@ -181,6 +181,10 @@ test("numbers, durations and times in Canary's words", () => {
   assert.ok(!/not sent|next reminder/.test(failed(0).text));
   assert.equal(failed(2).lead, "Alert failed.");
   assert.match(failed(2).text, /2 alerts were not sent\.$/);
+  const mailed = failureText({ at: 0, alerts: 1, error: "webhook answered HTTP 500", emailed: true }, 60_000);
+  assert.equal(mailed.lead, "Alert failed.");
+  assert.match(mailed.text, /^Webhook answered HTTP 500\.|^webhook answered HTTP 500\./);
+  assert.match(mailed.text, /1 alert was sent by fallback email instead\.$/);
 });
 
 test("limits: a meter says how much is used and never fills past its end", () => {

@@ -71,6 +71,10 @@ These are stored in the database, not in the environment. Change them with
   public and is not copied to a backup. See
   [Add a button](alerts.md#5-add-a-button-that-opens-canary).
 
+- **Fallback email:** off by default. One mail account that gets an alert when
+  the monitor's own channel fails. Set it up in Settings. Its password is never
+  shown again, and it is not copied to a backup. See
+  [Get an email when a channel fails](alerts.md#get-an-email-when-a-channel-fails).
 - **Your own agent:** off by default. Its address, a shared secret and a daily
   limit of 1 to 10 requests (default 10). Set it up in Settings, under Your
   own agent; the daily limit is changed with `PATCH /api/v1/agent`. See

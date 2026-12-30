@@ -2,7 +2,7 @@
 // admin token is sent once, to sign in, and never kept.
 
 import { ApiError, problemText } from "./problem.ts";
-import type { ApiAgent, ApiCheck, ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
+import type { ApiAgent, ApiCheck, ApiFallbackEmail, ApiHistory, ApiInstallation, ApiMaintenanceWindow, ApiMonitor, ApiSyncStatus, ApiUptime, Visibility } from "./types.ts";
 import type { PublicRefreshSeconds } from "../../public-refresh.ts";
 import type { PublicNotice } from "../../public-notice.ts";
 import type { PublicHistoryDays } from "../../public-history.ts";
@@ -169,6 +169,10 @@ export const api = {
   createAgentSecret: () => call<{ secret: string }>("POST", "/agent/secret").then((r) => r.secret),
   agentPreview: (id: string) => call<object>("GET", `/agent/preview?monitor_id=${encodeURIComponent(id)}`),
   testAgent: (id: string) => call<{ ok: true }>("POST", "/agent/test", { monitor_id: id }),
+  fallbackEmail: () => call<{ email: ApiFallbackEmail | null }>("GET", "/fallback-email").then((r) => r.email),
+  saveFallbackEmail: (fields: object) => call<{ email: ApiFallbackEmail }>("PATCH", "/fallback-email", fields).then((r) => r.email),
+  removeFallbackEmail: () => call<void>("DELETE", "/fallback-email"),
+  testFallbackEmail: () => call<{ ok: true }>("POST", "/fallback-email/test"),
   installation: () => call<ApiInstallation>("GET", "/installation"),
   windows: () => call<{ windows: ApiMaintenanceWindow[] }>("GET", "/maintenance-windows").then((r) => r.windows),
   /**

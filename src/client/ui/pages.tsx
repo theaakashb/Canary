@@ -16,6 +16,7 @@ import { historyDaysOf, type PublicHistoryDays } from "../../public-history.ts";
 import { isOwnMachine } from "../../canary-url.ts";
 import { AgentSettings } from "./agent.tsx";
 import type { Actions, Data } from "./app.tsx";
+import { FallbackEmail } from "./fallback.tsx";
 import { Seg, TextField } from "./fields.tsx";
 import { Chip, Fig, Notice } from "./parts.tsx";
 
@@ -210,8 +211,9 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
   const [busy, setBusy] = useState(false);
   // The fields changed on this page and not yet saved: only these are sent.
   const marked = useRef(new Set<keyof SavedSettings>());
-  // An address typed for the agent has its own button; Save says when it is still waiting.
+  // These sections have their own save buttons; Save says when something typed there is still waiting.
   const agentUnsaved = useRef(false);
+  const fallbackUnsaved = useRef(false);
   const problemBox = useRef<HTMLDivElement>(null);
   useEffect(() => problemBox.current?.focus(), [problem]);
   // A save disables the controls, which drops keyboard focus; this is where it goes back.
@@ -351,7 +353,11 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
     } finally {
       setBusy(false);
     }
-    actions.say(agentUnsaved.current ? "Saved, except your agent's address. Press Save address for that." : "Saved.");
+    const waiting = [
+      fallbackUnsaved.current ? "Saved, except the fallback email. Press Save fallback email for that." : "",
+      agentUnsaved.current ? "Saved, except your agent's address. Press Save address for that." : "",
+    ].filter(Boolean);
+    actions.say(waiting.length === 2 ? "Saved, except the fallback email and your agent's address. Each has its own save button." : (waiting[0] ?? "Saved."));
   }
 
   const here = globalThis.location;
@@ -512,6 +518,8 @@ export function SettingsPage({ data, actions }: { data: Data; actions: Actions }
           ) : null}
         </fieldset>
       ) : null}
+
+      <FallbackEmail data={data} actions={actions} onUnsaved={(unsaved) => (fallbackUnsaved.current = unsaved)} />
 
       <AgentSettings data={data} actions={actions} onUnsaved={(unsaved) => (agentUnsaved.current = unsaved)} />
 
