@@ -76,6 +76,10 @@ Every route except sign-in rejects a missing or wrong credential with 401. Admin
 | `POST` | `/api/v1/agent/secret` | Make a new shared secret. Returns 201 and the secret, this once. |
 | `GET` | `/api/v1/agent/preview?monitor_id=<id>` | The message your agent would get if this monitor were down. Sends nothing. |
 | `POST` | `/api/v1/agent/test` | Send your agent that message, marked as a test. Body: `{"monitor_id": "<id>"}`. |
+| `GET` | `/api/v1/fallback-email` | The [fallback email](#fallback-email): `{"email": {...}}`, or `{"email": null}` while it is off. |
+| `PATCH` | `/api/v1/fallback-email` | Switch it on or change the fields given. |
+| `DELETE` | `/api/v1/fallback-email` | Switch it off and delete its settings. 204. |
+| `POST` | `/api/v1/fallback-email/test` | Send a test with the saved settings. No body. |
 | `GET` | `/api/status` | Public, read-only status endpoint. |
 | `GET` | `/api/badge/:id.svg` | Public, read-only status badge for one monitor (see [Status badge](#status-badge)). |
 
@@ -201,7 +205,21 @@ The message says what went wrong in Canary's own words with the HTTP status, and
 
 ### Last delivery failure
 
-Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch ms>, "alerts": <alerts its last refused send carried>, "error": <message>}` for the last time Canary gave up delivering its alerts (after 5 attempts over about 15 minutes, or at once when retrying cannot help). A failed [reminder](alerts.md#get-a-reminder-while-a-monitor-is-down) is reported the same way with `"alerts": 0`, and never replaces an alert that was given up. It stays until the next give-up replaces it, and holds no secret.
+Every monitor in an admin answer has `alert_failure`: `null`, or `{"at": <epoch ms>, "alerts": <alerts its last refused send carried>, "error": <message>}` for the last time Canary gave up delivering its alerts (after 5 attempts over about 15 minutes, or at once when retrying cannot help). A failed [reminder](alerts.md#get-a-reminder-while-a-monitor-is-down) is reported the same way with `"alerts": 0`, and never replaces an alert that was given up. When the [fallback email](#fallback-email) carried some of these alerts, `"emailed"` says how many. It stays until the next give-up replaces it, and holds no secret.
+
+## Fallback email
+
+One mail account for the whole Canary, used when a monitor's own channel fails. [Alerts](alerts.md#get-an-email-when-a-channel-fails) says when it is sent.
+
+```sh
+curl -X PATCH https://canary.example.com/api/v1/fallback-email \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"notify_email_host":"mail.example.com","notify_email_port":587,"notify_email_user":"canary@example.com","notify_email_password":"<app password>","notify_email_from":"canary@example.com","notify_email_to":"you@example.net"}'
+```
+
+The fields are those of a monitor's email channel, with the same rules. `GET` and `PATCH` return them with `notify_email_password_set` in place of the password. Another host or port needs the password again.
+
+The test answers `200`, `429` and `502` like a [test alert](#test-alerts), with one test every 30 seconds, and `409` `not_configured` while the fallback email is off.
 
 ## Asking your own agent
 

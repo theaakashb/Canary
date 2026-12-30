@@ -2,7 +2,8 @@ import type { DbAdapter } from "../db/types.ts";
 import type { FetchLike } from "../scheduler/http-check.ts";
 import type { MonitorRecord } from "../state/engine.ts";
 import { destinationOf, sendToDestination } from "./channels.ts";
-import { testContent } from "./format.ts";
+import { FALLBACK_KEY, fallbackDestination, parseFallback, parseFallbackState } from "./fallback.ts";
+import { testContent, utc } from "./format.ts";
 import { TEST_ALERT_INTERVAL_MS, type AlertLimits } from "./limits.ts";
 import type { MailConnect } from "./smtp.ts";
 import { telegramTest } from "./telegram.ts";
@@ -79,6 +80,44 @@ export async function sendTestAlert(
   return outcome.ok ? { ok: true } : { ok: false, reason: "failed", error: outcome.error };
 }
 
+/** The test of the fallback email: the saved settings, one message, at most one every `TEST_ALERT_INTERVAL_MS`. */
+export async function sendFallbackTest(
+  adapter: DbAdapter,
+  options: { limits: AlertLimits; now?: number; connectMail?: MailConnect; signal?: AbortSignal },
+): Promise<TestAlertResult> {
+  const now = options.now ?? Date.now();
+  const read = async () => parseFallback((await adapter.prepare("SELECT value FROM settings WHERE key = ?").bind(FALLBACK_KEY).first<{ value: string }>())?.value);
+  const stored = await read();
+  const destination = fallbackDestination(stored);
+  if (destination === null) return { ok: false, reason: "not_configured", error: "the fallback email is off" };
+  if ("error" in destination) return { ok: false, reason: "invalid_settings", error: destination.error };
+  const taken = await adapter
+    .prepare(
+      `UPDATE settings SET value = json_set(value, '$.test_at', ?1) WHERE key = ?2
+       AND (json_extract(value, '$.test_at') IS NULL OR json_extract(value, '$.test_at') <= ?3 OR json_extract(value, '$.test_at') > ?1)`,
+    )
+    .bind(now, FALLBACK_KEY, now - TEST_ALERT_INTERVAL_MS)
+    .run();
+  if ((taken.meta.changes ?? 0) === 0) {
+    const last = (await read())?.test_at ?? now;
+    const retryAfterSeconds = Math.max(1, Math.ceil((last + TEST_ALERT_INTERVAL_MS - now) / 1000));
+    return { ok: false, reason: "rate_limited", error: "a test of the fallback email was sent moments ago", retryAfterSeconds };
+  }
+  const content = {
+    subject: "Canary: test of the fallback email",
+    text: `Test from Canary, ${utc(now)}. If a monitor's own alert channel fails, its alert arrives here.`,
+    payload: { event: "test", at: now },
+  };
+  const outcome = await sendToDestination(destination, content, {
+    fetch: (input, init) => fetch(input, init),
+    connectMail: options.connectMail,
+    timeoutMs: options.limits.timeoutMs,
+    allowPrivateTargets: options.limits.allowPrivateTargets,
+    signal: options.signal,
+  });
+  return outcome.ok ? { ok: true } : { ok: false, reason: "failed", error: outcome.error };
+}
+
 /** A monitor's last given-up delivery or failed reminder, as the admin API shows it. Never holds a secret. */
 export interface AlertFailure {
   /** When the alerts were given up (epoch ms). */
@@ -86,6 +125,8 @@ export interface AlertFailure {
   /** How many alerts were given up; 0 when it was a reminder that failed. */
   alerts: number;
   error: string;
+  /** How many of them went out through the fallback email; missing when none did. */
+  emailed?: number;
 }
 
 /** The last given-up delivery of each of `ids` that has one: one query. */
@@ -95,14 +136,16 @@ export async function readAlertFailures(adapter: DbAdapter, ids: readonly string
   const query =
     ids.length === 1
       ? adapter
-          .prepare("SELECT monitor_id, failed_at, failed_alerts, error FROM alert_status WHERE monitor_id = ? AND failed_at IS NOT NULL")
+          .prepare("SELECT monitor_id, failed_at, failed_alerts, error, fallback FROM alert_status WHERE monitor_id = ? AND failed_at IS NOT NULL")
           .bind(ids[0])
-      : adapter.prepare("SELECT monitor_id, failed_at, failed_alerts, error FROM alert_status WHERE failed_at IS NOT NULL");
+      : adapter.prepare("SELECT monitor_id, failed_at, failed_alerts, error, fallback FROM alert_status WHERE failed_at IS NOT NULL");
   const wanted = new Set(ids);
-  const rows = await query.all<{ monitor_id: string; failed_at: number; failed_alerts: number; error: string | null }>();
+  const rows = await query.all<{ monitor_id: string; failed_at: number; failed_alerts: number; error: string | null; fallback: string | null }>();
   for (const row of rows.results) {
     if (wanted.has(row.monitor_id)) {
-      failures.set(row.monitor_id, { at: row.failed_at, alerts: row.failed_alerts, error: row.error ?? "" });
+      const { failed, left } = parseFallbackState(row.fallback);
+      const emailed = failed === row.failed_at ? row.failed_alerts - (left?.length ?? 0) : 0;
+      failures.set(row.monitor_id, { at: row.failed_at, alerts: row.failed_alerts, error: row.error ?? "", ...(emailed > 0 ? { emailed } : {}) });
     }
   }
   return failures;

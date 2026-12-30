@@ -128,9 +128,11 @@ export function meter(used: number, allowed: number): { text: string; share: num
 /** What a monitor's `alert_failure` says. With 0 alerts it was a reminder, so no change went untold. */
 export function failureText(f: ApiAlertFailure, now: number): { lead: string; text: string } {
   const at = when(f.at, now);
+  const emailed = f.emailed ?? 0;
+  const count = `${emailed > 0 && emailed < f.alerts ? `${emailed} of ` : ""}${f.alerts} alert${f.alerts === 1 ? "" : "s"} ${(emailed || f.alerts) === 1 ? "was" : "were"}`;
   return f.alerts === 0
     ? { lead: "Reminder failed.", text: `${sentence(f.error)} Canary tried once, ${at}.` }
-    : { lead: "Alert failed.", text: `${sentence(f.error)} Canary stopped trying ${at}. ${f.alerts} alert${f.alerts === 1 ? " was" : "s were"} not sent.` };
+    : { lead: "Alert failed.", text: `${sentence(f.error)} Canary stopped trying ${at}. ${count} ${emailed > 0 ? "sent by fallback email" : "not sent"}.` };
 }
 
 /** Text from the server as a sentence: a full stop is added when it has none. */

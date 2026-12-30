@@ -38,6 +38,7 @@ async function open(start: Partial<Settings> = {}, copy: object = {}) {
     unreadable: false,
     // Like a server without it, unless a test says otherwise.
     agent: (() => Response.json({ error: "not_found", message: "none" }, { status: 404 })) as (url: string, init: RequestInit) => Response,
+    fallback: (() => Response.json({ error: "not_found", message: "none" }, { status: 404 })) as (url: string, init: RequestInit) => Response,
     release: () => {},
   };
   const seen = { said: [] as string[], refreshed: 0, expired: 0 };
@@ -48,6 +49,7 @@ async function open(start: Partial<Settings> = {}, copy: object = {}) {
       const given = server.agent(url, init) as Response | Promise<Response>;
       return given instanceof Promise ? held(given) : given;
     }
+    if (url.includes("/fallback-email")) return server.fallback(url, init);
     if (init.method !== "PATCH") {
       server.reads++;
       if (server.unreadable) throw new TypeError("connection lost");
@@ -522,4 +524,106 @@ test("the page title: loaded, sent alone when it changed, and not offered by a s
     assert.equal(page.byId("public-title"), undefined);
     assert.match(page.text(), /When it is on, the page shows your one monitor\./, "said while the page is off");
   });
+});
+
+test("a server without the fallback email shows nothing about it", async () => {
+  await onPage(async (page) => assert.doesNotMatch(page.text(), /Fallback email/));
+});
+
+test("the fallback email: off until saved, tested as saved, its password never shown, and switched off", async () => {
+  const page = await open();
+  const calls: { method: string; path: string; body: Record<string, unknown> | null }[] = [];
+  let email: Record<string, unknown> | null = null;
+  let answer: Response | undefined;
+  page.server.fallback = (url, init) => {
+    const path = url.replace("/api/v1", "");
+    const body = init.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+    if (init.method !== "GET") calls.push({ method: init.method!, path, body });
+    if (answer) {
+      const given = answer;
+      answer = undefined;
+      return given;
+    }
+    if (init.method === "DELETE") {
+      email = null;
+      return new Response(null, { status: 204 });
+    }
+    if (init.method === "PATCH") {
+      const { notify_email_password: password, ...rest } = body!;
+      email = { ...rest, notify_email_password_set: password !== undefined || email?.notify_email_password_set === true };
+    }
+    return Response.json(path.endsWith("/test") ? { ok: true } : { email });
+  };
+  const type = async (name: string, text: string) => {
+    const field = page.byId(`fallback-${name}`)!;
+    // The user name and the password take only what is typed in the focused field.
+    field.focus();
+    Object.assign(field, { matches: () => false }); // not filled by the browser
+    field.value = text;
+    page.fire(field, "input");
+    await settle();
+  };
+  Object.assign(dom, { getElementById: page.byId });
+  try {
+    await page.signInAgain();
+    assert.match(page.text(), /Off until you save an address/);
+    assert.match(page.text(), /A backup Canary needs its own fallback email/);
+    assert.equal(page.button("Send test"), undefined);
+    assert.equal(page.button("Switch off and delete"), undefined);
+
+    await type("mailHost", "mail.example.com");
+    await page.press("Save fallback email");
+    assert.equal(calls.length, 0, "a missing address is said, not sent");
+    assert.equal(dom.activeElement, page.byId("fallback-mailFrom"), "at the first field to fix");
+    await type("mailFrom", "canary@example.com");
+    await type("mailTo", "owner@example.net");
+    await page.save();
+    assert.match(page.seen.said.at(-1)!, /except the fallback email/);
+    let kept = true;
+    // The listener sits on the group around the fields; this DOM does not bubble.
+    for (let el = page.byId("fallback-mailHost")!.parentNode; el && kept; el = el.parentNode) {
+      page.fire(el, "keydown", { key: "Enter", target: { id: "fallback-mailHost" }, preventDefault: () => (kept = false) });
+    }
+    await settle();
+    assert.equal(kept, false, "Enter saves the fallback email, not the page");
+    assert.deepEqual(calls.shift(), {
+      method: "PATCH",
+      path: "/fallback-email",
+      body: { notify_email_host: "mail.example.com", notify_email_port: 587, notify_email_user: null, notify_email_from: "canary@example.com", notify_email_to: "owner@example.net" },
+    });
+    assert.match(page.text(), /Fallback email saved\./);
+    await page.save();
+    assert.equal(page.seen.said.at(-1), "Saved.");
+
+    await type("mailUser", "canary");
+    await page.press("Save fallback email");
+    assert.equal(calls.length, 0, "a new user name needs its password");
+    await type("mailPass", "invented-password");
+    await page.press("Save fallback email");
+    assert.equal(calls.shift()!.body!.notify_email_password, "invented-password");
+    assert.equal(page.byId("fallback-mailPass")!.value, "", "the password leaves the page once saved");
+
+    // Another server never gets the saved password.
+    await type("mailHost", "other.example.com");
+    assert.match(page.text(), /The test uses the saved settings/);
+    await page.press("Save fallback email");
+    assert.equal(calls.length, 0);
+    await type("mailHost", "mail.example.com");
+
+    await page.press("Send test");
+    assert.deepEqual(calls.shift(), { method: "POST", path: "/fallback-email/test", body: null });
+    assert.match(page.text(), /Test sent\. Look for it at owner@example\.net/);
+    answer = Response.json({ error: "delivery_failed", message: "mail server refused the password" }, { status: 502 });
+    await page.press("Send test");
+    assert.match(page.alert()!, /Test not sent\. .*refused the password/);
+    calls.length = 0;
+
+    await page.press("Switch off and delete");
+    assert.deepEqual(calls, [{ method: "DELETE", path: "/fallback-email", body: null }]);
+    assert.match(page.text(), /Off until you save an address/);
+    assert.equal(page.byId("fallback-mailHost")!.value, "");
+    assert.equal(page.button("Send test"), undefined);
+  } finally {
+    page.close();
+  }
 });

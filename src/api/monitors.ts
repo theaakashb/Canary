@@ -21,6 +21,7 @@ import { bytesToBase64Url } from "./auth.ts";
 import { hideFromPublicSnapshotStatement } from "./public-snapshot.ts";
 import { bindToken, checkMail, isDiscordWebhook, isSlackWebhook, mailUrl, parseMailUrl, tokenFor, type MailSettings } from "../alerts/address.ts";
 import { channelOf, destinationOf, type Channel } from "../alerts/channels.ts";
+import type { StoredFallback } from "../alerts/fallback.ts";
 import { clearSentStateStatement } from "../alerts/status.ts";
 import { KEYWORD_MAX_LENGTH, hasBodyCheck, jsonPathProblem } from "../scheduler/keyword.ts";
 import { DEFAULT_FAILURES_FOR_DOWN, MAX_FAILURES_FOR_DOWN } from "../scheduler/limits.ts";
@@ -701,6 +702,21 @@ export function parseCreateBody(
   return { ok: true, value: { ...parsed.value, push_token: pushToken } };
 }
 
+const FALLBACK_FIELDS = new Set<string>([...MAIL_FIELDS, "notify_email_password"]);
+
+/** The fallback email's fields: those of a monitor's email channel, with the same checks and the same rules for the password. */
+export function parseFallbackBody(body: unknown, saved: StoredFallback | null, limits: TargetLimits): ParseResult<StoredFallback> {
+  if (!isRecord(body)) return fail("request body must be a JSON object");
+  const unknown = checkUnknownFields(body, FALLBACK_FIELDS);
+  if (unknown !== null) return fail(unknown);
+  if (Object.keys(body).length === 0) return fail("no fields to update");
+  const channel: Partial<MonitorConfig> =
+    saved === null ? {} : { notify_type: "webhook", notify_service: "email", notify_webhook_url: saved.url, notify_ntfy_token: saved.token };
+  const base: MonitorConfig = { ...DEFAULT_CONFIG, name: "", type: "push", interval_seconds: limits.minIntervalSeconds, ...channel };
+  const parsed = applyFields(base, { ...body, notify_type: "email" }, limits);
+  return parsed.ok ? { ok: true, value: { url: parsed.value.notify_webhook_url!, token: parsed.value.notify_ntfy_token } } : parsed;
+}
+
 export function parseUpdateBody(
   body: unknown,
   existing: MonitorRecord,
@@ -858,10 +874,23 @@ export const NO_MAIL = {
   notify_email_to: null,
 };
 
+/** An email channel's settings as the API shows them, never the password. */
+export function shownMail(url: string, token: string | null) {
+  const mail = parseMailUrl(url);
+  if (mail === null) return NO_MAIL;
+  return {
+    notify_email_password_set: tokenFor(url, token) !== null,
+    notify_email_host: mail.host,
+    notify_email_port: mail.port,
+    notify_email_user: mail.user || null,
+    notify_email_from: mail.from,
+    notify_email_to: mail.to,
+  };
+}
+
 export function adminMonitor(row: MonitorRecord): AdminMonitor {
   const channel = channelOf(row);
   const tokenSet = tokenFor(row.notify_webhook_url, row.notify_ntfy_token) !== null;
-  const mail = channel === "email" ? parseMailUrl(row.notify_webhook_url) : null;
   return {
     id: row.id,
     name: row.name,
@@ -890,16 +919,7 @@ export function adminMonitor(row: MonitorRecord): AdminMonitor {
     notify_type: channel,
     notify_ntfy_token_set: channel === "ntfy" && tokenSet,
     notify_gotify_token_set: channel === "gotify" && tokenSet,
-    ...(mail === null
-      ? NO_MAIL
-      : {
-          notify_email_password_set: tokenSet,
-          notify_email_host: mail.host,
-          notify_email_port: mail.port,
-          notify_email_user: mail.user || null,
-          notify_email_from: mail.from,
-          notify_email_to: mail.to,
-        }),
+    ...(channel === "email" ? shownMail(row.notify_webhook_url ?? "", row.notify_ntfy_token ?? null) : NO_MAIL),
     notify_webhook_url_set: channel !== "email" && row.notify_webhook_url !== null && row.notify_webhook_url.length > 0,
     notify_telegram_bot_token_set:
       row.notify_telegram_bot_token !== null && row.notify_telegram_bot_token.length > 0,

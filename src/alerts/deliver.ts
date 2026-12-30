@@ -1,16 +1,20 @@
-import type { DbAdapter, DbStatement } from "../db/types.ts";
+import type { DbAdapter, DbResult, DbStatement } from "../db/types.ts";
 import { HOME_NO_RESULT, type FetchLike } from "../scheduler/http-check.ts";
 import type { MonitorRecord, MonitorState } from "../state/engine.ts";
-import { destinationOf, sendToDestination, type Destination, type SendOutcome } from "./channels.ts";
+import { channelOf, destinationOf, sendToDestination, type Channel, type Destination, type SendOutcome } from "./channels.ts";
+import { FALLBACK_KEY, fallbackContent, fallbackDestination, parseFallback, parseFallbackState, sameMailbox, type FallbackState } from "./fallback.ts";
 import { alertContent, type AlertItem, type TelegramMessage } from "./format.ts";
-import { lastHeard, telegramAlert, telegramOver, toldMessage, type Outage } from "./telegram.ts";
+import { lastHeard, reasonText, telegramAlert, telegramOver, toldMessage, type Outage } from "./telegram.ts";
 import { pendingDegradedStatement } from "./heartbeat.ts";
 import {
+  CLOCK_WENT_BACK_MS,
+  FALLBACK_MAX_AGE_MS,
   MAX_ATTEMPTS,
   MAX_RETRY_AFTER_MS,
   MAX_WAITING_PER_MONITOR,
   RETRY_DELAYS_MS,
   RETRY_SHARE,
+  SENDING_LIMIT_MS,
   type AlertLimits,
 } from "./limits.ts";
 import {
@@ -80,6 +84,16 @@ import { CANARY_URL_KEY } from "../canary-url.ts";
  * plain text, so a look Telegram does not take costs one attempt and never the
  * alert. The message that told an outage is kept in `telegram_message`; the
  * recovery answers it and then asks for it to be changed (`edits`).
+ *
+ * The fallback email (`fallback.ts`) goes after all of these sends, with what
+ * they left of the tick's cap. A monitor's batch gets one when it has failed
+ * twice, when it has failed and its next try was due but another monitor had
+ * the turn on a destination that still fails, or when it is given up. Nothing
+ * the email does changes the batch. The claim of
+ * the failed send covers its email too: the queue's result is written after
+ * the email, so a tick cut off in between repeats both and loses neither. An
+ * alert given up while its email is still owed stays, with `sent_at` set to
+ * when it was given up; its email is then claimed by itself.
  */
 
 export interface DeliveryOptions {
@@ -129,6 +143,8 @@ export interface DeliveryReport {
   retrying: number;
   /** Batches given up. */
   gaveUp: number;
+  /** Fallback emails that arrived. */
+  emailed: number;
   /** Alerts deleted unsent because the monitor's alerts are now off. */
   disabled: number;
   /** Older alerts trimmed to keep a monitor's backlog bounded. */
@@ -191,6 +207,26 @@ interface StateRow {
   sent_note: string | null;
   /** See `ToldMessage` (migration 0023). */
   telegram_message: string | null;
+  /** See `FallbackState` (migration 0024). */
+  fallback: string | null;
+}
+
+/** One fallback email: what it tells about one monitor. */
+interface FallbackMail {
+  monitor: MonitorRow;
+  /** The queue whose send failed in this tick; null when only alerts given up earlier are left to tell. */
+  queue: Queue | null;
+  /** The alerts it carries, oldest first. */
+  rows: AlertRow[];
+  /** Those of them that were given up in an earlier tick. */
+  owed: AlertRow[];
+  /** Which channel failed and why, and whether it has stopped trying. */
+  via: Channel;
+  error: string | undefined;
+  over: boolean;
+  state: FallbackState;
+  /** The queue's own claim does not cover it, so it needs one. */
+  claim: boolean;
 }
 
 interface Queue {
@@ -333,6 +369,10 @@ interface Finish {
   sentNote: string | null;
   /** What `telegram_message` holds once this send is delivered. */
   telegramMessage: string | null;
+  /** The new `alert_status.fallback`; null leaves it as it is. */
+  fallback: string | null;
+  /** Given up with its email still owed: the alerts from this id on are kept for it. */
+  oweFrom: number | null;
 }
 
 function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recordDegraded: boolean): DbStatement[] {
@@ -343,14 +383,14 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recor
   const upTo = Math.max(finish.dropTo, delivered ? queue.lastId : 0);
   const statements: DbStatement[] = [];
   const changesState =
-    ended || finish.bringForward || finish.notBefore > 0 || finish.dropTo > 0;
+    ended || finish.bringForward || finish.notBefore > 0 || finish.dropTo > 0 || finish.fallback !== null;
   if (changesState) {
     statements.push(
       adapter
         .prepare(
           // The skipped count is taken from the rows deleted in the same batch.
-          `INSERT INTO alert_status (monitor_id, skipped, failed_at, failed_alerts, error, sent_state, sent_note, telegram_message)
-           SELECT ?, (SELECT COUNT(*) FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?), ?, ?, ?, ?, ?, ?
+          `INSERT INTO alert_status (monitor_id, skipped, failed_at, failed_alerts, error, sent_state, sent_note, telegram_message, fallback)
+           SELECT ?, (SELECT COUNT(*) FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?), ?, ?, ?, ?, ?, ?, ?
            WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?)
            ON CONFLICT (monitor_id) DO UPDATE SET
              skipped = CASE WHEN ? THEN 0 ELSE alert_status.skipped + excluded.skipped END,
@@ -365,7 +405,8 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recor
              error = COALESCE(excluded.error, alert_status.error),
              sent_state = COALESCE(excluded.sent_state, alert_status.sent_state),
              sent_note = CASE WHEN ? THEN excluded.sent_note ELSE alert_status.sent_note END,
-             telegram_message = CASE WHEN ? THEN excluded.telegram_message ELSE alert_status.telegram_message END`,
+             telegram_message = CASE WHEN ? THEN excluded.telegram_message ELSE alert_status.telegram_message END,
+             fallback = COALESCE(excluded.fallback, alert_status.fallback)`,
         )
         .bind(
           id,
@@ -377,6 +418,7 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recor
           finish.sentState,
           finish.sentNote,
           finish.telegramMessage,
+          finish.fallback,
           id,
           delivered ? 1 : 0,
           ended ? 1 : 0,
@@ -390,7 +432,13 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recor
         ),
     );
   }
-  if (upTo > 0) {
+  if (finish.oweFrom !== null) {
+    // An older version deletes these: it knows `sent_at` only as "never to be sent".
+    statements.push(
+      adapter.prepare("UPDATE alerts SET sent_at = ? WHERE monitor_id = ? AND sent_at IS NULL AND id >= ? AND id <= ?").bind(now, id, finish.oweFrom, upTo),
+      adapter.prepare("DELETE FROM alerts WHERE monitor_id = ? AND id < ?").bind(id, finish.oweFrom),
+    );
+  } else if (upTo > 0) {
     // Ids only grow, so an alert raised after the read is never deleted here.
     statements.push(
       adapter.prepare("DELETE FROM alerts WHERE monitor_id = ? AND sent_at IS NULL AND id <= ?").bind(id, upTo),
@@ -398,6 +446,16 @@ function finishStatements(adapter: DbAdapter, finish: Finish, now: number, recor
   }
   if (finish.giveUp !== null && recordDegraded) statements.push(pendingDegradedStatement(adapter, now));
   return statements;
+}
+
+/** Delete the alerts up to `upTo` that were given up and owed by email. */
+function forgetOwedStatement(adapter: DbAdapter, monitorId: string, upTo: number): DbStatement {
+  return adapter.prepare("DELETE FROM alerts WHERE monitor_id = ? AND sent_at IS NOT NULL AND id <= ?").bind(monitorId, upTo);
+}
+
+/** The state once no email is owed. */
+function nothingOwed({ upto, failed, left }: FallbackState): string {
+  return JSON.stringify({ upto, failed, left });
 }
 
 /** Since when a queue has been waiting for its send: the end of its wait, or its oldest alert. */
@@ -465,6 +523,7 @@ export function applyCopiedChannels(
 export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions): Promise<DeliveryReport> {
   const limits = options.limits;
   const now = options.now ?? Date.now();
+  const started = Date.now();
   const log = options.log ?? ((message: string) => console.warn(message));
   const doFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const maxSends = Math.max(0, Math.min(limits.maxSends, options.maxSends ?? limits.maxSends));
@@ -478,6 +537,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     edits: [],
     retrying: 0,
     gaveUp: 0,
+    emailed: 0,
     disabled: 0,
     compacted: 0,
     deferred: 0,
@@ -494,14 +554,16 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const scanned = await adapter
     .prepare("SELECT id, monitor_id, from_state, to_state, created_at, sent_at FROM alerts ORDER BY id")
     .all<AlertRow>();
-  const retired = scanned.results.filter((row) => row.sent_at !== null).length;
+  const retired = scanned.results.filter((row) => row.sent_at === 0).length;
+  // Given up by their channel and owed by email since `sent_at`.
+  const owedRows = scanned.results.filter((row) => row.sent_at !== null && row.sent_at !== 0);
   const waitingRows = scanned.results.filter((row) => row.sent_at === null);
   report.waiting = waitingRows.length;
   const finish: DbStatement[] = [];
   // Alerts stored before delivery existed are marked never to be sent (0005);
   // the first sender that sees them deletes them, 1 row each, once.
-  if (retired > 0) finish.push(adapter.prepare("DELETE FROM alerts WHERE sent_at IS NOT NULL"));
-  if (report.waiting === 0) {
+  if (retired > 0) finish.push(adapter.prepare("DELETE FROM alerts WHERE sent_at = 0"));
+  if (report.waiting === 0 && owedRows.length === 0) {
     if (finish.length > 0) await adapter.batch(finish);
     return report;
   }
@@ -514,13 +576,16 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
               copied_from, sync_alerts FROM monitors`,
     ),
     adapter.prepare(
-      "SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, sent_note, telegram_message FROM alert_status",
+      "SELECT monitor_id, attempts, next_attempt_at, tried_upto, dest, claimed_at, skipped, sent_state, sent_note, telegram_message, fallback FROM alert_status",
     ),
     adapter.prepare("SELECT value FROM settings WHERE key = 'standby_for'"),
     adapter.prepare("SELECT value FROM settings WHERE key = 'sync_in'"),
-    adapter.prepare("SELECT value FROM settings WHERE key = ?").bind(CANARY_URL_KEY),
+    adapter.prepare("SELECT key, value FROM settings WHERE key IN (?, ?)").bind(CANARY_URL_KEY, FALLBACK_KEY),
   ]);
-  const canaryUrl = (urlRows?.results[0] as { value: string } | undefined)?.value ?? null;
+  const setting = (key: string) => ((urlRows?.results ?? []) as { key: string; value: string }[]).find((row) => row.key === key)?.value ?? null;
+  const canaryUrl = setting(CANARY_URL_KEY);
+  const emailTo = fallbackDestination(parseFallback(setting(FALLBACK_KEY)));
+  const fallback = emailTo !== null && !("error" in emailTo) ? emailTo : null;
   const monitors = new Map<string, MonitorRow>();
   for (const row of (monitorRows?.results ?? []) as unknown as MonitorRow[]) monitors.set(row.id, row);
   const states = new Map<string, StateRow>();
@@ -602,11 +667,15 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
         sentState: null,
         sentNote: null,
         telegramMessage: queue.state?.telegram_message ?? null,
+        fallback: null,
+        oweFrom: null,
       };
       finishes.set(queue, entry);
     }
     return entry;
   };
+  /** Queues whose batch asks for the fallback email: why, and the newest alert of the batch. */
+  const failed = new Map<Queue, { error: string; batchTo: number }>();
   const giveUp = (queue: Queue, error: string): void => {
     // The batch: up to its first send, or everything read when it never had one.
     const batchTo = queue.open ? (queue.state!.tried_upto ?? queue.lastId) : queue.lastId;
@@ -616,6 +685,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     // The alerts its last send carried (or would have): never 0. Earlier ones
     // trimmed from the batch are in the skipped count already.
     entry.giveUp = { error, alerts: queue.rows.length };
+    failed.set(queue, { error, batchTo });
     report.gaveUp += 1;
     log(`alerts for monitor ${queue.monitor.id} given up after ${queue.attempts} attempts: ${error}`);
   };
@@ -638,6 +708,8 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   }
 
   const first: Queue[] = [];
+  /** Due queues on a failing destination: one of them each gets the turn. */
+  const inTurn: Queue[] = [];
   const perDestination = new Map<string, Queue>();
   /** Backup mode: held alerts to delete without a count, the main Canary having reported them. */
   const heldDrops: DbStatement[] = [];
@@ -741,6 +813,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       continue;
     }
     // One send a tick per failing destination, see `before`.
+    inTurn.push(queue);
     const current = perDestination.get(queue.key);
     if (current === undefined || before(queue, current)) {
       if (current !== undefined) report.deferred += 1;
@@ -766,13 +839,50 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
   const claimed: Queue[] = [];
   const outcomes = new Map<Queue, SendOutcome>();
   const notes = new Map<Queue, NoteKind | null>();
-  /** For Telegram: the outage a message is about, and the alerts it carried. */
-  const outages = new Map<Queue, Outage>();
+  /** By monitor, for Telegram and the fallback email: the outage a message is about. */
+  const outages = new Map<string, Outage>();
+  const spells = new Map<number, AlertItem["spell"]>();
+  /** For Telegram: the alerts a message carried. */
   const itemsSent = new Map<Queue, AlertItem[]>();
   /** Destinations with a batch that failed before, or that refused the look in this tick: plain text only. */
   const plainOnly = new Set(
     queues.filter((queue) => queue.open && queue.attempts > 0 && queue.state!.dest === queue.digest).map((queue) => queue.key),
   );
+  /** What messages tell beyond their alerts: the reads for one batch, and `keep` for their results. */
+  const factReads = (told: readonly { monitor: MonitorRow; rows: AlertRow[] }[], withOutage: typeof told) => {
+    const recoveries = told.flatMap(({ rows }) => rows.filter(isRecovery));
+    return {
+      statements: [
+        ...recoveries.map((alert) => spellStatement(adapter, alert)),
+        ...withOutage.map(({ rows }) => outageStatement(adapter, rows[rows.length - 1])),
+      ],
+      keep(results: readonly DbResult<Record<string, unknown>>[]): void {
+        recoveries.forEach((alert, index) => {
+          const row = results[index]?.results[0] as { start: number | null; states: string | null } | undefined;
+          if (!row || row.start === null || row.start === undefined) return;
+          const found = (row.states ?? "").split(",").filter((state): state is MonitorState => state === "down" || state === "degraded");
+          spells.set(alert.id, { ms: alert.created_at - row.start, states: found.length > 0 ? found : ["down"] });
+        });
+        withOutage.forEach(({ monitor }, index) => {
+          const row = results[recoveries.length + index]?.results[0] as { start: number; at: number; reason: string } | undefined;
+          if (row) outages.set(monitor.id, { ...row, heard: lastHeard(monitor, row.at) });
+          else outages.delete(monitor.id);
+        });
+      },
+    };
+  };
+  const itemsOf = (rows: readonly AlertRow[]): AlertItem[] =>
+    rows.map((row) => ({
+      id: row.id,
+      from_state: row.from_state,
+      to_state: row.to_state,
+      created_at: row.created_at,
+      spell: spells.get(row.id) ?? null,
+    }));
+  const noteFor = (monitor: MonitorRow, state: MonitorState) =>
+    view !== null && monitor.id === view.mainId ? mainNote(view, monitors.get(view.mainId), state, darkWaiting, unwatched, hold, pendingConfirm) : null;
+  /** Connections to mail servers that can stay open until the tick ends. */
+  let mailHeld = 0;
   /** Claim one wave and send it. */
   const sendWave = async (wave: Queue[]): Promise<void> => {
     // Claim its queues, and read what their messages tell, in one batch.
@@ -809,22 +919,13 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
           ),
       );
     }
-    const recoveries = wave.flatMap((queue) => queue.rows.filter(isRecovery));
-    for (const alert of recoveries) statements.push(spellStatement(adapter, alert));
-    const telegrams = wave.filter((queue) => (queue.destination as Destination).kind === "telegram");
-    for (const queue of telegrams) statements.push(outageStatement(adapter, queue.rows[queue.rows.length - 1]));
+    const facts = factReads(
+      wave,
+      wave.filter(({ destination }) => (destination as Destination).kind === "telegram" || (fallback !== null && !sameMailbox(destination, fallback))),
+    );
+    statements.push(...facts.statements);
     const results = statements.length > 0 ? await adapter.batch<Record<string, unknown>>(statements) : [];
-    const spells = new Map<number, AlertItem["spell"]>();
-    recoveries.forEach((alert, index) => {
-      const row = results[wave.length + index]?.results[0] as { start: number | null; states: string | null } | undefined;
-      if (!row || row.start === null || row.start === undefined) return;
-      const found = (row.states ?? "").split(",").filter((state): state is MonitorState => state === "down" || state === "degraded");
-      spells.set(alert.id, { ms: alert.created_at - row.start, states: found.length > 0 ? found : ["down"] });
-    });
-    telegrams.forEach((queue, index) => {
-      const row = results[wave.length + recoveries.length + index]?.results[0] as { start: number; at: number; reason: string } | undefined;
-      if (row) outages.set(queue, { ...row, heard: lastHeard(queue.monitor, row.at) });
-    });
+    facts.keep(results.slice(wave.length));
     const won = wave.filter((queue, index) => {
       const changed = (results[index]?.meta.changes ?? 0) === 1;
       if (!changed) report.lostClaims += 1;
@@ -833,24 +934,15 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     for (const queue of wave) taken.add(queue);
     claimed.push(...won);
     await runPool(won, limits.concurrency, async (queue) => {
-      const items: AlertItem[] = queue.rows.map((row) => ({
-        id: row.id,
-        from_state: row.from_state,
-        to_state: row.to_state,
-        created_at: row.created_at,
-        spell: spells.get(row.id) ?? null,
-      }));
+      const items = itemsOf(queue.rows);
       const skipped = (queue.state?.skipped ?? 0) + queue.older;
-      const note =
-        view !== null && queue.monitor.id === view.mainId
-          ? mainNote(view, monitors.get(view.mainId), queue.rows[queue.rows.length - 1].to_state, darkWaiting, unwatched, hold, pendingConfirm)
-          : null;
+      const note = noteFor(queue.monitor, queue.rows[queue.rows.length - 1].to_state);
       notes.set(queue, note?.kind ?? null);
       const standby = view === null ? null : { note: note?.text ?? null };
       const content = alertContent({ id: queue.monitor.id, name: queue.monitor.name }, items, skipped, standby);
       if ((queue.destination as Destination).kind === "telegram") {
         itemsSent.set(queue, items);
-        const outage = outages.get(queue) ?? null;
+        const outage = outages.get(queue.monitor.id) ?? null;
         const told = outage === null ? null : toldMessage(queue.state?.telegram_message ?? null, queue.digest, outage.start);
         if (queue.attempts === 0 && !plainOnly.has(queue.key)) {
           content.telegram = {
@@ -870,7 +962,10 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       report.subrequests += outcome.subrequests;
       if (!outcome.ok && outcome.lookRefused) plainOnly.add(queue.key);
       outcomes.set(queue, outcome);
-      if (isEmail(queue) && (outcome.open || (!outcome.ok && !outcome.permanent))) report.mailStopped = true;
+      if (isEmail(queue) && (outcome.open || (!outcome.ok && !outcome.permanent))) {
+        report.mailStopped = true;
+        mailHeld += 1;
+      }
     });
   };
   for (const wave of waves) {
@@ -888,7 +983,7 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
 
   /** What to keep in `telegram_message` after a delivered send, and the change a recovery asks for. */
   const messageAfter = (queue: Queue, messageId: number | undefined): string | null => {
-    const outage = outages.get(queue);
+    const outage = outages.get(queue.monitor.id);
     const destination = queue.destination as Destination;
     if (outage === undefined || destination.kind !== "telegram") return null;
     const kept = queue.state?.telegram_message ?? null;
@@ -907,6 +1002,8 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     return messageId === undefined ? null : JSON.stringify({ id: messageId, dest: queue.digest, start: outage.start });
   };
   const answered = new Set<string>();
+  /** Destinations that did not take this tick's send, and why. */
+  const refused = new Map<string, string>();
   for (const queue of claimed) {
     const outcome = outcomes.get(queue);
     if (!outcome) continue;
@@ -924,12 +1021,14 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
       answered.add(queue.key);
       continue;
     }
+    refused.set(queue.key, outcome.error);
     if (outcome.permanent || attempt >= MAX_ATTEMPTS) {
       if (queue.state === null || queue.state.tried_upto === null) queue.state = { ...(queue.state ?? emptyState(queue)), tried_upto: queue.lastId };
       giveUp(queue, outcome.error);
       continue;
     }
     report.retrying += 1;
+    if (attempt >= 2) failed.set(queue, { error: outcome.error, batchTo: queue.state!.tried_upto ?? queue.lastId });
     log(`alerts for monitor ${queue.monitor.id} failed on attempt ${attempt} of ${MAX_ATTEMPTS}: ${outcome.error}`);
     const hold = now + RETRY_DELAYS_MS[Math.min(attempt - 1, RETRY_DELAYS_MS.length - 1)];
     if (outcome.retryAfterMs !== undefined && now + outcome.retryAfterMs > hold) {
@@ -952,10 +1051,211 @@ export async function deliverAlerts(adapter: DbAdapter, options: DeliveryOptions
     if (queue.open && queue.attempts > 0 && !heldQueues.has(queue) && finishes.get(queue)?.end == null) report.trouble = true;
   }
 
-  for (const entry of finishes.values()) finish.push(...finishStatements(adapter, entry, now, options.recordDegraded === true));
+  // Failed before and due again, but another monitor had the turn and the destination still fails.
+  for (const queue of inTurn) {
+    const error = refused.get(queue.key);
+    if (error === undefined || answered.has(queue.key) || taken.has(queue) || queue.attempts === 0 || queue.state!.dest !== queue.digest) continue;
+    failed.set(queue, { error, batchTo: queue.state!.tried_upto! });
+  }
+
+  const mails: FallbackMail[] = [];
+  /** Alerts given up earlier whose email is still owed, by monitor. */
+  const owedBy = new Map<string, AlertRow[]>();
+  if (fallback === null) {
+    if (emailTo !== null && "error" in emailTo && failed.size > 0) log(`the fallback email cannot be used: ${emailTo.error}`);
+    // Switched off meanwhile.
+    if (owedRows.length > 0) finish.push(adapter.prepare("DELETE FROM alerts WHERE sent_at IS NOT NULL"));
+  } else {
+    for (const row of owedRows) owedBy.set(row.monitor_id, [...(owedBy.get(row.monitor_id) ?? []), row]);
+    const newest = <T>(rows: readonly T[]): T[] => rows.slice(-MAX_WAITING_PER_MONITOR);
+    const stateOf = (monitorId: string): FallbackState => {
+      const state = parseFallbackState(states.get(monitorId)?.fallback);
+      // Tries this old belong to an email that is no longer owed.
+      return state.at !== undefined && Math.abs(now - state.at) > FALLBACK_MAX_AGE_MS ? { ...state, tries: undefined, at: undefined } : state;
+    };
+    const mailDue = ({ tries, at }: FallbackState): boolean =>
+      at === undefined || at > now + CLOCK_WENT_BACK_MS || now - at >= RETRY_DELAYS_MS[Math.min(tries ?? 1, RETRY_DELAYS_MS.length) - 1];
+    const spent = ({ tries }: FallbackState): boolean => (tries ?? 0) >= MAX_ATTEMPTS;
+
+    // Alerts given up earlier: forgotten once told, too old or tried enough.
+    for (const [monitorId, owed] of owedBy) {
+      const monitor = monitors.get(monitorId);
+      const queue = queues.find((entry) => entry.monitor.id === monitorId);
+      const own = monitor === undefined ? null : destinationOf(monitor);
+      const state = stateOf(monitorId);
+      const fresh = owed.filter((row) => Math.abs(now - row.sent_at!) <= FALLBACK_MAX_AGE_MS);
+      const told = queue !== undefined && finishes.get(queue)?.end === "delivered";
+      if (monitor !== undefined && own !== null && !sameMailbox(own, fallback) && !told && fresh.length > 0 && (!spent(state) || !mailDue(state))) {
+        owedBy.set(monitorId, fresh);
+        if (queue !== undefined && failed.has(queue)) continue;
+        if (mailDue(state)) mails.push({ monitor, queue: null, rows: newest(fresh), owed: fresh, via: state.via ?? channelOf(monitor)!, error: state.error, over: true, state, claim: true });
+        continue;
+      }
+      owedBy.delete(monitorId);
+      finish.push(forgetOwedStatement(adapter, monitorId, owed[owed.length - 1].id));
+      if (!told && (state.at !== undefined || state.error !== undefined)) finish.push(adapter.prepare("UPDATE alert_status SET fallback = ? WHERE monitor_id = ?").bind(nothingOwed(state), monitorId));
+    }
+
+    // Told by the usual channel: the tries of an email are not the next batch's.
+    for (const entry of finishes.values()) {
+      const state = stateOf(entry.queue.monitor.id);
+      if (entry.end === "delivered" && (state.at !== undefined || state.error !== undefined)) entry.fallback = nothingOwed(state);
+    }
+
+    for (const [queue, { error, batchTo }] of failed) {
+      if (sameMailbox(queue.destination, fallback)) continue;
+      const over = finishes.get(queue)?.end === "given_up";
+      const owed = owedBy.get(queue.monitor.id) ?? [];
+      const state = stateOf(queue.monitor.id);
+      const untold = queue.rows.filter((row) => row.id > (state.upto ?? 0));
+      if (over) {
+        // The record of this give-up, whatever comes of the email.
+        Object.assign(state, { failed: now, left: untold.map((row) => row.id) });
+        // Tries made while the batch was open are not those of the email now owed.
+        if (owed.length === 0) Object.assign(state, { tries: undefined, error, via: channelOf(queue.monitor)! });
+        finishOf(queue).fallback = JSON.stringify(state);
+      }
+      if ((state.upto ?? 0) >= batchTo) {
+        // One email a batch, and this one had it.
+        continue;
+      }
+      if (!mailDue(state)) {
+        // An earlier email of this monitor waits for its next try; these alerts go with it.
+        if (over) owe(queue, owed);
+        continue;
+      }
+      if (spent(state)) {
+        if (over) finishOf(queue).fallback = nothingOwed(state);
+        continue;
+      }
+      const rows = newest([...owed, ...untold]);
+      mails.push({ monitor: queue.monitor, queue, rows, owed, via: channelOf(queue.monitor)!, error, over, state, claim: !claimed.includes(queue) || owed.length > 0 });
+    }
+    mails.sort((a, b) => a.rows[0].id - b.rows[0].id);
+  }
+
+  /** Keep a given-up batch's alerts that no email carried, with those owed before, the newest `MAX_WAITING_PER_MONITOR`. */
+  function owe(queue: Queue, owed: readonly AlertRow[]): void {
+    const entry = finishOf(queue);
+    const upto = parseFallbackState(states.get(queue.monitor.id)?.fallback).upto ?? 0;
+    const kept = [...owed, ...queue.rows.filter((row) => row.id <= entry.dropTo && row.id > upto)].slice(-MAX_WAITING_PER_MONITOR);
+    entry.oweFrom = kept[0]?.id ?? entry.dropTo + 1;
+  }
+
+  // What the emails do not concern is recorded before the first of them.
+  const waitsForMail = new Set(mails.map((mail) => mail.queue));
+  for (const entry of finishes.values()) {
+    if (!waitsForMail.has(entry.queue)) finish.push(...finishStatements(adapter, entry, now, options.recordDegraded === true));
+  }
   // After the skipped counts, which must not include these.
   finish.push(...heldDrops);
   if (finish.length > 0) await adapter.batch(finish);
+  if (mails.length === 0) return report;
+
+  const rest: DbStatement[] = [];
+  /** Record what came of an email; null when it was not tried. */
+  const settle = (mail: FallbackMail, outcome: SendOutcome | null): void => {
+    const { monitor, queue, rows, owed, state, over } = mail;
+    const newestId = rows[rows.length - 1].id;
+    const tries = (state.tries ?? 0) + (outcome === null ? 0 : 1);
+    let next: string | null = null;
+    let forget = false;
+    if (outcome?.ok) {
+      report.emailed += 1;
+      next = nothingOwed({ ...state, upto: newestId, left: state.left?.filter((id) => !rows.some((row) => row.id === id)) });
+      forget = mail.claim;
+    } else {
+      if (outcome !== null) log(`the fallback email for monitor ${monitor.id} failed: ${outcome.error}`);
+      if (!over && owed.length === 0) return; // The batch's next failure asks again.
+      if (outcome !== null && (outcome.permanent || tries >= MAX_ATTEMPTS)) {
+        next = nothingOwed(state);
+        forget = owed.length > 0;
+      } else if (queue !== null && over) {
+        next = JSON.stringify({ ...state, tries: tries || undefined, at: outcome === null ? state.at : now, error: mail.error, via: mail.via });
+        owe(queue, owed);
+      }
+    }
+    if (next !== null) {
+      if (queue !== null) finishOf(queue).fallback = next;
+      else rest.push(adapter.prepare("UPDATE alert_status SET fallback = ? WHERE monitor_id = ?").bind(next, monitor.id));
+    }
+    // Also those another sender marked as owed meanwhile.
+    if (forget) rest.push(forgetOwedStatement(adapter, monitor.id, newestId));
+  };
+
+  const claimMail = ({ monitor, rows, via, error, state }: FallbackMail): DbStatement => {
+    const next: FallbackState = { ...state, tries: (state.tries ?? 0) + 1, at: now, error, via };
+    return adapter
+      .prepare(
+        `INSERT INTO alert_status (monitor_id, fallback)
+         SELECT ?, ? WHERE EXISTS (SELECT 1 FROM monitors WHERE id = ?) AND EXISTS (SELECT 1 FROM alerts WHERE id = ?)
+         ON CONFLICT (monitor_id) DO UPDATE SET fallback = excluded.fallback WHERE alert_status.fallback IS ?`,
+      )
+      .bind(monitor.id, JSON.stringify(next), monitor.id, rows[0].id, states.get(monitor.id)?.fallback ?? null);
+  };
+
+  const waiting = [...mails];
+  // As for reminders: the owner's agent is asked about a new outage once, in this tick; an email can wait.
+  const forAgent = report.toldDown.length > 0 ? 1 : 0;
+  let room = Math.min(limits.maxSends, (options.maxSends ?? Infinity) - forAgent) - report.subrequests;
+  const connections = Math.min(limits.mailConnections - mailHeld, limits.concurrency);
+  // One mail server for all of them: after a failure the others wait for a later tick.
+  let stopped = connections <= 0;
+  while (waiting.length > 0 && room > 0 && !stopped && !options.signal?.aborted && Date.now() - started + limits.timeoutMs <= SENDING_LIMIT_MS) {
+    const wave = waiting.splice(0, Math.min(room, connections));
+    const claims = wave.filter((mail) => mail.claim);
+    let lost: FallbackMail[] = [];
+    if (claims.length > 0) {
+      const facts = factReads(claims, claims);
+      try {
+        const results = await adapter.batch<Record<string, unknown>>([...claims.map(claimMail), ...facts.statements]);
+        facts.keep(results.slice(claims.length));
+        lost = claims.filter((_, index) => (results[index]?.meta.changes ?? 0) !== 1);
+      } catch (error) {
+        // What the emails before did is still recorded.
+        log(`further fallback emails were left for a later tick: ${error instanceof Error ? error.message : String(error)}`);
+        waiting.unshift(...wave);
+        break;
+      }
+    }
+    for (const mail of lost) {
+      report.lostClaims += 1;
+      if (mail.queue === null || !mail.over) continue;
+      // Another sender emails about this monitor: it ends the batch too, unless this tick's own send did. Its `fallback` stands.
+      if (claimed.includes(mail.queue)) {
+        owe(mail.queue, mail.owed);
+        finishOf(mail.queue).fallback = null;
+      } else finishes.delete(mail.queue);
+    }
+    await Promise.all(
+      wave
+        .filter((mail) => !lost.includes(mail))
+        .map(async (mail) => {
+          const { monitor, rows, over } = mail;
+          const last = rows[rows.length - 1];
+          const note = noteFor(monitor, last.to_state);
+          const content = alertContent(monitor, itemsOf(rows), 0, view === null ? null : { note: note?.text ?? null });
+          const reason = last.to_state === "up" ? null : reasonText(monitor, outages.get(monitor.id) ?? null);
+          const outcome = await sendToDestination(fallback!, fallbackContent(content, { reason, channel: mail.via, error: mail.error, over }), {
+            fetch: doFetch,
+            connectMail: options.connectMail,
+            timeoutMs: limits.timeoutMs,
+            allowPrivateTargets: limits.allowPrivateTargets,
+            signal: options.signal,
+          });
+          report.subrequests += outcome.subrequests;
+          if (outcome.open || (!outcome.ok && !outcome.permanent)) report.mailStopped = true;
+          if (outcome.open || !outcome.ok) stopped = true;
+          settle(mail, outcome);
+        }),
+    );
+    room -= wave.length;
+  }
+  for (const mail of waiting) settle(mail, null);
+  for (const entry of finishes.values()) {
+    if (waitsForMail.has(entry.queue)) rest.unshift(...finishStatements(adapter, entry, now, options.recordDegraded === true));
+  }
+  if (rest.length > 0) await adapter.batch(rest);
   return report;
 }
 
@@ -971,5 +1271,6 @@ function emptyState(queue: Queue): StateRow {
     sent_state: null,
     sent_note: null,
     telegram_message: null,
+    fallback: null,
   };
 }

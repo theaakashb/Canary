@@ -12,6 +12,7 @@ different channels.
 - [Set up ntfy](#set-up-ntfy)
 - [Set up Gotify](#set-up-gotify)
 - [Set up email](#set-up-email)
+- [Get an email when a channel fails](#get-an-email-when-a-channel-fails)
 - [Set alerts on several monitors](#set-alerts-on-several-monitors)
 - [Get a reminder while a monitor is down](#get-a-reminder-while-a-monitor-is-down)
 - [Send a test alert](#send-a-test-alert)
@@ -297,6 +298,48 @@ type it again.
 The monitor's name and its newest state are the subject. The message is plain
 text, the same as Telegram gets.
 
+## Get an email when a channel fails
+
+If Telegram or another channel does not take an alert, Canary can email it to
+you. You set one address for the whole Canary, and it covers every monitor that
+has an alert channel. It is off until you save it.
+
+1. Open **Settings** and find **Fallback email**.
+2. Fill in the same fields as for [email alerts](#set-up-email).
+3. Press **Save fallback email**, then **Send test**.
+
+Canary sends the email about a minute after the first failed try, if the channel
+still does not work, or at once when it stops trying. The email says what the alert says and
+why the usual channel failed:
+
+```
+Watchdog - Example
+down (was up), 2026-12-25 18:00 UTC
+Reason: Disk full
+
+Canary could not send this alert through Telegram: Telegram answered HTTP 500: Internal Server Error.
+It keeps trying Telegram, so the alert may arrive there too.
+```
+
+- The usual channel is tried as often as before. When it works again, you get
+  the alert there too.
+- You get one email for an alert, however often the usual channel fails. If the
+  monitor changes again meanwhile, that change can come by email up to about 17
+  minutes later.
+- When many monitors go down together and use the same broken channel, some of
+  these emails come later. On Cloudflare the last one came after 2 minutes with
+  10 monitors and after 12 minutes with 20.
+- If the email fails too, Canary tries it again for a while and then stops.
+- The monitor still shows **Alert failed** when its channel gave up. The text
+  then says how many alerts were sent by fallback email.
+- A failed [reminder](#get-a-reminder-while-a-monitor-is-down) is not emailed.
+- A monitor that already alerts the same address through the same mail server
+  gets no second email.
+- A [backup Canary](two-canaries.md) needs its own fallback email, because this
+  one is not copied to it.
+
+**Switch off and delete** removes the saved settings and the password.
+
 ## Set alerts on several monitors
 
 In the list, press **Select**, tick the monitors and press **Set alerts**. What
@@ -456,7 +499,9 @@ the backup takes over, its first reminder comes one full interval later.
 - In rare cases, such as a lost answer, the same alert arrives twice. Both copies
   of an email usually have the same Message-ID, so some mail programs show only one.
 
-To hear about it when Canary itself stops or cannot deliver alerts, set
+To get these alerts by email when a channel fails, set a
+[fallback email](#get-an-email-when-a-channel-fails). To hear about it when
+Canary itself stops or cannot deliver alerts, set
 [`HEARTBEAT_URL`](configuration.md).
 
 ## If nothing arrives
@@ -499,6 +544,10 @@ its state change while it was neither paused nor in maintenance? See
 [What sends an alert](#what-sends-an-alert).
 
 ## Going back to an older version
+
+A version without migration `0024` sends no fallback email and keeps the
+setting, so it works again after you upgrade. An email that Canary still owed
+you is lost.
 
 A version without migration `0023` sends Telegram alerts as plain text in UTC,
 without the button, and does not change old alerts.

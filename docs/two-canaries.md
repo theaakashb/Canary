@@ -534,8 +534,10 @@ the first time. They appear within a day after you update the main Canary.
 - Which senders are at home: the backup counts every push monitor as one. A
   sender elsewhere that keeps reporting makes it say the main Canary died,
   even when your home internet is out.
-- Both Canaries, or Telegram itself, down at once: you hear nothing; only a
-  third service could cover that. Two alert services that are both down at
+- Both Canaries down at once: you hear nothing; only a third service could cover
+  that. The same goes for Telegram itself, unless you set a
+  [fallback email](alerts.md#get-an-email-when-a-channel-fails) on each Canary.
+  It is not copied, so the backup needs its own. Two alert services that are both down at
   the same time for longer than a few retries lose the alerts raised then.
 - After a home outage, the main Canary may still send late alerts for checks
   that failed meanwhile.

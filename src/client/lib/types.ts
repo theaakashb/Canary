@@ -42,6 +42,8 @@ export interface ApiAlertFailure {
   at: number;
   alerts: number;
   error: string;
+  /** How many of them the fallback email told instead. */
+  emailed?: number;
 }
 
 export interface ApiMonitor {
@@ -211,6 +213,16 @@ export interface ApiAgent {
   secret_set: boolean;
   daily_limit: number;
   last: { at: number; ok: boolean | null; error: string | null } | null;
+}
+
+/** The saved fallback email. The password is never in it. */
+export interface ApiFallbackEmail {
+  notify_email_password_set: boolean;
+  notify_email_host: string;
+  notify_email_port: number;
+  notify_email_user: string | null;
+  notify_email_from: string;
+  notify_email_to: string;
 }
 
 export type Visibility = "off" | "status" | "details";

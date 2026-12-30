@@ -434,6 +434,19 @@ export const TELEGRAM_MESSAGE_SCHEMA_SQL = `-- Migration number: 0023
 ALTER TABLE alert_status ADD COLUMN telegram_message TEXT;
 `;
 
+/** `migrations/0024_fallback_email.sql`; a test asserts the two stay identical. */
+export const FALLBACK_EMAIL_SCHEMA_SQL = `-- Migration number: 0024
+-- The fallback email: what went out by email for a monitor whose own channel
+-- failed, and the tries of an email that is still owed. JSON, NULL while the
+-- fallback was never used. An alert the channel gave up on and whose email is
+-- still owed stays in alerts with sent_at set to when it was given up. The
+-- previous version ignores the column and deletes those alerts, so going back
+-- loses at most that email. Recorded by id, so it applies with or without
+-- 0016 to 0023.
+
+ALTER TABLE alert_status ADD COLUMN fallback TEXT;
+`;
+
 export interface Migration {
   /** Also the D1 file name without `.sql`. */
   id: string;
@@ -467,6 +480,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { id: "0021_failures_for_down", sql: FAILURES_FOR_DOWN_SCHEMA_SQL },
   { id: "0022_on_public_page", sql: ON_PUBLIC_PAGE_SCHEMA_SQL },
   { id: "0023_telegram_message", sql: TELEGRAM_MESSAGE_SCHEMA_SQL },
+  { id: "0024_fallback_email", sql: FALLBACK_EMAIL_SCHEMA_SQL },
 ];
 
 /** Split a migration file into individual SQL statements. */
